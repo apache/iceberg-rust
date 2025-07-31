@@ -21,6 +21,7 @@ use std::collections::HashSet;
 
 use apache_avro::to_value;
 use apache_avro::types::Value;
+use chrono::DateTime;
 use ordered_float::OrderedFloat;
 use serde_bytes::ByteBuf;
 use serde_json::Value as JsonValue;
@@ -1820,213 +1821,301 @@ fn test_json_16_byte_array_converts_to_datum_16_binary() {
     assert_eq!(output, Datum::binary(bytes));
 }
 
-#[test]
-fn test_datum_date_convert_to_int() {
-    let datum_date = Datum::date(12345);
+macro_rules! datum_convert_tests {
+    ($($name:ident: ($source:expr => $target_type:ident, $expected:expr),)*) => {
+        $(
+            #[test]
+            fn $name() {
+                let source = $source;
+                let target_type = PrimitiveType::$target_type;
+                let expected = $expected;
 
-    let result = datum_date.to(&Primitive(PrimitiveType::Int)).unwrap();
-
-    let expected = Datum::int(12345);
-
-    assert_eq!(result, expected);
+                let result = source.to(&Primitive(target_type)).unwrap();
+                assert_eq!(result, expected);
+            }
+        )*
+    };
 }
 
-#[test]
-fn test_datum_int_convert_to_date() {
-    let datum_int = Datum::int(12345);
+macro_rules! datum_convert_error_tests {
+    ($($name:ident: ($source:expr => $target_type:ident, $expected_message:expr),)*) => {
+        $(
+            #[test]
+            fn $name() {
+                let source = $source;
+                let target_type = PrimitiveType::$target_type;
 
-    let result = datum_int.to(&Primitive(PrimitiveType::Date)).unwrap();
-
-    let expected = Datum::date(12345);
-
-    assert_eq!(result, expected);
+                let err = source.to(&Primitive(target_type)).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::DataInvalid);
+                assert!(err.message().contains($expected_message), "{err}");
+            }
+        )*
+    };
 }
 
-#[test]
-fn test_datum_long_convert_to_int() {
-    let datum = Datum::long(12345);
-
-    let result = datum.to(&Primitive(PrimitiveType::Int)).unwrap();
-
-    let expected = Datum::int(12345);
-
-    assert_eq!(result, expected);
+datum_convert_tests! {
+    // Date conversions
+    convert_date_to_int: (
+        Datum::date(12345) => Int,
+        Datum::int(12345)
+    ),
+    convert_int_to_date: (
+        Datum::int(12345) => Date,
+        Datum::date(12345)
+    ),
+    convert_date_to_timestamp: (
+        Datum::date(1) => Timestamp,
+        Datum::timestamp_from_datetime(
+            DateTime::parse_from_rfc3339("1970-01-02T00:00:00Z")
+                .unwrap()
+                .naive_utc()
+        )
+    ),
+    convert_date_to_timestamp_nanos: (
+        Datum::date(1) => TimestampNs,
+        Datum::timestamp_from_datetime(
+            DateTime::parse_from_rfc3339("1970-01-02T00:00:00Z")
+                .unwrap()
+                .naive_utc()
+        )
+        .to(&Primitive(PrimitiveType::TimestampNs))
+        .unwrap()
+    ),
+    convert_date_negative_to_timestamp: (
+        Datum::date(-1) => Timestamp,
+        Datum::timestamp_from_datetime(
+            DateTime::parse_from_rfc3339("1969-12-31T00:00:00Z")
+                .unwrap()
+                .naive_utc()
+        )
+    ),
+    convert_date_to_timestamp_year_9999: (
+        Datum::date(2932896) => Timestamp,
+        Datum::timestamp_from_datetime(
+            DateTime::parse_from_rfc3339("9999-12-31T00:00:00Z")
+                .unwrap()
+                .naive_utc()
+        )
+    ),
+    convert_date_to_timestamp_max: (
+        Datum::date(106_751_991) => Timestamp,
+        Datum::timestamp_micros(9_223_372_022_400_000_000)
+    ),
+    convert_date_to_timestamp_min: (
+        Datum::date(-106_751_991) => Timestamp,
+        Datum::timestamp_micros(-9_223_372_022_400_000_000)
+    ),
+    convert_date_to_timestamp_nanos_max: (
+        Datum::date(106_751) => TimestampNs,
+        Datum::timestamp_nanos(9_223_286_400_000_000_000)
+    ),
+    convert_date_to_timestamp_nanos_min: (
+        Datum::date(-106_751) => TimestampNs,
+        Datum::timestamp_nanos(-9_223_286_400_000_000_000)
+    ),
+    // Long conversions
+    convert_long_to_int: (
+        Datum::long(12345) => Int,
+        Datum::int(12345)
+    ),
+    convert_long_to_int_above_max: (
+        Datum::long(INT_MAX as i64 + 1) => Int,
+        Datum::new(PrimitiveType::Int, PrimitiveLiteral::AboveMax)
+    ),
+    convert_long_to_int_below_min: (
+        Datum::long(INT_MIN as i64 - 1) => Int,
+        Datum::new(PrimitiveType::Int, PrimitiveLiteral::BelowMin)
+    ),
+    // Decimal conversions
+    convert_decimal_to_long: (
+        Datum::decimal(decimal_new(12345, 0)).unwrap() => Long,
+        Datum::long(12345)
+    ),
+    convert_decimal_to_long_above_max: (
+        Datum::decimal(decimal_from_i128_with_scale(LONG_MAX as i128 + 1, 0)).unwrap() => Long,
+        Datum::new(PrimitiveType::Long, PrimitiveLiteral::AboveMax)
+    ),
+    convert_decimal_to_long_below_min: (
+        Datum::decimal(decimal_from_i128_with_scale(LONG_MIN as i128 - 1, 0)).unwrap() => Long,
+        Datum::new(PrimitiveType::Long, PrimitiveLiteral::BelowMin)
+    ),
+    // Float conversions
+    convert_double_to_float: (
+        Datum::double(2.5) => Float,
+        Datum::float(2.5_f32)
+    ),
+    convert_double_to_float_above_max: (
+        Datum::double(1e39) => Float,
+        Datum::new(PrimitiveType::Float, PrimitiveLiteral::AboveMax)
+    ),
+    convert_double_to_float_below_min: (
+        Datum::double(-1e39) => Float,
+        Datum::new(PrimitiveType::Float, PrimitiveLiteral::BelowMin)
+    ),
+    convert_float_to_double: (
+        Datum::float(2.5_f32) => Double,
+        Datum::double(2.5)
+    ),
+    // String conversions
+    convert_string_to_boolean: (
+        Datum::string("true") => Boolean,
+        Datum::bool(true)
+    ),
+    convert_string_to_int: (
+        Datum::string("12345") => Int,
+        Datum::int(12345)
+    ),
+    convert_string_to_long: (
+        Datum::string("12345") => Long,
+        Datum::long(12345)
+    ),
+    convert_string_to_timestamp: (
+        Datum::string("1925-05-20T19:25:00.000") => Timestamp,
+        Datum::timestamp_micros(-1407990900000000)
+    ),
+    convert_string_to_timestamptz: (
+        Datum::string("1925-05-20T19:25:00.000 UTC") => Timestamptz,
+        Datum::timestamptz_micros(-1407990900000000)
+    ),
+    // Timestamp conversions (micros to nanos)
+    convert_timestamp_micros_to_timestamp_nanos: (
+        Datum::timestamp_micros(12345) => TimestampNs,
+        Datum::timestamp_nanos(12345000)
+    ),
+    convert_timestamptz_micros_to_timestamptz_nanos: (
+        Datum::timestamptz_micros(12345) => TimestamptzNs,
+        Datum::timestamptz_nanos(12345000)
+    ),
+    convert_timestamp_micros_to_timestamp_nanos_max: (
+        Datum::timestamp_micros(9_223_372_036_854_775) => TimestampNs,
+        Datum::timestamp_nanos(9_223_372_036_854_775_000)
+    ),
+    convert_timestamp_micros_to_timestamp_nanos_min: (
+        Datum::timestamp_micros(-9_223_372_036_854_775) => TimestampNs,
+        Datum::timestamp_nanos(-9_223_372_036_854_775_000)
+    ),
+    convert_timestamptz_micros_to_timestamptz_nanos_max: (
+        Datum::timestamptz_micros(9_223_372_036_854_775) => TimestamptzNs,
+        Datum::timestamptz_nanos(9_223_372_036_854_775_000)
+    ),
+    convert_timestamptz_micros_to_timestamptz_nanos_min: (
+        Datum::timestamptz_micros(-9_223_372_036_854_775) => TimestamptzNs,
+        Datum::timestamptz_nanos(-9_223_372_036_854_775_000)
+    ),
+    // Same-type conversions
+    convert_timestamp_nanos_to_timestamp_nanos: (
+        Datum::timestamp_nanos(12345) => TimestampNs,
+        Datum::timestamp_nanos(12345)
+    ),
+    convert_timestamptz_nanos_to_timestamptz_nanos: (
+        Datum::timestamptz_nanos(12345) => TimestamptzNs,
+        Datum::timestamptz_nanos(12345)
+    ),
+    convert_time_to_time: (
+        Datum::time_micros(1_000_000).unwrap() => Time,
+        Datum::time_micros(1_000_000).unwrap()
+    ),
 }
 
-#[test]
-fn test_datum_long_convert_to_int_above_max() {
-    let datum = Datum::long(INT_MAX as i64 + 1);
-
-    let result = datum.to(&Primitive(PrimitiveType::Int)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Int, PrimitiveLiteral::AboveMax);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_long_convert_to_int_below_min() {
-    let datum = Datum::long(INT_MIN as i64 - 1);
-
-    let result = datum.to(&Primitive(PrimitiveType::Int)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Int, PrimitiveLiteral::BelowMin);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_double_convert_to_float() {
-    let datum = Datum::double(2.5);
-
-    let result = datum.to(&Primitive(PrimitiveType::Float)).unwrap();
-
-    let expected = Datum::float(2.5_f32);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_double_convert_to_float_above_max() {
-    let datum = Datum::double(1e39);
-
-    let result = datum.to(&Primitive(PrimitiveType::Float)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Float, PrimitiveLiteral::AboveMax);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_double_convert_to_float_below_min() {
-    let datum = Datum::double(-1e39);
-
-    let result = datum.to(&Primitive(PrimitiveType::Float)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Float, PrimitiveLiteral::BelowMin);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_float_convert_to_double() {
-    let datum = Datum::float(2.5_f32);
-
-    let result = datum.to(&Primitive(PrimitiveType::Double)).unwrap();
-
-    let expected = Datum::double(2.5);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_long_convert_to_timestamp() {
-    let datum = Datum::long(12345);
-
-    let result = datum.to(&Primitive(PrimitiveType::Timestamp)).unwrap();
-
-    let expected = Datum::timestamp_micros(12345);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_long_convert_to_timestamptz() {
-    let datum = Datum::long(12345);
-
-    let result = datum.to(&Primitive(PrimitiveType::Timestamptz)).unwrap();
-
-    let expected = Datum::timestamptz_micros(12345);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_decimal_convert_to_long() {
-    let datum = Datum::decimal(decimal_new(12345, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::long(12345);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_decimal_convert_to_long_above_max() {
-    let datum = Datum::decimal(decimal_from_i128_with_scale(LONG_MAX as i128 + 1, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Long, PrimitiveLiteral::AboveMax);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_decimal_convert_to_long_below_min() {
-    let datum = Datum::decimal(decimal_from_i128_with_scale(LONG_MIN as i128 - 1, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Long, PrimitiveLiteral::BelowMin);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_string_convert_to_boolean() {
-    let datum = Datum::string("true");
-
-    let result = datum.to(&Primitive(PrimitiveType::Boolean)).unwrap();
-
-    let expected = Datum::bool(true);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_string_convert_to_int() {
-    let datum = Datum::string("12345");
-
-    let result = datum.to(&Primitive(PrimitiveType::Int)).unwrap();
-
-    let expected = Datum::int(12345);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_string_convert_to_long() {
-    let datum = Datum::string("12345");
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::long(12345);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_string_convert_to_timestamp() {
-    let datum = Datum::string("1925-05-20T19:25:00.000");
-
-    let result = datum.to(&Primitive(PrimitiveType::Timestamp)).unwrap();
-
-    let expected = Datum::timestamp_micros(-1407990900000000);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_string_convert_to_timestamptz() {
-    let datum = Datum::string("1925-05-20T19:25:00.000 UTC");
-
-    let result = datum.to(&Primitive(PrimitiveType::Timestamptz)).unwrap();
-
-    let expected = Datum::timestamptz_micros(-1407990900000000);
-
-    assert_eq!(result, expected);
+datum_convert_error_tests! {
+    // Unsupported conversions
+    convert_long_to_timestamp: (
+        Datum::long(12345) => Timestamp,
+        "Can't convert"
+    ),
+    convert_long_to_timestamptz: (
+        Datum::long(12345) => Timestamptz,
+        "Can't convert"
+    ),
+    convert_long_to_timestamp_nanos: (
+        Datum::long(12345) => TimestampNs,
+        "Can't convert"
+    ),
+    convert_timestamp_to_long: (
+        Datum::timestamp_micros(12345) => Long,
+        "Can't convert"
+    ),
+    convert_timestamp_nanos_to_long: (
+        Datum::timestamp_nanos(12345) => Long,
+        "Can't convert"
+    ),
+    convert_timestamp_nanos_to_timestamp: (
+        Datum::timestamp_nanos(1500) => Timestamp,
+        "Can't convert"
+    ),
+    convert_timestamptz_nanos_to_timestamptz: (
+        Datum::timestamptz_nanos(1500) => Timestamptz,
+        "Can't convert"
+    ),
+    convert_timestamp_to_date: (
+        Datum::timestamp_micros(1_672_920_000_000_000) => Date,
+        "Can't convert"
+    ),
+    convert_date_to_timestamptz: (
+        Datum::date(1) => Timestamptz,
+        "Can't convert"
+    ),
+    convert_date_to_timestamptz_nanos: (
+        Datum::date(1) => TimestamptzNs,
+        "Can't convert"
+    ),
+    convert_timestamp_to_timestamptz: (
+        Datum::timestamp_micros(12345) => Timestamptz,
+        "Can't convert"
+    ),
+    convert_timestamptz_to_timestamp: (
+        Datum::timestamptz_micros(12345) => Timestamp,
+        "Can't convert"
+    ),
+    convert_timestamp_micros_to_timestamptz_nanos: (
+        Datum::timestamp_micros(12345) => TimestamptzNs,
+        "Can't convert"
+    ),
+    convert_timestamptz_micros_to_timestamp_nanos: (
+        Datum::timestamptz_micros(12345) => TimestampNs,
+        "Can't convert"
+    ),
+    convert_timestamp_nanos_to_timestamptz_nanos: (
+        Datum::timestamp_nanos(12345) => TimestamptzNs,
+        "Can't convert"
+    ),
+    convert_timestamptz_nanos_to_timestamp_nanos: (
+        Datum::timestamptz_nanos(12345) => TimestampNs,
+        "Can't convert"
+    ),
+    // Out of range
+    convert_date_to_timestamp_above_max: (
+        Datum::date(106_751_992) => Timestamp,
+        "out of range"
+    ),
+    convert_date_to_timestamp_below_min: (
+        Datum::date(-106_751_992) => Timestamp,
+        "out of range"
+    ),
+    convert_date_to_timestamp_nanos_above_max: (
+        Datum::date(106_752) => TimestampNs,
+        "out of range"
+    ),
+    convert_date_to_timestamp_nanos_below_min: (
+        Datum::date(-106_752) => TimestampNs,
+        "out of range"
+    ),
+    convert_timestamp_micros_to_timestamp_nanos_above_max: (
+        Datum::timestamp_micros(9_223_372_036_854_776) => TimestampNs,
+        "out of range"
+    ),
+    convert_timestamp_micros_to_timestamp_nanos_below_min: (
+        Datum::timestamp_micros(-9_223_372_036_854_776) => TimestampNs,
+        "out of range"
+    ),
+    convert_timestamptz_micros_to_timestamptz_nanos_above_max: (
+        Datum::timestamptz_micros(9_223_372_036_854_776) => TimestamptzNs,
+        "out of range"
+    ),
+    convert_timestamptz_micros_to_timestamptz_nanos_below_min: (
+        Datum::timestamptz_micros(-9_223_372_036_854_776) => TimestamptzNs,
+        "out of range"
+    ),
 }
 
 #[test]

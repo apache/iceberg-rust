@@ -1152,11 +1152,12 @@ impl Datum {
         match target_type {
             Type::Primitive(target_primitive_type) => {
                 match (&self.literal, &self.r#type, target_primitive_type) {
-                    (PrimitiveLiteral::Int(val), _, PrimitiveType::Int) => Ok(Datum::int(*val)),
-                    (PrimitiveLiteral::Int(val), _, PrimitiveType::Date) => Ok(Datum::date(*val)),
-                    (PrimitiveLiteral::Int(val), _, PrimitiveType::Long) => Ok(Datum::long(*val)),
-                    (PrimitiveLiteral::Long(val), _, PrimitiveType::Int) => {
-                        Ok(Datum::i64_to_i32(*val))
+                    (_, self_type, target_type) if self_type == target_type => Ok(self),
+                    (PrimitiveLiteral::Int(val), source_type, target_type) => {
+                        convert_int(*val, source_type, target_type)
+                    }
+                    (PrimitiveLiteral::Long(val), source_type, target_type) => {
+                        convert_long(*val, source_type, target_type)
                     }
                     (PrimitiveLiteral::Double(val), _, PrimitiveType::Float) => {
                         Ok(Datum::f64_to_f32(val.0))
@@ -1164,13 +1165,6 @@ impl Datum {
                     (PrimitiveLiteral::Float(val), _, PrimitiveType::Double) => {
                         Ok(Datum::double(val.0 as f64))
                     }
-                    (PrimitiveLiteral::Long(val), _, PrimitiveType::Timestamp) => {
-                        Ok(Datum::timestamp_micros(*val))
-                    }
-                    (PrimitiveLiteral::Long(val), _, PrimitiveType::Timestamptz) => {
-                        Ok(Datum::timestamptz_micros(*val))
-                    }
-                    // Let's wait with nano's until this clears up: https://github.com/apache/iceberg/pull/11775
                     (PrimitiveLiteral::Int128(val), _, PrimitiveType::Long) => {
                         Ok(Datum::i128_to_i64(*val))
                     }
@@ -1219,7 +1213,6 @@ impl Datum {
                     }
 
                     // TODO: implement more type conversions
-                    (_, self_type, target_type) if self_type == target_type => Ok(self),
                     _ => Err(invalid_data!(
                         "Can't convert datum from {} type to {} type.",
                         self.r#type,
@@ -1353,6 +1346,66 @@ fn human_float<T: Float + LowerExp + FromStr>(value: T) -> String {
         let fraction = if digits.len() > 1 { &digits[1..] } else { "0" };
         format!("{sign}{}.{fraction}E{exponent}", &digits[..1])
     }
+}
+
+/// Converts an int literal between two [PrimitiveType]s.
+fn convert_int(
+    val: i32,
+    source_type: &PrimitiveType,
+    target_type: &PrimitiveType,
+) -> Result<Datum> {
+    let datum = match (source_type, target_type) {
+        (_, PrimitiveType::Int) => Datum::int(val),
+        (_, PrimitiveType::Date) => Datum::date(val),
+        (_, PrimitiveType::Long) => Datum::long(val),
+        (PrimitiveType::Date, PrimitiveType::Timestamp | PrimitiveType::TimestampNs) => {
+            Datum::new(target_type.clone(), date_to_timestamp(val, target_type)?)
+        }
+        _ => {
+            return Err(invalid_data!(
+                "Can't convert datum from {source_type} type to {target_type} type."
+            ));
+        }
+    };
+
+    Ok(datum)
+}
+
+/// Converts a long literal between two [PrimitiveType]s.
+fn convert_long(
+    val: i64,
+    source_type: &PrimitiveType,
+    target_type: &PrimitiveType,
+) -> Result<Datum> {
+    let datum = match (source_type, target_type) {
+        (_, PrimitiveType::Int) => Datum::i64_to_i32(val),
+        (PrimitiveType::Timestamp, PrimitiveType::TimestampNs) => {
+            Datum::timestamp_nanos(micros_to_nanos(val, target_type)?)
+        }
+        (PrimitiveType::Timestamptz, PrimitiveType::TimestamptzNs) => {
+            Datum::timestamptz_nanos(micros_to_nanos(val, target_type)?)
+        }
+        _ => {
+            return Err(invalid_data!(
+                "Can't convert datum from {source_type} type to {target_type} type."
+            ));
+        }
+    };
+
+    Ok(datum)
+}
+
+/// Converts a microseconds value to nanoseconds.
+///
+/// # Errors
+///
+/// Returns `DataInvalid` if the result would overflow.
+fn micros_to_nanos(micros: i64, target_type: &PrimitiveType) -> Result<i64> {
+    micros.checked_mul(1000).ok_or_else(|| {
+        invalid_data!(
+            "Timestamp {micros} (microseconds from epoch) is out of range for {target_type}"
+        )
+    })
 }
 
 /// Converts `days` since the epoch to a `timestamp` (microseconds) or `timestamp_ns`
