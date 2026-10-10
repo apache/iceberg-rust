@@ -26,7 +26,7 @@ use iceberg::{Error, ErrorKind, Result};
 use iceberg_property_macro::Properties;
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 
-use crate::auth::{AUTH_TYPE_NONE, AUTH_TYPE_OAUTH2};
+use crate::auth::{AUTH_TYPE_NONE, AUTH_TYPE_OAUTH2, AUTH_TYPE_SIGV4};
 
 /// REST catalog URI
 pub const REST_CATALOG_PROP_URI: &str = "uri";
@@ -53,10 +53,14 @@ pub const REST_CATALOG_PROP_PAGE_SIZE: &str = "rest-page-size";
 /// Disable header redaction in error logs and `Debug` output (defaults to
 /// false for security)
 pub const REST_CATALOG_PROP_DISABLE_HEADER_REDACTION: &str = "disable-header-redaction";
-/// Authentication scheme: `none` or `oauth2`. When unset, `oauth2` is used
-/// if a `token`, `credential` or `oauth2-server-uri` is configured, `none`
-/// otherwise.
+/// Authentication scheme: `none`, `oauth2` or `sigv4` (requires the `sigv4`
+/// feature). When unset, `oauth2` is used if a `token`, `credential` or
+/// `oauth2-server-uri` is configured, `none` otherwise.
 pub const REST_CATALOG_PROP_AUTH_TYPE: &str = "rest.auth.type";
+/// Deprecated switch enabling SigV4, taking precedence over `rest.auth.type`.
+pub const REST_CATALOG_PROP_SIGV4_ENABLED: &str = "rest.sigv4-enabled";
+/// Auth scheme wrapped by SigV4: `oauth2` (the default) or `none`.
+pub const REST_CATALOG_PROP_SIGV4_DELEGATE_AUTH_TYPE: &str = "rest.auth.sigv4.delegate-auth-type";
 /// Maximum number of loaded tables kept for freshness-aware loading (defaults
 /// to 100; 0 disables the cache). The cache is keyed by session id, so it only
 /// helps callers that reuse a [`iceberg::SessionContext`], and a table changed through
@@ -125,6 +129,7 @@ pub(crate) struct RestCatalogProperties {
 pub(crate) enum AuthType {
     None,
     OAuth2,
+    SigV4,
     Custom(String),
 }
 
@@ -135,6 +140,7 @@ impl FromStr for AuthType {
         Ok(match value.to_ascii_lowercase().as_str() {
             AUTH_TYPE_NONE => Self::None,
             AUTH_TYPE_OAUTH2 => Self::OAuth2,
+            AUTH_TYPE_SIGV4 => Self::SigV4,
             other => Self::Custom(other.to_string()),
         })
     }
