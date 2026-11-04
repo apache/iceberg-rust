@@ -821,7 +821,7 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
             }))
         } else {
             // A missing column, treating it as null.
-            self.build_always_true()
+            self.build_always_false()
         }
     }
 
@@ -878,9 +878,12 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
 
                 Ok(acc)
             }))
+        } else if literals.is_empty() {
+            // `NOT IN ()` excludes nothing, so it keeps a null row too.
+            self.build_always_true()
         } else {
             // A missing column, treating it as null.
-            self.build_always_true()
+            self.build_always_false()
         }
     }
 }
