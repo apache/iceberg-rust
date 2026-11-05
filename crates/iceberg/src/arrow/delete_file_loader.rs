@@ -26,11 +26,11 @@ use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ParquetRecordBatchStreamBuilder}
 use crate::arrow::ArrowReader;
 use crate::arrow::reader::ParquetReadOptions;
 use crate::arrow::record_batch_transformer::RecordBatchTransformerBuilder;
-use crate::arrow::scan_metrics::{ScanFileType, ScanMetrics};
+use crate::arrow::scan_metrics::ScanMetrics;
 use crate::arrow::schema::try_get_field_id_from_metadata;
 use crate::io::FileIO;
 use crate::scan::{ArrowRecordBatchStream, FileScanTaskDeleteFile};
-use crate::spec::{Schema, SchemaRef, prune_columns};
+use crate::spec::{DataContentType, Schema, SchemaRef, prune_columns};
 use crate::{Error, ErrorKind, Result};
 
 /// Delete File Loader
@@ -75,6 +75,7 @@ impl BasicDeleteFileLoader {
         &self,
         data_file_path: &str,
         file_size_in_bytes: Option<u64>,
+        file_type: DataContentType,
         key_metadata: Option<&[u8]>,
     ) -> Result<ArrowRecordBatchStream> {
         /*
@@ -110,7 +111,7 @@ impl BasicDeleteFileLoader {
             file_size_in_bytes,
             parquet_read_options,
             self.scan_metrics.clone(),
-            ScanFileType::Delete,
+            file_type,
             key_metadata,
         )
         .await?;
@@ -347,6 +348,7 @@ impl DeleteFileLoader for BasicDeleteFileLoader {
             .parquet_to_batch_stream(
                 task.file_path(),
                 task.file_size_in_bytes(),
+                task.file_type(),
                 task.key_metadata(),
             )
             .await?;
@@ -571,7 +573,12 @@ mod tests {
         std::fs::write(&empty, []).unwrap();
         for size in [None, Some(0), Some(4)] {
             let error = loader
-                .parquet_to_batch_stream(empty.to_str().unwrap(), size, None)
+                .parquet_to_batch_stream(
+                    empty.to_str().unwrap(),
+                    size,
+                    DataContentType::PositionDeletes,
+                    None,
+                )
                 .await
                 .err()
                 .unwrap();
