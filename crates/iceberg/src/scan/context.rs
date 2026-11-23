@@ -305,6 +305,7 @@ fn split_offsets_if_well_defined(data_file: &DataFile) -> Option<Vec<u64>> {
 #[derive(Debug)]
 pub(crate) struct PlanContext {
     pub snapshot: SnapshotRef,
+    pub report_metadata: HashMap<String, String>,
 
     pub table_metadata: TableMetadataRef,
     /// The schema the scan projects. For a scan of the current state, this is
