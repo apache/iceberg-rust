@@ -47,6 +47,7 @@ pub struct TableBuilder {
     object_cache: Option<Arc<ObjectCache>>,
     runtime: Option<Runtime>,
     labels: Option<Labels>,
+    metrics_reporter: Option<Arc<dyn MetricsReporter>>,
 }
 
 impl TableBuilder {
@@ -63,7 +64,14 @@ impl TableBuilder {
             object_cache: None,
             runtime: None,
             labels: None,
+            metrics_reporter: None,
         }
+    }
+
+    /// Sets the reporter inherited by scans of the built table.
+    pub fn metrics_reporter(mut self, reporter: Arc<dyn MetricsReporter>) -> Self {
+        self.metrics_reporter = Some(reporter);
+        self
     }
 
     /// required - sets the necessary FileIO to use for the table
@@ -149,6 +157,7 @@ impl TableBuilder {
             object_cache,
             runtime,
             labels,
+            metrics_reporter,
         } = self;
 
         let Some(file_io) = file_io else {
@@ -198,7 +207,7 @@ impl TableBuilder {
             runtime,
             encryption_manager,
             labels,
-            metrics_reporter: None,
+            metrics_reporter,
         })
     }
 }
@@ -272,6 +281,7 @@ impl Table {
             object_cache: Some(self.object_cache),
             runtime: Some(self.runtime),
             labels: self.labels,
+            metrics_reporter: self.metrics_reporter,
         }
     }
 
