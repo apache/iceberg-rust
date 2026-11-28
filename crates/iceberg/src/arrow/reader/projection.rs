@@ -850,13 +850,13 @@ fn apply_name_mapping_to_field(
                 .with_data_type(DataType::Struct(entry_fields));
             DataType::Map(Arc::new(entries), *sorted)
         }
-        other => {
-            debug_assert!(
-                !matches!(other, DataType::ListView(_) | DataType::LargeListView(_)),
-                "`coerce_list_layouts` must rewrite list views before name mapping"
-            );
-            other.clone()
+        DataType::ListView(_) | DataType::LargeListView(_) => {
+            return Err(invalid_data!(
+                "List view field `{}` must be rewritten to a list before name mapping",
+                field.name()
+            ));
         }
+        other => other.clone(),
     };
 
     let mut field = field.as_ref().clone().with_data_type(data_type);
