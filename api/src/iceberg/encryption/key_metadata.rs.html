@@ -20,8 +20,8 @@
 <a href=#20 id=20 data-nosnippet>20</a>
 <a href=#21 id=21 data-nosnippet>21</a></span><span class="kw">use </span>std::fmt;
 <a href=#22 id=22 data-nosnippet>22</a>
-<a href=#23 id=23 data-nosnippet>23</a><span class="kw">use </span>aes_gcm::aead::OsRng;
-<a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span>aes_gcm::aead::rand_core::RngCore;
+<a href=#23 id=23 data-nosnippet>23</a><span class="kw">use </span>rand::rngs::OsRng;
+<a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span>rand::{RngCore, TryRngCore};
 <a href=#25 id=25 data-nosnippet>25</a>
 <a href=#26 id=26 data-nosnippet>26</a><span class="kw">use </span>super::{AesKeySize, SecureKey};
 <a href=#27 id=27 data-nosnippet>27</a><span class="kw">use </span><span class="kw">crate</span>::error::invalid_data;
@@ -123,7 +123,7 @@
 <a href=#123 id=123 data-nosnippet>123</a>
 <a href=#124 id=124 data-nosnippet>124</a><span class="kw">fn </span>generate_aad_prefix() -&gt; Box&lt;[u8]&gt; {
 <a href=#125 id=125 data-nosnippet>125</a>    <span class="kw">let </span><span class="kw-2">mut </span>prefix = <span class="macro">vec!</span>[<span class="number">0u8</span>; AAD_PREFIX_LENGTH];
-<a href=#126 id=126 data-nosnippet>126</a>    OsRng.fill_bytes(<span class="kw-2">&amp;mut </span>prefix);
+<a href=#126 id=126 data-nosnippet>126</a>    OsRng.unwrap_err().fill_bytes(<span class="kw-2">&amp;mut </span>prefix);
 <a href=#127 id=127 data-nosnippet>127</a>    prefix.into_boxed_slice()
 <a href=#128 id=128 data-nosnippet>128</a>}
 <a href=#129 id=129 data-nosnippet>129</a>
