@@ -179,11 +179,11 @@ pub fn encrypt_ags1<'py>(
         cipher,
         aad_prefix.unwrap_or_default(),
     );
-    let plaintext = Bytes::copy_from_slice(plaintext);
-
     py.detach(|| {
         block_on(async {
-            writer.write(plaintext).await?;
+            for chunk in plaintext.chunks(1 << 20) {
+                writer.write(Bytes::copy_from_slice(chunk)).await?;
+            }
             writer.close().await
         })
     })
