@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import io
+
 import pytest
 from pyiceberg_core import encryption
 
@@ -272,3 +274,78 @@ def test_ags1_rejects_the_wrong_key_or_aad_prefix(key, aad_prefix):
         encryption.decrypt_ags1(
             stream, key, file_length=len(stream), aad_prefix=aad_prefix
         )
+
+
+def file_reader(stream, file_length=None):
+    return encryption.AesGcmFileReader(
+        io.BytesIO(stream),
+        AES128_KEY,
+        file_length=len(stream) if file_length is None else file_length,
+        aad_prefix=b"ad",
+    )
+
+
+TWO_BLOCKS = patterned_plaintext(2 * PLAIN_BLOCK_SIZE + 7)
+
+
+@pytest.mark.parametrize(
+    "start, end",
+    [
+        (0, 10),
+        (PLAIN_BLOCK_SIZE + 5, PLAIN_BLOCK_SIZE + 50),
+        (PLAIN_BLOCK_SIZE - 5, PLAIN_BLOCK_SIZE + 5),
+        (0, len(TWO_BLOCKS)),
+        (10, 10),
+    ],
+    ids=["first-block", "past-first-block", "across-blocks", "whole-file", "empty"],
+)
+def test_file_reader_reads_plaintext_ranges(start, end):
+    reader = file_reader(
+        encryption.encrypt_ags1(TWO_BLOCKS, AES128_KEY, aad_prefix=b"ad")
+    )
+
+    assert reader.read(start, end) == TWO_BLOCKS[start:end]
+
+
+def test_file_reader_plaintext_length():
+    reader = file_reader(
+        encryption.encrypt_ags1(TWO_BLOCKS, AES128_KEY, aad_prefix=b"ad")
+    )
+
+    assert reader.plaintext_length == len(TWO_BLOCKS)
+
+
+def test_file_reader_authenticates_only_the_blocks_it_reads():
+    stream = bytearray(
+        encryption.encrypt_ags1(TWO_BLOCKS, AES128_KEY, aad_prefix=b"ad")
+    )
+    stream[8 + PLAIN_BLOCK_SIZE + BLOCK_OVERHEAD + 100] ^= 0xFF
+    reader = file_reader(bytes(stream))
+
+    assert reader.read(0, 10) == TWO_BLOCKS[:10]
+    with pytest.raises(ValueError, match="AES-GCM decryption failed"):
+        reader.read(PLAIN_BLOCK_SIZE, PLAIN_BLOCK_SIZE + 10)
+
+
+def test_file_reader_rejects_a_truncated_stream():
+    stream = encryption.encrypt_ags1(TWO_BLOCKS, AES128_KEY, aad_prefix=b"ad")
+    reader = file_reader(stream[:-1], file_length=len(stream))
+
+    with pytest.raises(
+        ValueError, match="Invalid encrypted read length: expected 35 bytes, got 34"
+    ):
+        reader.read(2 * PLAIN_BLOCK_SIZE, len(TWO_BLOCKS))
+
+
+def test_file_reader_reraises_stream_errors():
+    class FailingStream(io.BytesIO):
+        def read(self, size=-1):
+            raise OSError("stream closed")
+
+    stream = encryption.encrypt_ags1(PLAINTEXT, AES128_KEY)
+    reader = encryption.AesGcmFileReader(
+        FailingStream(stream), AES128_KEY, file_length=len(stream)
+    )
+
+    with pytest.raises(OSError, match="stream closed"):
+        reader.read(0, 1)
