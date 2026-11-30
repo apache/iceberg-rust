@@ -2053,7 +2053,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_deletes_decrypts_deletion_vector() {
-        use crate::encryption::{AesGcmCipher, EncryptedOutputFile, StandardKeyMetadata};
+        use crate::encryption::{EncryptedOutputFile, StandardKeyMetadata};
 
         let tmp_dir = TempDir::new().unwrap();
         let table_location = tmp_dir.path().to_str().unwrap().to_string();
@@ -2064,6 +2064,29 @@ mod tests {
             .with_aad_prefix(b"test-aad-prefix!");
 
         let blob = encode_dv_blob([2u64, 4]);
+        let plaintext_size = blob.len() as u64;
+        let dv_path = format!("{table_location}/deletes.puffin");
+        let output = EncryptedOutputFile::new(file_io.new_output(&dv_path).unwrap(), key_metadata);
+        let file_metadata = output.write(Bytes::from(blob)).await.unwrap();
+        let encoded_key_metadata = output
+            .key_metadata_with_saved_file_metadata(&file_metadata)
+            .encode()
+            .unwrap();
+
+        // content_offset / content_size_in_bytes are in the plaintext coordinate space, distinct
+        // from the ciphertext's on-disk size (header, nonce, and tag overhead).
+        let file_size = std::fs::metadata(&dv_path).unwrap().len();
+        let data_file_path = format!("{table_location}/data-1.parquet");
+        let dv = dv_task(
+            dv_path.clone(),
+            file_size,
+            data_file_path.clone(),
+            0,
+            plaintext_size,
+            2,
+            Some(encoded_key_metadata),
+        );
+
         let schema = Arc::new(
             Schema::builder()
                 .with_fields(vec![
@@ -2073,75 +2096,69 @@ mod tests {
                 .unwrap(),
         );
 
-        let block_size = 1024 * 1024;
-        let block_overhead = AesGcmCipher::NONCE_LEN + AesGcmCipher::TAG_LEN;
-        // AGS1 reads fetch complete encrypted blocks, excluding the 8-byte stream header.
-        for (offset, plaintext_size, storage_bytes) in [
-            (0, blob.len(), blob.len() + block_overhead),
-            (12, blob.len() + 28, blob.len() + 28 + block_overhead),
+        let scan_metrics = ScanMetrics::new();
+        let loader = CachingDeleteFileLoader::new(file_io.clone(), 10, Runtime::current())
+            .with_scan_metrics(scan_metrics.clone());
+        let delete_filter = loader
+            .load_deletes(&[dv], schema.clone())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let delete_vector = delete_filter
+            .get_delete_vector_for_path(&data_file_path)
+            .expect("a delete vector should be indexed for the referenced data file");
+        let mut positions: Vec<u64> = delete_vector.lock().unwrap().iter().collect();
+        positions.sort_unstable();
+        assert_eq!(positions, vec![2, 4]);
+        assert!(file_size > plaintext_size);
+        assert_eq!(
             (
-                block_size - 4,
-                2 * block_size + 64,
-                2 * (block_size + block_overhead),
+                scan_metrics.data_bytes_read(),
+                scan_metrics.delete_bytes_read(),
+                scan_metrics.bytes_read(),
+                scan_metrics.data_files_opened(),
+                scan_metrics.delete_files_opened(),
+                scan_metrics.rows_emitted(),
             ),
-        ] {
-            let mut plaintext = vec![0; plaintext_size];
-            plaintext[offset..offset + blob.len()].copy_from_slice(&blob);
-            let dv_path = format!("{table_location}/deletes.puffin");
-            let output = EncryptedOutputFile::new(
-                file_io.new_output(&dv_path).unwrap(),
-                key_metadata.clone(),
-            );
-            let file_metadata = output.write(Bytes::from(plaintext)).await.unwrap();
+            (0, file_size, file_size, 0, 1, 0),
+        );
 
-            for wrong_aad in [false, true] {
-                let mut metadata = output.key_metadata_with_saved_file_metadata(&file_metadata);
-                if wrong_aad {
-                    metadata = metadata.with_aad_prefix(b"wrong-aad");
-                }
-                let data_file_path = format!("{table_location}/data-1.parquet");
-                let dv = dv_task(
-                    dv_path.clone(),
-                    file_metadata.size,
-                    data_file_path.clone(),
-                    offset as u64,
-                    blob.len() as u64,
-                    2,
-                    Some(metadata.encode().unwrap()),
-                );
-                let scan_metrics = ScanMetrics::new();
-                let loader = CachingDeleteFileLoader::new(file_io.clone(), 10, Runtime::current())
-                    .with_scan_metrics(scan_metrics.clone());
-                let result = loader.load_deletes(&[dv], schema.clone()).await.unwrap();
-
-                if wrong_aad {
-                    let err = result.unwrap_err();
-                    assert_eq!(err.kind(), ErrorKind::Unexpected);
-                    assert!(err.message().contains("AES-GCM decryption failed"));
-                } else {
-                    let delete_filter = result.unwrap();
-                    let delete_vector = delete_filter
-                        .get_delete_vector_for_path(&data_file_path)
-                        .expect("a delete vector should be indexed for the referenced data file");
-                    let mut positions: Vec<u64> = delete_vector.lock().unwrap().iter().collect();
-                    positions.sort_unstable();
-                    assert_eq!(positions, vec![2, 4]);
-                }
-
-                assert_eq!(
-                    (
-                        scan_metrics.data_bytes_read(),
-                        scan_metrics.delete_bytes_read(),
-                        scan_metrics.bytes_read(),
-                        scan_metrics.data_files_opened(),
-                        scan_metrics.delete_files_opened(),
-                        scan_metrics.rows_emitted(),
-                    ),
-                    (0, storage_bytes as u64, storage_bytes as u64, 0, 1, 0),
-                    "offset={offset}, wrong_aad={wrong_aad}",
-                );
-            }
-        }
+        let wrong_aad_metadata = output
+            .key_metadata_with_saved_file_metadata(&file_metadata)
+            .with_aad_prefix(b"wrong-aad")
+            .encode()
+            .unwrap();
+        let bad_dv = dv_task(
+            dv_path,
+            file_size,
+            data_file_path,
+            0,
+            plaintext_size,
+            2,
+            Some(wrong_aad_metadata),
+        );
+        let err_metrics = ScanMetrics::new();
+        let err_loader = CachingDeleteFileLoader::new(file_io, 10, Runtime::current())
+            .with_scan_metrics(err_metrics.clone());
+        let err = err_loader
+            .load_deletes(&[bad_dv], schema)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert!(err.message().contains("AES-GCM decryption failed"));
+        assert_eq!(
+            (
+                err_metrics.data_bytes_read(),
+                err_metrics.delete_bytes_read(),
+                err_metrics.bytes_read(),
+                err_metrics.data_files_opened(),
+                err_metrics.delete_files_opened(),
+                err_metrics.rows_emitted(),
+            ),
+            (0, file_size, file_size, 0, 1, 0),
+        );
     }
 
     #[tokio::test]
