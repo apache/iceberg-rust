@@ -75,7 +75,29 @@ impl EncryptedInputFile {
     /// Creates a reader that transparently decrypts on each read.
     pub async fn reader(&self) -> Result<Box<dyn FileRead>> {
         let encrypted_length = self.encrypted_length()?;
-        let raw_reader = self.inner.reader().await?;
+        let reader = self.inner.reader().await?;
+        self.decrypt(reader, encrypted_length)
+    }
+
+    /// Creates a decrypting reader, letting the caller wrap the file reader first.
+    ///
+    /// Calls `wrap` once with the file reader and uses the result for decryption.
+    /// This lets callers add behavior such as logging reads or counting bytes
+    /// without changing the decryption code.
+    pub(crate) async fn reader_with_wrapper<R: FileRead>(
+        &self,
+        wrap: impl FnOnce(Box<dyn FileRead>) -> R,
+    ) -> Result<Box<dyn FileRead>> {
+        let encrypted_length = self.encrypted_length()?;
+        let raw_reader = Box::new(wrap(self.inner.reader().await?));
+        self.decrypt(raw_reader, encrypted_length)
+    }
+
+    fn decrypt(
+        &self,
+        raw_reader: Box<dyn FileRead>,
+        encrypted_length: u64,
+    ) -> Result<Box<dyn FileRead>> {
         let cipher = build_cipher(&self.key_metadata)?;
         let aad_prefix: Box<[u8]> = self.key_metadata.aad_prefix().unwrap_or_default().into();
         let decrypting = AesGcmFileRead::new(raw_reader, cipher, aad_prefix, encrypted_length)?;
