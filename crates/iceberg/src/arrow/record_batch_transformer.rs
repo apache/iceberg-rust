@@ -2048,6 +2048,56 @@ mod test {
         );
     }
 
+    /// Projection checks extra fields only at the top level of the variant group.
+    #[test]
+    fn promote_shredded_variant_ignores_extra_field_in_nested_group() {
+        use arrow_array::{BinaryArray, Int64Array};
+        let shredded = |extra: bool| -> ArrayRef {
+            let mut fields = vec![
+                Field::new("value", DataType::Binary, true),
+                Field::new("typed_value", DataType::Int64, true),
+            ];
+            let mut columns = vec![
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(5)])) as ArrayRef,
+            ];
+            if extra {
+                fields.push(Field::new("extra", DataType::Int64, true));
+                columns.push(Arc::new(Int64Array::from(vec![Some(7)])) as ArrayRef);
+            }
+            let a = StructArray::new(Fields::from(fields), columns, None);
+            let typed_value = StructArray::new(
+                Fields::from(vec![Field::new("a", a.data_type().clone(), false)]),
+                vec![Arc::new(a) as ArrayRef],
+                None,
+            );
+            let source = Arc::new(StructArray::new(
+                Fields::from(vec![
+                    Field::new("metadata", DataType::Binary, false),
+                    Field::new("value", DataType::Binary, true),
+                    Field::new("typed_value", typed_value.data_type().clone(), true),
+                ]),
+                vec![
+                    Arc::new(BinaryArray::from(vec![b"\x01\x01\x00\x01a".as_ref()])) as ArrayRef,
+                    Arc::new(BinaryArray::from(vec![None::<&[u8]>])) as ArrayRef,
+                    Arc::new(typed_value) as ArrayRef,
+                ],
+                None,
+            )) as ArrayRef;
+            PromotePlan::build_field(
+                &Field::new("v", source.data_type().clone(), true),
+                &variant_target(),
+                &empty_schema(),
+                &HashMap::new(),
+            )
+            .unwrap()
+            .apply(&source)
+            .unwrap()
+        };
+
+        assert_eq!(shredded(true).as_struct(), shredded(false).as_struct());
+    }
+
     /// Reports the same errors as projection, which validates data files before this runs.
     #[test]
     fn promote_variant_rejects_unsupported_storage() {
