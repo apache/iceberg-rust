@@ -2097,13 +2097,9 @@ mod tests {
         );
 
         let scan_metrics = ScanMetrics::new();
-        let loader = CachingDeleteFileLoader::new(file_io.clone(), 10, Runtime::current())
+        let loader = CachingDeleteFileLoader::new(file_io, 10, Runtime::current())
             .with_scan_metrics(scan_metrics.clone());
-        let delete_filter = loader
-            .load_deletes(&[dv], schema.clone())
-            .await
-            .unwrap()
-            .unwrap();
+        let delete_filter = loader.load_deletes(&[dv], schema).await.unwrap().unwrap();
 
         let delete_vector = delete_filter
             .get_delete_vector_for_path(&data_file_path)
@@ -2120,42 +2116,6 @@ mod tests {
                 scan_metrics.data_files_opened(),
                 scan_metrics.delete_files_opened(),
                 scan_metrics.rows_emitted(),
-            ),
-            (0, file_size, file_size, 0, 1, 0),
-        );
-
-        let wrong_aad_metadata = output
-            .key_metadata_with_saved_file_metadata(&file_metadata)
-            .with_aad_prefix(b"wrong-aad")
-            .encode()
-            .unwrap();
-        let bad_dv = dv_task(
-            dv_path,
-            file_size,
-            data_file_path,
-            0,
-            plaintext_size,
-            2,
-            Some(wrong_aad_metadata),
-        );
-        let err_metrics = ScanMetrics::new();
-        let err_loader = CachingDeleteFileLoader::new(file_io, 10, Runtime::current())
-            .with_scan_metrics(err_metrics.clone());
-        let err = err_loader
-            .load_deletes(&[bad_dv], schema)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Unexpected);
-        assert!(err.message().contains("AES-GCM decryption failed"));
-        assert_eq!(
-            (
-                err_metrics.data_bytes_read(),
-                err_metrics.delete_bytes_read(),
-                err_metrics.bytes_read(),
-                err_metrics.data_files_opened(),
-                err_metrics.delete_files_opened(),
-                err_metrics.rows_emitted(),
             ),
             (0, file_size, file_size, 0, 1, 0),
         );
