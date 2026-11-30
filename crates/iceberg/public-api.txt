@@ -770,7 +770,7 @@ pub fn iceberg::expr::UnaryExpression<T>::bind(&self, schema: iceberg::spec::Sch
 pub type iceberg::expr::BoundTerm = iceberg::expr::BoundReference
 pub type iceberg::expr::Term = iceberg::expr::Reference
 pub mod iceberg::inspect
-pub enum iceberg::inspect::MetadataTableType
+#[non_exhaustive] pub enum iceberg::inspect::MetadataTableType
 pub iceberg::inspect::MetadataTableType::History
 pub iceberg::inspect::MetadataTableType::Manifests
 pub iceberg::inspect::MetadataTableType::Refs

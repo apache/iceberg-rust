@@ -28,6 +28,7 @@ use crate::table::Table;
 pub struct MetadataTable<'a>(&'a Table);
 
 /// Metadata table type.
+#[non_exhaustive]
 #[derive(Debug, Clone, strum::EnumIter)]
 pub enum MetadataTableType {
     /// [`SnapshotsTable`]
