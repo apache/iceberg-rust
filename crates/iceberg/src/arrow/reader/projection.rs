@@ -892,11 +892,10 @@ fn try_map_fields(
 /// hints to `LargeList`.
 ///
 /// parquet-rs picks its list reader from the embedded Arrow schema. Iceberg has no fixed-size
-/// list or list view type, `RecordBatchTransformer` converts neither, and
-/// `arrow_schema_to_schema` can't convert a list view, so the hint must say `List` before the
-/// stream reader is built. That uses the 3-level LIST reader (no null-row padding). Returns
-/// `None` when there is nothing to rewrite. Unchanged fields are shared, and nothing is
-/// allocated before the first change.
+/// list or list view type, and `RecordBatchTransformer` converts neither, so the hint must say
+/// `List` before the stream reader is built. That uses the 3-level LIST reader (no null-row
+/// padding). Returns `None` when there is nothing to rewrite. Unchanged fields are shared, and
+/// nothing is allocated before the first change.
 ///
 /// Call this before name mapping and fallback IDs so nested IDs land on the rewritten fields.
 pub(super) fn coerce_list_layouts(arrow_schema: &ArrowSchemaRef) -> Option<ArrowSchemaRef> {
