@@ -112,152 +112,148 @@ impl<'a> RefsTable<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use arrow_array::{Int32Array, Int64Array, StringArray};
-    use arrow_schema::{DataType, Field, Schema};
+    use expect_test::expect;
     use futures::TryStreamExt;
 
     use super::*;
     use crate::inspect::MetadataTableType;
     use crate::spec::SnapshotReference;
     use crate::test_utils::scan::TableTestFixture;
-    use crate::test_utils::test_runtime;
+    use crate::test_utils::{check_record_batches, test_runtime};
 
-    fn expected_schema() -> Schema {
-        Schema::new(
-            vec![
-                Field::new("name", DataType::Utf8, false),
-                Field::new("type", DataType::Utf8, false),
-                Field::new("snapshot_id", DataType::Int64, false),
-                Field::new("max_reference_age_in_ms", DataType::Int64, true),
-                Field::new("min_snapshots_to_keep", DataType::Int32, true),
-                Field::new("max_snapshot_age_in_ms", DataType::Int64, true),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, field)| {
-                field.with_metadata(HashMap::from([(
-                    "PARQUET:field_id".to_string(),
-                    (i + 1).to_string(),
-                )]))
-            })
-            .collect::<Vec<_>>(),
-        )
+    #[tokio::test]
+    async fn refs_include_implicit_main() {
+        let table = table_with_refs(&[]);
+        let batch = scan_refs(&table).await;
+
+        check_record_batches(
+            vec![batch],
+            expect![[r#"
+                Field { "name": Utf8, metadata: {"PARQUET:field_id": "1"} },
+                Field { "type": Utf8, metadata: {"PARQUET:field_id": "2"} },
+                Field { "snapshot_id": Int64, metadata: {"PARQUET:field_id": "3"} },
+                Field { "max_reference_age_in_ms": nullable Int64, metadata: {"PARQUET:field_id": "4"} },
+                Field { "min_snapshots_to_keep": nullable Int32, metadata: {"PARQUET:field_id": "5"} },
+                Field { "max_snapshot_age_in_ms": nullable Int64, metadata: {"PARQUET:field_id": "6"} }"#]],
+            expect![[r#"
+                name: StringArray
+                [
+                  "main",
+                ],
+                type: StringArray
+                [
+                  "BRANCH",
+                ],
+                snapshot_id: PrimitiveArray<Int64>
+                [
+                  3055729675574597004,
+                ],
+                max_reference_age_in_ms: PrimitiveArray<Int64>
+                [
+                  null,
+                ],
+                min_snapshots_to_keep: PrimitiveArray<Int32>
+                [
+                  null,
+                ],
+                max_snapshot_age_in_ms: PrimitiveArray<Int64>
+                [
+                  null,
+                ]"#]],
+            &[],
+            None,
+        );
     }
 
     #[tokio::test]
-    async fn refs_include_branches_tags_and_nullable_retention() {
-        let fixture = TableTestFixture::new();
-        let mut metadata = fixture.table.metadata().clone();
-        let current_id = metadata.current_snapshot_id().unwrap();
-        let older_id = 3051729675574597004;
-        metadata.refs = HashMap::from([
-            (
-                "main".to_string(),
-                SnapshotReference::new(current_id, SnapshotRetention::branch(None, None, None)),
-            ),
-            (
-                "branch".to_string(),
-                SnapshotReference::new(
-                    older_id,
-                    SnapshotRetention::branch(Some(3), Some(86_400_000), Some(604_800_000)),
-                ),
-            ),
-            (
-                "tag".to_string(),
-                SnapshotReference::new(older_id, SnapshotRetention::Tag {
-                    max_ref_age_ms: Some(172_800_000),
-                }),
-            ),
-            (
-                "tag_without_retention".to_string(),
-                SnapshotReference::new(current_id, SnapshotRetention::Tag {
-                    max_ref_age_ms: None,
-                }),
-            ),
-        ]);
-        let table = Table::builder()
-            .metadata(metadata)
-            .identifier(fixture.table.identifier().clone())
-            .file_io(fixture.table.file_io().clone())
-            .runtime(test_runtime())
-            .build()
-            .unwrap();
-        let batches: Vec<_> = table
-            .inspect()
-            .refs()
-            .scan()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let batch = &batches[0];
-        let indices = arrow_ord::sort::sort_to_indices(batch.column(0), None, None).unwrap();
-        let actual = arrow_select::take::take_record_batch(batch, &indices).unwrap();
-        let expected = RecordBatch::try_new(Arc::new(expected_schema()), vec![
-            Arc::new(StringArray::from(vec![
-                "branch",
-                "main",
-                "tag",
-                "tag_without_retention",
-            ])),
-            Arc::new(StringArray::from(vec!["BRANCH", "BRANCH", "TAG", "TAG"])),
+    async fn refs_include_tag_without_retention() {
+        let snapshot_id = 3051729675574597004;
+        let table = table_with_refs(&[(
+            "release",
+            SnapshotReference::new(snapshot_id, SnapshotRetention::Tag {
+                max_ref_age_ms: None,
+            }),
+        )]);
+        let actual = scan_refs(&table).await;
+        let expected = RecordBatch::try_new(actual.schema(), vec![
+            Arc::new(StringArray::from(vec!["main", "release"])),
+            Arc::new(StringArray::from(vec!["BRANCH", "TAG"])),
             Arc::new(Int64Array::from(vec![
-                older_id, current_id, older_id, current_id,
+                table.metadata().current_snapshot_id().unwrap(),
+                snapshot_id,
             ])),
-            Arc::new(Int64Array::from(vec![
-                Some(604_800_000),
-                None,
-                Some(172_800_000),
-                None,
-            ])),
-            Arc::new(Int32Array::from(vec![Some(3), None, None, None])),
-            Arc::new(Int64Array::from(vec![Some(86_400_000), None, None, None])),
+            Arc::new(Int64Array::from(vec![None, None])),
+            Arc::new(Int32Array::from(vec![None, None])),
+            Arc::new(Int64Array::from(vec![None, None])),
         ])
         .unwrap();
-        assert_eq!(batches.len(), 1);
+
         assert_eq!(actual, expected);
     }
 
     #[tokio::test]
-    async fn refs_include_implicit_main() {
-        let fixture = TableTestFixture::new();
-        let batches: Vec<_> = fixture
-            .table
-            .inspect()
-            .refs()
-            .scan()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let names = batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        assert!(names.iter().any(|name| name == Some("main")));
+    async fn refs_include_branch_retention() {
+        let snapshot_id = 3051729675574597004;
+        let table = table_with_refs(&[(
+            "dev",
+            SnapshotReference::new(
+                snapshot_id,
+                SnapshotRetention::branch(Some(3), Some(86_400_000), Some(604_800_000)),
+            ),
+        )]);
+        let actual = scan_refs(&table).await;
+        let expected = RecordBatch::try_new(actual.schema(), vec![
+            Arc::new(StringArray::from(vec!["dev", "main"])),
+            Arc::new(StringArray::from(vec!["BRANCH", "BRANCH"])),
+            Arc::new(Int64Array::from(vec![
+                snapshot_id,
+                table.metadata().current_snapshot_id().unwrap(),
+            ])),
+            Arc::new(Int64Array::from(vec![Some(604_800_000), None])),
+            Arc::new(Int32Array::from(vec![Some(3), None])),
+            Arc::new(Int64Array::from(vec![Some(86_400_000), None])),
+        ])
+        .unwrap();
+
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn refs_include_tag_reference_age() {
+        let snapshot_id = 3051729675574597004;
+        let table = table_with_refs(&[(
+            "release",
+            SnapshotReference::new(snapshot_id, SnapshotRetention::Tag {
+                max_ref_age_ms: Some(172_800_000),
+            }),
+        )]);
+        let actual = scan_refs(&table).await;
+        let expected = RecordBatch::try_new(actual.schema(), vec![
+            Arc::new(StringArray::from(vec!["main", "release"])),
+            Arc::new(StringArray::from(vec!["BRANCH", "TAG"])),
+            Arc::new(Int64Array::from(vec![
+                table.metadata().current_snapshot_id().unwrap(),
+                snapshot_id,
+            ])),
+            Arc::new(Int64Array::from(vec![None, Some(172_800_000)])),
+            Arc::new(Int32Array::from(vec![None, None])),
+            Arc::new(Int64Array::from(vec![None, None])),
+        ])
+        .unwrap();
+
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test]
     async fn refs_are_empty_without_snapshots() {
-        let fixture = TableTestFixture::new_empty();
-        let batches: Vec<_> = fixture
-            .table
-            .inspect()
-            .refs()
-            .scan()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(batches, vec![RecordBatch::new_empty(Arc::new(
-            expected_schema()
-        ))]);
+        let table = TableTestFixture::new_empty().table;
+        let actual = scan_refs(&table).await;
+        let expected = RecordBatch::new_empty(Arc::new(
+            schema_to_arrow_schema(&table.inspect().refs().schema()).unwrap(),
+        ));
+
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -268,5 +264,37 @@ mod tests {
         ));
         assert_eq!(MetadataTableType::Refs.as_str(), "refs");
         assert!(MetadataTableType::all_types().any(|kind| matches!(kind, MetadataTableType::Refs)));
+    }
+
+    fn table_with_refs(refs: &[(&str, SnapshotReference)]) -> Table {
+        let fixture = TableTestFixture::new();
+        let mut metadata = fixture.table.metadata().clone();
+        metadata.refs.retain(|name, _| name == "main");
+        for (name, reference) in refs {
+            metadata.refs.insert((*name).to_string(), reference.clone());
+        }
+        Table::builder()
+            .metadata(metadata)
+            .identifier(fixture.table.identifier().clone())
+            .file_io(fixture.table.file_io().clone())
+            .runtime(test_runtime())
+            .build()
+            .unwrap()
+    }
+
+    async fn scan_refs(table: &Table) -> RecordBatch {
+        let batches: Vec<_> = table
+            .inspect()
+            .refs()
+            .scan()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        let indices = arrow_ord::sort::sort_to_indices(batch.column(0), None, None).unwrap();
+        arrow_select::take::take_record_batch(batch, &indices).unwrap()
     }
 }
