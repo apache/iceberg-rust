@@ -46,8 +46,9 @@ pub const REST_CATALOG_PROP_SCOPE: &str = "scope";
 pub const REST_CATALOG_PROP_AUDIENCE: &str = "audience";
 /// OAuth2 resource requested when exchanging credentials.
 pub const REST_CATALOG_PROP_RESOURCE: &str = "resource";
-/// Requested page size for namespace and table listings; see
-/// [`crate::RestSessionCatalogBuilder::with_page_size`].
+/// Requested page size for namespace and table listings, in `1..=i32::MAX`.
+/// List operations return all results. When absent, no `pageSize` is sent.
+/// Server overrides take precedence over client properties and server defaults.
 pub const REST_CATALOG_PROP_PAGE_SIZE: &str = "rest-page-size";
 /// Disable header redaction in error logs and `Debug` output (defaults to
 /// false for security)
@@ -172,8 +173,8 @@ impl RestCatalogProperties {
         Self::from_properties(&props)
     }
 
-    pub(crate) fn extra_headers(&self) -> HeaderMap {
-        self.headers.extra_headers()
+    pub(crate) fn extra_headers(&self) -> &HeaderMap {
+        &self.headers.0
     }
 }
 
@@ -182,7 +183,7 @@ impl RestCatalogProperties {
 pub(crate) struct RestHeaders(pub(crate) HeaderMap);
 
 impl RestHeaders {
-    pub(crate) fn extra_headers(&self) -> HeaderMap {
+    pub(crate) fn from_properties(props: &HashMap<String, String>) -> Result<Self> {
         let mut headers = HeaderMap::from_iter([
             (
                 header::CONTENT_TYPE,
@@ -197,11 +198,11 @@ impl RestHeaders {
                 HeaderValue::from_str(&format!("iceberg-rust/{CARGO_PKG_VERSION}")).unwrap(),
             ),
         ]);
-        headers.extend(self.0.clone());
-        headers
+        headers.extend(Self::explicit_from_properties(props)?);
+        Ok(Self(headers))
     }
 
-    pub(crate) fn from_properties(props: &HashMap<String, String>) -> Result<Self> {
+    pub(crate) fn explicit_from_properties(props: &HashMap<String, String>) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         for (key, value) in props.iter().filter_map(|(key, value)| {
             key.strip_prefix(REST_CATALOG_PROP_HEADER_PREFIX)
@@ -224,7 +225,7 @@ impl RestHeaders {
                 })?,
             );
         }
-        Ok(Self(headers))
+        Ok(headers)
     }
 }
 
@@ -268,9 +269,27 @@ fn parse_table_cache_expiry(value: &str) -> Result<Duration> {
 #[cfg(test)]
 mod tests {
     use mockito::Server;
+    use rstest::rstest;
 
     use super::*;
     use crate::catalog::RestCatalogTestFixture;
+
+    fn expected_default_headers() -> HeaderMap {
+        HeaderMap::from_iter([
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+            (
+                HeaderName::from_static("x-client-version"),
+                HeaderValue::from_static(ICEBERG_REST_SPEC_VERSION),
+            ),
+            (
+                header::USER_AGENT,
+                HeaderValue::from_str(&format!("iceberg-rust/{CARGO_PKG_VERSION}")).unwrap(),
+            ),
+        ])
+    }
 
     #[test]
     fn test_catalog_properties() {
@@ -289,15 +308,17 @@ mod tests {
         .into_iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
+        let mut headers = expected_default_headers();
+        headers.insert(
+            HeaderName::from_static("x-custom"),
+            HeaderValue::from_static("value"),
+        );
         let expected = RestCatalogProperties {
             uri: "http://localhost:8181".to_string(),
             warehouse: Some("s3://warehouse".to_string()),
             prefix: Some("catalog".to_string()),
             auth_type: AuthType::OAuth2,
-            headers: RestHeaders(HeaderMap::from_iter([(
-                HeaderName::from_static("x-custom"),
-                HeaderValue::from_static("value"),
-            )])),
+            headers: RestHeaders(headers),
             disable_header_redaction: true,
             page_size: Some(25),
             table_cache_max_entries: 10,
@@ -317,7 +338,7 @@ mod tests {
             warehouse: None,
             prefix: None,
             auth_type: AuthType::None,
-            headers: RestHeaders(HeaderMap::new()),
+            headers: RestHeaders(expected_default_headers()),
             disable_header_redaction: false,
             page_size: None,
             table_cache_max_entries: 100,
@@ -330,80 +351,65 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_header_redaction_boolean() {
-        for (value, expected) in [
-            ("true", true),
-            ("TRUE", true),
-            ("True", true),
-            ("false", false),
-            ("FALSE", false),
-            ("", false),
-            ("invalid", false),
-            ("1", false),
-            (" true ", false),
-        ] {
-            let properties = RestCatalogProperties::from_properties(&HashMap::from([(
-                REST_CATALOG_PROP_DISABLE_HEADER_REDACTION.to_string(),
-                value.to_string(),
-            )]))
-            .unwrap();
-            assert_eq!(properties.disable_header_redaction(), expected);
-        }
+    #[rstest]
+    #[case("true", true)]
+    #[case("TRUE", true)]
+    #[case("True", true)]
+    #[case("false", false)]
+    #[case("FALSE", false)]
+    #[case("", false)]
+    #[case("invalid", false)]
+    #[case("1", false)]
+    #[case(" true ", false)]
+    fn test_header_redaction_boolean(#[case] value: &str, #[case] expected: bool) {
+        let properties = RestCatalogProperties::from_properties(&HashMap::from([(
+            REST_CATALOG_PROP_DISABLE_HEADER_REDACTION.to_string(),
+            value.to_string(),
+        )]))
+        .unwrap();
+        assert_eq!(properties.disable_header_redaction(), expected);
     }
 
-    #[test]
-    fn test_numeric_property_boundaries() {
-        for (page_size, expiry) in [
-            (1, 1),
-            (i32::MAX as u32, TABLE_CACHE_EXPIRE_AFTER_WRITE_MAX_MS),
-        ] {
-            let properties = RestCatalogProperties::from_properties(&HashMap::from([
-                (
-                    REST_CATALOG_PROP_PAGE_SIZE.to_string(),
-                    page_size.to_string(),
-                ),
-                (
-                    REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS.to_string(),
-                    expiry.to_string(),
-                ),
-            ]))
-            .unwrap();
-            assert_eq!(
-                (
-                    properties.page_size(),
-                    *properties.table_cache_expire_after_write()
-                ),
-                (Some(page_size), Duration::from_millis(expiry)),
-            );
-        }
+    #[rstest]
+    #[case(1, 1)]
+    #[case(i32::MAX as u32, TABLE_CACHE_EXPIRE_AFTER_WRITE_MAX_MS)]
+    fn test_numeric_property_boundaries(#[case] page_size: u32, #[case] expiry: u64) {
+        let properties = RestCatalogProperties::from_properties(&HashMap::from([
+            (
+                REST_CATALOG_PROP_PAGE_SIZE.to_string(),
+                page_size.to_string(),
+            ),
+            (
+                REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS.to_string(),
+                expiry.to_string(),
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(
+            (
+                properties.page_size(),
+                *properties.table_cache_expire_after_write()
+            ),
+            (Some(page_size), Duration::from_millis(expiry)),
+        );
     }
 
-    #[test]
-    fn test_catalog_properties_invalid_values() {
-        for (key, value) in [
-            (REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES, "-1"),
-            (
-                REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES,
-                "18446744073709551616",
-            ),
-            (
-                REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS,
-                "invalid",
-            ),
-            (REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS, "-1"),
-            ("header.invalid name", "value"),
-            ("header.authorization", "secret\nvalue"),
-        ] {
-            let error = RestCatalogProperties::from_properties(&HashMap::from([(
-                key.to_string(),
-                value.to_string(),
-            )]))
-            .unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::DataInvalid);
-            assert!(format!("{error}").contains(key.strip_prefix("header.").unwrap_or(key)));
-            assert!(!format!("{error:?}").contains("secret\nvalue"));
-        }
+    #[rstest]
+    #[case(REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES, "-1")]
+    #[case(REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES, "18446744073709551616")]
+    #[case(REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS, "invalid")]
+    #[case(REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS, "-1")]
+    #[case("header.invalid name", "value")]
+    #[case("header.authorization", "secret\nvalue")]
+    fn test_catalog_properties_invalid_values(#[case] key: &str, #[case] value: &str) {
+        let error = RestCatalogProperties::from_properties(&HashMap::from([(
+            key.to_string(),
+            value.to_string(),
+        )]))
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert!(format!("{error}").contains(key.strip_prefix("header.").unwrap_or(key)));
+        assert!(!format!("{error:?}").contains("secret\nvalue"));
     }
 
     #[tokio::test]
@@ -416,23 +422,11 @@ mod tests {
             .uri(server.url())
             .props(props)
             .build();
-        let headers: HeaderMap = config.properties().unwrap().extra_headers();
+        let properties = config.properties().unwrap();
+        let headers = properties.extra_headers();
 
-        let expected_headers = HeaderMap::from_iter([
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            ),
-            (
-                HeaderName::from_static("x-client-version"),
-                HeaderValue::from_static(ICEBERG_REST_SPEC_VERSION),
-            ),
-            (
-                header::USER_AGENT,
-                HeaderValue::from_str(&format!("iceberg-rust/{CARGO_PKG_VERSION}")).unwrap(),
-            ),
-        ]);
-        assert_eq!(headers, expected_headers);
+        let expected_headers = expected_default_headers();
+        assert_eq!(headers, &expected_headers);
     }
 
     #[tokio::test]
@@ -453,7 +447,8 @@ mod tests {
             .uri(server.url())
             .props(props)
             .build();
-        let headers: HeaderMap = config.properties().unwrap().extra_headers();
+        let properties = config.properties().unwrap();
+        let headers = properties.extra_headers();
 
         let expected_headers = HeaderMap::from_iter([
             (
@@ -473,24 +468,27 @@ mod tests {
                 HeaderValue::from_static("some/value"),
             ),
         ]);
-        assert_eq!(headers, expected_headers);
+        assert_eq!(headers, &expected_headers);
     }
 
-    #[test]
-    fn test_table_cache_rejects_out_of_range_expiry() {
-        for value in ["", "0", "31536000000001", "1.5", "18446744073709551616"] {
-            let config = RestCatalogTestFixture::builder()
-                .uri("http://localhost".to_string())
-                .props(HashMap::from([(
-                    REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS.to_string(),
-                    value.to_string(),
-                )]))
-                .build();
+    #[rstest]
+    #[case("")]
+    #[case("0")]
+    #[case("31536000000001")]
+    #[case("1.5")]
+    #[case("18446744073709551616")]
+    fn test_table_cache_rejects_out_of_range_expiry(#[case] value: &str) {
+        let config = RestCatalogTestFixture::builder()
+            .uri("http://localhost".to_string())
+            .props(HashMap::from([(
+                REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS.to_string(),
+                value.to_string(),
+            )]))
+            .build();
 
-            assert_eq!(
-                config.properties().unwrap_err().kind(),
-                ErrorKind::DataInvalid
-            );
-        }
+        assert_eq!(
+            config.properties().unwrap_err().kind(),
+            ErrorKind::DataInvalid
+        );
     }
 }

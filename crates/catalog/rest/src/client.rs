@@ -93,7 +93,7 @@ impl HttpClient {
     pub(crate) fn new(client: Client, cfg: &RestCatalogProperties) -> Self {
         HttpClient {
             client,
-            extra_headers: cfg.extra_headers(),
+            extra_headers: cfg.extra_headers().clone(),
             disable_header_redaction: cfg.disable_header_redaction(),
         }
     }
@@ -102,7 +102,7 @@ impl HttpClient {
     pub(crate) fn update_with(self, cfg: &RestCatalogProperties) -> Self {
         HttpClient {
             client: self.client,
-            extra_headers: cfg.extra_headers(),
+            extra_headers: cfg.extra_headers().clone(),
             disable_header_redaction: cfg.disable_header_redaction(),
         }
     }

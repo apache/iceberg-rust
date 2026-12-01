@@ -212,7 +212,7 @@ impl OAuth2Manager {
         Ok(Self {
             token: Arc::new(Mutex::new(cfg.token().clone())),
             init_params: OAuth2Params {
-                extra_headers: RestHeaders::from_properties(props)?.extra_headers(),
+                extra_headers: RestHeaders::from_properties(props)?.0,
                 token_endpoint: cfg
                     .oauth2_server_uri()
                     .clone()
@@ -269,7 +269,7 @@ impl OAuth2Manager {
         }
 
         let mut extra_headers = self.init_params.extra_headers.clone();
-        extra_headers.extend(RestHeaders::from_properties(props)?.0);
+        extra_headers.extend(RestHeaders::explicit_from_properties(props)?);
 
         let mut extra_oauth_params = self.init_params.extra_oauth_params.clone();
         extra_oauth_params.extend(properties.explicit_oauth_params());
