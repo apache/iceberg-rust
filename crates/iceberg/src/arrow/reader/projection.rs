@@ -84,6 +84,11 @@ impl ArrowReader {
                 (Some(lhs), Some(rhs)) if lhs == rhs => true,
                 (Some(PrimitiveType::Int), Some(PrimitiveType::Long)) => true,
                 (Some(PrimitiveType::Float), Some(PrimitiveType::Double)) => true,
+                // Not a spec type promotion. Migrated files (for example from `add_files`) can
+                // store `TIMESTAMP(NANOS)` under a microsecond field, and `RecordBatchTransformer`
+                // casts them to microseconds.
+                (Some(PrimitiveType::TimestampNs), Some(PrimitiveType::Timestamp))
+                | (Some(PrimitiveType::TimestamptzNs), Some(PrimitiveType::Timestamptz)) => true,
                 (
                     Some(PrimitiveType::Decimal {
                         precision: file_precision,
@@ -5288,7 +5293,7 @@ message schema {
         }
     }
 
-    /// The INT96 coercion finds the variant through field ids that the name mapping assigns.
+    /// A file without field ids gets the variant field ids from the name mapping.
     #[tokio::test]
     async fn test_read_shredded_variant_timestamp_nanos_with_name_mapping() {
         use arrow_array::{StructArray, TimestampNanosecondArray};
