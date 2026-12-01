@@ -5288,6 +5288,86 @@ message schema {
         }
     }
 
+    /// The INT96 coercion finds the variant through field ids that the name mapping assigns.
+    #[tokio::test]
+    async fn test_read_shredded_variant_timestamp_nanos_with_name_mapping() {
+        use arrow_array::{StructArray, TimestampNanosecondArray};
+        let timestamps =
+            TimestampNanosecondArray::from(vec![Some(1_700_000_000_123_456_789), None, Some(-1)])
+                .with_timezone("UTC");
+        let variants = cast_to_variant(&timestamps).unwrap();
+        let shredded = ArrayRef::from(shred_variant(&variants, timestamps.data_type()).unwrap());
+        let file_v = Field::new("v", shredded.data_type().clone(), true);
+        let mapped_v = || MappedField::new(Some(2), vec!["v".to_string()], vec![]);
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+
+        let path = write_variant_parquet(
+            Arc::new(ArrowSchema::new(vec![file_v.clone()])),
+            vec![shredded.clone()],
+            dir,
+        );
+        let batches = try_read_variant(
+            top_level_variant_schema(),
+            &path,
+            vec![2],
+            Some(Arc::new(NameMapping::new(vec![mapped_v()]))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].columns(), [unshredded(&variants)]);
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(2, "v", Type::Variant(VariantType)).into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let file_s = Fields::from(vec![file_v]);
+        let path = write_variant_parquet(
+            Arc::new(ArrowSchema::new(vec![Field::new(
+                "s",
+                DataType::Struct(file_s.clone()),
+                true,
+            )])),
+            vec![Arc::new(StructArray::new(file_s, vec![shredded], None))],
+            dir,
+        );
+        let batches = try_read_variant(
+            schema.clone(),
+            &path,
+            vec![1],
+            Some(Arc::new(NameMapping::new(vec![MappedField::new(
+                Some(1),
+                vec!["s".to_string()],
+                vec![mapped_v()],
+            )]))),
+        )
+        .await
+        .unwrap();
+        let table = crate::arrow::schema_to_arrow_schema(&schema).unwrap();
+        let DataType::Struct(table_s) = table.field(0).data_type() else {
+            unreachable!()
+        };
+        let expected: ArrayRef = Arc::new(StructArray::new(
+            table_s.clone(),
+            vec![unshredded(&variants)],
+            None,
+        ));
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].columns(), [expected]);
+    }
+
     #[tokio::test]
     async fn test_read_shredded_variant_nested_in_struct_and_list() {
         use arrow_array::{ListArray, StructArray};
