@@ -1623,54 +1623,57 @@ mod tests {
         config_mock.assert_async().await;
     }
 
+    #[rstest]
+    #[case::server_default("10", None, None, 10)]
+    #[case::client_replaces_invalid_default("invalid", Some("20"), None, 20)]
+    #[case::server_replaces_invalid_client("10", Some("invalid"), Some("30"), 30)]
     #[tokio::test]
-    async fn test_cache_property_precedence() {
-        for (default, client, override_value, expected) in [
-            ("10", None, None, 10),
-            ("invalid", Some("20"), None, 20),
-            ("10", Some("invalid"), Some("30"), 30),
-        ] {
-            let mut server = Server::new_async().await;
-            let cache_props = |value: &str| {
-                HashMap::from([
-                    (
-                        REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES.to_string(),
-                        value.to_string(),
-                    ),
-                    (
-                        REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS.to_string(),
-                        value.to_string(),
-                    ),
-                ])
-            };
-            let config_mock = server
-                .mock("GET", "/v1/config")
-                .with_status(200)
-                .with_body(
-                    json!({
-                        "defaults": cache_props(default),
-                        "overrides": override_value.map(cache_props).unwrap_or_default(),
-                    })
-                    .to_string(),
-                )
-                .create_async()
-                .await;
-            let mut props = client.map(cache_props).unwrap_or_default();
-            props.insert(REST_CATALOG_PROP_URI.to_string(), server.url());
-            let catalog = RestSessionCatalogBuilder::default()
-                .load("test", props)
-                .await
-                .unwrap();
-            let config = &catalog.client().config;
-            assert_eq!(
+    async fn test_cache_property_precedence(
+        #[case] default: &str,
+        #[case] client: Option<&str>,
+        #[case] override_value: Option<&str>,
+        #[case] expected: u64,
+    ) {
+        let mut server = Server::new_async().await;
+        let cache_props = |value: &str| {
+            HashMap::from([
                 (
-                    config.table_cache_max_entries(),
-                    *config.table_cache_expire_after_write()
+                    REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES.to_string(),
+                    value.to_string(),
                 ),
-                (expected, Duration::from_millis(expected)),
-            );
-            config_mock.assert_async().await;
-        }
+                (
+                    REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS.to_string(),
+                    value.to_string(),
+                ),
+            ])
+        };
+        let config_mock = server
+            .mock("GET", "/v1/config")
+            .with_status(200)
+            .with_body(
+                json!({
+                    "defaults": cache_props(default),
+                    "overrides": override_value.map(cache_props).unwrap_or_default(),
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let mut props = client.map(cache_props).unwrap_or_default();
+        props.insert(REST_CATALOG_PROP_URI.to_string(), server.url());
+        let catalog = RestSessionCatalogBuilder::default()
+            .load("test", props)
+            .await
+            .unwrap();
+        let config = &catalog.client().config;
+        assert_eq!(
+            (
+                config.table_cache_max_entries(),
+                *config.table_cache_expire_after_write()
+            ),
+            (expected, Duration::from_millis(expected)),
+        );
+        config_mock.assert_async().await;
     }
 
     #[tokio::test]
@@ -1896,65 +1899,66 @@ mod tests {
         .unwrap()
     }
 
+    #[rstest]
+    #[case::server_default(Some("10"), None, None, 10)]
+    #[case::client_property(Some("10"), Some("30"), None, 30)]
+    #[case::server_override(Some("10"), Some("30"), Some("40"), 40)]
+    #[case::server_override_without_client(None, None, Some("40"), 40)]
+    #[case::minimum_page_size(None, Some("1"), None, 1)]
+    #[case::maximum_page_size(None, Some("2147483647"), None, i32::MAX as u32)]
+    #[case::client_replaces_invalid_default(Some("invalid"), Some("20"), None, 20)]
+    #[case::server_replaces_zero(None, Some("0"), Some("40"), 40)]
+    #[case::server_replaces_out_of_range(None, Some("4294967295"), Some("40"), 40)]
     #[tokio::test]
-    async fn test_page_size_precedence() {
-        // Server default < load properties < server override.
-        for (default, property, override_value, expected) in [
-            (Some("10"), None, None, 10),
-            (Some("10"), Some("30"), None, 30),
-            (Some("10"), Some("30"), Some("40"), 40),
-            (None, None, Some("40"), 40),
-            (None, Some("1"), None, 1),
-            (None, Some("2147483647"), None, i32::MAX as u32),
-            // Invalid lower-priority values must not reject a valid effective value.
-            (Some("invalid"), Some("20"), None, 20),
-            (None, Some("0"), Some("40"), 40),
-            (None, Some("4294967295"), Some("40"), 40),
-        ] {
-            let mut server = Server::new_async().await;
-            let page_size_props = |value: Option<&str>| -> HashMap<String, String> {
-                value
-                    .map(|value| (REST_CATALOG_PROP_PAGE_SIZE.to_string(), value.to_string()))
-                    .into_iter()
-                    .collect()
-            };
-            let config_mock = server
-                .mock("GET", "/v1/config")
-                .with_status(200)
-                .with_body(
-                    json!({
-                        "defaults": page_size_props(default),
-                        "overrides": page_size_props(override_value),
-                    })
-                    .to_string(),
-                )
-                .create_async()
-                .await;
-            let list_mock = server
-                .mock("GET", "/v1/namespaces")
-                .match_query(Matcher::UrlEncoded("pageSize".into(), expected.to_string()))
-                .with_status(200)
-                .with_body(r#"{"namespaces": []}"#)
-                .expect(1)
-                .create_async()
-                .await;
+    async fn test_page_size_precedence(
+        #[case] default: Option<&str>,
+        #[case] property: Option<&str>,
+        #[case] override_value: Option<&str>,
+        #[case] expected: u32,
+    ) {
+        let mut server = Server::new_async().await;
+        let page_size_props = |value: Option<&str>| -> HashMap<String, String> {
+            value
+                .map(|value| (REST_CATALOG_PROP_PAGE_SIZE.to_string(), value.to_string()))
+                .into_iter()
+                .collect()
+        };
+        let config_mock = server
+            .mock("GET", "/v1/config")
+            .with_status(200)
+            .with_body(
+                json!({
+                    "defaults": page_size_props(default),
+                    "overrides": page_size_props(override_value),
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let list_mock = server
+            .mock("GET", "/v1/namespaces")
+            .match_query(Matcher::UrlEncoded("pageSize".into(), expected.to_string()))
+            .with_status(200)
+            .with_body(r#"{"namespaces": []}"#)
+            .expect(1)
+            .create_async()
+            .await;
 
-            let mut props = page_size_props(property);
-            props.insert(REST_CATALOG_PROP_URI.to_string(), server.url());
-            let catalog = RestCatalogBuilder::default()
-                .load("test", props)
-                .await
-                .unwrap();
+        let mut props = page_size_props(property);
+        props.insert(REST_CATALOG_PROP_URI.to_string(), server.url());
+        let catalog = RestCatalogBuilder::default()
+            .load("test", props)
+            .await
+            .unwrap();
 
-            catalog.list_namespaces(None).await.unwrap_or_else(|err| {
-                panic!(
-                    "default={default:?}, property={property:?}, \
-                     override={override_value:?}, expected={expected}: {err}"
-                )
-            });
-            config_mock.assert_async().await;
-            list_mock.assert_async().await;
-        }
+        catalog.list_namespaces(None).await.unwrap_or_else(|err| {
+            panic!(
+                "default={default:?}, property={property:?}, \
+                 override={override_value:?}, expected={expected}: {err}"
+            )
+        });
+        config_mock.assert_async().await;
+        list_mock.assert_async().await;
     }
 
     #[tokio::test]
