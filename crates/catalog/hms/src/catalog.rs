@@ -17,15 +17,11 @@
 
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
-use std::net::ToSocketAddrs;
 use std::sync::Arc;
 
-use anyhow::anyhow;
 use async_trait::async_trait;
-use hive_metastore::{
-    GetTableRequest, ThriftHiveMetastoreClient, ThriftHiveMetastoreClientBuilder,
-    ThriftHiveMetastoreGetDatabaseException, ThriftHiveMetastoreGetTableReqException,
-};
+use hive_metastore::Client;
+use hive_metastore::transport::{Framing, TransportConfig};
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
 use iceberg::io::{FileIO, FileIOBuilder, StorageFactory};
 use iceberg::spec::{TableMetadata, TableMetadataBuilder};
@@ -34,10 +30,9 @@ use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, Result,
     Runtime, TableCommit, TableCreation, TableIdent,
 };
-use volo_thrift::MaybeException;
 
 use super::utils::*;
-use crate::error::{from_io_error, from_thrift_error, from_thrift_exception};
+use crate::error::{from_hms_error, is_not_found};
 
 /// HMS catalog address
 pub const HMS_CATALOG_PROP_URI: &str = "uri";
@@ -185,12 +180,10 @@ pub(crate) struct HmsCatalogConfig {
     props: HashMap<String, String>,
 }
 
-struct HmsClient(ThriftHiveMetastoreClient);
-
 /// Hive metastore Catalog.
 pub struct HmsCatalog {
     config: HmsCatalogConfig,
-    client: HmsClient,
+    client: Client,
     file_io: FileIO,
     runtime: Runtime,
     kms_client: Option<Arc<dyn KeyManagementClient>>,
@@ -212,29 +205,26 @@ impl HmsCatalog {
         runtime: Runtime,
         kms_client: Option<Arc<dyn KeyManagementClient>>,
     ) -> Result<Self> {
-        let address = config
-            .address
-            .as_str()
-            .to_socket_addrs()
-            .map_err(from_io_error)?
-            .next()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Unexpected,
-                    format!("invalid address: {}", config.address),
-                )
-            })?;
-
-        let builder = ThriftHiveMetastoreClientBuilder::new("hms").address(address);
-
-        let client = match &config.thrift_transport {
-            HmsThriftTransport::Framed => builder
-                .make_codec(volo_thrift::codec::default::DefaultMakeCodec::framed())
-                .build(),
-            HmsThriftTransport::Buffered => builder
-                .make_codec(volo_thrift::codec::default::DefaultMakeCodec::buffered())
-                .build(),
+        // `uri` accepts both the historical `host:port` form and an explicit
+        // `thrift://host:port` URI.
+        let uri = if config.address.contains("://") {
+            config.address.clone()
+        } else {
+            format!("thrift://{}", config.address)
         };
+        let framing = match config.thrift_transport {
+            HmsThriftTransport::Framed => Framing::Framed,
+            HmsThriftTransport::Buffered => Framing::Buffered,
+        };
+        let transport = TransportConfig::builder()
+            .framing(framing)
+            .build()
+            .map_err(from_hms_error)?;
+        let client = Client::builder()
+            .uri(uri)
+            .transport(transport)
+            .build()
+            .map_err(from_hms_error)?;
 
         let factory = storage_factory.ok_or_else(|| {
             Error::new(
@@ -248,7 +238,7 @@ impl HmsCatalog {
 
         Ok(Self {
             config,
-            client: HmsClient(client),
+            client,
             file_io,
             runtime,
             kms_client,
@@ -275,17 +265,12 @@ impl Catalog for HmsCatalog {
             return Ok(vec![]);
         } else {
             self.client
-                .0
                 .get_all_databases()
                 .await
-                .map(from_thrift_exception)
-                .map_err(from_thrift_error)??
+                .map_err(from_hms_error)?
         };
 
-        Ok(dbs
-            .into_iter()
-            .map(|v| NamespaceIdent::new(v.into()))
-            .collect())
+        Ok(dbs.into_iter().map(NamespaceIdent::new).collect())
     }
 
     /// Creates a new namespace with the given identifier and properties.
@@ -302,7 +287,7 @@ impl Catalog for HmsCatalog {
     /// - Errors from `convert_to_database` if the properties cannot be
     /// successfully converted into a database configuration.
     /// - Errors from the underlying database creation process, converted using
-    /// `from_thrift_error`.
+    /// `from_hms_error`.
     async fn create_namespace(
         &self,
         namespace: &NamespaceIdent,
@@ -314,13 +299,16 @@ impl Catalog for HmsCatalog {
                 format!("Namespace {namespace:?} already exists"),
             ));
         }
-        let database = convert_to_database(namespace, &properties)?;
+        let mut database = convert_to_database(namespace, &properties)?;
+        if database.location_uri.is_empty() {
+            database.location_uri =
+                default_database_location(&self.config.warehouse, &database.name);
+        }
 
         self.client
-            .0
-            .create_database(database)
+            .create_database(&database)
             .await
-            .map_err(from_thrift_error)?;
+            .map_err(from_hms_error)?;
 
         Ok(Namespace::with_properties(namespace.clone(), properties))
     }
@@ -334,32 +322,19 @@ impl Catalog for HmsCatalog {
     /// This function can return an error in any of the following situations:
     /// - If the provided namespace identifier fails validation checks
     /// - If there is an error querying the database, returned by
-    /// `from_thrift_error`.
+    /// `from_hms_error`.
     async fn get_namespace(&self, namespace: &NamespaceIdent) -> Result<Namespace> {
         let name = validate_namespace(namespace)?;
 
-        let resp = self
-            .client
-            .0
-            .get_database(name.into())
-            .await
-            .map_err(from_thrift_error)?;
-
-        let db = match resp {
-            MaybeException::Ok(db) => db,
-            MaybeException::Exception(ThriftHiveMetastoreGetDatabaseException::O1(_)) => {
+        let db = match self.client.get_database(&name).await {
+            Ok(db) => db,
+            Err(error) if is_not_found(&error) => {
                 return Err(Error::new(
                     ErrorKind::NamespaceNotFound,
                     format!("Namespace {namespace:?} not found"),
                 ));
             }
-            MaybeException::Exception(exception) => {
-                return Err(Error::new(
-                    ErrorKind::Unexpected,
-                    "Operation failed for hitting thrift error".to_string(),
-                )
-                .with_source(anyhow!("thrift error: {exception:?}")));
-            }
+            Err(error) => return Err(from_hms_error(error)),
         };
 
         let ns = convert_to_namespace(&db)?;
@@ -382,19 +357,10 @@ impl Catalog for HmsCatalog {
     async fn namespace_exists(&self, namespace: &NamespaceIdent) -> Result<bool> {
         let name = validate_namespace(namespace)?;
 
-        let resp = self.client.0.get_database(name.into()).await;
-
-        match resp {
-            Ok(MaybeException::Ok(_)) => Ok(true),
-            Ok(MaybeException::Exception(ThriftHiveMetastoreGetDatabaseException::O1(_))) => {
-                Ok(false)
-            }
-            Ok(MaybeException::Exception(exception)) => Err(Error::new(
-                ErrorKind::Unexpected,
-                "Operation failed for hitting thrift error".to_string(),
-            )
-            .with_source(anyhow!("thrift error: {exception:?}"))),
-            Err(err) => Err(from_thrift_error(err)),
+        match self.client.get_database(&name).await {
+            Ok(_) => Ok(true),
+            Err(error) if is_not_found(&error) => Ok(false),
+            Err(error) => Err(from_hms_error(error)),
         }
     }
 
@@ -413,29 +379,28 @@ impl Catalog for HmsCatalog {
         namespace: &NamespaceIdent,
         properties: HashMap<String, String>,
     ) -> Result<()> {
-        if !self.namespace_exists(namespace).await? {
-            return Err(Error::new(
-                ErrorKind::NamespaceNotFound,
-                format!("Namespace {namespace:?} does not exist"),
-            ));
-        }
-        let db = convert_to_database(namespace, &properties)?;
+        let name = validate_namespace(namespace)?;
 
-        let name = match &db.name {
-            Some(name) => name,
-            None => {
+        // Read the database and mutate it in place. Rebuilding a Database from
+        // the caller's properties drops fields the caller did not mention,
+        // including real HMS metadata and fields this client does not model.
+        let mut db = match self.client.get_database(&name).await {
+            Ok(db) => db,
+            Err(error) if is_not_found(&error) => {
                 return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    "Database name must be specified",
+                    ErrorKind::NamespaceNotFound,
+                    format!("Namespace {namespace:?} does not exist"),
                 ));
             }
+            Err(error) => return Err(from_hms_error(error)),
         };
 
+        apply_database_properties(&mut db, &properties)?;
+
         self.client
-            .0
-            .alter_database(name.clone(), db)
+            .alter_database(&name, &db)
             .await
-            .map_err(from_thrift_error)?;
+            .map_err(from_hms_error)?;
 
         Ok(())
     }
@@ -458,10 +423,9 @@ impl Catalog for HmsCatalog {
         }
 
         self.client
-            .0
-            .drop_database(name.into(), false, false)
+            .drop_database(&name, false, false)
             .await
-            .map_err(from_thrift_error)?;
+            .map_err(from_hms_error)?;
 
         Ok(())
     }
@@ -486,11 +450,9 @@ impl Catalog for HmsCatalog {
 
         let tables = self
             .client
-            .0
-            .get_all_tables(name.into())
+            .get_all_tables(&name)
             .await
-            .map(from_thrift_exception)
-            .map_err(from_thrift_error)??;
+            .map_err(from_hms_error)?;
 
         let tables = tables
             .iter()
@@ -548,10 +510,9 @@ impl Catalog for HmsCatalog {
         )?;
 
         self.client
-            .0
-            .create_table(hive_table)
+            .create_table(&hive_table)
             .await
-            .map_err(from_thrift_error)?;
+            .map_err(from_hms_error)?;
 
         let mut builder = Table::builder()
             .file_io(self.file_io())
@@ -582,16 +543,9 @@ impl Catalog for HmsCatalog {
 
         let hive_table = self
             .client
-            .0
-            .get_table_req(GetTableRequest {
-                db_name: db_name.clone().into(),
-                tbl_name: table.name.clone().into(),
-                ..Default::default()
-            })
+            .get_table(&db_name, &table.name)
             .await
-            .map(from_thrift_exception)
-            .map_err(from_thrift_error)??
-            .table;
+            .map_err(from_hms_error)?;
 
         let metadata_location = get_metadata_location(&hive_table.parameters)?;
 
@@ -638,10 +592,9 @@ impl Catalog for HmsCatalog {
         }
 
         self.client
-            .0
-            .drop_table(db_name.into(), table.name.clone().into(), false)
+            .drop_table(&db_name, &table.name, false)
             .await
-            .map_err(from_thrift_error)?;
+            .map_err(from_hms_error)?;
 
         Ok(())
     }
@@ -663,27 +616,10 @@ impl Catalog for HmsCatalog {
         let db_name = validate_namespace(table.namespace())?;
         let table_name = table.name.clone();
 
-        let resp = self
-            .client
-            .0
-            .get_table_req(GetTableRequest {
-                db_name: db_name.into(),
-                tbl_name: table_name.into(),
-                ..Default::default()
-            })
-            .await;
-
-        match resp {
-            Ok(MaybeException::Ok(_)) => Ok(true),
-            Ok(MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O2(_))) => {
-                Ok(false)
-            }
-            Ok(MaybeException::Exception(exception)) => Err(Error::new(
-                ErrorKind::Unexpected,
-                "Operation failed for hitting thrift error".to_string(),
-            )
-            .with_source(anyhow!("thrift error: {exception:?}"))),
-            Err(err) => Err(from_thrift_error(err)),
+        match self.client.get_table(&db_name, &table_name).await {
+            Ok(_) => Ok(true),
+            Err(error) if is_not_found(&error) => Ok(false),
+            Err(error) => Err(from_hms_error(error)),
         }
     }
 
@@ -708,25 +644,17 @@ impl Catalog for HmsCatalog {
 
         let mut tbl = self
             .client
-            .0
-            .get_table_req(GetTableRequest {
-                db_name: src_dbname.clone().into(),
-                tbl_name: src_tbl_name.clone().into(),
-                ..Default::default()
-            })
+            .get_table(&src_dbname, &src_tbl_name)
             .await
-            .map(from_thrift_exception)
-            .map_err(from_thrift_error)??
-            .table;
+            .map_err(from_hms_error)?;
 
-        tbl.db_name = Some(dest_dbname.into());
-        tbl.table_name = Some(dest_tbl_name.into());
+        tbl.db_name = dest_dbname;
+        tbl.table_name = dest_tbl_name;
 
         self.client
-            .0
-            .alter_table(src_dbname.into(), src_tbl_name.into(), tbl)
+            .alter_table(&src_dbname, &src_tbl_name, &tbl)
             .await
-            .map_err(from_thrift_error)?;
+            .map_err(from_hms_error)?;
 
         Ok(())
     }

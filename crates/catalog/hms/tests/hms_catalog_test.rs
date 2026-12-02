@@ -23,6 +23,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use hive_metastore::Client as HmsClient;
+use hive_metastore::model::PrincipalType;
 use iceberg::io::{
     FileIOBuilder, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION,
     S3_SECRET_ACCESS_KEY,
@@ -112,6 +114,83 @@ async fn test_get_default_namespace() -> Result<()> {
     let result = catalog.get_namespace(ns.name()).await?;
 
     assert_eq!(expected, result);
+
+    Ok(())
+}
+
+async fn raw_hms_client() -> HmsClient {
+    let endpoint = get_hms_endpoint();
+    let uri = if endpoint.contains("://") {
+        endpoint
+    } else {
+        format!("thrift://{endpoint}")
+    };
+    HmsClient::builder().uri(uri).build().unwrap()
+}
+
+#[tokio::test]
+async fn test_update_namespace_preserves_untouched_hms_metadata() -> Result<()> {
+    let catalog = get_catalog().await;
+    let namespace = NamespaceIdent::new("catalog_update_namespace_preserves_metadata_hms".into());
+    let name = namespace.as_ref()[0].as_str();
+
+    let _ = catalog.drop_namespace(&namespace).await;
+
+    let properties = HashMap::from([
+        (
+            "comment".to_string(),
+            "created for metadata preservation".to_string(),
+        ),
+        (
+            "hive.metastore.database.owner".to_string(),
+            "public".to_string(),
+        ),
+        (
+            "hive.metastore.database.owner-type".to_string(),
+            "Role".to_string(),
+        ),
+        ("custom.keep".to_string(), "keep-me".to_string()),
+    ]);
+    catalog.create_namespace(&namespace, properties).await?;
+
+    let hms = raw_hms_client().await;
+    let before = hms.get_database(name).await.unwrap();
+    assert!(!before.location_uri.is_empty());
+    assert_eq!(before.owner_name.as_deref(), Some("public"));
+    assert_eq!(before.owner_type, Some(PrincipalType::ROLE));
+    assert_eq!(
+        before.parameters.get("custom.keep"),
+        Some(&"keep-me".to_string())
+    );
+
+    catalog
+        .update_namespace(
+            &namespace,
+            HashMap::from([("custom.changed".to_string(), "changed-value".to_string())]),
+        )
+        .await?;
+
+    let after = hms.get_database(name).await.unwrap();
+    let mut expected = before.clone();
+    expected
+        .parameters
+        .insert("custom.changed".to_string(), "changed-value".to_string());
+    assert_eq!(
+        after, expected,
+        "alter_database must not drop fields the update did not mention"
+    );
+
+    let fetched = catalog.get_namespace(&namespace).await?;
+    assert_eq!(
+        fetched.properties().get("custom.keep"),
+        Some(&"keep-me".to_string())
+    );
+    assert_eq!(
+        fetched.properties().get("custom.changed"),
+        Some(&"changed-value".to_string())
+    );
+
+    catalog.drop_namespace(&namespace).await?;
 
     Ok(())
 }

@@ -15,41 +15,30 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::fmt::Debug;
-use std::io;
-
 use anyhow::anyhow;
+use hive_metastore::Error as HmsError;
+use hive_metastore::error::ServerError;
 use iceberg::{Error, ErrorKind};
-use volo_thrift::MaybeException;
 
-/// Format a thrift error into iceberg error.
+/// Format an HMS client error into an iceberg error.
 ///
-/// Please only throw this error when you are sure that the error is caused by thrift.
-pub fn from_thrift_error(error: impl std::error::Error) -> Error {
+/// Please only throw this error when you are sure that the error came from HMS.
+pub fn from_hms_error(error: impl std::error::Error) -> Error {
     Error::new(
         ErrorKind::Unexpected,
         "Operation failed for hitting thrift error".to_string(),
     )
-    .with_source(anyhow!("thrift error: {error:?}"))
+    .with_source(anyhow!("thrift error: {error}"))
 }
 
-/// Format a thrift exception into iceberg error.
-pub fn from_thrift_exception<T, E: Debug>(value: MaybeException<T, E>) -> Result<T, Error> {
-    match value {
-        MaybeException::Ok(v) => Ok(v),
-        MaybeException::Exception(err) => Err(Error::new(
-            ErrorKind::Unexpected,
-            "Operation failed for hitting thrift error".to_string(),
+/// Returns `true` when HMS reported that the requested object does not exist.
+pub(crate) fn is_not_found(error: &HmsError) -> bool {
+    matches!(
+        error.server_error(),
+        Some(
+            ServerError::NoSuchObjectException { .. }
+                | ServerError::UnknownDbException { .. }
+                | ServerError::UnknownTableException { .. }
         )
-        .with_source(anyhow!("thrift error: {err:?}"))),
-    }
-}
-
-/// Format an io error into iceberg error.
-pub fn from_io_error(error: io::Error) -> Error {
-    Error::new(
-        ErrorKind::Unexpected,
-        "Operation failed for hitting io error".to_string(),
     )
-    .with_source(error)
 }
