@@ -1473,11 +1473,13 @@ pub(crate) use tests::RestCatalogTestFixture;
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::io::BufReader;
+    use std::io::{BufReader, Write};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use chrono::{TimeZone, Utc};
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
     use iceberg::io::LocalFsStorageFactory;
     use iceberg::spec::{
         FormatVersion, NestedField, NullOrder, Operation, PrimitiveType, Schema, Snapshot,
@@ -2551,6 +2553,42 @@ mod tests {
 
         let catalog =
             session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let namespaces = catalog
+            .list_namespaces(&SessionContext::empty(), None)
+            .await
+            .unwrap();
+
+        let expected_ns = vec![
+            NamespaceIdent::from_vec(vec!["ns1".to_string(), "ns11".to_string()]).unwrap(),
+            NamespaceIdent::from_vec(vec!["ns2".to_string()]).unwrap(),
+        ];
+
+        assert_eq!(expected_ns, namespaces);
+
+        config_mock.assert_async().await;
+        list_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_list_namespace_with_gzip_response() {
+        let mut server = Server::new_async().await;
+
+        let config_mock = create_config_mock(&mut server).await;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(br#"{"namespaces": [["ns1", "ns11"], ["ns2"]]}"#)
+            .unwrap();
+        let list_ns_mock = server
+            .mock("GET", "/v1/namespaces")
+            .match_header("accept-encoding", Matcher::Regex("gzip".to_string()))
+            .with_header("content-encoding", "gzip")
+            .with_body(encoder.finish().unwrap())
+            .create_async()
+            .await;
+
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
 
         let namespaces = catalog
             .list_namespaces(&SessionContext::empty(), None)
