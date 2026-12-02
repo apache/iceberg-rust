@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::arrow::ArrowReaderBuilder;
+use crate::arrow::{ArrowReaderBuilder, ArrowReaderOptions};
 use crate::expr::Predicate;
 use crate::io::FileIO;
 use crate::runtime::Runtime;
@@ -161,14 +161,10 @@ impl AppendRange {
 pub struct IncrementalAppendScan {
     append_range: AppendRange,
     plan_context: PlanContext,
-    batch_size: Option<usize>,
     file_io: FileIO,
     column_names: Option<Vec<String>>,
     concurrency_limit_manifest_files: usize,
     concurrency_limit_manifest_entries: usize,
-    concurrency_limit_data_files: usize,
-    row_group_filtering_enabled: bool,
-    row_selection_enabled: bool,
     runtime: Runtime,
 }
 
@@ -181,23 +177,15 @@ impl IncrementalAppendScan {
             &self.runtime,
             self.concurrency_limit_manifest_files,
             self.concurrency_limit_manifest_entries,
+            |ctx| ctx.into_file_scan_task(),
         )
         .await
     }
 
-    /// Returns an [`ArrowRecordBatchStream`].
-    pub async fn to_arrow(&self) -> Result<ArrowRecordBatchStream> {
-        let mut arrow_reader_builder =
-            ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
-                .with_data_file_concurrency_limit(self.concurrency_limit_data_files)
-                .with_row_group_filtering_enabled(self.row_group_filtering_enabled)
-                .with_row_selection_enabled(self.row_selection_enabled);
-
-        if let Some(batch_size) = self.batch_size {
-            arrow_reader_builder = arrow_reader_builder.with_batch_size(batch_size);
-        }
-
-        arrow_reader_builder
+    /// Returns an [`ArrowRecordBatchStream`] using the supplied reader settings.
+    pub async fn to_arrow(&self, options: ArrowReaderOptions) -> Result<ArrowRecordBatchStream> {
+        ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
+            .with_options(options)
             .build()
             .read(self.plan_files().await?)
             .map(|result| result.stream())
@@ -232,14 +220,10 @@ pub struct IncrementalAppendScanBuilder<'a> {
     from_inclusive: bool,
     to_snapshot_id: Option<i64>,
     column_names: Option<Vec<String>>,
-    batch_size: Option<usize>,
     case_sensitive: bool,
     filter: Option<Predicate>,
-    concurrency_limit_data_files: usize,
     concurrency_limit_manifest_entries: usize,
     concurrency_limit_manifest_files: usize,
-    row_group_filtering_enabled: bool,
-    row_selection_enabled: bool,
 }
 
 impl<'a> IncrementalAppendScanBuilder<'a> {
@@ -257,22 +241,11 @@ impl<'a> IncrementalAppendScanBuilder<'a> {
             from_inclusive,
             to_snapshot_id,
             column_names: None,
-            batch_size: None,
             case_sensitive: true,
             filter: None,
-            concurrency_limit_data_files: num_cpus,
             concurrency_limit_manifest_entries: num_cpus,
             concurrency_limit_manifest_files: num_cpus,
-            row_group_filtering_enabled: true,
-            row_selection_enabled: false,
         }
-    }
-
-    /// Sets the desired size of batches in the response
-    /// to something other than the default
-    pub fn with_batch_size(mut self, batch_size: Option<usize>) -> Self {
-        self.batch_size = batch_size;
-        self
     }
 
     /// Sets the scan's case sensitivity
@@ -310,36 +283,16 @@ impl<'a> IncrementalAppendScanBuilder<'a> {
         self
     }
 
-    /// Sets the concurrency limit for manifest files, manifest entries, and
-    /// data files for this scan
+    /// Sets manifest file and manifest entry concurrency for file planning.
     pub fn with_concurrency_limit(mut self, limit: usize) -> Self {
         self.concurrency_limit_manifest_files = limit;
         self.concurrency_limit_manifest_entries = limit;
-        self.concurrency_limit_data_files = limit;
-        self
-    }
-
-    /// Sets the data file concurrency limit for this scan
-    pub fn with_data_file_concurrency_limit(mut self, limit: usize) -> Self {
-        self.concurrency_limit_data_files = limit;
         self
     }
 
     /// Sets the manifest entry concurrency limit for this scan
     pub fn with_manifest_entry_concurrency_limit(mut self, limit: usize) -> Self {
         self.concurrency_limit_manifest_entries = limit;
-        self
-    }
-
-    /// Determines whether to enable row group filtering.
-    pub fn with_row_group_filtering_enabled(mut self, row_group_filtering_enabled: bool) -> Self {
-        self.row_group_filtering_enabled = row_group_filtering_enabled;
-        self
-    }
-
-    /// Determines whether to enable row selection.
-    pub fn with_row_selection_enabled(mut self, row_selection_enabled: bool) -> Self {
-        self.row_selection_enabled = row_selection_enabled;
         self
     }
 
@@ -410,19 +363,16 @@ impl<'a> IncrementalAppendScanBuilder<'a> {
             expression_evaluator_cache: Arc::new(ExpressionEvaluatorCache::new()),
             unified_partition_type,
             sort_orders,
+            column_stats_columns: None,
         };
 
         Ok(IncrementalAppendScan {
             append_range,
             plan_context,
-            batch_size: self.batch_size,
             file_io: self.table.file_io().clone(),
             column_names: self.column_names,
             concurrency_limit_manifest_files: self.concurrency_limit_manifest_files,
             concurrency_limit_manifest_entries: self.concurrency_limit_manifest_entries,
-            concurrency_limit_data_files: self.concurrency_limit_data_files,
-            row_group_filtering_enabled: self.row_group_filtering_enabled,
-            row_selection_enabled: self.row_selection_enabled,
             runtime: self.table.runtime().clone(),
         })
     }
