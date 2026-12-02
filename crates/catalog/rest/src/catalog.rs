@@ -1333,26 +1333,13 @@ impl SessionCatalog for RestSessionCatalog {
 ///
 /// Unlike [`RestCatalogBuilder`], the resulting catalog accepts a
 /// [`SessionContext`] with each [`SessionCatalog`] operation.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RestSessionCatalogBuilder {
     client: Option<Client>,
     auth_manager: Option<Box<dyn AuthManager>>,
     storage_factory: Option<Arc<dyn StorageFactory>>,
     kms_client_factory: Option<Arc<dyn KmsClientFactory>>,
     runtime: Option<Runtime>,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for RestSessionCatalogBuilder {
-    fn default() -> Self {
-        Self {
-            client: None,
-            auth_manager: None,
-            storage_factory: None,
-            kms_client_factory: None,
-            runtime: None,
-        }
-    }
 }
 
 impl RestSessionCatalogBuilder {

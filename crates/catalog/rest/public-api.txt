@@ -341,7 +341,7 @@ pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::with_kms_client_factory(
 pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::with_runtime(self, runtime: iceberg::runtime::Runtime) -> Self
 pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::with_storage_factory(self, storage_factory: alloc::sync::Arc<dyn iceberg::io::storage::StorageFactory>) -> Self
 impl core::default::Default for iceberg_catalog_rest::RestSessionCatalogBuilder
-pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::default() -> Self
+pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::default() -> iceberg_catalog_rest::RestSessionCatalogBuilder
 impl core::fmt::Debug for iceberg_catalog_rest::RestSessionCatalogBuilder
 pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct iceberg_catalog_rest::SigV4Signer
