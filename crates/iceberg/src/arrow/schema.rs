@@ -120,9 +120,15 @@ fn is_variant_binary(data_type: &DataType) -> bool {
     }
 }
 
-/// Checks that `field` stores a variant unshredded: `metadata` and `value` bytes, matched by
-/// name, with a required `metadata`.
-pub(crate) fn validate_unshredded_variant(field: &Field, variant_field_id: i32) -> Result<()> {
+/// Makes sure that `field` stores a variant as a group with a required `metadata` and a
+/// `value`. A shredded group also has a `typed_value`, and can omit `value`. The function
+/// finds the fields by name.
+///
+/// # Errors
+///
+/// Returns `DataInvalid` if the group has a different layout. The function does not examine
+/// the contents of `typed_value`. The reader examines them when it unshreds the rows.
+pub(crate) fn validate_variant_storage(field: &Field, variant_field_id: i32) -> Result<()> {
     let invalid = |problem: String| {
         invalid_data!(
             "Variant column `{}` (field id {variant_field_id}) {problem}",
@@ -135,15 +141,7 @@ pub(crate) fn validate_unshredded_variant(field: &Field, variant_field_id: i32) 
             field.data_type()
         )));
     };
-    if subfields.find("typed_value").is_some() {
-        return Err(Error::new(
-            ErrorKind::FeatureUnsupported,
-            format!(
-                "Reading shredded variant column `{}` (field id {variant_field_id}) is not supported yet, see https://github.com/apache/iceberg-rust/issues/3606",
-                field.name()
-            ),
-        ));
-    }
+    let shredded = subfields.find("typed_value").is_some();
     for name in ["metadata", "value"] {
         match subfields.find(name) {
             Some((_, subfield)) if !is_variant_binary(subfield.data_type()) => {
@@ -160,13 +158,22 @@ pub(crate) fn validate_unshredded_variant(field: &Field, variant_field_id: i32) 
                 ));
             }
             Some(_) => {}
+            // The shredding spec lets a writer omit `value` if `typed_value` holds all values.
+            None if shredded && name == "value" => {}
             None => return Err(invalid(format!("is missing the `{name}` field"))),
         }
     }
-    if subfields.len() != 2 {
-        return Err(invalid(
-            "has fields other than `metadata` and `value`".to_string(),
-        ));
+    let known = ["metadata", "value", "typed_value"]
+        .into_iter()
+        .filter(|name| subfields.find(name).is_some())
+        .count();
+    if subfields.len() != known {
+        let names = if shredded {
+            "`metadata`, `value` and `typed_value`"
+        } else {
+            "`metadata` and `value`"
+        };
+        return Err(invalid(format!("has fields other than {names}")));
     }
     Ok(())
 }
@@ -348,6 +355,9 @@ fn visit_type<V: ArrowSchemaVisitor>(r#type: &DataType, visitor: &mut V) -> Resu
         }
         DataType::List(element_field) => visit_list(r#type, element_field, visitor),
         DataType::LargeList(element_field) => visit_list(r#type, element_field, visitor),
+        DataType::ListView(element_field) | DataType::LargeListView(element_field) => {
+            visit_list(r#type, element_field, visitor)
+        }
         DataType::FixedSizeList(element_field, _) => visit_list(r#type, element_field, visitor),
         DataType::Map(field, _) => match field.data_type() {
             DataType::Struct(fields) => {
@@ -623,8 +633,10 @@ impl ArrowSchemaVisitor for ArrowSchemaConverter {
 
     fn list(&mut self, list: &DataType, value: Self::T) -> Result<Self::T> {
         let element_field = match list {
-            DataType::List(element_field) => element_field,
-            DataType::LargeList(element_field) => element_field,
+            DataType::List(element_field)
+            | DataType::LargeList(element_field)
+            | DataType::ListView(element_field)
+            | DataType::LargeListView(element_field) => element_field,
             DataType::FixedSizeList(element_field, _) => element_field,
             _ => {
                 return Err(invalid_data!("List type must have list data type"));
@@ -1557,6 +1569,8 @@ impl ArrowSchemaVisitor for MetadataStripVisitor {
         let list_type = match list {
             DataType::List(_) => DataType::List(Arc::new(value)),
             DataType::LargeList(_) => DataType::LargeList(Arc::new(value)),
+            DataType::ListView(_) => DataType::ListView(Arc::new(value)),
+            DataType::LargeListView(_) => DataType::LargeListView(Arc::new(value)),
             DataType::FixedSizeList(_, size) => DataType::FixedSizeList(Arc::new(value), *size),
             _ => {
                 return Err(Error::new(
@@ -1961,6 +1975,36 @@ mod tests {
         let schema = iceberg_schema_for_arrow_schema_to_schema_test();
         let converted_schema = arrow_schema_to_schema(&arrow_schema).unwrap();
         pretty_assertions::assert_eq!(converted_schema, schema);
+    }
+
+    #[test]
+    fn test_arrow_schema_to_schema_reads_list_views_as_lists() {
+        let element = |id: &str| Arc::new(simple_field("item", DataType::Int32, false, id));
+        let arrow_schema = ArrowSchema::new(vec![
+            simple_field("list_view", DataType::ListView(element("2")), true, "1"),
+            simple_field(
+                "large_list_view",
+                DataType::LargeListView(element("4")),
+                true,
+                "3",
+            ),
+        ]);
+
+        let int_list = |element_id| {
+            Type::List(ListType::new(
+                NestedField::list_element(element_id, Type::Primitive(PrimitiveType::Int), true)
+                    .into(),
+            ))
+        };
+        let expected = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "list_view", int_list(2)).into(),
+                NestedField::optional(3, "large_list_view", int_list(4)).into(),
+            ])
+            .build()
+            .unwrap();
+
+        pretty_assertions::assert_eq!(arrow_schema_to_schema(&arrow_schema).unwrap(), expected);
     }
 
     #[test]
@@ -3658,5 +3702,33 @@ mod tests {
             strip_metadata_from_schema(&schema(true)).unwrap(),
             schema(false)
         );
+    }
+
+    #[test]
+    fn test_strip_metadata_keeps_list_view_types() {
+        let element = |name: &str| {
+            Arc::new(
+                Field::new(name, DataType::Int32, false)
+                    .with_metadata(HashMap::from([("k".to_string(), name.to_string())])),
+            )
+        };
+        let input = ArrowSchema::new(vec![
+            Field::new("list_view", DataType::ListView(element("item")), true)
+                .with_metadata(HashMap::from([("k".to_string(), "list_view".to_string())])),
+            Field::new(
+                "large_list_view",
+                DataType::LargeListView(element("values")),
+                false,
+            ),
+        ])
+        .with_metadata(HashMap::from([("k".to_string(), "schema".to_string())]));
+
+        let element = Arc::new(Field::new(LIST_FIELD_NAME, DataType::Int32, false));
+        let expected = ArrowSchema::new(vec![
+            Field::new("list_view", DataType::ListView(Arc::clone(&element)), true),
+            Field::new("large_list_view", DataType::LargeListView(element), false),
+        ]);
+
+        pretty_assertions::assert_eq!(strip_metadata_from_schema(&input).unwrap(), expected);
     }
 }
