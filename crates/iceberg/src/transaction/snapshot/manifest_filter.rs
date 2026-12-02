@@ -34,7 +34,7 @@ use crate::table::Table;
 /// vectors, each its own entry at a distinct blob offset. Data files and
 /// non-DV delete files have no offset, so for them this is the path.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum RemovedFileIdentity {
+pub(crate) enum RemovedFileIdentity {
     /// A data file, or a delete file that is not a deletion vector. The
     /// absolute path, as stored in the manifest entry. Comparison is textual,
     /// so a relative path would not match the entry it names.
@@ -86,30 +86,44 @@ impl std::fmt::Display for RemovedFileIdentity {
 /// the source's [`ManifestKey`], not its path alone: a transaction-local
 /// source manifest keeps its path across attempts but inherits new values
 /// after a rebase.
+///
+/// The removal conditions are fixed by the builder; after `build` the only
+/// way to change a manager is to drive it with `filter`.
+#[derive(TypedBuilder)]
 pub(crate) struct ManifestFilterManager {
     content: ManifestContentType,
     /// The files to remove, by absolute path (and blob range for deletion
     /// vectors). Fixed for the execution.
+    #[builder(setter(transform = |files: &[DataFile]| {
+        files.iter().map(RemovedFileIdentity::of).collect()
+    }))]
     files_to_remove: HashSet<RemovedFileIdentity>,
     /// Whether a file to remove that is not live in any manifest fails the
     /// attempt. Off lets a retry succeed after a concurrent commit removed the
     /// same file; the action decides which it needs.
+    #[builder(default)]
     fail_missing_delete_paths: bool,
-    /// Absolute paths of the data files the commit removes. A deletion vector
-    /// referencing one of them is dangling and is marked `Deleted` too. Not
-    /// required to be found, unlike `files_to_remove`. Only set on the delete
-    /// filter; see [`Self::with_dangling_dvs_for`].
-    removed_data_file_paths: HashSet<String>,
+    /// Also marks `Deleted` any deletion vector whose referenced data file is
+    /// among these, as Java's `removeDanglingDeletesFor` does. Only deletion
+    /// vectors qualify: a position delete file's `referenced_data_file` is a
+    /// hint, not a guarantee of its contents. Not required to be found, unlike
+    /// `files_to_remove`. Only meaningful on the delete filter.
+    #[builder(default, setter(transform = |removed_data_files: &[DataFile]| {
+        removed_data_files.iter().map(|f| f.file_path().to_string()).collect()
+    }))]
+    dangling_dvs_for: HashSet<String>,
     /// Source manifest → rewritten result.
+    #[builder(default, setter(skip))]
     filtered: HashMap<ManifestKey, FilteredManifest>,
     /// Format version the rewrites were written under. Per spec, v1 entries
     /// cannot inherit sequence numbers, so an upgrade invalidates them.
+    #[builder(default, setter(skip))]
     format_version: Option<FormatVersion>,
 }
 
 /// One rewritten manifest and the files it marked as deleted.
 #[derive(Clone)]
-struct FilteredManifest {
+pub(crate) struct FilteredManifest {
     manifest: ManifestFile,
     removed_files: Vec<DataFile>,
 }
@@ -142,37 +156,6 @@ impl Filtered {
 }
 
 impl ManifestFilterManager {
-    pub(crate) fn new(
-        content: ManifestContentType,
-        files_to_remove: &[DataFile],
-        fail_missing_delete_paths: bool,
-    ) -> Self {
-        Self {
-            content,
-            files_to_remove: files_to_remove
-                .iter()
-                .map(RemovedFileIdentity::of)
-                .collect(),
-            fail_missing_delete_paths,
-            removed_data_file_paths: HashSet::new(),
-            filtered: HashMap::new(),
-            format_version: None,
-        }
-    }
-
-    /// Also marks `Deleted` any deletion vector whose referenced data file is
-    /// among `removed_data_files`, as Java's `removeDanglingDeletesFor` does.
-    /// Only deletion vectors qualify: a position delete file's
-    /// `referenced_data_file` is a hint, not a guarantee of its contents.
-    pub(crate) fn with_dangling_dvs_for(mut self, removed_data_files: &[DataFile]) -> Self {
-        debug_assert_eq!(self.content, ManifestContentType::Deletes);
-        self.removed_data_file_paths = removed_data_files
-            .iter()
-            .map(|f| f.file_path().to_string())
-            .collect();
-        self
-    }
-
     /// Applies the removals to `manifests`, rewriting those of this manager's
     /// content type that reference a file to remove.
     ///
@@ -192,13 +175,17 @@ impl ManifestFilterManager {
         next_manifest_number: &mut u64,
         owned_artifacts: &mut HashSet<String>,
     ) -> Result<Filtered> {
+        debug_assert!(
+            self.dangling_dvs_for.is_empty() || self.content == ManifestContentType::Deletes,
+            "dangling deletion vectors are only removed by the delete filter"
+        );
         let format_version = table.metadata().format_version();
         // The delete filter must still scan when no delete file is named but a
         // removed data file may leave a DV dangling. DVs exist from v3, so on
         // older tables nothing can dangle.
         let may_have_dangling_dvs =
             !matches!(format_version, FormatVersion::V1 | FormatVersion::V2)
-                && !self.removed_data_file_paths.is_empty();
+                && !self.dangling_dvs_for.is_empty();
         if self.files_to_remove.is_empty() && !may_have_dangling_dvs {
             return Ok(Filtered::builder().manifests(manifests).build());
         }
@@ -339,6 +326,6 @@ impl ManifestFilterManager {
         file.file_format() == DataFileFormat::Puffin
             && file
                 .referenced_data_file()
-                .is_some_and(|data| self.removed_data_file_paths.contains(&data))
+                .is_some_and(|data| self.dangling_dvs_for.contains(&data))
     }
 }

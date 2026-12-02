@@ -146,17 +146,17 @@ impl MergingSnapshotProducer {
     pub(crate) fn new(intent: MergingIntent) -> Self {
         Self {
             commit_uuid: intent.commit_uuid().unwrap_or_else(Uuid::now_v7),
-            data_filter: ManifestFilterManager::new(
-                ManifestContentType::Data,
-                intent.removed_data_files(),
-                intent.fail_missing_delete_paths(),
-            ),
-            delete_filter: ManifestFilterManager::new(
-                ManifestContentType::Deletes,
-                intent.removed_delete_files(),
-                intent.fail_missing_delete_paths(),
-            )
-            .with_dangling_dvs_for(intent.removed_data_files()),
+            data_filter: ManifestFilterManager::builder()
+                .content(ManifestContentType::Data)
+                .files_to_remove(intent.removed_data_files())
+                .fail_missing_delete_paths(intent.fail_missing_delete_paths())
+                .build(),
+            delete_filter: ManifestFilterManager::builder()
+                .content(ManifestContentType::Deletes)
+                .files_to_remove(intent.removed_delete_files())
+                .fail_missing_delete_paths(intent.fail_missing_delete_paths())
+                .dangling_dvs_for(intent.removed_data_files())
+                .build(),
             intent,
             snapshot_id: None,
             attempt: 0,
