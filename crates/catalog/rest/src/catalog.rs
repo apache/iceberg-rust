@@ -520,7 +520,6 @@ impl Catalog for RestCatalog {
 /// session returned by the manager.
 pub struct RestSessionCatalog {
     name: String,
-    props: HashMap<String, String>,
     client: RestCatalogClient,
     /// Storage factory for creating FileIO instances.
     storage_factory: Option<Arc<dyn StorageFactory>>,
@@ -556,7 +555,6 @@ impl RestSessionCatalog {
         .await?;
         Ok(Self {
             name: "test".to_string(),
-            props,
             client,
             storage_factory,
             runtime,
@@ -930,10 +928,7 @@ impl SessionCatalog for RestSessionCatalog {
 
     /// Create a new table inside the namespace.
     ///
-    /// In the resulting table, if there are any config properties that
-    /// are present in both the response from the REST server and the
-    /// config provided when creating this `RestSessionCatalog` instance, then
-    /// the value provided locally to the `RestSessionCatalog` will take precedence.
+    /// Table-vended FileIO properties take precedence over resolved catalog properties.
     async fn create_table(
         &self,
         context: &SessionContext,
@@ -988,16 +983,10 @@ impl SessionCatalog for RestSessionCatalog {
             "Metadata location missing in `create_table` response!",
         ))?;
 
-        let config = response
-            .config
-            .into_iter()
-            .chain(self.props.clone())
-            .collect();
-
         let file_io = self
             .load_file_io(
                 Some(metadata_location),
-                Some(config),
+                Some(response.config),
                 response.storage_credentials,
             )
             .await?;
@@ -1020,9 +1009,7 @@ impl SessionCatalog for RestSessionCatalog {
 
     /// Load table from the catalog.
     ///
-    /// If there are any config properties that are present in both the response from the REST
-    /// server and the config provided when creating this `RestSessionCatalog` instance, then the
-    /// value provided locally to the `RestSessionCatalog` will take precedence.
+    /// Table-vended FileIO properties take precedence over resolved catalog properties.
     async fn load_table(
         &self,
         context: &SessionContext,
@@ -1089,16 +1076,10 @@ impl SessionCatalog for RestSessionCatalog {
                 .keys()
                 .any(|key| is_short_lived_credential(key));
 
-        let config = response
-            .config
-            .into_iter()
-            .chain(self.props.clone())
-            .collect();
-
         let file_io = self
             .load_file_io(
                 response.metadata_location.as_deref(),
-                Some(config),
+                Some(response.config),
                 response.storage_credentials,
             )
             .await?;
@@ -1249,16 +1230,10 @@ impl SessionCatalog for RestSessionCatalog {
             "Metadata location missing in `register_table` response!",
         ))?;
 
-        let config = response
-            .config
-            .into_iter()
-            .chain(self.props.clone())
-            .collect();
-
         let file_io = self
             .load_file_io(
                 Some(metadata_location),
-                Some(config),
+                Some(response.config),
                 response.storage_credentials,
             )
             .await?;
@@ -1506,7 +1481,6 @@ impl RestSessionCatalogBuilder {
             .await?;
             Ok(RestSessionCatalog {
                 name,
-                props,
                 client,
                 storage_factory: self.storage_factory,
                 runtime,
@@ -1722,58 +1696,111 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::create("create")]
+    #[case::load("load")]
+    #[case::register("register")]
     #[tokio::test]
-    async fn test_file_io_receives_resolved_properties() {
-        let mut server = Server::new_async().await;
-        let config_mock = server
+    async fn test_table_file_io_property_precedence(#[case] operation: &str) {
+        let mut config_server = Server::new_async().await;
+        let mut table_server = Server::new_async().await;
+        let config_mock = config_server
             .mock("GET", "/v1/config")
-            .match_query(Matcher::Any)
+            .match_query(Matcher::UrlEncoded(
+                "warehouse".to_string(),
+                "client-logical".to_string(),
+            ))
             .with_status(200)
             .with_body(
                 json!({
-                    "defaults": {"warehouse": "file:///default", "custom.property": "default"},
-                    "overrides": {"warehouse": "file:///override", "s3.region": "us-east-2"},
+                    "defaults": {
+                        "warehouse": "s3://default",
+                        "custom.property": "default",
+                        "default.only": "default",
+                    },
+                    "overrides": {
+                        "uri": table_server.url(),
+                        "warehouse": "s3://iceberg-catalog",
+                        "s3.region": "us-east-2",
+                        "s3.session-token": "catalog-token",
+                    },
                 })
                 .to_string(),
             )
             .create_async()
             .await;
+        let mut body = load_table_body("v1");
+        body["config"] = json!({
+            "s3.session-token": "table-token",
+            "table.only": "table",
+        });
+        let (method, path) = match operation {
+            "create" => ("POST", "/v1/namespaces/ns1/tables"),
+            "load" => ("GET", "/v1/namespaces/ns1/tables/test1"),
+            "register" => ("POST", "/v1/namespaces/ns1/register"),
+            _ => unreachable!(),
+        };
+        let table_mock = table_server
+            .mock(method, path)
+            .with_status(200)
+            .with_body(body.to_string())
+            .create_async()
+            .await;
         let props = HashMap::from([
-            (REST_CATALOG_PROP_URI.to_string(), server.url()),
+            (REST_CATALOG_PROP_URI.to_string(), config_server.url()),
             (
                 REST_CATALOG_PROP_WAREHOUSE.to_string(),
-                "file:///client".to_string(),
+                "client-logical".to_string(),
             ),
             ("custom.property".to_string(), "client".to_string()),
             ("s3.region".to_string(), "us-east-1".to_string()),
+            ("s3.session-token".to_string(), "client-token".to_string()),
         ]);
         let catalog = RestSessionCatalogBuilder::default()
             .with_storage_factory(Arc::new(LocalFsStorageFactory))
             .load("rest", props)
             .await
             .unwrap();
-        let file_io = catalog
-            .load_file_io(
-                None,
-                Some(HashMap::from([(
-                    "custom.property".to_string(),
-                    "table".to_string(),
-                )])),
-                None,
-            )
-            .await
-            .unwrap();
+        let context = SessionContext::empty();
+        let ident = test_table_ident();
+        let table = match operation {
+            "create" => {
+                let creation = TableCreation::builder()
+                    .name(ident.name.clone())
+                    .schema(serde_json::from_value(body["metadata"]["schema"].clone()).unwrap())
+                    .build();
+                catalog
+                    .create_table(&context, ident.namespace(), creation)
+                    .await
+            }
+            "load" => catalog.load_table(&context, &ident).await,
+            "register" => {
+                catalog
+                    .register_table(
+                        &context,
+                        &ident,
+                        "s3://warehouse/v1.metadata.json".to_string(),
+                    )
+                    .await
+            }
+            _ => unreachable!(),
+        }
+        .unwrap();
         let expected = HashMap::from([
-            (REST_CATALOG_PROP_URI.to_string(), server.url()),
+            (REST_CATALOG_PROP_URI.to_string(), table_server.url()),
             (
                 REST_CATALOG_PROP_WAREHOUSE.to_string(),
-                "file:///override".to_string(),
+                "s3://iceberg-catalog".to_string(),
             ),
-            ("custom.property".to_string(), "table".to_string()),
+            ("custom.property".to_string(), "client".to_string()),
+            ("default.only".to_string(), "default".to_string()),
             ("s3.region".to_string(), "us-east-2".to_string()),
+            ("s3.session-token".to_string(), "table-token".to_string()),
+            ("table.only".to_string(), "table".to_string()),
         ]);
-        assert_eq!(file_io.config().props(), &expected);
+        assert_eq!(table.file_io().config().props(), &expected);
         config_mock.assert_async().await;
+        table_mock.assert_async().await;
     }
 
     #[derive(Debug)]
@@ -5366,7 +5393,7 @@ mod tests {
             ("a".to_string(), "b".to_string()),
         ]);
         assert_eq!(catalog.inner.name, "test");
-        assert_eq!(catalog.inner.props, expected_props);
+        assert_eq!(catalog.client().props, expected_props);
         config_mock.assert_async().await;
     }
 
@@ -5531,7 +5558,7 @@ mod tests {
             ("a".to_string(), "b".to_string()),
         ]);
         assert_eq!(catalog.name, "test");
-        assert_eq!(catalog.props, expected_props);
+        assert_eq!(catalog.client().props, expected_props);
         config_mock.assert_async().await;
     }
 
