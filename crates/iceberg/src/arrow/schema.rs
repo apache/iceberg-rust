@@ -1074,32 +1074,88 @@ pub(crate) fn get_arrow_datum(datum: &Datum) -> Result<Arc<dyn ArrowDatum + Send
     }
 }
 
-pub(crate) fn parquet_timestamp_unit(column: &ColumnDescriptor) -> Option<TimeUnit> {
+pub(crate) fn parquet_timestamp_unit(column: &ColumnDescriptor) -> Option<ParquetTimeUnit> {
     match (column.logical_type_ref(), column.converted_type()) {
-        (Some(LogicalType::Timestamp(timestamp)), _) => Some(match timestamp.unit {
-            ParquetTimeUnit::MILLIS => TimeUnit::Millisecond,
-            ParquetTimeUnit::MICROS => TimeUnit::Microsecond,
-            ParquetTimeUnit::NANOS => TimeUnit::Nanosecond,
-        }),
-        (None, ConvertedType::TIMESTAMP_MILLIS) => Some(TimeUnit::Millisecond),
-        (None, ConvertedType::TIMESTAMP_MICROS) => Some(TimeUnit::Microsecond),
+        (Some(LogicalType::Timestamp(timestamp)), _) => Some(timestamp.unit),
+        (None, ConvertedType::TIMESTAMP_MILLIS) => Some(ParquetTimeUnit::MILLIS),
+        (None, ConvertedType::TIMESTAMP_MICROS) => Some(ParquetTimeUnit::MICROS),
         _ => None,
     }
 }
 
-pub(crate) fn parquet_timestamp_to_micros(value: i64, unit: Option<TimeUnit>) -> Option<i64> {
-    match unit {
-        Some(TimeUnit::Millisecond) => value.checked_mul(1_000),
-        // A truncated nanosecond max would undershoot and prune matching rows.
-        Some(TimeUnit::Nanosecond) => None,
-        _ => Some(value),
+fn iceberg_timestamp_unit(primitive_type: &PrimitiveType) -> Option<ParquetTimeUnit> {
+    match primitive_type {
+        PrimitiveType::Timestamp | PrimitiveType::Timestamptz => Some(ParquetTimeUnit::MICROS),
+        PrimitiveType::TimestampNs | PrimitiveType::TimestamptzNs => Some(ParquetTimeUnit::NANOS),
+        _ => None,
+    }
+}
+
+fn timestamp_widening_factor(source: ParquetTimeUnit, target: ParquetTimeUnit) -> Option<i64> {
+    match (source, target) {
+        (ParquetTimeUnit::MILLIS, ParquetTimeUnit::MICROS) => Some(1_000),
+        (ParquetTimeUnit::MILLIS, ParquetTimeUnit::NANOS) => Some(1_000_000),
+        (ParquetTimeUnit::MICROS, ParquetTimeUnit::NANOS) => Some(1_000),
+        (ParquetTimeUnit::MILLIS, ParquetTimeUnit::MILLIS)
+        | (ParquetTimeUnit::MICROS, ParquetTimeUnit::MICROS)
+        | (ParquetTimeUnit::NANOS, ParquetTimeUnit::NANOS) => Some(1),
+        // Narrowing rounding is reader-dependent, so dropping the bound or skipping the
+        // bloom probe stays sound.
+        (ParquetTimeUnit::MICROS, ParquetTimeUnit::MILLIS)
+        | (ParquetTimeUnit::NANOS, ParquetTimeUnit::MILLIS | ParquetTimeUnit::MICROS) => None,
+    }
+}
+
+pub(crate) fn parquet_timestamp_to_datum(
+    primitive_type: &PrimitiveType,
+    value: i64,
+    timestamp_unit: Option<ParquetTimeUnit>,
+) -> Option<Datum> {
+    let target_unit = iceberg_timestamp_unit(primitive_type)?;
+    let scaled = match timestamp_unit {
+        Some(source_unit) => {
+            let factor = timestamp_widening_factor(source_unit, target_unit)?;
+            value.checked_mul(factor)?
+        }
+        None => value,
+    };
+    Some(Datum::new(
+        primitive_type.clone(),
+        PrimitiveLiteral::Long(scaled),
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParquetTimestampProbe {
+    Value(i64),
+    NoMatch,
+    Skip,
+}
+
+pub(crate) fn parquet_timestamp_bloom_probe(
+    primitive_type: &PrimitiveType,
+    value: i64,
+    timestamp_unit: Option<ParquetTimeUnit>,
+) -> ParquetTimestampProbe {
+    let (Some(source_unit), Some(target_unit)) =
+        (timestamp_unit, iceberg_timestamp_unit(primitive_type))
+    else {
+        return ParquetTimestampProbe::Value(value);
+    };
+    let Some(factor) = timestamp_widening_factor(source_unit, target_unit) else {
+        return ParquetTimestampProbe::Skip;
+    };
+    if value % factor == 0 {
+        ParquetTimestampProbe::Value(value / factor)
+    } else {
+        ParquetTimestampProbe::NoMatch
     }
 }
 
 pub(crate) fn get_parquet_stat_min_as_datum(
     primitive_type: &PrimitiveType,
     stats: &Statistics,
-    timestamp_unit: Option<TimeUnit>,
+    timestamp_unit: Option<ParquetTimeUnit>,
 ) -> Result<Option<Datum>> {
     Ok(match (primitive_type, stats) {
         (PrimitiveType::Boolean, Statistics::Boolean(stats)) => {
@@ -1121,20 +1177,15 @@ pub(crate) fn get_parquet_stat_min_as_datum(
 
             Some(Datum::time_micros(*val)?)
         }
-        (PrimitiveType::Timestamp, Statistics::Int64(stats)) => stats
+        (
+            PrimitiveType::Timestamp
+            | PrimitiveType::Timestamptz
+            | PrimitiveType::TimestampNs
+            | PrimitiveType::TimestamptzNs,
+            Statistics::Int64(stats),
+        ) => stats
             .min_opt()
-            .and_then(|val| parquet_timestamp_to_micros(*val, timestamp_unit))
-            .map(Datum::timestamp_micros),
-        (PrimitiveType::Timestamptz, Statistics::Int64(stats)) => stats
-            .min_opt()
-            .and_then(|val| parquet_timestamp_to_micros(*val, timestamp_unit))
-            .map(Datum::timestamptz_micros),
-        (PrimitiveType::TimestampNs, Statistics::Int64(stats)) => {
-            stats.min_opt().map(|val| Datum::timestamp_nanos(*val))
-        }
-        (PrimitiveType::TimestamptzNs, Statistics::Int64(stats)) => {
-            stats.min_opt().map(|val| Datum::timestamptz_nanos(*val))
-        }
+            .and_then(|val| parquet_timestamp_to_datum(primitive_type, *val, timestamp_unit)),
         (PrimitiveType::Float, Statistics::Float(stats)) => {
             stats.min_opt().map(|val| Datum::float(*val))
         }
@@ -1252,7 +1303,7 @@ pub(crate) fn get_parquet_stat_min_as_datum(
 pub(crate) fn get_parquet_stat_max_as_datum(
     primitive_type: &PrimitiveType,
     stats: &Statistics,
-    timestamp_unit: Option<TimeUnit>,
+    timestamp_unit: Option<ParquetTimeUnit>,
 ) -> Result<Option<Datum>> {
     Ok(match (primitive_type, stats) {
         (PrimitiveType::Boolean, Statistics::Boolean(stats)) => {
@@ -1274,20 +1325,15 @@ pub(crate) fn get_parquet_stat_max_as_datum(
 
             Some(Datum::time_micros(*val)?)
         }
-        (PrimitiveType::Timestamp, Statistics::Int64(stats)) => stats
+        (
+            PrimitiveType::Timestamp
+            | PrimitiveType::Timestamptz
+            | PrimitiveType::TimestampNs
+            | PrimitiveType::TimestamptzNs,
+            Statistics::Int64(stats),
+        ) => stats
             .max_opt()
-            .and_then(|val| parquet_timestamp_to_micros(*val, timestamp_unit))
-            .map(Datum::timestamp_micros),
-        (PrimitiveType::Timestamptz, Statistics::Int64(stats)) => stats
-            .max_opt()
-            .and_then(|val| parquet_timestamp_to_micros(*val, timestamp_unit))
-            .map(Datum::timestamptz_micros),
-        (PrimitiveType::TimestampNs, Statistics::Int64(stats)) => {
-            stats.max_opt().map(|val| Datum::timestamp_nanos(*val))
-        }
-        (PrimitiveType::TimestamptzNs, Statistics::Int64(stats)) => {
-            stats.max_opt().map(|val| Datum::timestamptz_nanos(*val))
-        }
+            .and_then(|val| parquet_timestamp_to_datum(primitive_type, *val, timestamp_unit)),
         (PrimitiveType::Float, Statistics::Float(stats)) => {
             stats.max_opt().map(|val| Datum::float(*val))
         }
@@ -2887,62 +2933,230 @@ mod tests {
             .collect();
 
         assert_eq!(units, vec![
-            Some(TimeUnit::Millisecond),
-            Some(TimeUnit::Millisecond),
-            Some(TimeUnit::Millisecond),
-            Some(TimeUnit::Microsecond),
-            Some(TimeUnit::Nanosecond),
-            Some(TimeUnit::Microsecond),
+            Some(ParquetTimeUnit::MILLIS),
+            Some(ParquetTimeUnit::MILLIS),
+            Some(ParquetTimeUnit::MILLIS),
+            Some(ParquetTimeUnit::MICROS),
+            Some(ParquetTimeUnit::NANOS),
+            Some(ParquetTimeUnit::MICROS),
             None,
         ]);
     }
 
     #[test]
-    fn test_parquet_timestamp_stats_as_micros() {
-        let bounds = |primitive_type: PrimitiveType, min: i64, max: i64, unit: TimeUnit| {
-            let stats = Statistics::int64(Some(min), Some(max), None, Some(0), false);
-            (
-                get_parquet_stat_min_as_datum(&primitive_type, &stats, Some(unit)).unwrap(),
-                get_parquet_stat_max_as_datum(&primitive_type, &stats, Some(unit)).unwrap(),
-            )
-        };
+    fn test_parquet_timestamp_stats_matrix() {
+        let bounds =
+            |primitive_type: &PrimitiveType, min: i64, max: i64, unit: Option<ParquetTimeUnit>| {
+                let stats = Statistics::int64(Some(min), Some(max), None, Some(0), false);
+                (
+                    get_parquet_stat_min_as_datum(primitive_type, &stats, unit).unwrap(),
+                    get_parquet_stat_max_as_datum(primitive_type, &stats, unit).unwrap(),
+                )
+            };
+        let ts =
+            |ty: &PrimitiveType, v: i64| Some(Datum::new(ty.clone(), PrimitiveLiteral::Long(v)));
+
+        for us_type in [PrimitiveType::Timestamp, PrimitiveType::Timestamptz] {
+            assert_eq!(
+                bounds(&us_type, -1_500, 2_000, Some(ParquetTimeUnit::MILLIS)),
+                (ts(&us_type, -1_500_000), ts(&us_type, 2_000_000))
+            );
+            // One-sided overflow on max, then on min.
+            assert_eq!(
+                bounds(&us_type, 0, i64::MAX, Some(ParquetTimeUnit::MILLIS)),
+                (ts(&us_type, 0), None)
+            );
+            assert_eq!(
+                bounds(&us_type, i64::MIN, 0, Some(ParquetTimeUnit::MILLIS)),
+                (None, ts(&us_type, 0))
+            );
+            assert_eq!(
+                bounds(&us_type, -1_500, 2_000, Some(ParquetTimeUnit::MICROS)),
+                (ts(&us_type, -1_500), ts(&us_type, 2_000))
+            );
+            assert_eq!(
+                bounds(&us_type, -1_500, 2_000, Some(ParquetTimeUnit::NANOS)),
+                (None, None)
+            );
+            assert_eq!(
+                bounds(&us_type, -1_500, 2_000, None),
+                (ts(&us_type, -1_500), ts(&us_type, 2_000))
+            );
+        }
+
+        for ns_type in [PrimitiveType::TimestampNs, PrimitiveType::TimestamptzNs] {
+            assert_eq!(
+                bounds(&ns_type, -1_500, 2_000, Some(ParquetTimeUnit::MILLIS)),
+                (ts(&ns_type, -1_500_000_000), ts(&ns_type, 2_000_000_000))
+            );
+            // Exact multiplication boundary: 9_223_372_036_854 ms fits in i64 ns, +1 overflows.
+            assert_eq!(
+                bounds(
+                    &ns_type,
+                    -9_223_372_036_854,
+                    9_223_372_036_854,
+                    Some(ParquetTimeUnit::MILLIS),
+                ),
+                (
+                    ts(&ns_type, -9_223_372_036_854_000_000),
+                    ts(&ns_type, 9_223_372_036_854_000_000),
+                )
+            );
+            assert_eq!(
+                bounds(
+                    &ns_type,
+                    0,
+                    9_223_372_036_855,
+                    Some(ParquetTimeUnit::MILLIS)
+                ),
+                (ts(&ns_type, 0), None)
+            );
+            assert_eq!(
+                bounds(
+                    &ns_type,
+                    -9_223_372_036_855,
+                    0,
+                    Some(ParquetTimeUnit::MILLIS),
+                ),
+                (None, ts(&ns_type, 0))
+            );
+            assert_eq!(
+                bounds(&ns_type, -1_500, 2_000, Some(ParquetTimeUnit::MICROS)),
+                (ts(&ns_type, -1_500_000), ts(&ns_type, 2_000_000))
+            );
+            assert_eq!(
+                bounds(&ns_type, 0, i64::MAX, Some(ParquetTimeUnit::MICROS)),
+                (ts(&ns_type, 0), None)
+            );
+            assert_eq!(
+                bounds(&ns_type, -1_500, 2_000, Some(ParquetTimeUnit::NANOS)),
+                (ts(&ns_type, -1_500), ts(&ns_type, 2_000))
+            );
+            assert_eq!(
+                bounds(&ns_type, -1_500, 2_000, None),
+                (ts(&ns_type, -1_500), ts(&ns_type, 2_000))
+            );
+        }
 
         assert_eq!(
-            bounds(
-                PrimitiveType::Timestamp,
-                -1_500,
-                2_000,
-                TimeUnit::Millisecond
-            ),
-            (
-                Some(Datum::timestamp_micros(-1_500_000)),
-                Some(Datum::timestamp_micros(2_000_000))
-            )
+            parquet_timestamp_to_datum(&PrimitiveType::Long, 1_000, Some(ParquetTimeUnit::MILLIS)),
+            None
         );
         assert_eq!(
-            bounds(
-                PrimitiveType::Timestamptz,
-                -1_500,
-                2_000,
-                TimeUnit::Millisecond
+            parquet_timestamp_to_datum(&PrimitiveType::Long, 1_000, None),
+            None
+        );
+    }
+
+    #[test]
+    fn test_parquet_timestamp_bloom_probe_matrix() {
+        for us_type in [PrimitiveType::Timestamp, PrimitiveType::Timestamptz] {
+            assert_eq!(
+                parquet_timestamp_bloom_probe(&us_type, 2_000_000, Some(ParquetTimeUnit::MILLIS)),
+                ParquetTimestampProbe::Value(2_000)
+            );
+            assert_eq!(
+                parquet_timestamp_bloom_probe(&us_type, -1_500_000, Some(ParquetTimeUnit::MILLIS)),
+                ParquetTimestampProbe::Value(-1_500)
+            );
+            for non_multiple in [-1, 1, 2_000_500, -1_500_500, i64::MIN, i64::MAX] {
+                assert_eq!(
+                    parquet_timestamp_bloom_probe(
+                        &us_type,
+                        non_multiple,
+                        Some(ParquetTimeUnit::MILLIS),
+                    ),
+                    ParquetTimestampProbe::NoMatch,
+                    "{us_type} millis {non_multiple}"
+                );
+            }
+            assert_eq!(
+                parquet_timestamp_bloom_probe(&us_type, -1_500_500, Some(ParquetTimeUnit::MICROS)),
+                ParquetTimestampProbe::Value(-1_500_500)
+            );
+            assert_eq!(
+                parquet_timestamp_bloom_probe(&us_type, i64::MIN, Some(ParquetTimeUnit::MICROS)),
+                ParquetTimestampProbe::Value(i64::MIN)
+            );
+            assert_eq!(
+                parquet_timestamp_bloom_probe(&us_type, 1_000, Some(ParquetTimeUnit::NANOS)),
+                ParquetTimestampProbe::Skip
+            );
+            assert_eq!(
+                parquet_timestamp_bloom_probe(&us_type, 1_000_500, None),
+                ParquetTimestampProbe::Value(1_000_500)
+            );
+        }
+
+        for ns_type in [PrimitiveType::TimestampNs, PrimitiveType::TimestamptzNs] {
+            assert_eq!(
+                parquet_timestamp_bloom_probe(
+                    &ns_type,
+                    2_000_000_000,
+                    Some(ParquetTimeUnit::MILLIS),
+                ),
+                ParquetTimestampProbe::Value(2_000)
+            );
+            assert_eq!(
+                parquet_timestamp_bloom_probe(
+                    &ns_type,
+                    -1_500_000_000,
+                    Some(ParquetTimeUnit::MILLIS),
+                ),
+                ParquetTimestampProbe::Value(-1_500)
+            );
+            for non_multiple in [-1, 1, 2_000_500, -1_500_500, i64::MIN, i64::MAX] {
+                assert_eq!(
+                    parquet_timestamp_bloom_probe(
+                        &ns_type,
+                        non_multiple,
+                        Some(ParquetTimeUnit::MILLIS),
+                    ),
+                    ParquetTimestampProbe::NoMatch,
+                    "{ns_type} millis {non_multiple}"
+                );
+            }
+            assert_eq!(
+                parquet_timestamp_bloom_probe(&ns_type, 2_000_000, Some(ParquetTimeUnit::MICROS)),
+                ParquetTimestampProbe::Value(2_000)
+            );
+            assert_eq!(
+                parquet_timestamp_bloom_probe(&ns_type, -1_500_000, Some(ParquetTimeUnit::MICROS)),
+                ParquetTimestampProbe::Value(-1_500)
+            );
+            for non_multiple in [-1, 1, 2_000_500, -1_500_500, i64::MIN, i64::MAX] {
+                assert_eq!(
+                    parquet_timestamp_bloom_probe(
+                        &ns_type,
+                        non_multiple,
+                        Some(ParquetTimeUnit::MICROS),
+                    ),
+                    ParquetTimestampProbe::NoMatch,
+                    "{ns_type} micros {non_multiple}"
+                );
+            }
+            assert_eq!(
+                parquet_timestamp_bloom_probe(&ns_type, -1_500_500, Some(ParquetTimeUnit::NANOS)),
+                ParquetTimestampProbe::Value(-1_500_500)
+            );
+            assert_eq!(
+                parquet_timestamp_bloom_probe(&ns_type, 1_000_500, None),
+                ParquetTimestampProbe::Value(1_000_500)
+            );
+        }
+
+        // Non-timestamp Long passes through unchanged regardless of timestamp_unit.
+        assert_eq!(
+            parquet_timestamp_bloom_probe(
+                &PrimitiveType::Long,
+                1_234,
+                Some(ParquetTimeUnit::MILLIS),
             ),
-            (
-                Some(Datum::timestamptz_micros(-1_500_000)),
-                Some(Datum::timestamptz_micros(2_000_000))
-            )
+            ParquetTimestampProbe::Value(1_234)
         );
         assert_eq!(
-            bounds(PrimitiveType::Timestamp, 0, i64::MAX, TimeUnit::Millisecond),
-            (Some(Datum::timestamp_micros(0)), None)
-        );
-        assert_eq!(
-            bounds(
-                PrimitiveType::Timestamp,
-                -1_500,
-                2_000,
-                TimeUnit::Nanosecond
-            ),
-            (None, None)
+            parquet_timestamp_bloom_probe(&PrimitiveType::Long, 1_234, None),
+            ParquetTimestampProbe::Value(1_234)
         );
     }
 
