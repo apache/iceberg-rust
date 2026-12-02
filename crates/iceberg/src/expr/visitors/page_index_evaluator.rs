@@ -19,16 +19,16 @@
 
 use std::collections::HashMap;
 
-use arrow_schema::TimeUnit;
 use fnv::FnvHashSet;
 use ordered_float::OrderedFloat;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+use parquet::basic::TimeUnit;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::metadata::page_index::RowGroupPageIndex;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 
-use crate::arrow::{parquet_timestamp_to_micros, parquet_timestamp_unit};
+use crate::arrow::{parquet_timestamp_to_datum, parquet_timestamp_unit};
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::{BoundPredicate, BoundReference};
 use crate::spec::decimal_utils::i128_from_be_bytes;
@@ -508,8 +508,8 @@ impl<'a> PageIndexEvaluator<'a> {
     /// Converts an `INT64` page bound into a [`Datum`] according to the field's
     /// primitive type.
     ///
-    /// Returns `None` for nanosecond bounds under a microsecond field, or when a
-    /// millisecond bound overflows, so that side of the page cannot be pruned.
+    /// Returns `None` when a timestamp bound would require narrowing or overflows
+    /// the target unit, so that side of the page cannot be pruned.
     fn int64_bound_to_datum(
         field_type: &PrimitiveType,
         timestamp_unit: Option<TimeUnit>,
@@ -520,9 +520,11 @@ impl<'a> PageIndexEvaluator<'a> {
                 field_type.clone(),
                 PrimitiveLiteral::Int128(i128::from(val)),
             )),
-            PrimitiveType::Timestamp | PrimitiveType::Timestamptz => {
-                parquet_timestamp_to_micros(val, timestamp_unit)
-                    .map(|val| Datum::new(field_type.clone(), PrimitiveLiteral::Long(val)))
+            PrimitiveType::Timestamp
+            | PrimitiveType::Timestamptz
+            | PrimitiveType::TimestampNs
+            | PrimitiveType::TimestamptzNs => {
+                parquet_timestamp_to_datum(field_type, val, timestamp_unit)
             }
             _ => Some(Datum::new(field_type.clone(), PrimitiveLiteral::Long(val))),
         }
@@ -991,9 +993,10 @@ mod tests {
 
     use arrow_array::{
         ArrayRef, Decimal128Array, FixedSizeBinaryArray, Float32Array, Int32Array,
-        LargeBinaryArray, RecordBatch, StringArray, TimestampMillisecondArray, UInt32Array,
+        LargeBinaryArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+        TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array,
     };
-    use arrow_schema::{DataType, Field, Schema as ArrowSchema, TimeUnit};
+    use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::{
         ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelector,
@@ -1310,45 +1313,6 @@ mod tests {
         for page in pages {
             let batch = RecordBatch::try_new(arrow_schema.clone(), vec![page.clone()]).unwrap();
             // Write rows one at a time so the writer splits into per-value pages.
-            for i in 0..batch.num_rows() {
-                writer.write(&batch.slice(i, 1)).unwrap();
-            }
-        }
-
-        writer.close().unwrap();
-
-        let file = temp_file.reopen().unwrap();
-        let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
-        let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options).unwrap();
-        let metadata = reader.metadata().clone();
-
-        Ok((metadata, temp_file))
-    }
-
-    fn create_millisecond_timestamp_parquet_file(
-        pages: &[i64],
-    ) -> Result<(Arc<ParquetMetaData>, NamedTempFile)> {
-        let arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(TimeUnit::Millisecond, None),
-            false,
-        )]));
-
-        let temp_file = NamedTempFile::new().unwrap();
-        let file = temp_file.reopen().unwrap();
-
-        let props = WriterProperties::builder()
-            .set_data_page_row_count_limit(1024)
-            .set_write_batch_size(512)
-            .build();
-
-        let mut writer = ArrowWriter::try_new(file, arrow_schema.clone(), Some(props)).unwrap();
-
-        for page in pages {
-            let array = Arc::new(TimestampMillisecondArray::from_iter_values(
-                std::iter::repeat_n(*page, 1024),
-            )) as ArrayRef;
-            let batch = RecordBatch::try_new(arrow_schema.clone(), vec![array]).unwrap();
             for i in 0..batch.num_rows() {
                 writer.write(&batch.slice(i, 1)).unwrap();
             }
@@ -2402,7 +2366,9 @@ mod tests {
     #[test]
     fn eval_eq_prunes_millisecond_timestamp_pages() -> Result<()> {
         let (metadata, _temp_file) =
-            create_millisecond_timestamp_parquet_file(&[-1_500, 1_000, 2_000])?;
+            create_parquet_file_from_values(&[-1_500, 1_000, 2_000], |v| {
+                Arc::new(TimestampMillisecondArray::from(v))
+            })?;
         let (page_index, row_group_metadata) = get_test_metadata(&metadata);
         let iceberg_schema = Arc::new(
             Schema::builder()
@@ -2438,6 +2404,88 @@ mod tests {
             )?;
 
             assert_eq!(result, expected, "ts = {micros}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn eval_timestamp_pages_across_parquet_units() -> Result<()> {
+        use crate::spec::PrimitiveLiteral;
+
+        let eval_pages = |metadata: &Arc<ParquetMetaData>,
+                          primitive_type: PrimitiveType,
+                          predicate: Predicate|
+         -> Result<Vec<RowSelector>> {
+            let (page_index, row_group_metadata) = get_test_metadata(metadata);
+            let iceberg_schema = Arc::new(
+                Schema::builder()
+                    .with_fields([Arc::new(NestedField::required(
+                        1,
+                        "col",
+                        Type::Primitive(primitive_type),
+                    ))])
+                    .build()?,
+            );
+            let field_id_map = HashMap::from([(1, 0)]);
+            let filter = predicate.bind(iceberg_schema.clone(), true)?;
+            PageIndexEvaluator::eval(
+                &filter,
+                &page_index,
+                row_group_metadata,
+                &field_id_map,
+                iceberg_schema.as_ref(),
+            )
+        };
+
+        // MILLIS pages under TimestampNs / TimestamptzNs, including an overflowing page.
+        let (millis_meta, _f1) =
+            create_parquet_file_from_values(&[-1_500, 1_000, 9_223_372_036_855], |v| {
+                Arc::new(TimestampMillisecondArray::from(v))
+            })?;
+        // MICROS pages under TimestampNs / TimestamptzNs, including an overflowing page.
+        let (micros_meta, _f2) =
+            create_parquet_file_from_values(&[-1_500, 1_000, i64::MAX], |v| {
+                Arc::new(TimestampMicrosecondArray::from(v))
+            })?;
+
+        for ns_type in [PrimitiveType::TimestampNs, PrimitiveType::TimestamptzNs] {
+            let ns = |v| Datum::new(ns_type.clone(), PrimitiveLiteral::Long(v));
+            // Page 0 (-1_500 ms) skipped, page 1 (1_000 ms) matches, page 2 overflows so kept.
+            assert_eq!(
+                eval_pages(
+                    &millis_meta,
+                    ns_type.clone(),
+                    Reference::new("col").equal_to(ns(1_000_000_000))
+                )?,
+                vec![RowSelector::skip(1024), RowSelector::select(2048)]
+            );
+            // Page 0 (-1_500 µs) skipped, page 1 (1_000 µs) matches, page 2 overflows so kept.
+            assert_eq!(
+                eval_pages(
+                    &micros_meta,
+                    ns_type.clone(),
+                    Reference::new("col").equal_to(ns(1_000_000))
+                )?,
+                vec![RowSelector::skip(1024), RowSelector::select(2048)]
+            );
+        }
+
+        // NANOS pages under Timestamp / Timestamptz: all pages kept.
+        let (nanos_meta, _f3) =
+            create_parquet_file_from_values(&[-1_500_000, 1_000_500, 2_000_000], |v| {
+                Arc::new(TimestampNanosecondArray::from(v))
+            })?;
+        for us_type in [PrimitiveType::Timestamp, PrimitiveType::Timestamptz] {
+            let us = |v| Datum::new(us_type.clone(), PrimitiveLiteral::Long(v));
+            assert_eq!(
+                eval_pages(
+                    &nanos_meta,
+                    us_type.clone(),
+                    Reference::new("col").equal_to(us(1_000))
+                )?,
+                vec![RowSelector::select(3072)]
+            );
         }
 
         Ok(())
