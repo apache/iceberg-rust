@@ -33,6 +33,8 @@ use crate::spec::{EncryptedKey, INITIAL_ROW_ID, MIN_FORMAT_VERSION_ROW_LINEAGE};
 use crate::{TableCreation, TableUpdate};
 
 pub(crate) const FIRST_FIELD_ID: i32 = 1;
+/// The spec reserves field ids above this for metadata columns.
+const MAX_FIELD_ID: i32 = i32::MAX - 200;
 
 /// Manipulating table metadata.
 ///
@@ -690,7 +692,24 @@ impl TableMetadataBuilder {
     ///
     /// Important: Use this method with caution. The builder does not check
     /// if the added schema is compatible with the current schema.
+    ///
+    /// # Errors
+    /// - A field id is above 2147483447 (`i32::MAX - 200`). The spec reserves higher ids for
+    ///   metadata columns.
     pub fn add_schema(mut self, schema: Schema) -> Result<Self> {
+        let highest_field_id = schema.highest_field_id();
+        if highest_field_id > MAX_FIELD_ID {
+            return Err(invalid_data!(
+                "Cannot add schema: field '{}' has id {}, but field ids above {} are reserved \
+                 for metadata columns",
+                schema
+                    .name_by_field_id(highest_field_id)
+                    .unwrap_or_default(),
+                highest_field_id,
+                MAX_FIELD_ID
+            ));
+        }
+
         let new_schema_id = self.reuse_or_create_new_schema_id(&schema);
         let schema_found = self.metadata.schemas.contains_key(&new_schema_id);
 
@@ -1581,6 +1600,7 @@ mod tests {
     use super::*;
     use crate::TableIdent;
     use crate::io::FileIO;
+    use crate::metadata_columns::RESERVED_FIELD_ID_FILE;
     use crate::spec::{
         BlobMetadata, NestedField, NullOrder, Operation, PartitionSpec, PrimitiveType, Schema,
         SnapshotRetention, SortDirection, SortField, StructType, Summary, TableProperties,
@@ -2218,6 +2238,85 @@ mod tests {
         assert_eq!(build_result.changes[1], TableUpdate::SetCurrentSchema {
             schema_id: -1
         });
+    }
+
+    #[test]
+    fn test_add_schema_accepts_the_highest_unreserved_field_id() {
+        let added_schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::required(1, "x", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::required(2, "y", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::required(3, "z", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(2147483447, "a", Type::Primitive(PrimitiveType::String))
+                    .into(),
+            ])
+            .build()
+            .unwrap();
+
+        for format_version in [FormatVersion::V1, FormatVersion::V2, FormatVersion::V3] {
+            let metadata = builder_without_changes(format_version)
+                .add_current_schema(added_schema.clone())
+                .unwrap()
+                .build()
+                .unwrap()
+                .metadata;
+
+            assert_eq!(metadata.current_schema(), &Arc::new(added_schema.clone()));
+            assert_eq!(metadata.last_column_id, 2147483447);
+        }
+    }
+
+    #[test]
+    fn test_add_schema_rejects_field_ids_reserved_for_metadata_columns() {
+        let reserved_top_level = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "x", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(2147483448, "a", Type::Primitive(PrimitiveType::String))
+                    .into(),
+            ])
+            .build()
+            .unwrap();
+        let reserved_nested = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "x", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(
+                    2,
+                    "point",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(
+                            RESERVED_FIELD_ID_FILE,
+                            "y",
+                            Type::Primitive(PrimitiveType::Double),
+                        )
+                        .into(),
+                    ])),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+
+        for format_version in [FormatVersion::V1, FormatVersion::V2, FormatVersion::V3] {
+            for (schema, expected_message) in [
+                (
+                    &reserved_top_level,
+                    "Cannot add schema: field 'a' has id 2147483448, but field ids above \
+                     2147483447 are reserved for metadata columns",
+                ),
+                (
+                    &reserved_nested,
+                    "Cannot add schema: field 'point.y' has id 2147483646, but field ids above \
+                     2147483447 are reserved for metadata columns",
+                ),
+            ] {
+                let error = builder_without_changes(format_version)
+                    .add_schema(schema.clone())
+                    .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::DataInvalid);
+                assert_eq!(error.message(), expected_message);
+            }
+        }
     }
 
     #[test]
