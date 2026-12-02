@@ -44,7 +44,7 @@ use iceberg_property_macro::Properties;
 use opendal::Operator;
 use opendal::layers::{RetryLayer, TimeoutLayer};
 use opendal::options::WriteOptions;
-use prefixed::PrefixedStorage;
+use prefixed::{DELETE_BATCH_SIZE, PrefixedStorage};
 use serde::{Deserialize, Serialize};
 use utils::from_opendal_error;
 
@@ -215,6 +215,33 @@ fn parse_positive_ms(value: &str) -> Result<NonZeroU64> {
     })
 }
 
+/// Reads the delete batch size at `key`, from 1 to `max`, or the default when unset.
+#[cfg(any(feature = "opendal-s3", feature = "opendal-gcs"))]
+fn parse_delete_batch_size(
+    props: &HashMap<String, String>,
+    key: &str,
+    max: usize,
+) -> Result<usize> {
+    let Some(value) = props.get(key) else {
+        return Ok(DELETE_BATCH_SIZE);
+    };
+    value
+        .parse()
+        .ok()
+        .filter(|size| (1..=max).contains(size))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::DataInvalid,
+                format!("Invalid {key}: {value}, expected an integer from 1 to {max}"),
+            )
+        })
+}
+
+#[cfg(any(feature = "opendal-s3", feature = "opendal-gcs"))]
+fn default_delete_batch_size() -> usize {
+    DELETE_BATCH_SIZE
+}
+
 /// OpenDAL-based storage factory.
 ///
 /// Maps scheme to the corresponding OpenDalStorage storage variant.
@@ -304,12 +331,14 @@ impl OpenDalStorageFactory {
             } => Ok(OpenDalStorage::S3 {
                 config: s3_config_parse(config.props().clone())?.into(),
                 multipart_part_size: s3_multipart_part_size_parse(config.props())?,
+                delete_batch_size: s3_delete_batch_size_parse(config.props())?,
                 customized_credential_load: customized_credential_load.clone(),
                 client_config: s3_client_config(config.props(), client_config)?,
             }),
             #[cfg(feature = "opendal-gcs")]
             OpenDalStorageFactory::Gcs => Ok(OpenDalStorage::Gcs {
                 config: gcs_config_parse(config.props().clone())?.into(),
+                delete_batch_size: gcs_delete_batch_size_parse(config.props())?,
                 client_config,
             }),
             #[cfg(feature = "opendal-hdfs-native")]
@@ -392,6 +421,9 @@ pub enum OpenDalStorage {
         /// Bytes carried by one multipart upload request.
         #[serde(default = "default_multipart_part_size")]
         multipart_part_size: u64,
+        /// Most paths one bulk delete carries.
+        #[serde(default = "default_delete_batch_size")]
+        delete_batch_size: usize,
         /// Custom AWS credential loader.
         #[serde(skip)]
         customized_credential_load: Option<CustomAwsCredentialLoader>,
@@ -401,9 +433,13 @@ pub enum OpenDalStorage {
     },
     /// GCS storage variant.
     #[cfg(feature = "opendal-gcs")]
+    #[non_exhaustive]
     Gcs {
         /// GCS configuration.
         config: Arc<GcsConfig>,
+        /// Most paths one bulk delete carries.
+        #[serde(default = "default_delete_batch_size")]
+        delete_batch_size: usize,
         /// Backend-independent client settings.
         #[serde(default)]
         client_config: OpenDalClientConfig,
@@ -627,6 +663,22 @@ impl OpenDalStorage {
                 ..WriteOptions::default()
             },
             _ => WriteOptions::default(),
+        }
+    }
+
+    /// Most paths `delete_stream` passes to one bulk delete.
+    #[allow(unreachable_patterns)]
+    pub(crate) fn delete_batch_size(&self) -> usize {
+        match self {
+            #[cfg(feature = "opendal-s3")]
+            OpenDalStorage::S3 {
+                delete_batch_size, ..
+            } => *delete_batch_size,
+            #[cfg(feature = "opendal-gcs")]
+            OpenDalStorage::Gcs {
+                delete_batch_size, ..
+            } => *delete_batch_size,
+            _ => DELETE_BATCH_SIZE,
         }
     }
 
@@ -1062,6 +1114,7 @@ mod tests {
         let storage = OpenDalStorage::S3 {
             config: Arc::new(S3Config::default()),
             multipart_part_size: default_multipart_part_size(),
+            delete_batch_size: default_delete_batch_size(),
             customized_credential_load: None,
             client_config: client_config("45000").unwrap(),
         };
@@ -1160,6 +1213,126 @@ mod tests {
             .to_string();
         assert!(err.contains("io operation timeout reached"), "{err}");
         assert!(err.contains("{ timeout: 45 }"), "{err}");
+    }
+
+    #[cfg(all(
+        feature = "opendal-memory",
+        feature = "opendal-s3",
+        feature = "opendal-gcs"
+    ))]
+    #[test]
+    fn test_each_backend_reads_only_its_own_delete_batch_size() {
+        use iceberg::io::{GCS_DELETE_BATCH_SIZE, S3_DELETE_BATCH_SIZE};
+
+        let config = StorageConfig::new()
+            .with_prop(S3_DELETE_BATCH_SIZE, "700")
+            .with_prop(GCS_DELETE_BATCH_SIZE, "50");
+        let sizes = [
+            OpenDalStorageFactory::S3 {
+                customized_credential_load: None,
+            },
+            OpenDalStorageFactory::Gcs,
+            OpenDalStorageFactory::Memory,
+        ]
+        .map(|factory| factory.build_storage(&config).unwrap().delete_batch_size());
+
+        assert_eq!(sizes, [700, 50, DELETE_BATCH_SIZE]);
+    }
+
+    /// An S3 endpoint that accepts every delete and records how many keys each
+    /// request carried. OpenDAL sends a batch of one key as a `DeleteObject`.
+    #[cfg(feature = "opendal-s3")]
+    fn fake_s3_delete_endpoint() -> (String, Arc<std::sync::Mutex<Vec<usize>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = batches.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let mut reader = BufReader::new(&stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut content_length = 0;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = len.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).unwrap();
+                if request_line.starts_with("DELETE ") {
+                    recorded.lock().unwrap().push(1);
+                    write!(
+                        &stream,
+                        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    continue;
+                }
+                let keys = String::from_utf8(body).unwrap().matches("<Key>").count();
+                recorded.lock().unwrap().push(keys);
+                let response = "<DeleteResult/>";
+                write!(
+                    &stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+        });
+        (endpoint, batches)
+    }
+
+    /// Deletes five paths through an S3 storage built from `config` and returns
+    /// how many keys each request carried.
+    #[cfg(feature = "opendal-s3")]
+    async fn s3_delete_request_sizes(config: StorageConfig) -> Vec<usize> {
+        use iceberg::io::{
+            S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION, S3_SECRET_ACCESS_KEY,
+        };
+
+        let (endpoint, batches) = fake_s3_delete_endpoint();
+        let config = config
+            .with_prop(S3_ENDPOINT, endpoint)
+            .with_prop(S3_PATH_STYLE_ACCESS, "true")
+            .with_prop(S3_REGION, "us-east-1")
+            .with_prop(S3_ACCESS_KEY_ID, "key")
+            .with_prop(S3_SECRET_ACCESS_KEY, "secret");
+        let storage = OpenDalStorageFactory::S3 {
+            customized_credential_load: None,
+        }
+        .build(&config)
+        .unwrap();
+        let paths = (0..5).map(|i| format!("s3://bucket/{i}"));
+
+        storage
+            .delete_stream(futures::stream::iter(paths).boxed())
+            .await
+            .unwrap();
+
+        batches.lock().unwrap().clone()
+    }
+
+    #[cfg(feature = "opendal-s3")]
+    #[tokio::test]
+    async fn test_delete_stream_caps_s3_requests_at_the_batch_size_of_a_prefix() {
+        use iceberg::io::{S3_DELETE_BATCH_SIZE, StorageCredential};
+
+        let credential = StorageCredential::new(
+            "s3://bucket/",
+            HashMap::from([(S3_DELETE_BATCH_SIZE.to_string(), "2".to_string())]),
+        )
+        .unwrap();
+        let config = StorageConfig::builder()
+            .storage_credentials(vec![credential])
+            .build();
+
+        assert_eq!(s3_delete_request_sizes(config).await, [2, 2, 1]);
     }
 
     #[cfg(feature = "opendal-s3")]
@@ -1279,6 +1452,7 @@ mod tests {
         let storage = OpenDalStorage::S3 {
             config: Arc::new(S3Config::default()),
             multipart_part_size: default_multipart_part_size(),
+            delete_batch_size: default_delete_batch_size(),
             customized_credential_load: None,
             client_config: OpenDalClientConfig::default(),
         };
@@ -1301,6 +1475,7 @@ mod tests {
     fn test_relativize_path_gcs() {
         let storage = OpenDalStorage::Gcs {
             config: Arc::new(GcsConfig::default()),
+            delete_batch_size: default_delete_batch_size(),
             client_config: OpenDalClientConfig::default(),
         };
 
@@ -1317,6 +1492,7 @@ mod tests {
     fn test_relativize_path_gcs_invalid_scheme() {
         let storage = OpenDalStorage::Gcs {
             config: Arc::new(GcsConfig::default()),
+            delete_batch_size: default_delete_batch_size(),
             client_config: OpenDalClientConfig::default(),
         };
 

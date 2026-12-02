@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::OpenDalStorage;
 
-/// Paths `delete_stream` buffers per batch: the most S3 deletes in one request.
+/// Paths `delete_stream` buffers per batch by default: the most S3 deletes in one request.
 pub(crate) const DELETE_BATCH_SIZE: usize = 1000;
 
 /// Serves each path with the credential of its longest matching prefix, as
@@ -157,7 +157,7 @@ impl Storage for PrefixedStorage {
             let index = self.prefix_index(&path);
             let batch = batches.entry(index).or_default();
             batch.push(path);
-            if batch.len() >= DELETE_BATCH_SIZE {
+            if batch.len() >= self.storage_at(index).delete_batch_size() {
                 let batch = std::mem::take(batch);
                 self.storage_at(index)
                     .delete_stream(stream::iter(batch).boxed())
