@@ -4832,7 +4832,7 @@ mod tests {
         /// Bytes one open reads: the hint, then the footer and its indexes.
         /// The footer stores the writer's `created_by` version, so a `parquet`
         /// upgrade can change this.
-        const OPEN_BYTES: u64 = 547;
+        const OPEN_BYTES: u64 = 546;
         /// Scheduler turns, far more than a request needs. A bound only because
         /// `#[tokio::test]` runs the test and the spawned reads on one thread.
         const YIELDS: usize = 100;
