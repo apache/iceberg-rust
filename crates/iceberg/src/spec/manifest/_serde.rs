@@ -317,7 +317,20 @@ fn parse_bytes_entry(v: Vec<BytesEntry>, schema: &Schema) -> Result<HashMap<i32,
                 .as_primitive_type()
                 .ok_or_else(|| invalid_data!("field {} is not a primitive type", field.name))?
                 .clone();
-            m.insert(entry.key, Datum::try_from_bytes(&entry.value, data_type)?);
+            // A bound that does not decode (e.g. a string bound truncated inside a multi-byte
+            // UTF-8 character) is skipped: bounds are optional, and a missing bound only means
+            // the column's values in this file are not used for pruning.
+            match Datum::try_from_bytes(&entry.value, data_type) {
+                Ok(datum) => {
+                    m.insert(entry.key, datum);
+                }
+                Err(err) => tracing::warn!(
+                    field_id = entry.key,
+                    field = %field.name,
+                    error = %err,
+                    "Skipping a column bound that cannot be decoded"
+                ),
+            }
         }
         // We ignore the entry if the field is not found in schema or metadata columns (schema evolution).
     }
@@ -478,6 +491,41 @@ mod tests {
         .unwrap();
 
         assert_eq!(data_files, actual_data_file);
+    }
+
+    /// A bound whose bytes do not decode as the field's type is dropped, so the rest of the
+    /// manifest still loads. Writers that truncate string bounds by bytes can leave a lower bound
+    /// that ends inside a multi-byte UTF-8 character.
+    #[test]
+    fn test_read_data_files_skips_undecodable_bounds() {
+        let schema = schema();
+        let mut data_files = data_files();
+        // 14 ASCII bytes and the first 2 of the 3 bytes of '\u{20ac}': not valid UTF-8.
+        data_files[0]
+            .lower_bounds
+            .insert(2, Datum::binary(b"bound-cut-here\xE2\x82".to_vec()));
+
+        let mut buffer = Vec::new();
+        write_data_files_to_avro(
+            &mut buffer,
+            data_files.clone(),
+            &StructType::new(vec![]),
+            FormatVersion::V2,
+        )
+        .unwrap();
+
+        let actual = read_data_files_from_avro(
+            &mut Cursor::new(buffer),
+            &schema,
+            0,
+            &StructType::new(vec![]),
+            FormatVersion::V2,
+        )
+        .unwrap();
+
+        let mut expected = data_files;
+        expected[0].lower_bounds.remove(&2);
+        assert_eq!(actual, expected);
     }
 
     /// apache-avro 0.22 checks the writer schema for repeated names only when
