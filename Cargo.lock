@@ -2552,7 +2552,7 @@ dependencies = [
 [[package]]
 name = "hive_metastore"
 version = "0.4.0"
-source = "git+https://github.com/Xuanwo/hive_metastore_rs?rev=784ee41316af71094595919d0833707fa187955e#784ee41316af71094595919d0833707fa187955e"
+source = "git+https://github.com/Xuanwo/hive_metastore_rs?rev=55da9c3f65ff2c0b2b549385f08f96288195811e#55da9c3f65ff2c0b2b549385f08f96288195811e"
 dependencies = [
  "socket2 0.6.4",
  "tokio",
