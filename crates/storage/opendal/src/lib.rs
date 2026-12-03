@@ -876,12 +876,13 @@ impl Storage for OpenDalStorage {
     }
 
     async fn delete_stream(&self, mut paths: BoxStream<'static, String>) -> Result<()> {
-        let mut deleters: HashMap<String, opendal::Deleter> = HashMap::new();
+        let batch_size = self.delete_batch_size();
+        let mut deleters: HashMap<String, (Operator, opendal::Deleter, usize)> = HashMap::new();
 
         while let Some(path) = paths.next().await {
             let bucket = self.batch_key_for_path(&path);
 
-            let (relative_path, deleter) = match deleters.entry(bucket) {
+            let (relative_path, (op, deleter, queued)) = match deleters.entry(bucket) {
                 Entry::Occupied(entry) => {
                     (self.relativize_path(&path)?.to_string(), entry.into_mut())
                 }
@@ -889,7 +890,7 @@ impl Storage for OpenDalStorage {
                     let (op, rel) = self.create_operator(&path)?;
                     let rel = rel.to_string();
                     let deleter = op.deleter().await.map_err(from_opendal_error)?;
-                    (rel, entry.insert(deleter))
+                    (rel, entry.insert((op, deleter, 0)))
                 }
             };
 
@@ -897,9 +898,16 @@ impl Storage for OpenDalStorage {
                 .delete(relative_path)
                 .await
                 .map_err(from_opendal_error)?;
+            *queued += 1;
+            // Closing sends the batch, as `Deleter` has no flush.
+            if *queued == batch_size {
+                deleter.close().await.map_err(from_opendal_error)?;
+                *deleter = op.deleter().await.map_err(from_opendal_error)?;
+                *queued = 0;
+            }
         }
 
-        for (_, mut deleter) in deleters {
+        for (_, (_, mut deleter, _)) in deleters {
             deleter.close().await.map_err(from_opendal_error)?;
         }
 
@@ -1331,6 +1339,16 @@ mod tests {
         let config = StorageConfig::builder()
             .storage_credentials(vec![credential])
             .build();
+
+        assert_eq!(s3_delete_request_sizes(config).await, [2, 2, 1]);
+    }
+
+    #[cfg(feature = "opendal-s3")]
+    #[tokio::test]
+    async fn test_delete_stream_caps_s3_requests_at_the_batch_size() {
+        use iceberg::io::S3_DELETE_BATCH_SIZE;
+
+        let config = StorageConfig::new().with_prop(S3_DELETE_BATCH_SIZE, "2");
 
         assert_eq!(s3_delete_request_sizes(config).await, [2, 2, 1]);
     }
