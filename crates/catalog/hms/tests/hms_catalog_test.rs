@@ -129,9 +129,9 @@ async fn raw_hms_client() -> HmsClient {
 }
 
 #[tokio::test]
-async fn test_update_namespace_preserves_untouched_hms_metadata() -> Result<()> {
+async fn test_update_namespace_uses_full_property_set() -> Result<()> {
     let catalog = get_catalog().await;
-    let namespace = NamespaceIdent::new("catalog_update_namespace_preserves_metadata_hms".into());
+    let namespace = NamespaceIdent::new("catalog_update_namespace_full_set_hms".into());
     let name = namespace.as_ref()[0].as_str();
 
     let _ = catalog.drop_namespace(&namespace).await;
@@ -139,7 +139,7 @@ async fn test_update_namespace_preserves_untouched_hms_metadata() -> Result<()> 
     let properties = HashMap::from([
         (
             "comment".to_string(),
-            "created for metadata preservation".to_string(),
+            "created for full property update".to_string(),
         ),
         (
             "hive.metastore.database.owner".to_string(),
@@ -150,47 +150,191 @@ async fn test_update_namespace_preserves_untouched_hms_metadata() -> Result<()> 
             "Role".to_string(),
         ),
         ("custom.keep".to_string(), "keep-me".to_string()),
+        ("custom.remove".to_string(), "remove-me".to_string()),
+        ("custom.change".to_string(), "old-value".to_string()),
     ]);
     catalog.create_namespace(&namespace, properties).await?;
 
     let hms = raw_hms_client().await;
     let before = hms.get_database(name).await.unwrap();
-    assert!(!before.location_uri.is_empty());
+    assert!(before.location_uri.starts_with("s3a://"));
     assert_eq!(before.owner_name.as_deref(), Some("public"));
     assert_eq!(before.owner_type, Some(PrincipalType::ROLE));
-    assert_eq!(
-        before.parameters.get("custom.keep"),
-        Some(&"keep-me".to_string())
-    );
 
-    catalog
-        .update_namespace(
-            &namespace,
-            HashMap::from([("custom.changed".to_string(), "changed-value".to_string())]),
-        )
-        .await?;
+    // Start from the full property set the catalog reports, then edit only
+    // custom keys. Removing a key must remove it from HMS as well.
+    let mut updated = catalog
+        .get_namespace(&namespace)
+        .await?
+        .properties()
+        .clone();
+    updated.remove("custom.remove");
+    updated.insert("custom.change".to_string(), "new-value".to_string());
+    updated.insert("custom.add".to_string(), "added-value".to_string());
+
+    catalog.update_namespace(&namespace, updated).await?;
 
     let after = hms.get_database(name).await.unwrap();
     let mut expected = before.clone();
-    expected
-        .parameters
-        .insert("custom.changed".to_string(), "changed-value".to_string());
+    expected.parameters = std::collections::BTreeMap::from([
+        ("custom.keep".to_string(), "keep-me".to_string()),
+        ("custom.change".to_string(), "new-value".to_string()),
+        ("custom.add".to_string(), "added-value".to_string()),
+    ]);
     assert_eq!(
         after, expected,
-        "alter_database must not drop fields the update did not mention"
+        "the full property update must replace custom parameters and keep every other HMS field"
+    );
+    assert_eq!(
+        after.location_uri, before.location_uri,
+        "a qualified namespace location must survive the update byte-for-byte"
     );
 
     let fetched = catalog.get_namespace(&namespace).await?;
+    assert!(
+        !fetched.properties().contains_key("custom.remove"),
+        "a custom parameter removed from the full set must not survive"
+    );
     assert_eq!(
         fetched.properties().get("custom.keep"),
         Some(&"keep-me".to_string())
     );
     assert_eq!(
-        fetched.properties().get("custom.changed"),
-        Some(&"changed-value".to_string())
+        fetched.properties().get("custom.change"),
+        Some(&"new-value".to_string())
+    );
+    assert_eq!(
+        fetched.properties().get("custom.add"),
+        Some(&"added-value".to_string())
+    );
+    assert_eq!(
+        fetched.properties().get("location"),
+        Some(&before.location_uri),
+        "the public location must match the unchanged stored URI"
+    );
+
+    // A full set with no custom keys clears the whole parameter map.
+    let mut cleared = fetched.properties().clone();
+    for key in ["custom.keep", "custom.change", "custom.add"] {
+        cleared.remove(key);
+    }
+    catalog.update_namespace(&namespace, cleared).await?;
+
+    let after_clear = hms.get_database(name).await.unwrap();
+    assert!(
+        after_clear.parameters.is_empty(),
+        "an empty custom property set must clear all managed parameters"
+    );
+    assert_eq!(after_clear.location_uri, before.location_uri);
+    assert_eq!(after_clear.owner_name, before.owner_name);
+    assert_eq!(after_clear.owner_type, before.owner_type);
+
+    let fetched = catalog.get_namespace(&namespace).await?;
+    assert!(!fetched.properties().contains_key("custom.keep"));
+    assert_eq!(
+        fetched.properties().get("location"),
+        Some(&before.location_uri)
     );
 
     catalog.drop_namespace(&namespace).await?;
 
     Ok(())
+}
+
+#[tokio::test]
+async fn test_ambiguous_write_keeps_typed_hms_error_source() {
+    use std::error::Error as _;
+
+    use tokio::io::AsyncReadExt;
+
+    // A peer that reads part of a request and disconnects leaves the outcome
+    // of a write unknown. The catalog must keep that ambiguity inspectable
+    // instead of flattening it into a string.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = [0_u8; 512];
+            let _ = socket.read(&mut request).await;
+            drop(socket);
+        }
+    });
+
+    let props = HashMap::from([
+        (
+            HMS_CATALOG_PROP_URI.to_string(),
+            format!("thrift://{address}"),
+        ),
+        (
+            HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
+            THRIFT_TRANSPORT_BUFFERED.to_string(),
+        ),
+        (
+            HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+            "memory://hive".to_string(),
+        ),
+    ]);
+    let catalog = HmsCatalogBuilder::default()
+        .with_storage_factory(Arc::new(iceberg::io::MemoryStorageFactory))
+        .load("hms", props)
+        .await
+        .unwrap();
+
+    // `create_table` with an explicit location writes the metadata file and
+    // then sends `create_table`, the first HMS RPC it makes. The in-memory
+    // storage keeps this test on the catalog and error boundary.
+    let schema = iceberg::spec::Schema::builder()
+        .with_fields(vec![
+            iceberg::spec::NestedField::required(
+                1,
+                "id",
+                iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Long),
+            )
+            .into(),
+        ])
+        .build()
+        .unwrap();
+    let creation = iceberg::TableCreation::builder()
+        .name("ambiguous_write_table".to_string())
+        .schema(schema)
+        .location("memory://ambiguous_write_table".to_string())
+        .build();
+
+    let error = catalog
+        .create_table(&NamespaceIdent::new("default".into()), creation)
+        .await
+        .expect_err("the peer never replies to the write");
+
+    assert_eq!(error.kind(), iceberg::ErrorKind::Unexpected);
+    assert!(
+        !error.retryable(),
+        "an ambiguous write must not be retried automatically"
+    );
+
+    let source = error
+        .source()
+        .and_then(|source| source.downcast_ref::<hive_metastore::Error>())
+        .expect("the typed HMS error must remain the source");
+    assert!(
+        source.is_uncertain(),
+        "a mutating failure after request bytes must report an uncertain outcome: {source:?}"
+    );
+
+    let outcome = source
+        .uncertain_outcome()
+        .expect("uncertain outcome payload");
+    assert_eq!(outcome.operation(), "create_table");
+    let mut underlying = outcome.source().expect("underlying failure");
+    loop {
+        if underlying
+            .downcast_ref::<hive_metastore::error::TransportError>()
+            .is_some()
+            || underlying.downcast_ref::<std::io::Error>().is_some()
+        {
+            break;
+        }
+        underlying = underlying
+            .source()
+            .expect("the underlying transport failure must stay reachable");
+    }
 }

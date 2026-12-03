@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use anyhow::anyhow;
 use hive_metastore::Error as HmsError;
 use hive_metastore::error::ServerError;
 use iceberg::{Error, ErrorKind};
@@ -23,12 +22,15 @@ use iceberg::{Error, ErrorKind};
 /// Format an HMS client error into an iceberg error.
 ///
 /// Please only throw this error when you are sure that the error came from HMS.
-pub fn from_hms_error(error: impl std::error::Error) -> Error {
+///
+/// The original [`HmsError`] is attached as the source so callers can inspect
+/// the typed failure, such as whether a write may have been applied.
+pub fn from_hms_error(error: HmsError) -> Error {
     Error::new(
         ErrorKind::Unexpected,
         "Operation failed for hitting thrift error".to_string(),
     )
-    .with_source(anyhow!("thrift error: {error}"))
+    .with_source(error)
 }
 
 /// Returns `true` when HMS reported that the requested object does not exist.

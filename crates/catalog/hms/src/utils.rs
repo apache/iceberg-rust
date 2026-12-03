@@ -144,15 +144,25 @@ pub(crate) fn convert_to_database(
     Ok(db)
 }
 
-/// Applies namespace properties to a database read from HMS.
+/// Applies a full namespace property set to a database read from HMS.
 ///
-/// Fields not mentioned in `properties` keep the values returned by HMS,
-/// including fields this client does not model.
+/// `Catalog::update_namespace` receives the complete set of namespace
+/// properties, so the database parameter map is replaced rather than merged:
+/// custom properties the caller removed must not survive the write. Fields
+/// that Iceberg does not manage keep the values returned by HMS, including
+/// fields this client does not model.
+///
+/// Hive only applies `description` and `location_uri` when they are non-blank
+/// and replaces `owner_name` and the parameter map unconditionally, so fields
+/// missing from the property set keep the read-back values, except that a
+/// missing owner is restored to the default owner used for creation.
 pub(crate) fn apply_database_properties(
     database: &mut Database,
     properties: &HashMap<String, String>,
 ) -> Result<()> {
     validate_owner_settings(properties)?;
+
+    database.parameters.clear();
 
     for (key, value) in properties {
         match key.as_str() {
@@ -177,6 +187,12 @@ pub(crate) fn apply_database_properties(
                 database.parameters.insert(key.clone(), value.clone());
             }
         }
+    }
+
+    // Set default owner, if none provided, matching namespace creation.
+    if !properties.contains_key(HMS_DB_OWNER) {
+        database.owner_name = Some(HMS_DEFAULT_DB_OWNER.to_string());
+        database.owner_type = Some(PrincipalType::USER);
     }
 
     Ok(())
@@ -284,8 +300,17 @@ pub(crate) fn get_metadata_location(parameters: &BTreeMap<String, String>) -> Re
     }
 }
 
-/// Formats location_uri by e.g. removing trailing slashes.
+/// Normalizes a location for storage in HMS.
+///
+/// Values that start with a URI scheme, such as `s3a://warehouse/hive` or
+/// `file:/tmp/db`, are preserved byte-for-byte so a namespace location read
+/// from HMS round-trips unchanged through a full property update. Bare paths
+/// keep the historical `/`-prefixed form.
 fn format_location_uri(location: String) -> String {
+    if has_uri_scheme(&location) {
+        return location;
+    }
+
     let mut location = location;
 
     if !location.starts_with('/') {
@@ -297,6 +322,22 @@ fn format_location_uri(location: String) -> String {
     }
 
     location
+}
+
+/// Returns whether `location` starts with a URI scheme, as defined by RFC 3986.
+fn has_uri_scheme(location: &str) -> bool {
+    let Some((scheme, _)) = location.split_once(':') else {
+        return false;
+    };
+
+    let mut characters = scheme.chars();
+    match characters.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+
+    characters
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.'))
 }
 
 /// Checks if `owner-settings` are valid.
@@ -518,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_database_properties_preserves_unmentioned_fields() -> Result<()> {
+    fn test_apply_database_properties_replaces_parameters() -> Result<()> {
         let mut db = Database::builder("my_namespace")
             .description("original description")
             .location_uri("s3a://warehouse/my_namespace")
@@ -527,17 +568,69 @@ mod tests {
             .parameter("keep", "me")
             .build();
 
+        // `update_namespace` receives the full property set, so the parameter
+        // map is replaced instead of merged.
         let properties = HashMap::from([("changed".to_string(), "yes".to_string())]);
         apply_database_properties(&mut db, &properties)?;
 
         assert_eq!(db.description, Some("original description".to_string()));
         assert_eq!(db.location_uri, "s3a://warehouse/my_namespace");
-        assert_eq!(db.owner_name, Some("apache".to_string()));
-        assert_eq!(db.owner_type, Some(PrincipalType::ROLE));
-        assert_eq!(db.parameters.get("keep"), Some(&"me".to_string()));
         assert_eq!(db.parameters.get("changed"), Some(&"yes".to_string()));
+        assert!(!db.parameters.contains_key("keep"));
+
+        // A missing owner is restored to the default owner used for creation.
+        assert_eq!(db.owner_name, Some(HMS_DEFAULT_DB_OWNER.to_string()));
+        assert_eq!(db.owner_type, Some(PrincipalType::USER));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_apply_database_properties_updates_reserved_fields() -> Result<()> {
+        let mut db = Database::builder("my_namespace")
+            .description("old comment")
+            .location_uri("file:/tmp/my_namespace")
+            .owner_name("apache")
+            .owner_type(PrincipalType::ROLE)
+            .build();
+
+        let properties = HashMap::from([
+            (COMMENT.to_string(), "new comment".to_string()),
+            (LOCATION.to_string(), "file:/tmp/other".to_string()),
+            (HMS_DB_OWNER.to_string(), "public".to_string()),
+            (HMS_DB_OWNER_TYPE.to_string(), "group".to_string()),
+            ("custom".to_string(), "value".to_string()),
+        ]);
+        apply_database_properties(&mut db, &properties)?;
+
+        assert_eq!(db.description, Some("new comment".to_string()));
+        assert_eq!(db.location_uri, "file:/tmp/other");
+        assert_eq!(db.owner_name, Some("public".to_string()));
+        assert_eq!(db.owner_type, Some(PrincipalType::GROUP));
+        assert_eq!(db.parameters.get("custom"), Some(&"value".to_string()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_format_location_uri_preserves_qualified_uris() {
+        assert_eq!(
+            format_location_uri("s3a://warehouse/hive/db".to_string()),
+            "s3a://warehouse/hive/db"
+        );
+        // Hadoop paths can use a single slash after the scheme.
+        assert_eq!(
+            format_location_uri("file:/tmp/db".to_string()),
+            "file:/tmp/db"
+        );
+        assert_eq!(
+            format_location_uri("/already/absolute".to_string()),
+            "/already/absolute"
+        );
+        assert_eq!(
+            format_location_uri("relative/path/".to_string()),
+            "/relative/path"
+        );
     }
 
     #[test]

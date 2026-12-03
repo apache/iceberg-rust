@@ -2861,7 +2861,6 @@ dependencies = [
 name = "iceberg-catalog-hms"
 version = "0.10.1"
 dependencies = [
- "anyhow",
  "async-trait",
  "chrono",
  "hive_metastore",

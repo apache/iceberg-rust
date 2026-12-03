@@ -30,7 +30,6 @@ license = { workspace = true }
 repository = { workspace = true }
 
 [dependencies]
-anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 hive_metastore = { workspace = true }
