@@ -62,6 +62,27 @@ use crate::scan::{ArrowRecordBatchStream, FileScanTask, FileScanTaskStream};
 use crate::spec::{Datum, PartitionSpec, Struct};
 use crate::{Error, ErrorKind};
 
+/// Returns true if any field, at any depth, carries a Parquet field id.
+fn fields_have_field_ids(fields: &arrow_schema::Fields) -> bool {
+    fields.iter().any(|field| field_has_field_id(field))
+}
+
+fn field_has_field_id(field: &Field) -> bool {
+    if field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY) {
+        return true;
+    }
+    match field.data_type() {
+        DataType::Struct(children) => fields_have_field_ids(children),
+        DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::FixedSizeList(child, _)
+        | DataType::ListView(child)
+        | DataType::LargeListView(child)
+        | DataType::Map(child, _) => field_has_field_id(child),
+        _ => false,
+    }
+}
+
 impl ArrowReader {
     /// Take a stream of FileScanTasks and reads all the files.
     /// Returns a [`ScanResult`] containing the record batch stream and scan metrics.
@@ -198,15 +219,12 @@ impl FileScanTaskReader {
             .abort_on_drop();
         let (parquet_file_reader, arrow_metadata) = opening.await??;
 
-        // Check if Parquet file has embedded field IDs
+        // Check if Parquet file has embedded field IDs. The file has none only when no field
+        // at any depth carries one.
         // Corresponds to Java's ParquetSchemaUtil.hasIds()
         // Reference: parquet/src/main/java/org/apache/iceberg/parquet/ParquetSchemaUtil.java:118
-        let missing_field_ids = arrow_metadata
-            .schema()
-            .fields()
-            .iter()
-            .next()
-            .is_some_and(|f| f.metadata().get(PARQUET_FIELD_ID_META_KEY).is_none());
+        let missing_field_ids = !arrow_metadata.schema().fields().is_empty()
+            && !fields_have_field_ids(arrow_metadata.schema().fields());
 
         // Position-based fallback applies only when the file has no embedded field IDs
         // AND no name mapping is available. With a name mapping, field IDs are assigned
