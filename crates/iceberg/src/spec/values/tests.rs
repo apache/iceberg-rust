@@ -1843,7 +1843,7 @@ fn test_datum_date_convert_to_date() {
 }
 
 #[test]
-fn test_datum_convert_without_type_promotion_fails() {
+fn test_datum_convert_between_integer_and_temporal_types_fails() {
     for (datum, target) in [
         (Datum::date(5), PrimitiveType::Int),
         (Datum::date(5), PrimitiveType::Long),
