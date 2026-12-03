@@ -25,9 +25,8 @@ use uuid::Uuid;
 
 use super::manifest_filter::ManifestFilterManager;
 use super::{
-    AddedManifests, SnapshotCommitInput, current_manifests, generate_snapshot_id,
-    manifest_list_path, manifest_path, validate_partition_value, write_added_manifest,
-    write_snapshot_commit,
+    AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
+    manifest_list_path, validate_partition_value, write_added_manifest, write_snapshot_commit,
 };
 use crate::error::{Result, invalid_data};
 use crate::spec::{
@@ -170,37 +169,26 @@ impl MergingSnapshotProducer {
     /// this attempt's snapshot.
     pub(crate) async fn apply(&mut self, table: &Table) -> Result<ActionCommit> {
         let snapshot_id = self.snapshot_id(table);
+        // Built by hand rather than by a method on `self`, so the filters and
+        // the added-manifest cache stay borrowable alongside it.
+        let mut ctx = AttemptContext {
+            table,
+            snapshot_id,
+            commit_uuid: self.commit_uuid,
+            manifest_counter: &mut self.manifest_counter,
+            owned_artifacts: &mut self.owned_artifacts,
+        };
 
         let manifests = current_manifests(table).await?;
 
         // Removals first: filtering only touches the current snapshot's
         // manifests, never the ones this producer adds.
-        let data = self
-            .data_filter
-            .filter(
-                table,
-                snapshot_id,
-                self.commit_uuid,
-                manifests,
-                &mut self.manifest_counter,
-                &mut self.owned_artifacts,
-            )
-            .await?;
+        let data = self.data_filter.filter(&mut ctx, manifests).await?;
         let (manifests, removed_data_files) = data.into_parts();
         // TODO: also drop delete files whose data sequence number is below the
         // smallest `min_sequence_number` left in `manifests`, as Java's
         // `dropDeleteFilesOlderThan` does; they can no longer match any row.
-        let deletes = self
-            .delete_filter
-            .filter(
-                table,
-                snapshot_id,
-                self.commit_uuid,
-                manifests,
-                &mut self.manifest_counter,
-                &mut self.owned_artifacts,
-            )
-            .await?;
+        let deletes = self.delete_filter.filter(&mut ctx, manifests).await?;
         let (manifests, removed_delete_files) = deletes.into_parts();
         // A manifest from an earlier snapshot whose entries are all `Deleted`
         // has nothing left to contribute; dropping it keeps the manifest list
@@ -213,7 +201,9 @@ impl MergingSnapshotProducer {
             })
             .collect();
 
-        manifests.extend(self.added_manifests(table, snapshot_id).await?);
+        manifests.extend(
+            Self::added_manifests(&self.intent, &mut self.added_manifests, &mut ctx).await?,
+        );
 
         let manifest_list_path = self.next_manifest_list_path(table, snapshot_id)?;
 
@@ -246,17 +236,16 @@ impl MergingSnapshotProducer {
     /// Runs against the table the manifests are written for; a later rebase
     /// does not invalidate manifests already written under a spec the table
     /// still has.
-    fn validate_added_files(&self, table: &Table) -> Result<()> {
+    fn validate_added_files(intent: &MergingIntent, table: &Table) -> Result<()> {
         let metadata = table.metadata();
         let format_version = metadata.format_version();
-        for file in self.intent.added_delete_files() {
+        for file in intent.added_delete_files() {
             validate_delete_file_format(file, format_version)?;
         }
-        for file in self
-            .intent
+        for file in intent
             .added_data_files()
             .iter()
-            .chain(self.intent.added_delete_files())
+            .chain(intent.added_delete_files())
         {
             // TODO(#3500): accept any spec known to the table and group the
             // files by spec when writing manifests.
@@ -287,53 +276,46 @@ impl MergingSnapshotProducer {
     /// reusable set exists for the current format version. Data and delete
     /// files go into separate manifests.
     async fn added_manifests(
-        &mut self,
-        table: &Table,
-        snapshot_id: i64,
+        intent: &MergingIntent,
+        cache: &mut Option<AddedManifests>,
+        ctx: &mut AttemptContext<'_>,
     ) -> Result<Vec<ManifestFile>> {
-        let format_version = table.metadata().format_version();
+        let format_version = ctx.format_version();
 
-        if let Some(cached) = &self.added_manifests
+        if let Some(cached) = cache
             && cached.format_version() == format_version
         {
-            cached.check_partition_specs(table)?;
+            cached.check_partition_specs(ctx.table)?;
             return Ok(cached.manifests().to_vec());
         }
 
-        self.validate_added_files(table)?;
+        Self::validate_added_files(intent, ctx.table)?;
 
         let mut manifests = Vec::new();
         for (content, files) in [
-            (ManifestContentType::Data, self.intent.added_data_files()),
-            (
-                ManifestContentType::Deletes,
-                self.intent.added_delete_files(),
-            ),
+            (ManifestContentType::Data, intent.added_data_files()),
+            (ManifestContentType::Deletes, intent.added_delete_files()),
         ] {
             if files.is_empty() {
                 continue;
             }
-            // Allocate the path before writing so a partial write is still owned.
-            //
             // TODO(#3500): group by partition spec. TODO(#3499): roll at the
             // target size and write concurrently.
-            let path = manifest_path(table, self.commit_uuid, self.manifest_counter)?;
-            self.manifest_counter += 1;
-            self.owned_artifacts.insert(path.clone());
+            let path = ctx.next_manifest_path()?;
             manifests.push(
                 write_added_manifest(
-                    table,
+                    ctx.table,
                     path,
-                    snapshot_id,
+                    ctx.snapshot_id,
                     content,
-                    table.metadata().default_partition_spec_id(),
+                    ctx.table.metadata().default_partition_spec_id(),
                     files,
                 )
                 .await?,
             );
         }
 
-        self.added_manifests = Some(
+        *cache = Some(
             AddedManifests::builder()
                 .manifests(manifests.clone())
                 .format_version(format_version)
@@ -587,6 +569,28 @@ mod tests {
             (err.kind(), err.message()),
             (ErrorKind::DataInvalid, expected_message.as_str())
         );
+    }
+
+    /// A blob range belongs to a deletion vector; a Parquet delete file that
+    /// carries one is rejected rather than matched against nothing.
+    #[tokio::test]
+    async fn test_remove_non_puffin_file_with_blob_range_fails() {
+        let base = make_v2_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;
+
+        let mut bad = delete_file(&table, "test/d-deletes.parquet");
+        bad.content_offset = Some(4);
+        bad.content_size_in_bytes = Some(8);
+        let mut i = intent(Operation::Delete);
+        i.removed_delete_files = vec![bad];
+        let err = MergingSnapshotProducer::new(i)
+            .apply(&table)
+            .await
+            .err()
+            .expect("a blob range on a Parquet file must be rejected");
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(err.message().contains("test/d-deletes.parquet"), "{err}");
+        assert!(err.message().contains("Puffin"), "{err}");
     }
 
     /// Removing a file that is not live anywhere fails and names the file.

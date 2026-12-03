@@ -22,9 +22,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
 use super::{
-    AddedManifests, SnapshotCommitInput, current_manifests, generate_snapshot_id,
-    manifest_list_path, manifest_path, validate_partition_value, write_added_manifest,
-    write_snapshot_commit,
+    AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
+    manifest_list_path, validate_partition_value, write_added_manifest, write_snapshot_commit,
 };
 use crate::error::{Result, invalid_data};
 use crate::spec::{DataFile, ManifestContentType, ManifestFile, Operation, PartitionSpecRef};
@@ -99,7 +98,17 @@ impl SimpleSnapshotProducer {
 
         let mut manifests = current_manifests(table).await?;
         if !self.intent.data_files.is_empty() {
-            manifests.extend(self.added_manifests(table, snapshot_id).await?);
+            let mut ctx = AttemptContext {
+                table,
+                snapshot_id,
+                commit_uuid: self.commit_uuid,
+                manifest_counter: &mut self.manifest_counter,
+                owned_artifacts: &mut self.owned_artifacts,
+            };
+            manifests.extend(
+                Self::added_manifests(&self.intent.data_files, &mut self.added_manifests, &mut ctx)
+                    .await?,
+            );
         }
 
         let manifest_list_path = self.next_manifest_list_path(table, snapshot_id)?;
@@ -134,34 +143,31 @@ impl SimpleSnapshotProducer {
     /// Returns the manifests for the added files, writing them only if no
     /// reusable set exists for the current format version.
     async fn added_manifests(
-        &mut self,
-        table: &Table,
-        snapshot_id: i64,
+        data_files: &[DataFile],
+        cache: &mut Option<AddedManifests>,
+        ctx: &mut AttemptContext<'_>,
     ) -> Result<Vec<ManifestFile>> {
-        let format_version = table.metadata().format_version();
+        let format_version = ctx.format_version();
 
-        if let Some(cached) = &self.added_manifests
+        if let Some(cached) = cache
             && cached.format_version() == format_version
         {
-            cached.check_partition_specs(table)?;
+            cached.check_partition_specs(ctx.table)?;
             return Ok(cached.manifests().to_vec());
         }
 
-        let data_files_by_spec = validated_added_data_files(table, &self.intent.data_files)?;
+        let data_files_by_spec = validated_added_data_files(ctx.table, data_files)?;
 
         // TODO(#3499): roll a group over at the target manifest size, and
         // write the resulting manifests concurrently.
         let mut manifests = Vec::with_capacity(data_files_by_spec.len());
         for group in data_files_by_spec {
-            let path = manifest_path(table, self.commit_uuid, self.manifest_counter)?;
-            self.manifest_counter += 1;
-            // Record ownership before writing: a partial file is an orphan to clean up too.
-            self.owned_artifacts.insert(path.clone());
+            let path = ctx.next_manifest_path()?;
             manifests.push(
                 write_added_manifest(
-                    table,
+                    ctx.table,
                     path,
-                    snapshot_id,
+                    ctx.snapshot_id,
                     ManifestContentType::Data,
                     group.partition_spec.spec_id(),
                     group.data_files.iter().copied(),
@@ -170,7 +176,7 @@ impl SimpleSnapshotProducer {
             );
         }
 
-        self.added_manifests = Some(
+        *cache = Some(
             AddedManifests::builder()
                 .manifests(manifests.clone())
                 .format_version(format_version)

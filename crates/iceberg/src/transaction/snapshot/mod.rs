@@ -181,6 +181,39 @@ pub(crate) async fn current_manifests(table: &Table) -> Result<Vec<ManifestFile>
         .collect())
 }
 
+/// What one attempt writes metadata files against: the table the attempt
+/// commits to, the identity every path carries, and the counters that keep
+/// paths unique across attempts.
+///
+/// Borrowed from the producer for one `apply`, so a helper cannot hold a stale
+/// table across attempts, and every file written is recorded as owned by the
+/// helper that allocates its path.
+pub(crate) struct AttemptContext<'a> {
+    pub(crate) table: &'a Table,
+    pub(crate) snapshot_id: i64,
+    pub(crate) commit_uuid: Uuid,
+    /// Numbers every manifest the producer writes. Never reset, so paths never
+    /// collide across attempts.
+    pub(crate) manifest_counter: &'a mut u64,
+    /// Metadata files the producer wrote; consumed by terminal cleanup.
+    pub(crate) owned_artifacts: &'a mut HashSet<String>,
+}
+
+impl AttemptContext<'_> {
+    pub(crate) fn format_version(&self) -> FormatVersion {
+        self.table.metadata().format_version()
+    }
+
+    /// Allocates the next manifest path and records it as owned before
+    /// anything is written, so a partial write is still cleaned up.
+    pub(crate) fn next_manifest_path(&mut self) -> Result<String> {
+        let path = manifest_path(self.table, self.commit_uuid, *self.manifest_counter)?;
+        *self.manifest_counter += 1;
+        self.owned_artifacts.insert(path.clone());
+        Ok(path)
+    }
+}
+
 /// The manifests a producer wrote for one execution's added files.
 ///
 /// Reusable while the table's format version is unchanged. Per spec, sequence
