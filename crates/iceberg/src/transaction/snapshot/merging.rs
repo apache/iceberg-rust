@@ -370,13 +370,13 @@ fn validate_delete_file_format(file: &DataFile, format_version: FormatVersion) -
 mod tests {
     use std::collections::HashMap;
 
-    use super::super::test_utils::{append_to, data_file};
     use super::{MergingIntent, MergingSnapshotProducer};
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestContentType,
         ManifestStatus, Operation, SnapshotRef, Struct,
     };
     use crate::table::Table;
+    use crate::test_utils::{append_to, data_file};
     use crate::transaction::tests::{
         make_v1_table, make_v2_minimal_table, with_bucket_partition_spec,
     };
@@ -664,7 +664,7 @@ mod tests {
     #[tokio::test]
     async fn test_rewrite_is_not_reused_when_source_manifest_sequence_number_changes() {
         use super::super::simple::{AppendIntent, SimpleSnapshotProducer};
-        use super::super::test_utils::with_snapshot;
+        use crate::test_utils::with_snapshot;
 
         let s0 = make_v2_minimal_table();
 
@@ -1165,7 +1165,7 @@ mod tests {
             .apply(&base)
             .await
             .unwrap();
-        let table = super::super::test_utils::with_snapshot(&base, added_snapshot(&mut commit));
+        let table = crate::test_utils::with_snapshot(&base, added_snapshot(&mut commit));
 
         let mut remove = intent(Operation::Delete);
         remove.removed_delete_files = vec![dv_a.clone()];
@@ -1206,7 +1206,7 @@ mod tests {
     /// without a DV is fine under `fail_missing_delete_paths`.
     #[tokio::test]
     async fn test_remove_data_file_also_removes_its_deletion_vector() {
-        use super::super::test_utils::with_snapshot;
+        use crate::test_utils::with_snapshot;
         use crate::transaction::tests::make_v3_minimal_table;
 
         let base = make_v3_minimal_table();
@@ -1378,7 +1378,7 @@ mod tests {
     /// dropped by the next commit; the one this commit writes is kept.
     #[tokio::test]
     async fn test_delete_only_manifest_from_earlier_snapshot_is_dropped() {
-        use super::super::test_utils::with_snapshot;
+        use crate::test_utils::with_snapshot;
 
         let base = make_v2_minimal_table();
         let table = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;

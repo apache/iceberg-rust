@@ -30,8 +30,6 @@ pub(crate) mod manifest_filter;
 #[allow(dead_code)]
 pub(crate) mod merging;
 pub(crate) mod simple;
-#[cfg(test)]
-mod test_utils;
 
 use std::collections::{HashMap, HashSet};
 
@@ -42,11 +40,11 @@ use uuid::Uuid;
 
 use crate::error::{Result, invalid_data};
 use crate::spec::{
-    DataFile, DataFileFormat, FormatVersion, Literal, MAIN_BRANCH, ManifestContentType,
-    ManifestEntry, ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter,
-    ManifestWriterBuilder, Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference,
-    SnapshotRetention, SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties,
-    set_iceberg_version, update_snapshot_summaries,
+    DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
+    ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
+    Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
+    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, set_iceberg_version,
+    update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -131,36 +129,6 @@ pub(crate) fn new_manifest_writer(
             ManifestContentType::Deletes => Ok(builder.build_v3_deletes()),
         },
     }
-}
-
-/// Widens `partition` to the types `partition_type` declares, for values
-/// written before their source column was promoted (`int` to `long`, `float`
-/// to `double`). Returns `None` when nothing needs widening.
-///
-/// A value read from a manifest keeps the literal type it was written with,
-/// while the summary renders it under the type the schema declares now. Java
-/// reads manifests against the current partition type and so never sees the
-/// difference; `Datum::to_human_string` renders a widened `float` as the
-/// `double` it is, which is what the summary key must show.
-///
-/// TODO: resolve partition values against the current partition type in the
-/// manifest reader, as Java does; then this is unnecessary.
-fn promote_partition(partition: &Struct, partition_type: &StructType) -> Option<Struct> {
-    let mut changed = false;
-    let promoted: Struct = partition
-        .iter()
-        .zip(partition_type.fields())
-        .map(|(value, field)| {
-            let widened = value
-                .and_then(Literal::as_primitive_literal)
-                .zip(field.field_type.as_primitive_type())
-                .and_then(|(literal, target)| literal.promote_to(target))
-                .map(Literal::Primitive);
-            changed |= widened.is_some();
-            widened.or_else(|| value.cloned())
-        })
-        .collect();
-    changed.then_some(promoted)
 }
 
 /// Checks that a partition value is compatible with the partition type.
@@ -414,14 +382,15 @@ fn build_summary(
                     .unwrap_or(metadata.current_schema())
                     .clone()
             });
-        let partition_type = partition_spec.partition_type(schema)?;
-        match promote_partition(data_file.partition(), &partition_type) {
-            Some(partition) => {
-                let mut promoted = data_file.clone();
-                promoted.partition = partition;
-                collector.remove_file(&promoted, schema.clone(), partition_spec.clone());
-            }
-            None => collector.remove_file(data_file, schema.clone(), partition_spec.clone()),
+        // The partition value keeps the literal type it was written with; the
+        // summary key renders it under the type the schema declares now.
+        let partition = partition_spec.resolve(schema, data_file.partition().clone())?;
+        if &partition == data_file.partition() {
+            collector.remove_file(data_file, schema.clone(), partition_spec.clone());
+        } else {
+            let mut resolved = data_file.clone();
+            resolved.partition = partition;
+            collector.remove_file(&resolved, schema.clone(), partition_spec.clone());
         }
     }
 
@@ -621,13 +590,13 @@ mod tests {
 
     use uuid::Uuid;
 
-    use super::test_utils::{append_to, data_file};
     use super::*;
     use crate::ErrorKind;
     use crate::spec::{
         DataContentType, DataFileBuilder, Literal, Manifest, NestedField, PartitionSpec,
         PrimitiveType, Schema, SortOrder, TableMetadataBuilder, Transform, Type,
     };
+    use crate::test_utils::{append_to, data_file};
     use crate::transaction::tests::make_v2_minimal_table;
 
     fn deleted_file(table: &Table) -> DataFile {
@@ -719,44 +688,6 @@ mod tests {
         assert_eq!(properties.get("deleted-data-files").unwrap(), "1");
         assert_eq!(properties.get("deleted-records").unwrap(), "2");
         assert_eq!(properties.get("removed-files-size").unwrap(), "100");
-    }
-
-    #[test]
-    fn test_promote_partition_widens_only_promoted_values() {
-        let partition_type = StructType::new(vec![
-            Arc::new(NestedField::required(
-                1,
-                "i",
-                Type::Primitive(PrimitiveType::Long),
-            )),
-            Arc::new(NestedField::required(
-                2,
-                "f",
-                Type::Primitive(PrimitiveType::Double),
-            )),
-            Arc::new(NestedField::optional(
-                3,
-                "s",
-                Type::Primitive(PrimitiveType::String),
-            )),
-        ]);
-
-        let stale = Struct::from_iter([Some(Literal::int(7)), Some(Literal::float(0.1_f32)), None]);
-        assert_eq!(
-            promote_partition(&stale, &partition_type),
-            Some(Struct::from_iter([
-                Some(Literal::long(7)),
-                Some(Literal::double(f64::from(0.1_f32))),
-                None,
-            ]))
-        );
-
-        let current = Struct::from_iter([
-            Some(Literal::long(7)),
-            Some(Literal::double(0.1)),
-            Some(Literal::string("s")),
-        ]);
-        assert_eq!(promote_partition(&current, &partition_type), None);
     }
 
     /// A partition value written before its source column was promoted keeps
