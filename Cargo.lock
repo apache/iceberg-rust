@@ -2930,6 +2930,7 @@ dependencies = [
  "metainfo",
  "motore-macros",
  "pilota",
+ "rstest",
  "serde_json",
  "tokio",
  "tracing",

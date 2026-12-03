@@ -54,22 +54,11 @@ pub const THRIFT_TRANSPORT_BUFFERED: &str = "buffered";
 pub const HMS_CATALOG_PROP_WAREHOUSE: &str = "warehouse";
 
 /// Builder for [`HmsCatalog`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct HmsCatalogBuilder {
     storage_factory: Option<Arc<dyn StorageFactory>>,
     kms_client_factory: Option<Arc<dyn KmsClientFactory>>,
     runtime: Option<Runtime>,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for HmsCatalogBuilder {
-    fn default() -> Self {
-        Self {
-            storage_factory: None,
-            kms_client_factory: None,
-            runtime: None,
-        }
-    }
 }
 
 impl CatalogBuilder for HmsCatalogBuilder {
@@ -132,13 +121,16 @@ impl CatalogBuilder for HmsCatalogBuilder {
 }
 
 fn parse_thrift_transport(value: &str) -> Result<HmsThriftTransport> {
-    Ok(match value.to_lowercase().as_str() {
-        THRIFT_TRANSPORT_FRAMED => HmsThriftTransport::Framed,
-        THRIFT_TRANSPORT_BUFFERED => HmsThriftTransport::Buffered,
-        _ => HmsThriftTransport::default(),
+    Ok(if value.eq_ignore_ascii_case(THRIFT_TRANSPORT_FRAMED) {
+        HmsThriftTransport::Framed
+    } else if value.eq_ignore_ascii_case(THRIFT_TRANSPORT_BUFFERED) {
+        HmsThriftTransport::Buffered
+    } else {
+        HmsThriftTransport::default()
     })
 }
 
+/// HMS catalog properties parsed from the `load` property map.
 #[derive(Debug, Properties)]
 pub(crate) struct HmsCatalogProperties {
     #[property(key = HMS_CATALOG_PROP_URI, default = "")]
@@ -734,17 +726,38 @@ impl Catalog for HmsCatalog {
 }
 
 #[cfg(test)]
-mod catalog_properties_tests {
+mod tests {
+    use std::mem::discriminant;
+    use std::sync::Mutex;
+
     use iceberg::io::MemoryStorageFactory;
+    use rstest::rstest;
 
     use super::*;
+
+    #[derive(Debug, Default)]
+    struct RecordingKmsClientFactory(Mutex<Option<HashMap<String, String>>>);
+
+    #[async_trait]
+    impl KmsClientFactory for RecordingKmsClientFactory {
+        async fn create_kms_client(
+            &self,
+            properties: &HashMap<String, String>,
+        ) -> Result<Arc<dyn KeyManagementClient>> {
+            *self.0.lock().unwrap() = Some(properties.clone());
+            Err(Error::new(
+                ErrorKind::Unexpected,
+                "KMS initialization failed",
+            ))
+        }
+    }
 
     #[test]
     fn test_catalog_properties() {
         let properties = HmsCatalogProperties::from_properties(&HashMap::from([
             (
                 HMS_CATALOG_PROP_URI.to_string(),
-                "localhost:9083".to_string(),
+                "127.0.0.1:9083".to_string(),
             ),
             (
                 HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
@@ -757,11 +770,11 @@ mod catalog_properties_tests {
         ]))
         .unwrap();
 
-        assert_eq!(properties.address, "localhost:9083");
-        assert!(matches!(
-            properties.thrift_transport,
-            HmsThriftTransport::Framed
-        ));
+        assert_eq!(properties.address, "127.0.0.1:9083");
+        assert_eq!(
+            discriminant(&properties.thrift_transport),
+            discriminant(&HmsThriftTransport::Framed)
+        );
         assert_eq!(properties.warehouse, "s3://warehouse");
     }
 
@@ -770,90 +783,142 @@ mod catalog_properties_tests {
         let properties = HmsCatalogProperties::from_properties(&HashMap::new()).unwrap();
 
         assert_eq!(properties.address, "");
-        assert!(matches!(
-            properties.thrift_transport,
-            HmsThriftTransport::Buffered
-        ));
+        assert_eq!(
+            discriminant(&properties.thrift_transport),
+            discriminant(&HmsThriftTransport::Buffered)
+        );
         assert_eq!(properties.warehouse, "");
     }
 
-    #[test]
-    fn test_invalid_thrift_transport_uses_default() {
+    #[rstest]
+    #[case::framed_lower("framed", HmsThriftTransport::Framed)]
+    #[case::framed_upper("FRAMED", HmsThriftTransport::Framed)]
+    #[case::buffered_lower("buffered", HmsThriftTransport::Buffered)]
+    #[case::buffered_mixed("Buffered", HmsThriftTransport::Buffered)]
+    #[case::unknown_fallback("unknown", HmsThriftTransport::Buffered)]
+    #[case::empty_fallback("", HmsThriftTransport::Buffered)]
+    fn test_thrift_transport_parsing(#[case] raw: &str, #[case] expected: HmsThriftTransport) {
         let properties = HmsCatalogProperties::from_properties(&HashMap::from([(
             HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
-            "unknown".to_string(),
+            raw.to_string(),
         )]))
         .unwrap();
 
-        assert!(matches!(
-            properties.thrift_transport,
-            HmsThriftTransport::Buffered
-        ));
+        assert_eq!(
+            discriminant(&properties.thrift_transport),
+            discriminant(&expected)
+        );
     }
 
+    #[rstest]
+    #[case::missing_address(
+        &[(HMS_CATALOG_PROP_WAREHOUSE, "memory:///warehouse")],
+        "Catalog address is required"
+    )]
+    #[case::empty_address(
+        &[
+            (HMS_CATALOG_PROP_URI, ""),
+            (HMS_CATALOG_PROP_WAREHOUSE, "memory:///warehouse"),
+        ],
+        "Catalog address is required"
+    )]
+    #[case::missing_warehouse(
+        &[(HMS_CATALOG_PROP_URI, "127.0.0.1:9083")],
+        "Catalog warehouse is required"
+    )]
+    #[case::empty_warehouse(
+        &[
+            (HMS_CATALOG_PROP_URI, "127.0.0.1:9083"),
+            (HMS_CATALOG_PROP_WAREHOUSE, ""),
+        ],
+        "Catalog warehouse is required"
+    )]
     #[tokio::test]
-    async fn test_load_rejects_missing_address() {
+    async fn test_load_rejects_missing_or_empty_required_properties(
+        #[case] props: &[(&str, &str)],
+        #[case] expected_message: &str,
+    ) {
+        let kms_factory = Arc::new(RecordingKmsClientFactory::default());
+        let props = props
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
         let error = HmsCatalogBuilder::default()
-            .load(
-                "hms",
-                HashMap::from([(
-                    HMS_CATALOG_PROP_WAREHOUSE.to_string(),
-                    "memory:///warehouse".to_string(),
-                )]),
-            )
+            .with_kms_client_factory(kms_factory.clone())
+            .load("hms", props)
             .await
             .unwrap_err();
 
-        assert_eq!(error.kind(), ErrorKind::DataInvalid);
-        assert_eq!(error.message(), "Catalog address is required");
+        assert_eq!(
+            (error.kind(), error.message()),
+            (ErrorKind::DataInvalid, expected_message)
+        );
+        assert_eq!(*kms_factory.0.lock().unwrap(), None);
     }
 
     #[tokio::test]
-    async fn test_load_rejects_missing_warehouse() {
-        let error = HmsCatalogBuilder::default()
-            .load(
-                "hms",
-                HashMap::from([(
-                    HMS_CATALOG_PROP_URI.to_string(),
-                    "localhost:9083".to_string(),
-                )]),
-            )
-            .await
-            .unwrap_err();
-
-        assert_eq!(error.kind(), ErrorKind::DataInvalid);
-        assert_eq!(error.message(), "Catalog warehouse is required");
-    }
-
-    #[tokio::test]
-    async fn test_catalog_forwards_properties_to_file_io() {
+    async fn test_catalog_forwards_all_properties_to_file_io_and_hides_raw_props_in_debug() {
+        let props = HashMap::from([
+            (
+                HMS_CATALOG_PROP_URI.to_string(),
+                "127.0.0.1:9083".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
+                THRIFT_TRANSPORT_FRAMED.to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                "memory:///warehouse".to_string(),
+            ),
+            (
+                "s3.secret-access-key".to_string(),
+                "super-secret".to_string(),
+            ),
+            ("custom.property".to_string(), "value".to_string()),
+        ]);
         let catalog = HmsCatalogBuilder::default()
             .with_storage_factory(Arc::new(MemoryStorageFactory))
-            .load(
-                "hms",
-                HashMap::from([
-                    (
-                        HMS_CATALOG_PROP_URI.to_string(),
-                        "localhost:9083".to_string(),
-                    ),
-                    (
-                        HMS_CATALOG_PROP_WAREHOUSE.to_string(),
-                        "memory:///warehouse".to_string(),
-                    ),
-                    ("custom.property".to_string(), "value".to_string()),
-                ]),
-            )
+            .load("hms", props.clone())
             .await
             .unwrap();
-        let file_io_props = catalog.file_io.config().props();
 
+        assert_eq!(catalog.file_io().config().props(), &props);
+        let debug = format!("{catalog:?}");
+        assert!(debug.contains("hms"));
+        assert!(debug.contains("127.0.0.1:9083"));
+        assert!(debug.contains("memory:///warehouse"));
+        assert!(!debug.contains("super-secret"));
+    }
+
+    #[tokio::test]
+    async fn test_load_forwards_all_properties_to_kms_factory() {
+        let props = HashMap::from([
+            (
+                HMS_CATALOG_PROP_URI.to_string(),
+                "127.0.0.1:9083".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
+                THRIFT_TRANSPORT_FRAMED.to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                "memory:///warehouse".to_string(),
+            ),
+            ("custom.property".to_string(), "value".to_string()),
+        ]);
+        let kms_factory = Arc::new(RecordingKmsClientFactory::default());
+        let error = HmsCatalogBuilder::default()
+            .with_kms_client_factory(kms_factory.clone())
+            .load("hms", props.clone())
+            .await
+            .unwrap_err();
+
+        assert_eq!(*kms_factory.0.lock().unwrap(), Some(props));
         assert_eq!(
-            file_io_props.get("custom.property"),
-            Some(&"value".to_string())
-        );
-        assert_eq!(
-            file_io_props.get(HMS_CATALOG_PROP_WAREHOUSE),
-            Some(&"memory:///warehouse".to_string())
+            (error.kind(), error.message()),
+            (ErrorKind::Unexpected, "KMS initialization failed")
         );
     }
 }
