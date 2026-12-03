@@ -332,6 +332,11 @@ async fn test_ambiguous_write_keeps_typed_hms_error_source() {
         .uncertain_outcome()
         .expect("uncertain outcome payload");
     assert_eq!(outcome.operation(), "create_table");
+    let cause = outcome.error();
+    assert!(
+        cause.is_transport() || cause.is_timeout(),
+        "expected a typed transport or timeout cause, got {cause:?}"
+    );
     let mut underlying = outcome.source().expect("underlying failure");
     loop {
         if underlying

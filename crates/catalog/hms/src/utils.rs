@@ -206,8 +206,7 @@ pub(crate) fn convert_to_hive_table(
     metadata_location: String,
     properties: &HashMap<String, String>,
 ) -> Result<Table> {
-    let mut serde_info = SerDeInfo::default();
-    serde_info.serialization_lib = SERIALIZATION_LIB.to_string();
+    let serde_info = SerDeInfo::with_serialization_lib(SERIALIZATION_LIB);
 
     let hive_schema = HiveSchemaBuilder::from_iceberg(schema)?.build();
 
@@ -418,8 +417,7 @@ mod tests {
             &properties,
         )?;
 
-        let mut serde_info = SerDeInfo::default();
-        serde_info.serialization_lib = SERIALIZATION_LIB.to_string();
+        let serde_info = SerDeInfo::with_serialization_lib(SERIALIZATION_LIB);
 
         let hive_schema = HiveSchemaBuilder::from_iceberg(&schema)?.build();
 

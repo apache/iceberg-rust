@@ -20,8 +20,8 @@ use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hive_metastore::Client;
-use hive_metastore::transport::{Framing, TransportConfig};
+use hive_metastore::transport::Framing;
+use hive_metastore::{Client, DropDatabaseOptions};
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
 use iceberg::io::{FileIO, FileIOBuilder, StorageFactory};
 use iceberg::spec::{TableMetadata, TableMetadataBuilder};
@@ -216,13 +216,9 @@ impl HmsCatalog {
             HmsThriftTransport::Framed => Framing::Framed,
             HmsThriftTransport::Buffered => Framing::Buffered,
         };
-        let transport = TransportConfig::builder()
-            .framing(framing)
-            .build()
-            .map_err(from_hms_error)?;
         let client = Client::builder()
             .uri(uri)
-            .transport(transport)
+            .framing(framing)
             .build()
             .map_err(from_hms_error)?;
 
@@ -419,7 +415,7 @@ impl Catalog for HmsCatalog {
         }
 
         self.client
-            .drop_database(&name, false, false)
+            .drop_database(&name, DropDatabaseOptions::new())
             .await
             .map_err(from_hms_error)?;
 
