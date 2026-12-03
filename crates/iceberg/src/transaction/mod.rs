@@ -72,7 +72,7 @@ pub use update_schema::AddColumn;
 use crate::error::Result;
 use crate::spec::TableProperties;
 use crate::table::Table;
-use crate::transaction::action::BoxedTransactionAction;
+use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
@@ -81,13 +81,12 @@ pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
-use crate::{Catalog, TableCommit, TableRequirement, TableUpdate};
+use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate};
 
 /// Table transaction.
-#[derive(Clone)]
 pub struct Transaction {
     table: Table,
-    actions: Vec<BoxedTransactionAction>,
+    actions: Vec<TransactionActionEntry>,
 }
 
 impl Transaction {
@@ -126,9 +125,34 @@ impl Transaction {
         let updated_table = Self::update_table_metadata(table, &updates)?;
 
         existing_updates.extend(updates);
-        existing_requirements.extend(requirements);
+        Self::merge_requirements(existing_requirements, requirements);
 
         Ok(updated_table)
+    }
+
+    // Catalogs check against the base, so keep only the first requirement per value.
+    fn merge_requirements(
+        existing_requirements: &mut Vec<TableRequirement>,
+        requirements: Vec<TableRequirement>,
+    ) {
+        for requirement in requirements {
+            if !existing_requirements
+                .iter()
+                .any(|existing| Self::asserts_same_value(existing, &requirement))
+            {
+                existing_requirements.push(requirement);
+            }
+        }
+    }
+
+    fn asserts_same_value(left: &TableRequirement, right: &TableRequirement) -> bool {
+        match (left, right) {
+            (
+                TableRequirement::RefSnapshotIdMatch { r#ref: left, .. },
+                TableRequirement::RefSnapshotIdMatch { r#ref: right, .. },
+            ) => left == right,
+            _ => std::mem::discriminant(left) == std::mem::discriminant(right),
+        }
     }
 
     /// Sets table to a new version.
@@ -172,7 +196,18 @@ impl Transaction {
     }
 
     /// Commit transaction.
+    ///
+    /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
+    /// (`Table::readonly()`), even when the transaction has no actions.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
+        if self.table.readonly() {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "Cannot modify a read-only table",
+            )
+            .with_context("table", self.table.identifier().to_string()));
+        }
+
         if self.actions.is_empty() {
             // nothing to commit
             return Ok(self.table);
@@ -204,6 +239,7 @@ impl Transaction {
             )))
             .with_max_times(props.commit_num_retries()?)
             .with_factor(2.0)
+            .with_jitter()
             .build())
     }
 
@@ -221,8 +257,8 @@ impl Transaction {
         let mut existing_updates: Vec<TableUpdate> = vec![];
         let mut existing_requirements: Vec<TableRequirement> = vec![];
 
-        for action in &self.actions {
-            let action_commit = Arc::clone(action).commit(&current_table).await?;
+        for entry in self.actions.iter_mut() {
+            let action_commit = entry.commit(&current_table).await?;
             // apply action commit to current_table
             current_table = Self::apply(
                 current_table,
@@ -254,13 +290,14 @@ mod tests {
     use crate::io::FileIO;
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, Literal, Struct, TableMetadata,
-        TableProperties,
+        DataContentType, DataFileBuilder, DataFileFormat, Literal, NullOrder, PartitionSpec,
+        PrimitiveType, SortDirection, SortField, Struct, TableMetadata, TableProperties, Transform,
+        Type,
     };
-    use crate::table::Table;
+    use crate::table::{StaticTable, Table};
     use crate::test_utils::{make_encrypted_table, test_runtime};
-    use crate::transaction::{ApplyTransactionAction, Transaction};
-    use crate::{Catalog, Error, ErrorKind, TableCreation, TableIdent};
+    use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
+    use crate::{Catalog, Error, ErrorKind, TableCreation, TableIdent, TableRequirement};
 
     pub fn make_v1_table() -> Table {
         let file = File::open(format!(
@@ -322,6 +359,59 @@ mod tests {
             .unwrap()
     }
 
+    pub(crate) fn make_v3_minimal_table() -> Table {
+        let file = File::open(format!(
+            "{}/testdata/table_metadata/{}",
+            env!("CARGO_MANIFEST_DIR"),
+            "TableMetadataV3ValidMinimal.json"
+        ))
+        .unwrap();
+        let reader = BufReader::new(file);
+        let resp = serde_json::from_reader::<_, TableMetadata>(reader).unwrap();
+
+        Table::builder()
+            .metadata(resp)
+            .metadata_location("s3://bucket/test/location/metadata/v1.json")
+            .identifier(TableIdent::from_strs(["ns1", "test1"]).unwrap())
+            .file_io(FileIO::new_with_memory())
+            .runtime(test_runtime())
+            .build()
+            .unwrap()
+    }
+
+    pub(super) fn with_bucket_partition_spec(table: Table) -> Table {
+        let spec = PartitionSpec::builder(table.metadata().current_schema().clone())
+            .add_partition_field("x", "x", Transform::Identity)
+            .unwrap()
+            .add_partition_field("y", "y_bucket", Transform::Bucket(16))
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_unbound();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_default_partition_spec(spec)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.with_metadata(Arc::new(metadata))
+    }
+
+    async fn make_v2_minimal_readonly_table() -> Table {
+        let table = make_v2_minimal_table();
+        StaticTable::from_metadata(
+            table.metadata().clone(),
+            table.identifier().clone(),
+            FileIO::new_with_memory(),
+        )
+        .await
+        .unwrap()
+        .into_table()
+    }
+
     pub(crate) async fn make_v3_minimal_table_in_catalog(catalog: &impl Catalog) -> Table {
         let table_ident =
             TableIdent::from_strs([format!("ns1-{}", uuid::Uuid::new_v4()), "test1".to_string()])
@@ -357,8 +447,11 @@ mod tests {
 
     /// Helper function to create a test table with retry properties
     pub(super) fn setup_test_table(num_retries: &str) -> Table {
-        let table = make_v2_table();
+        with_retry_properties(make_v2_table(), num_retries)
+    }
 
+    /// Sets fast commit retry properties on `table`.
+    pub(super) fn with_retry_properties(table: Table, num_retries: &str) -> Table {
         // Set retry properties
         let mut props = HashMap::new();
         props.insert("commit.retry.min-wait-ms".to_string(), "10".to_string());
@@ -522,6 +615,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_commit_backoff_is_jittered() {
+        let table = setup_test_table("4");
+        let delays = || {
+            Transaction::build_backoff(table.metadata().table_properties())
+                .unwrap()
+                .collect::<Vec<_>>()
+        };
+
+        assert_ne!(delays(), delays());
+    }
+
     #[tokio::test]
     async fn test_transaction_snapshot_summary() {
         let catalog = new_memory_catalog().await;
@@ -566,6 +671,121 @@ mod tests {
         assert_eq!(summary.get("total-records").unwrap(), "30");
         assert_eq!(summary.get("total-data-files").unwrap(), "2");
         assert_eq!(summary.get("total-files-size").unwrap(), "300");
+    }
+
+    #[tokio::test]
+    async fn test_commit_two_fast_appends_in_one_transaction() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let data_file = |path: &str| {
+            DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path(path.to_string())
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(100)
+                .record_count(10)
+                .partition(Struct::from_iter([Some(Literal::long(1))]))
+                .partition_spec_id(0)
+                .build()
+                .unwrap()
+        };
+
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .fast_append()
+            .add_data_files(vec![data_file("test/1.parquet")])
+            .apply(tx)
+            .unwrap();
+        let tx = tx
+            .fast_append()
+            .add_data_files(vec![data_file("test/2.parquet")])
+            .apply(tx)
+            .unwrap();
+        let table = tx.commit(&catalog).await.unwrap();
+
+        let current = table.metadata().current_snapshot().unwrap();
+        let parent = table
+            .metadata()
+            .snapshot_by_id(current.parent_snapshot_id().unwrap())
+            .unwrap();
+        assert_eq!(
+            (
+                table.metadata().snapshots().count(),
+                parent.parent_snapshot_id(),
+                current.summary().additional_properties["total-data-files"].as_str(),
+            ),
+            (2, None, "2")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_commit_add_column_then_sort_on_it_in_one_transaction() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .update_schema()
+            .add_column(AddColumn::optional(
+                "new_col",
+                Type::Primitive(PrimitiveType::Int),
+            ))
+            .apply(tx)
+            .unwrap();
+        let tx = tx
+            .replace_sort_order()
+            .asc("new_col", NullOrder::First)
+            .apply(tx)
+            .unwrap();
+        let table = tx.commit(&catalog).await.unwrap();
+
+        let new_col_id = table
+            .metadata()
+            .current_schema()
+            .field_by_name("new_col")
+            .unwrap()
+            .id;
+        assert_eq!(table.metadata().default_sort_order().fields, vec![
+            SortField {
+                source_id: new_col_id,
+                transform: Transform::Identity,
+                direction: SortDirection::Ascending,
+                null_order: NullOrder::First,
+            }
+        ]);
+    }
+
+    #[test]
+    fn test_merge_requirements_keeps_the_first_requirement_on_each_value() {
+        let main = |snapshot_id| TableRequirement::RefSnapshotIdMatch {
+            r#ref: "main".to_string(),
+            snapshot_id,
+        };
+        let branch = TableRequirement::RefSnapshotIdMatch {
+            r#ref: "branch".to_string(),
+            snapshot_id: Some(2),
+        };
+        let mut requirements = vec![main(None), TableRequirement::CurrentSchemaIdMatch {
+            current_schema_id: 0,
+        }];
+
+        Transaction::merge_requirements(&mut requirements, vec![
+            main(Some(1)),
+            branch.clone(),
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: 1,
+            },
+            TableRequirement::DefaultSpecIdMatch { default_spec_id: 0 },
+        ]);
+
+        assert_eq!(requirements, vec![
+            main(None),
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: 0
+            },
+            branch,
+            TableRequirement::DefaultSpecIdMatch { default_spec_id: 0 },
+        ]);
     }
 
     #[tokio::test]
@@ -618,6 +838,42 @@ mod tests {
             Some("test.value")
         );
         assert!(updated_table.encryption_manager().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_commit_readonly_table_fails() {
+        let table = make_v2_minimal_readonly_table().await;
+        let catalog = MockCatalog::new();
+
+        // make sure even empty transactions fail
+        let err = Transaction::new(&table).commit(&catalog).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert_eq!(err.message(), "Cannot modify a read-only table");
+        assert!(!err.retryable(), "Error should not be retryable");
+    }
+
+    #[tokio::test]
+    async fn test_commit_readonly_table_with_actions_fails() {
+        let table = make_v2_minimal_readonly_table().await;
+        let catalog = MockCatalog::new();
+
+        let err = create_test_transaction(&table)
+            .commit(&catalog)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+    }
+
+    #[tokio::test]
+    async fn test_commit_empty_transaction_is_noop() {
+        let table = make_v2_minimal_table();
+        let catalog = MockCatalog::new();
+
+        let result = Transaction::new(&table).commit(&catalog).await.unwrap();
+
+        assert_eq!(result.metadata(), table.metadata());
     }
 }
 
