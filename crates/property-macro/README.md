@@ -267,16 +267,17 @@ getter generation in one attribute and avoids collisions with ordinary Rust
 derives.
 
 Exact-key fields must declare either `default` or `required` (mutually
-exclusive). Required fields cannot have type `Option<T>` or use
-`parse_properties_with`; when the key is absent, parsing fails with
-`ErrorKind::DataInvalid`. The `prefix` setting requires `HashMap<String, T>`
-and returns the entries matched by the prefix, or an empty map when none match.
-`nested` embeds another `Properties` struct while reading the same flat map.
-Neither prefix nor nested fields accept `default` or `required`.
-`parse_with` customizes parsing for one exact-key field; on an `Option<T>` field,
-the parser produces `T` and the macro wraps a present value in `Some`.
-`parse_properties_with` receives the complete property map, and its required
-`additional_keys` setting supplies the list of secondary keys.
+exclusive). Required fields cannot have type `Option<T>`; when the key (and any
+`additional_keys`) is absent, parsing fails with `ErrorKind::DataInvalid`. The
+`prefix` setting requires `HashMap<String, T>` and returns the entries matched
+by the prefix, or an empty map when none match. `nested` embeds another
+`Properties` struct while reading the same flat map. Neither prefix nor nested
+fields accept `default` or `required`. `parse_with` customizes parsing for one
+exact-key field; on an `Option<T>` field, the parser produces `T` and the macro
+wraps a present value in `Some`. `parse_properties_with` receives the complete
+property map, and its required `additional_keys` setting supplies the list of
+secondary keys (taking `(properties, key, additional_keys, default)` with
+`default`, or `(properties, key, additional_keys)` with `required`).
 
 Boolean values are parsed case-insensitively. Other values require `FromStr`
 unless a custom parser is supplied. String-literal and path defaults are

@@ -255,12 +255,6 @@ pub(crate) fn parse_property_field(
             "fields cannot declare both parse_with and parse_properties_with",
         ));
     }
-    if required && parse_properties_with.is_some() {
-        return Err(Error::new_spanned(
-            field,
-            "fields cannot declare both required and parse_properties_with",
-        ));
-    }
     Ok(PropertyField {
         ident,
         ty: field.ty.clone(),
@@ -481,6 +475,25 @@ pub(crate) fn parse_field_value(
                 "parse_properties_with fields must declare additional_keys",
             )
         })?;
+        if field.required {
+            return Ok(quote! {{
+                let additional_keys: &[&str] = &[#(#additional_keys),*];
+                let parsed: ::iceberg::Result<#ty> = if properties.contains_key(#key)
+                    || additional_keys
+                        .iter()
+                        .any(|additional_key| properties.contains_key(*additional_key))
+                {
+                    #parse_properties_with(properties, #key, additional_keys)
+                        .map_err(|error| error.with_context("property", #key))
+                } else {
+                    ::std::result::Result::Err(::iceberg::Error::new(
+                        ::iceberg::ErrorKind::DataInvalid,
+                        format!("Missing required property: {}", #key),
+                    ))
+                };
+                parsed?
+            }});
+        }
         let default = typed_default(field)?;
         return Ok(quote! {{
             let parsed: ::iceberg::Result<#ty> = #parse_properties_with(

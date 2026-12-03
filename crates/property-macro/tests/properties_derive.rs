@@ -407,3 +407,72 @@ fn invalid_required_property_runs_parser_and_reports_key() {
     assert_eq!(invalid_port.kind(), ErrorKind::DataInvalid);
     assert!(invalid_port.message().contains("port"));
 }
+
+fn parse_required_alias(
+    properties: &HashMap<String, String>,
+    key: &str,
+    additional_keys: &[&str],
+) -> iceberg::Result<String> {
+    let value = properties
+        .get(key)
+        .or_else(|| additional_keys.iter().find_map(|alt| properties.get(*alt)))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::DataInvalid,
+                format!("Missing required property: {key}"),
+            )
+        })?;
+    parse_non_empty(value)
+}
+
+#[derive(Debug, PartialEq, Eq, Properties)]
+struct RequiredMultiKeyProperties {
+    #[property(
+        key = "catalog.uri",
+        additional_keys = ["catalog_uri"],
+        required,
+        parse_properties_with = parse_required_alias,
+        getter
+    )]
+    uri: String,
+}
+
+#[test]
+fn required_parse_properties_with_accepts_primary_or_additional_key() {
+    let from_primary = RequiredMultiKeyProperties::from_properties(&HashMap::from([
+        ("catalog.uri".to_string(), " primary ".to_string()),
+        ("catalog_uri".to_string(), "legacy".to_string()),
+    ]))
+    .unwrap();
+    assert_eq!(from_primary.uri(), "primary");
+
+    let from_legacy = RequiredMultiKeyProperties::from_properties(&HashMap::from([(
+        "catalog_uri".to_string(),
+        " legacy ".to_string(),
+    )]))
+    .unwrap();
+    assert_eq!(from_legacy.uri(), "legacy");
+}
+
+#[test]
+fn required_parse_properties_with_reports_missing_or_invalid_values() {
+    let missing = RequiredMultiKeyProperties::from_properties(&HashMap::new()).unwrap_err();
+    assert_eq!(
+        (missing.kind(), missing.message()),
+        (
+            ErrorKind::DataInvalid,
+            "Missing required property: catalog.uri"
+        )
+    );
+
+    let invalid = RequiredMultiKeyProperties::from_properties(&HashMap::from([(
+        "catalog_uri".to_string(),
+        "   ".to_string(),
+    )]))
+    .unwrap_err();
+    assert_eq!(
+        (invalid.kind(), invalid.message()),
+        (ErrorKind::DataInvalid, "value must not be empty")
+    );
+    assert!(format!("{invalid}").contains("property: catalog.uri"));
+}
