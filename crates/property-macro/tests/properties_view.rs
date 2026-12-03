@@ -198,3 +198,54 @@ fn property_view_reports_errors_when_the_corresponding_getter_is_called() {
     assert_eq!(location_error.message(), "value must not be empty");
     assert!(format!("{location_error}").contains("property: location"));
 }
+
+properties_view! {
+    #[derive(Debug)]
+    struct RequiredPropertiesView {
+        #[property(key = "uri", required, parse_with = parse_non_empty, getter)]
+        uri: String,
+
+        #[property(key = "port", required, getter)]
+        port: u16,
+
+        #[property(key = FORMAT, default = "parquet", getter)]
+        format: String,
+    }
+}
+
+#[test]
+fn property_view_required_fields_validate_lazily() {
+    let empty = HashMap::new();
+    let empty_view = RequiredPropertiesView::new(&empty);
+
+    assert_eq!(empty_view.format().unwrap(), "parquet");
+
+    let missing_uri = empty_view.uri().unwrap_err();
+    assert_eq!(
+        (missing_uri.kind(), missing_uri.message()),
+        (ErrorKind::DataInvalid, "Missing required property: uri")
+    );
+
+    let missing_port = empty_view.port().unwrap_err();
+    assert_eq!(
+        (missing_port.kind(), missing_port.message()),
+        (ErrorKind::DataInvalid, "Missing required property: port")
+    );
+
+    let configured = HashMap::from([
+        ("uri".to_string(), " 127.0.0.1:9083 ".to_string()),
+        ("port".to_string(), "9083".to_string()),
+    ]);
+    let view = RequiredPropertiesView::new(&configured);
+    assert_eq!(view.uri().unwrap(), "127.0.0.1:9083");
+    assert_eq!(view.port().unwrap(), 9083);
+
+    let invalid = HashMap::from([("uri".to_string(), "  ".to_string())]);
+    let invalid_view = RequiredPropertiesView::new(&invalid);
+    let empty_uri = invalid_view.uri().unwrap_err();
+    assert_eq!(
+        (empty_uri.kind(), empty_uri.message()),
+        (ErrorKind::DataInvalid, "value must not be empty")
+    );
+    assert!(format!("{empty_uri}").contains("property: uri"));
+}

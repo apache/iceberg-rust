@@ -1,0 +1,11 @@
+error: fields cannot declare both required and parse_properties_with
+  --> tests/compile-fail/properties-view/view_required_with_parse_properties.rs:33:9
+   |
+33 | /         #[property(
+34 | |             key = "value",
+35 | |             additional_keys = ["legacy"],
+36 | |             required,
+37 | |             parse_properties_with = parse_value
+38 | |         )]
+39 | |         value: String,
+   | |_____________________^

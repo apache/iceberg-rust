@@ -32,6 +32,7 @@ pub(crate) struct PropertyField {
     prefix: Option<Expr>,
     pub(crate) nested: bool,
     default: Option<Expr>,
+    required: bool,
     parse_with: Option<Path>,
     parse_properties_with: Option<Path>,
     option_inner_type: Option<Type>,
@@ -46,6 +47,7 @@ enum PropertyOption {
     Prefix(Expr),
     Nested,
     Default(Expr),
+    Required,
     ParseWith(Path),
     ParsePropertiesWith(Path),
     Getter,
@@ -58,6 +60,7 @@ pub(crate) struct PropertyOptions {
     prefix: Option<Expr>,
     nested: bool,
     default: Option<Expr>,
+    required: bool,
     parse_with: Option<Path>,
     parse_properties_with: Option<Path>,
     public_getter: bool,
@@ -69,6 +72,9 @@ impl Parse for PropertyOption {
         let option_name = name.to_string();
         if option_name == "nested" {
             return Ok(Self::Nested);
+        }
+        if option_name == "required" {
+            return Ok(Self::Required);
         }
         if option_name == "getter" {
             return Ok(Self::Getter);
@@ -157,6 +163,7 @@ pub(crate) fn parse_property_field(
         prefix,
         nested,
         default,
+        required,
         parse_with,
         parse_properties_with,
         public_getter,
@@ -175,16 +182,42 @@ pub(crate) fn parse_property_field(
             "nested fields obtain defaults from their own property annotations and cannot declare default in #[property(...)]",
         ));
     }
+    if nested && required {
+        return Err(Error::new_spanned(
+            field,
+            "nested fields cannot declare required in #[property(...)]",
+        ));
+    }
     if prefix.is_some() && default.is_some() {
         return Err(Error::new_spanned(
             field,
             "prefix fields collect matching properties and cannot declare default in #[property(...)]",
         ));
     }
-    if key.is_some() && default.is_none() {
+    if prefix.is_some() && required {
         return Err(Error::new_spanned(
             field,
-            "Properties key fields must declare default in #[property(...)]",
+            "prefix fields collect matching properties and cannot declare required in #[property(...)]",
+        ));
+    }
+    if required && default.is_some() {
+        return Err(Error::new_spanned(
+            field,
+            "fields cannot declare both required and default in #[property(...)]",
+        ));
+    }
+    if key.is_some() && default.is_none() && !required {
+        return Err(Error::new_spanned(
+            field,
+            "Properties key fields must declare default or required in #[property(...)]",
+        ));
+    }
+
+    let option_inner_type = option_inner_type(&field.ty);
+    if required && option_inner_type.is_some() {
+        return Err(Error::new_spanned(
+            &field.ty,
+            "required property fields cannot have type Option<T>",
         ));
     }
 
@@ -222,6 +255,12 @@ pub(crate) fn parse_property_field(
             "fields cannot declare both parse_with and parse_properties_with",
         ));
     }
+    if required && parse_properties_with.is_some() {
+        return Err(Error::new_spanned(
+            field,
+            "fields cannot declare both required and parse_properties_with",
+        ));
+    }
     Ok(PropertyField {
         ident,
         ty: field.ty.clone(),
@@ -230,9 +269,10 @@ pub(crate) fn parse_property_field(
         prefix,
         nested,
         default,
+        required,
         parse_with,
         parse_properties_with,
-        option_inner_type: option_inner_type(&field.ty),
+        option_inner_type,
         map_value_type,
         public_getter,
         doc_attributes: field
@@ -287,6 +327,15 @@ pub(crate) fn property_options(field: &Field) -> syn::Result<PropertyOptions> {
             }
             PropertyOption::Default(value) => {
                 set_property_option(&mut options.default, value, attribute, "default")?
+            }
+            PropertyOption::Required => {
+                if options.required {
+                    return Err(Error::new_spanned(
+                        attribute,
+                        "duplicate required property option",
+                    ));
+                }
+                options.required = true;
             }
             PropertyOption::ParseWith(value) => {
                 set_property_option(&mut options.parse_with, value, attribute, "parse_with")?
@@ -479,7 +528,6 @@ pub(crate) fn parse_field_value(
         .key
         .as_ref()
         .ok_or_else(|| Error::new_spanned(&field.ident, "property fields must declare key"))?;
-    let default = typed_default(field)?;
     let parse = match (&field.parse_with, &field.option_inner_type) {
         (Some(parse_with), Some(inner_type)) => quote! {
             {
@@ -527,6 +575,19 @@ pub(crate) fn parse_field_value(
         },
     };
 
+    if field.required {
+        return Ok(quote! {{
+            let value = properties.get(#key).ok_or_else(|| {
+                ::iceberg::Error::new(
+                    ::iceberg::ErrorKind::DataInvalid,
+                    format!("Missing required property: {}", #key),
+                )
+            })?;
+            #parse
+        }});
+    }
+
+    let default = typed_default(field)?;
     Ok(quote! {
         match properties.get(#key) {
             Some(value) => #parse,
