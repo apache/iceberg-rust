@@ -299,11 +299,7 @@ impl Catalog for HmsCatalog {
                 format!("Namespace {namespace:?} already exists"),
             ));
         }
-        let mut database = convert_to_database(namespace, &properties)?;
-        if database.location_uri.is_empty() {
-            database.location_uri =
-                default_database_location(&self.config.warehouse, &database.name);
-        }
+        let database = convert_to_database(namespace, &properties)?;
 
         self.client
             .create_database(&database)

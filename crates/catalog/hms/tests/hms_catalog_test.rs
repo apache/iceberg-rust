@@ -29,7 +29,7 @@ use iceberg::io::{
     FileIOBuilder, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION,
     S3_SECRET_ACCESS_KEY,
 };
-use iceberg::{Catalog, CatalogBuilder, Namespace, NamespaceIdent};
+use iceberg::{Catalog, CatalogBuilder, Namespace, NamespaceIdent, TableIdent};
 use iceberg_catalog_hms::{
     HMS_CATALOG_PROP_THRIFT_TRANSPORT, HMS_CATALOG_PROP_URI, HMS_CATALOG_PROP_WAREHOUSE,
     HmsCatalog, HmsCatalogBuilder, THRIFT_TRANSPORT_BUFFERED,
@@ -42,6 +42,10 @@ use tracing::info;
 type Result<T> = std::result::Result<T, iceberg::Error>;
 
 async fn get_catalog() -> HmsCatalog {
+    get_catalog_with_warehouse("s3a://warehouse/hive").await
+}
+
+async fn get_catalog_with_warehouse(warehouse: &str) -> HmsCatalog {
     set_up();
 
     let hms_endpoint = get_hms_endpoint();
@@ -55,7 +59,7 @@ async fn get_catalog() -> HmsCatalog {
         ),
         (
             HMS_CATALOG_PROP_WAREHOUSE.to_string(),
-            "s3a://warehouse/hive".to_string(),
+            warehouse.to_string(),
         ),
         (S3_ENDPOINT.to_string(), object_store_endpoint),
         (S3_ACCESS_KEY_ID.to_string(), "admin".to_string()),
@@ -157,7 +161,11 @@ async fn test_update_namespace_uses_full_property_set() -> Result<()> {
 
     let hms = raw_hms_client().await;
     let before = hms.get_database(name).await.unwrap();
-    assert!(before.location_uri.starts_with("s3a://"));
+    let before_location = before
+        .location_uri
+        .as_deref()
+        .expect("HMS returns a location");
+    assert!(before_location.starts_with("s3a://"));
     assert_eq!(before.owner_name.as_deref(), Some("public"));
     assert_eq!(before.owner_type, Some(PrincipalType::ROLE));
 
@@ -209,7 +217,7 @@ async fn test_update_namespace_uses_full_property_set() -> Result<()> {
     );
     assert_eq!(
         fetched.properties().get("location"),
-        Some(&before.location_uri),
+        Some(&before_location.to_string()),
         "the public location must match the unchanged stored URI"
     );
 
@@ -233,7 +241,7 @@ async fn test_update_namespace_uses_full_property_set() -> Result<()> {
     assert!(!fetched.properties().contains_key("custom.keep"));
     assert_eq!(
         fetched.properties().get("location"),
-        Some(&before.location_uri)
+        Some(&before_location.to_string())
     );
 
     catalog.drop_namespace(&namespace).await?;
@@ -337,4 +345,77 @@ async fn test_ambiguous_write_keeps_typed_hms_error_source() {
             .source()
             .expect("the underlying transport failure must stay reachable");
     }
+}
+
+#[tokio::test]
+async fn test_namespace_without_location_uses_hms_default() -> Result<()> {
+    // The catalog warehouse intentionally differs from the HMS server root
+    // (`s3a://warehouse/hive/` in the test fixture). An omitted namespace
+    // location must let HMS choose its own default rather than synthesizing a
+    // path from the catalog warehouse.
+    let catalog = get_catalog_with_warehouse("s3a://warehouse/iceberg-warehouse").await;
+    let namespace = NamespaceIdent::new("catalog_namespace_hms_default_location".into());
+    let name = namespace.as_ref()[0].as_str();
+    let _ = catalog.drop_namespace(&namespace).await;
+
+    catalog.create_namespace(&namespace, HashMap::new()).await?;
+
+    let hms = raw_hms_client().await;
+    let database = hms.get_database(name).await.unwrap();
+    let location = database
+        .location_uri
+        .as_deref()
+        .expect("HMS chooses the database location");
+    assert!(
+        location.starts_with("s3a://warehouse/hive/"),
+        "the omitted location must default under the HMS server root, got {location}"
+    );
+    assert!(location.ends_with(".db"));
+    assert_eq!(
+        catalog
+            .get_namespace(&namespace)
+            .await?
+            .properties()
+            .get("location"),
+        Some(&location.to_string())
+    );
+
+    // A table created without a location uses the namespace location returned
+    // by HMS, so its metadata lives under the server root as well.
+    let schema = iceberg::spec::Schema::builder()
+        .with_fields(vec![
+            iceberg::spec::NestedField::required(
+                1,
+                "id",
+                iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Long),
+            )
+            .into(),
+        ])
+        .build()
+        .unwrap();
+    let creation = iceberg::TableCreation::builder()
+        .name("location_default_table".to_string())
+        .schema(schema)
+        .build();
+    let table = catalog.create_table(&namespace, creation).await?;
+
+    let expected_table_location = format!("{location}/location_default_table");
+    assert_eq!(table.metadata().location(), expected_table_location);
+    let metadata_location = table
+        .metadata_location()
+        .expect("created tables have a metadata location");
+    assert!(
+        metadata_location.starts_with(&format!("{expected_table_location}/metadata/")),
+        "the metadata file must live under the HMS-selected namespace location, got {metadata_location}"
+    );
+
+    catalog
+        .purge_table(&TableIdent::new(
+            namespace.clone(),
+            "location_default_table".to_string(),
+        ))
+        .await?;
+    catalog.drop_namespace(&namespace).await?;
+
+    Ok(())
 }

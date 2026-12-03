@@ -68,8 +68,8 @@ pub(crate) fn convert_to_namespace(database: &Database) -> Result<Namespace> {
         properties.insert(COMMENT.to_string(), description.clone());
     };
 
-    if !database.location_uri.is_empty() {
-        properties.insert(LOCATION.to_string(), database.location_uri.clone());
+    if let Some(location) = &database.location_uri {
+        properties.insert(LOCATION.to_string(), location.clone());
     };
 
     if let Some(owner) = &database.owner_name {
@@ -112,7 +112,7 @@ pub(crate) fn convert_to_database(
     for (key, value) in properties {
         match key.as_str() {
             COMMENT => db.description = Some(value.clone()),
-            LOCATION => db.location_uri = format_location_uri(value.clone()),
+            LOCATION => db.location_uri = Some(format_location_uri(value.clone())),
             HMS_DB_OWNER => db.owner_name = Some(value.clone()),
             HMS_DB_OWNER_TYPE => {
                 let owner_type = match value.to_lowercase().as_str() {
@@ -167,7 +167,7 @@ pub(crate) fn apply_database_properties(
     for (key, value) in properties {
         match key.as_str() {
             COMMENT => database.description = Some(value.clone()),
-            LOCATION => database.location_uri = format_location_uri(value.clone()),
+            LOCATION => database.location_uri = Some(format_location_uri(value.clone())),
             HMS_DB_OWNER => database.owner_name = Some(value.clone()),
             HMS_DB_OWNER_TYPE => {
                 let owner_type = match value.to_lowercase().as_str() {
@@ -264,13 +264,6 @@ pub(crate) fn validate_namespace(namespace: &NamespaceIdent) -> Result<String> {
     }
 
     Ok(name)
-}
-
-/// Get the default location for a database under the warehouse.
-///
-/// This mirrors Iceberg Java's `databaseLocation`: `<warehouse>/<name>.db`.
-pub(crate) fn default_database_location(warehouse: &str, name: &str) -> String {
-    format!("{}/{}.db", warehouse.trim_end_matches('/'), name)
 }
 
 /// Get default table location from `Namespace` properties
@@ -448,18 +441,6 @@ mod tests {
     }
 
     #[test]
-    fn test_default_database_location() {
-        assert_eq!(
-            default_database_location("s3a://warehouse/hive", "analytics"),
-            "s3a://warehouse/hive/analytics.db"
-        );
-        assert_eq!(
-            default_database_location("s3a://warehouse/hive/", "analytics"),
-            "s3a://warehouse/hive/analytics.db"
-        );
-    }
-
-    #[test]
     fn test_get_default_table_location() -> Result<()> {
         let properties = HashMap::from([(LOCATION.to_string(), "db_location".to_string())]);
 
@@ -574,7 +555,10 @@ mod tests {
         apply_database_properties(&mut db, &properties)?;
 
         assert_eq!(db.description, Some("original description".to_string()));
-        assert_eq!(db.location_uri, "s3a://warehouse/my_namespace");
+        assert_eq!(
+            db.location_uri,
+            Some("s3a://warehouse/my_namespace".to_string())
+        );
         assert_eq!(db.parameters.get("changed"), Some(&"yes".to_string()));
         assert!(!db.parameters.contains_key("keep"));
 
@@ -604,7 +588,7 @@ mod tests {
         apply_database_properties(&mut db, &properties)?;
 
         assert_eq!(db.description, Some("new comment".to_string()));
-        assert_eq!(db.location_uri, "file:/tmp/other");
+        assert_eq!(db.location_uri, Some("file:/tmp/other".to_string()));
         assert_eq!(db.owner_name, Some("public".to_string()));
         assert_eq!(db.owner_type, Some(PrincipalType::GROUP));
         assert_eq!(db.parameters.get("custom"), Some(&"value".to_string()));
