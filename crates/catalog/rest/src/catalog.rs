@@ -31,7 +31,7 @@ use iceberg::io::{
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, Namespace, NamespaceIdent, Result, Runtime,
-    SessionCatalog, SessionContext, TableCommit, TableCreation, TableIdent,
+    SessionCatalog, SessionContext, TableCommit, TableCreation, TableIdent, UpdateTableResult,
 };
 use itertools::Itertools;
 use reqwest::{Client, Method, StatusCode, Url, header};
@@ -507,7 +507,7 @@ impl Catalog for RestCatalog {
             .await
     }
 
-    async fn update_table(&self, commit: TableCommit) -> Result<Table> {
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         self.inner.update_table(&self.session_context, commit).await
     }
 }
@@ -1254,7 +1254,7 @@ impl SessionCatalog for RestSessionCatalog {
         &self,
         context: &SessionContext,
         mut commit: TableCommit,
-    ) -> Result<Table> {
+    ) -> Result<UpdateTableResult> {
         let client = &self.client;
 
         let request = HttpRequest::build(
@@ -1312,20 +1312,10 @@ impl SessionCatalog for RestSessionCatalog {
             }
         };
 
-        let file_io = self
-            .load_file_io(Some(&response.metadata_location), None, None)
-            .await?;
-
-        let mut table_builder = Table::builder()
-            .identifier(commit.identifier().clone())
-            .file_io(file_io)
-            .metadata(response.metadata)
+        Ok(UpdateTableResult::builder()
             .metadata_location(response.metadata_location)
-            .runtime(self.runtime.clone());
-        if let Some(kms_client) = self.kms_client.clone() {
-            table_builder = table_builder.kms_client(kms_client);
-        }
-        table_builder.build()
+            .metadata(response.metadata)
+            .build())
     }
 }
 
@@ -4696,6 +4686,66 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.file_io().config().storage_credentials(), [credential]);
+        load.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_committed_table_keeps_the_table_config_and_vended_credentials() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let (first, credential) = load_table_body_with_credential();
+        let mut refresh = first.clone();
+        refresh["storage-credentials"][0]["config"]["s3.access-key-id"] = json!("refreshed");
+        // The test's load, then the transaction's refresh; the commit doesn't reload.
+        let loads = std::sync::atomic::AtomicUsize::new(0);
+        let load = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body_from_request(move |_| {
+                let n = loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 { &first } else { &refresh }
+                    .to_string()
+                    .into_bytes()
+            })
+            .expect(2)
+            .create_async()
+            .await;
+        let _commit = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body_from_file(format!(
+                "{}/testdata/update_table_response.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .create_async()
+            .await;
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogTestFixture::builder().uri(server.url()).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        )
+        .await
+        .unwrap();
+        let table = catalog.load_table(&test_table_ident()).await.unwrap();
+
+        let tx = Transaction::new(&table);
+        let committed = tx
+            .update_table_properties()
+            .set("key".to_string(), "value".to_string())
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+
+        let expected = StorageConfig::builder()
+            .props(table.file_io().config().props().clone())
+            .storage_credentials(vec![credential])
+            .build();
+        assert_eq!(committed.file_io().config(), &expected);
         load.assert_async().await;
     }
 

@@ -136,6 +136,17 @@ impl ObjectCache {
         }
     }
 
+    /// Returns this cache, sharing its entries, using `encryption_manager`.
+    pub(crate) fn with_encryption_manager(
+        &self,
+        encryption_manager: Option<Arc<EncryptionManager>>,
+    ) -> Self {
+        Self {
+            encryption_manager,
+            ..self.clone()
+        }
+    }
+
     fn cache(&self) -> Option<&moka::future::Cache<CachedObjectKey, CachedItem>> {
         if self.cache_size_bytes == 0 {
             return None;

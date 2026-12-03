@@ -274,7 +274,10 @@ impl Transaction {
             .requirements(existing_requirements)
             .build();
 
-        catalog.update_table(table_commit).await
+        let result = catalog.update_table(table_commit).await?;
+        Ok(self
+            .table
+            .with_committed_metadata(result.metadata, result.metadata_location))
     }
 }
 
@@ -286,7 +289,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use crate::catalog::MockCatalog;
+    use crate::catalog::{MockCatalog, UpdateTableResult};
     use crate::io::FileIO;
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
@@ -514,7 +517,7 @@ mod tests {
                             )
                         })
                     } else {
-                        Box::pin(async move { Ok(make_v2_table()) })
+                        Box::pin(async move { UpdateTableResult::from_table(&make_v2_table()) })
                     }
                 } else {
                     // Always fail with retryable error
@@ -809,7 +812,7 @@ mod tests {
             .times(1)
             .returning_st(move |commit| {
                 let update_table = update_table.clone();
-                Box::pin(async move { commit.apply(update_table) })
+                Box::pin(async move { UpdateTableResult::from_table(&commit.apply(update_table)?) })
             });
 
         let tx = Transaction::new(&table);

@@ -48,7 +48,7 @@ use crate::runtime::Runtime;
 use crate::spec::{
     EncryptedKey, FormatVersion, PartitionStatisticsFile, Schema, SchemaId, Snapshot,
     SnapshotReference, SortOrder, StatisticsFile, TableMetadata, TableMetadataBuilder,
-    UnboundPartitionSpec, ViewFormatVersion, ViewRepresentations, ViewVersion,
+    TableMetadataRef, UnboundPartitionSpec, ViewFormatVersion, ViewRepresentations, ViewVersion,
 };
 use crate::table::Table;
 use crate::{Error, ErrorKind, Result};
@@ -121,8 +121,8 @@ pub trait Catalog: Debug + Sync + Send {
     /// Register an existing table to the catalog.
     async fn register_table(&self, table: &TableIdent, metadata_location: String) -> Result<Table>;
 
-    /// Update a table to the catalog.
-    async fn update_table(&self, commit: TableCommit) -> Result<Table>;
+    /// Update a table to the catalog, returning its metadata after the commit.
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult>;
 }
 
 /// Common interface for all catalog builders.
@@ -440,6 +440,42 @@ impl TableCommit {
         Ok(table
             .with_metadata(Arc::new(new_metadata))
             .with_metadata_location(new_metadata_location))
+    }
+}
+
+/// The result of [`Catalog::update_table`]: the table's metadata after the
+/// commit.
+#[derive(Debug, TypedBuilder)]
+pub struct UpdateTableResult {
+    #[builder(setter(into))]
+    pub(crate) metadata_location: String,
+    #[builder(setter(into))]
+    pub(crate) metadata: TableMetadataRef,
+}
+
+impl UpdateTableResult {
+    /// The metadata of `table`, which must have a metadata location.
+    #[cfg(test)]
+    pub(crate) fn from_table(table: &Table) -> Result<Self> {
+        Ok(Self {
+            metadata_location: table.metadata_location_result()?.to_string(),
+            metadata: table.metadata_ref(),
+        })
+    }
+
+    /// Returns the location of the new metadata file.
+    pub fn metadata_location(&self) -> &str {
+        &self.metadata_location
+    }
+
+    /// Returns the new metadata.
+    pub fn metadata(&self) -> &TableMetadata {
+        &self.metadata
+    }
+
+    /// Returns a shared reference to the new metadata.
+    pub fn metadata_ref(&self) -> TableMetadataRef {
+        self.metadata.clone()
     }
 }
 
