@@ -323,6 +323,7 @@ impl TableMetadataBuilder {
     ///
     /// # Errors
     /// - If properties contains a reserved property
+    /// - If properties changes `encryption.key-id` on an encrypted table
     pub fn set_properties(mut self, properties: HashMap<String, String>) -> Result<Self> {
         // List of specified properties that are RESERVED and should not be persisted.
         let reserved_properties = properties
@@ -335,6 +336,17 @@ impl TableMetadataBuilder {
             return Err(invalid_data!(
                 "Table properties should not contain reserved properties, but got: [{}]",
                 reserved_properties.join(", ")
+            ));
+        }
+
+        if let (Some(current), Some(new)) = (
+            self.encryption_key_id(),
+            properties.get(TableProperties::PROPERTY_ENCRYPTION_KEY_ID),
+        ) && current != new
+        {
+            return Err(invalid_data!(
+                "Cannot change {} of an encrypted table",
+                TableProperties::PROPERTY_ENCRYPTION_KEY_ID
             ));
         }
 
@@ -355,6 +367,7 @@ impl TableMetadataBuilder {
     ///
     /// # Errors
     /// - If properties to remove contains a reserved property
+    /// - If properties to remove contains `encryption.key-id` of an encrypted table
     pub fn remove_properties(mut self, properties: &[String]) -> Result<Self> {
         // remove duplicates
         let properties = properties.iter().cloned().collect::<HashSet<_>>();
@@ -370,6 +383,15 @@ impl TableMetadataBuilder {
             return Err(invalid_data!(
                 "Table properties to remove contain reserved properties: [{}]",
                 reserved_properties.join(", ")
+            ));
+        }
+
+        if self.encryption_key_id().is_some()
+            && properties.contains(TableProperties::PROPERTY_ENCRYPTION_KEY_ID)
+        {
+            return Err(invalid_data!(
+                "Cannot remove {} from an encrypted table",
+                TableProperties::PROPERTY_ENCRYPTION_KEY_ID
             ));
         }
 
@@ -1428,6 +1450,16 @@ impl TableMetadataBuilder {
         Ok((fresh_spec, fresh_sort_order))
     }
 
+    fn encryption_key_id(&self) -> Option<&String> {
+        // Pre-v3 tables can't be encrypted, and must be able to drop a stray key ID.
+        if self.metadata.format_version < FormatVersion::V3 {
+            return None;
+        }
+        self.metadata
+            .properties
+            .get(TableProperties::PROPERTY_ENCRYPTION_KEY_ID)
+    }
+
     fn check_format_compatibility(&self) -> Result<()> {
         let format_version = self.metadata.format_version;
         if format_version < FormatVersion::V3 {
@@ -2335,6 +2367,50 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(repaired.metadata.properties, HashMap::new());
+    }
+
+    fn encrypted_v3_builder() -> TableMetadataBuilder {
+        let mut builder = builder_without_changes(FormatVersion::V3);
+        builder.metadata.properties = string_map(&[KEY_ID]);
+        builder
+    }
+
+    #[test]
+    fn test_remove_properties_rejects_encryption_key_id_on_encrypted_table() {
+        let err = encrypted_v3_builder()
+            .remove_properties(&[KEY_ID.0.to_string()])
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot remove encryption.key-id from an encrypted table"
+        );
+    }
+
+    #[test]
+    fn test_set_properties_rejects_changing_encryption_key_id_on_encrypted_table() {
+        let err = encrypted_v3_builder()
+            .set_properties(string_map(&[(KEY_ID.0, "master-2")]))
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot change encryption.key-id of an encrypted table"
+        );
+    }
+
+    #[test]
+    fn test_set_properties_accepts_unchanged_encryption_key_id() {
+        let metadata = encrypted_v3_builder()
+            .set_properties(string_map(&[KEY_ID, ("key", "value")]))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_eq!(metadata.properties, string_map(&[KEY_ID, ("key", "value")]));
     }
 
     #[test]
