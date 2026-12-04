@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{HistoryTable, ManifestsTable, SnapshotsTable};
+use super::{FilesTable, HistoryTable, ManifestsTable, SnapshotsTable};
 use crate::table::Table;
 
 /// Metadata table is used to inspect a table's history, snapshots, and other metadata as a table.
@@ -36,6 +36,8 @@ pub enum MetadataTableType {
     Manifests,
     /// [`HistoryTable`]
     History,
+    /// [`FilesTable`]
+    Files,
 }
 
 impl MetadataTableType {
@@ -45,6 +47,7 @@ impl MetadataTableType {
             MetadataTableType::Snapshots => "snapshots",
             MetadataTableType::Manifests => "manifests",
             MetadataTableType::History => "history",
+            MetadataTableType::Files => "files",
         }
     }
 
@@ -63,6 +66,7 @@ impl TryFrom<&str> for MetadataTableType {
             "snapshots" => Ok(Self::Snapshots),
             "manifests" => Ok(Self::Manifests),
             "history" => Ok(Self::History),
+            "files" => Ok(Self::Files),
             _ => Err(format!("invalid metadata table type: {value}")),
         }
     }
@@ -87,5 +91,10 @@ impl<'a> MetadataTable<'a> {
     /// Get the history table.
     pub fn history(&self) -> HistoryTable<'_> {
         HistoryTable::new(self.0)
+    }
+
+    /// Get the files table.
+    pub fn files(&self) -> FilesTable<'_> {
+        FilesTable::new(self.0)
     }
 }
