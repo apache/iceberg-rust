@@ -2014,12 +2014,8 @@ mod tests {
     #[tokio::test]
     async fn test_memory_size_counts_only_the_row_group_in_progress() -> Result<()> {
         let temp_dir = TempDir::new().unwrap();
-        let file_io = FileIO::new_with_fs();
-        let location_gen = DefaultLocationGenerator::with_data_location(
-            temp_dir.path().to_str().unwrap().to_string(),
-        );
-        let file_name_gen =
-            DefaultFileNameGenerator::new("test".to_string(), None, DataFileFormat::Parquet);
+        let output_file = FileIO::new_with_fs()
+            .new_output(temp_dir.path().join("test.parquet").to_str().unwrap())?;
 
         let schema = Arc::new(arrow_schema::Schema::new(vec![
             Field::new("col", DataType::Int64, true).with_metadata(HashMap::from([(
@@ -2035,21 +2031,14 @@ mod tests {
             .set_max_row_group_row_count(Some(1024))
             .set_bloom_filter_enabled(true)
             .build();
-        let iceberg_schema: SchemaRef = Arc::new(schema.as_ref().try_into()?);
-        let output_file = file_io.new_output(
-            location_gen.generate_location(None, &file_name_gen.generate_file_name()),
-        )?;
-        let mut pw = ParquetWriterBuilder::new(props.clone(), iceberg_schema.clone())
-            .build(output_file)
-            .await?;
+        let mut pw =
+            ParquetWriterBuilder::new(props.clone(), Arc::new(schema.as_ref().try_into()?))
+                .build(output_file)
+                .await?;
         assert_eq!(pw.memory_size(), 0);
 
         pw.write(&half_row_group).await?;
-        let mut expected = ArrowWriter::try_new(
-            Vec::new(),
-            Arc::new(iceberg_schema.as_ref().try_into()?),
-            Some(props),
-        )?;
+        let mut expected = ArrowWriter::try_new(Vec::new(), schema, Some(props))?;
         expected.write(&half_row_group)?;
         assert_eq!(pw.memory_size(), expected.memory_size());
 
