@@ -35,10 +35,11 @@ use parquet::arrow::{
 };
 use parquet::encryption::decrypt::FileDecryptionProperties;
 
+use super::predicate_visitor::residual_for_missing_fields;
 use super::row_lineage::synthesize_row_id_column;
 use super::{
     ArrowFileReader, ArrowReader, ParquetReadOptions, add_fallback_field_ids_to_arrow_schema,
-    apply_name_mapping_to_arrow_schema, find_leaf_by_field_id,
+    apply_name_mapping_to_arrow_schema, coerce_list_layouts, find_leaf_by_field_id,
 };
 use crate::arrow::build_partition_constant;
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
@@ -58,6 +59,7 @@ use crate::metadata_columns::{
     RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_FIELD_ID_PARTITION,
     RESERVED_FIELD_ID_POS, RESERVED_FIELD_ID_ROW_ID, RESERVED_FIELD_ID_SPEC_ID, is_metadata_field,
 };
+use crate::runtime::Runtime;
 use crate::scan::{ArrowRecordBatchStream, FileScanTask, FileScanTaskStream};
 use crate::spec::{Datum, PartitionSpec, Struct};
 use crate::{Error, ErrorKind};
@@ -66,20 +68,25 @@ impl ArrowReader {
     /// Take a stream of FileScanTasks and reads all the files.
     /// Returns a [`ScanResult`] containing the record batch stream and scan metrics.
     pub fn read(self, tasks: FileScanTaskStream) -> Result<ScanResult> {
-        let concurrency_limit_data_files = self.concurrency_limit_data_files;
+        let concurrency_limit_data_files = self
+            .options
+            .data_file_concurrency_limit()
+            .expect("reader construction sets concurrency")
+            .max(1);
         let scan_metrics = ScanMetrics::new();
 
         let task_reader = FileScanTaskReader {
-            batch_size: self.batch_size,
+            batch_size: self.options.batch_size(),
             file_io: self.file_io,
             delete_file_loader: self
                 .delete_file_loader
                 .with_scan_metrics(scan_metrics.clone()),
-            row_group_filtering_enabled: self.row_group_filtering_enabled,
-            row_selection_enabled: self.row_selection_enabled,
-            bloom_filter_enabled: self.bloom_filter_enabled,
-            parquet_read_options: self.parquet_read_options,
+            row_group_filtering_enabled: self.options.row_group_filtering_enabled(),
+            row_selection_enabled: self.options.row_selection_enabled(),
+            bloom_filter_enabled: self.options.bloom_filter_enabled(),
+            parquet_read_options: self.options.parquet_options().clone(),
             scan_metrics: scan_metrics.clone(),
+            runtime: self.runtime,
         };
 
         // Fast-path for single concurrency to avoid overhead of try_flatten_unordered
@@ -135,6 +142,7 @@ struct FileScanTaskReader {
     bloom_filter_enabled: bool,
     parquet_read_options: ParquetReadOptions,
     scan_metrics: ScanMetrics,
+    runtime: Runtime,
 }
 
 // Borrow an existing selection, or enumerate all groups for a whole-file scan.
@@ -150,25 +158,47 @@ fn candidate_row_groups(
 
 impl FileScanTaskReader {
     async fn process(self, task: FileScanTask) -> Result<ArrowRecordBatchStream> {
+        // A known-empty data file contributes no rows, regardless of predicates or deletes.
+        if task.record_count() == Some(0) {
+            return Ok(Box::pin(futures::stream::empty()));
+        }
+
         let should_load_page_index = (self.row_selection_enabled && task.predicate().is_some())
             || !task.deletes().is_empty();
-        let mut parquet_read_options = self.parquet_read_options;
-        parquet_read_options.preload_page_index = should_load_page_index;
 
         let delete_filter_rx = self
             .delete_file_loader
             .load_deletes(task.deletes(), task.schema_ref());
 
-        // Open the Parquet file once, loading its metadata
-        let (parquet_file_reader, arrow_metadata) = ArrowReader::open_parquet_file(
-            task.data_file_path(),
-            &self.file_io,
-            task.file_size_in_bytes(),
-            parquet_read_options,
-            self.scan_metrics.bytes_read_counter(),
-            task.key_metadata(),
-        )
-        .await?;
+        // `try_flatten_unordered` stops polling the buffered opens once it holds
+        // `concurrency_limit_data_files` streams, so spawn the open (#3276).
+        // Footer and page-index decode also run on the IO runtime.
+        // Aborts on drop.
+        let path = task.data_file_path().to_string();
+        let file_io = self.file_io.clone();
+        let file_size_in_bytes = task.file_size_in_bytes();
+        let bytes_read = Arc::clone(self.scan_metrics.bytes_read_counter());
+        let key_metadata = task.key_metadata().map(|km| km.to_vec());
+        let parquet_read_options = self
+            .parquet_read_options
+            .clone()
+            .with_preload_page_index(should_load_page_index);
+        let opening = self
+            .runtime
+            .io()
+            .spawn(async move {
+                ArrowReader::open_parquet_file(
+                    &path,
+                    &file_io,
+                    file_size_in_bytes,
+                    parquet_read_options,
+                    &bytes_read,
+                    key_metadata.as_deref(),
+                )
+                .await
+            })
+            .abort_on_drop();
+        let (parquet_file_reader, arrow_metadata) = opening.await??;
 
         // Check if Parquet file has embedded field IDs
         // Corresponds to Java's ParquetSchemaUtil.hasIds()
@@ -483,7 +513,7 @@ impl FileScanTaskReader {
         // so the scan-predicate carries only the optional predicate
         let final_predicate = task.predicate().cloned();
 
-        // There are three possible sources for potential lists of selected RowGroup indices,
+        // There are two possible sources for potential lists of selected RowGroup indices,
         // and two for `RowSelection`s.
         // Selected RowGroup index lists can come from two sources:
         //   * When task.start and task.length specify a byte range (file splitting);
@@ -526,12 +556,23 @@ impl FileScanTaskReader {
                 &predicate,
                 use_position_fallback,
             )?;
+            // Apply the residual before the row filter and every pruning layer below, so they all
+            // see the same predicate.
+            let predicate = residual_for_missing_fields(
+                predicate,
+                &iceberg_field_ids,
+                &field_id_map,
+                task.schema(),
+                task.partition_spec().map(Arc::as_ref),
+                task.partition(),
+            )?;
 
             row_filter_predicates.push(ArrowReader::build_scan_predicate(
                 &predicate,
                 record_batch_stream_builder.parquet_schema(),
                 &iceberg_field_ids,
                 &field_id_map,
+                task.schema(),
             )?);
 
             if self.row_group_filtering_enabled {
@@ -555,13 +596,28 @@ impl FileScanTaskReader {
                     record_batch_stream_builder.metadata().num_row_groups(),
                 );
 
-                let bloom_filtered = Self::filter_row_groups_by_bloom_filter(
-                    &predicate,
-                    &mut record_batch_stream_builder,
-                    candidates.as_ref(),
-                    &field_id_map,
-                )
-                .await?;
+                // Spawned for the same reason as the open (#3276).
+                let bloom_predicate = predicate.clone();
+                let bloom_candidates = candidates.as_ref().to_vec();
+                let bloom_field_ids = field_id_map.clone();
+                let mut builder = record_batch_stream_builder;
+                let (builder, bloom_filtered) = self
+                    .runtime
+                    .io()
+                    .spawn(async move {
+                        let filtered = Self::filter_row_groups_by_bloom_filter(
+                            &bloom_predicate,
+                            &mut builder,
+                            &bloom_candidates,
+                            &bloom_field_ids,
+                        )
+                        .await;
+                        (builder, filtered)
+                    })
+                    .abort_on_drop()
+                    .await?;
+                record_batch_stream_builder = builder;
+                let bloom_filtered = bloom_filtered?;
 
                 if bloom_filtered.len() < candidates.len() {
                     selected_row_group_indices = Some(bloom_filtered);
@@ -662,25 +718,28 @@ impl FileScanTaskReader {
         // otherwise, use applyNameMapping() followed by pruneColumns() when configured, or
         // addFallbackIds() followed by pruneColumnsFallback() for position-based fallback.
         // The fast path returns early without materializing an owned schema.
+        //
+        // Rewrite fixed-size lists and list views to lists first, so everything below,
+        // including the emitted batches, sees `List` or `LargeList`.
+        let coerced_lists = coerce_list_layouts(arrow_metadata.schema());
+        let file_schema = coerced_lists.as_ref().unwrap_or(arrow_metadata.schema());
         let arrow_schema = if missing_field_ids {
             let schema = if let Some(name_mapping) = task.name_mapping() {
-                apply_name_mapping_to_arrow_schema(
-                    Arc::clone(arrow_metadata.schema()),
-                    name_mapping,
-                )?
+                apply_name_mapping_to_arrow_schema(Arc::clone(file_schema), name_mapping)?
             } else {
-                add_fallback_field_ids_to_arrow_schema(arrow_metadata.schema())
+                add_fallback_field_ids_to_arrow_schema(file_schema)
             };
             // Coerce INT96 timestamp columns before building the stream reader to avoid
             // i64 overflow in arrow-rs. Apply this after assigning any missing field IDs
             // so the final schema contains both changes.
-            coerce_int96_timestamps(&schema, task.schema()).unwrap_or(schema)
+            coerce_int96_timestamps(&schema, task.schema(), arrow_metadata.parquet_schema())?
+                .unwrap_or(schema)
         } else if let Some(coerced) =
-            coerce_int96_timestamps(arrow_metadata.schema(), task.schema())
+            coerce_int96_timestamps(file_schema, task.schema(), arrow_metadata.parquet_schema())?
         {
             coerced
-        } else if install_row_number {
-            Arc::clone(arrow_metadata.schema())
+        } else if coerced_lists.is_some() || install_row_number {
+            Arc::clone(file_schema)
         } else {
             return Ok(arrow_metadata);
         };
@@ -878,15 +937,121 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::Runtime;
-    use crate::arrow::ArrowReaderBuilder;
     use crate::arrow::test_utils::write_encrypted_parquet;
+    use crate::arrow::{ArrowReaderBuilder, ArrowReaderOptions as ReaderOptions};
     use crate::io::FileIO;
     use crate::metadata_columns::{
         RESERVED_COL_NAME_POS, RESERVED_COL_NAME_ROW_ID, RESERVED_FIELD_ID_FILE,
         RESERVED_FIELD_ID_POS, RESERVED_FIELD_ID_ROW_ID,
     };
     use crate::scan::{FileScanTask, FileScanTaskDeleteFile, FileScanTaskStream};
-    use crate::spec::{DataFileFormat, NestedField, PrimitiveType, Schema, SchemaRef, Type};
+    use crate::spec::{
+        DataFileFormat, MappedField, NameMapping, NestedField, PrimitiveType, Schema, SchemaRef,
+        Type,
+    };
+
+    fn record_count_task(path: &str, file_size: u64, record_count: Option<u64>) -> FileScanTask {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        FileScanTask::builder()
+            .with_data_file_path(path.to_string())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_file_size_in_bytes(file_size)
+            .with_start(0)
+            .with_length(file_size)
+            .with_record_count(record_count)
+            .with_schema(Arc::new(schema))
+            .with_project_field_ids(vec![1])
+            .with_case_sensitive(true)
+            .build()
+            .unwrap()
+    }
+
+    async fn read_tasks(
+        tasks: Vec<FileScanTask>,
+        concurrency: usize,
+    ) -> crate::Result<Vec<RecordBatch>> {
+        let tasks = futures::stream::iter(tasks.into_iter().map(Ok));
+        ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_options(
+                ReaderOptions::builder()
+                    .with_data_file_concurrency_limit(concurrency)
+                    .build(),
+            )
+            .build()
+            .read(Box::pin(tasks))?
+            .stream()
+            .try_collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_read_zero_record_files_without_opening_them() {
+        let temp_dir = TempDir::new().unwrap();
+        let missing_path = temp_dir
+            .path()
+            .join("missing.parquet")
+            .display()
+            .to_string();
+
+        for concurrency in [1, 2] {
+            // The record count, not the byte size, determines whether the file is empty.
+            let tasks = vec![
+                record_count_task(&missing_path, 0, Some(0)),
+                record_count_task(&missing_path, 128, Some(0)),
+            ];
+            let batches = read_tasks(tasks, concurrency).await.unwrap();
+            assert!(batches.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_zero_size_files_with_nonzero_or_unknown_record_count() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("empty.parquet").display().to_string();
+        File::create(&path).unwrap();
+
+        for concurrency in [1, 2] {
+            for record_count in [Some(1), None] {
+                let task = record_count_task(&path, 0, record_count);
+                let error = read_tasks(vec![task], concurrency).await.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("file size of 0 is less than footer"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_nonempty_files_alongside_zero_record_files() {
+        use arrow_array::types::Int32Type;
+
+        let temp_dir = TempDir::new().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let path = write_plain_parquet(dir, "data.parquet", vec![], vec![]);
+        let file_size = std::fs::metadata(&path).unwrap().len();
+        let missing_path = format!("{dir}/missing.parquet");
+
+        for concurrency in [1, 2] {
+            for record_count in [Some(3), None] {
+                let empty_task = record_count_task(&missing_path, 0, Some(0));
+                let data_task = record_count_task(&path, file_size, record_count);
+                let tasks = vec![empty_task.clone(), data_task, empty_task];
+                let batches = read_tasks(tasks, concurrency).await.unwrap();
+
+                assert_eq!(batches.len(), 1);
+                let ids = batches[0].column(0).as_primitive::<Int32Type>();
+                assert_eq!(ids.values(), &[1, 2, 3]);
+            }
+        }
+    }
 
     // INT96 encoding: [nanos_low_u32, nanos_high_u32, julian_day_u32]
     // Julian day 2_440_588 = Unix epoch (1970-01-01)
@@ -913,22 +1078,19 @@ mod tests {
         schema: SchemaRef,
         project_field_ids: Vec<i32>,
     ) -> Vec<RecordBatch> {
+        read_int96_batches_with_name_mapping(file_path, schema, project_field_ids, None).await
+    }
+
+    async fn read_int96_batches_with_name_mapping(
+        file_path: &str,
+        schema: SchemaRef,
+        project_field_ids: Vec<i32>,
+        name_mapping: Option<Arc<NameMapping>>,
+    ) -> Vec<RecordBatch> {
         let file_io = FileIO::new_with_fs();
         let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
 
-        let file_size = std::fs::metadata(file_path).unwrap().len();
-        let task = FileScanTask::builder()
-            .with_file_size_in_bytes(file_size)
-            .with_start(0)
-            .with_length(file_size)
-            .with_data_file_path(file_path.to_string())
-            .with_data_file_format(DataFileFormat::Parquet)
-            .with_schema(schema)
-            .with_project_field_ids(project_field_ids)
-            .with_case_sensitive(false)
-            .build()
-            .unwrap();
-
+        let task = int96_scan_task(file_path, schema, project_field_ids, name_mapping);
         let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
         reader
             .read(tasks)
@@ -936,6 +1098,27 @@ mod tests {
             .stream()
             .try_collect()
             .await
+            .unwrap()
+    }
+
+    fn int96_scan_task(
+        file_path: &str,
+        schema: SchemaRef,
+        project_field_ids: Vec<i32>,
+        name_mapping: Option<Arc<NameMapping>>,
+    ) -> FileScanTask {
+        let file_size = std::fs::metadata(file_path).unwrap().len();
+        FileScanTask::builder()
+            .with_file_size_in_bytes(file_size)
+            .with_start(0)
+            .with_length(file_size)
+            .with_data_file_path(file_path.to_string())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema)
+            .with_project_field_ids(project_field_ids)
+            .with_name_mapping(name_mapping)
+            .with_case_sensitive(false)
+            .build()
             .unwrap()
     }
 
@@ -1036,33 +1219,6 @@ mod tests {
         writer.close().unwrap();
 
         (file_path, expected_micros)
-    }
-
-    async fn assert_int96_read_matches(
-        file_path: &str,
-        schema: SchemaRef,
-        project_field_ids: Vec<i32>,
-        expected_micros: &[i64],
-    ) {
-        use arrow_array::TimestampMicrosecondArray;
-
-        let batches = read_int96_batches(file_path, schema, project_field_ids).await;
-
-        assert_eq!(batches.len(), 1);
-        let ts_array = batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>()
-            .expect("Expected TimestampMicrosecondArray");
-
-        for (i, expected) in expected_micros.iter().enumerate() {
-            assert_eq!(
-                ts_array.value(i),
-                *expected,
-                "Row {i}: got {}, expected {expected}",
-                ts_array.value(i)
-            );
-        }
     }
 
     /// Writes a single-column Parquet file encrypted with `encryption_key`, then reads it
@@ -1217,6 +1373,19 @@ mod tests {
         extra_fields: Vec<Field>,
         extra_columns: Vec<ArrayRef>,
     ) -> String {
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        write_parquet_with(dir, name, extra_fields, extra_columns, props)
+    }
+
+    fn write_parquet_with(
+        dir: &str,
+        name: &str,
+        extra_fields: Vec<Field>,
+        extra_columns: Vec<ArrayRef>,
+        props: WriterProperties,
+    ) -> String {
         let mut fields =
             vec![
                 Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
@@ -1233,9 +1402,6 @@ mod tests {
 
         let file_path = format!("{dir}/{name}");
         let file = File::create(&file_path).unwrap();
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .build();
         let mut writer = ArrowWriter::try_new(file, arrow_schema, Some(props)).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
@@ -2295,7 +2461,11 @@ mod tests {
 
         // Row selection must be enabled for the predicate to produce a RowSelection.
         let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
-            .with_row_selection_enabled(true)
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_selection_enabled(true)
+                    .build(),
+            )
             .build();
         let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
         let batches: Vec<RecordBatch> = reader
@@ -2336,7 +2506,11 @@ mod tests {
         );
 
         let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
-            .with_row_selection_enabled(true)
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_selection_enabled(true)
+                    .build(),
+            )
             .build();
         let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
         let batches: Vec<RecordBatch> = reader
@@ -2687,7 +2861,11 @@ mod tests {
 
         // Read with concurrency=1 (fast-path)
         let reader = ArrowReaderBuilder::new(file_io, Runtime::current())
-            .with_data_file_concurrency_limit(1)
+            .with_options(
+                ReaderOptions::builder()
+                    .with_data_file_concurrency_limit(1)
+                    .build(),
+            )
             .build();
 
         // Create tasks in a specific order: file_0, file_1, file_2
@@ -2793,47 +2971,602 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_int96_timestamps_with_field_ids() {
+    async fn test_read_int64_nanosecond_timestamps_as_microseconds() {
+        use arrow_array::{TimestampMicrosecondArray, TimestampNanosecondArray};
+        use arrow_schema::TimeUnit;
+
+        use crate::arrow::schema::UTC_TIME_ZONE;
+        use crate::arrow::schema_to_arrow_schema;
+
+        let nanos = vec![
+            Some(1_000_000_000),
+            None,
+            Some(-1_000_000_000),
+            Some(1_704_067_200_123_456_000),
+        ];
+        let micros = vec![
+            Some(1_000_000),
+            None,
+            Some(-1_000_000),
+            Some(1_704_067_200_123_456),
+        ];
+        for (timestamp_type, timezone) in [
+            (PrimitiveType::Timestamp, None),
+            (PrimitiveType::Timestamptz, Some(UTC_TIME_ZONE)),
+        ] {
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::optional(1, "ts", Type::Primitive(timestamp_type)).into(),
+                        NestedField::required(2, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            );
+            let expected_batch =
+                RecordBatch::try_new(Arc::new(schema_to_arrow_schema(&schema).unwrap()), vec![
+                    Arc::new(
+                        TimestampMicrosecondArray::from(micros.clone()).with_timezone_opt(timezone),
+                    ),
+                    Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                ])
+                .unwrap();
+            for with_field_ids in [true, false] {
+                let fields = expected_batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| {
+                        let mut field = field.as_ref().clone();
+                        if field.name() == "ts" {
+                            field = field.with_data_type(DataType::Timestamp(
+                                TimeUnit::Nanosecond,
+                                timezone.map(Into::into),
+                            ));
+                        }
+                        if !with_field_ids {
+                            field = field.with_metadata(HashMap::new());
+                        }
+                        field
+                    })
+                    .collect::<Vec<_>>();
+                let arrow_schema = Arc::new(ArrowSchema::new(fields));
+                let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
+                    Arc::new(
+                        TimestampNanosecondArray::from(nanos.clone()).with_timezone_opt(timezone),
+                    ),
+                    expected_batch.column(1).clone(),
+                ])
+                .unwrap();
+                let tmp_dir = TempDir::new().unwrap();
+                let file_path = tmp_dir.path().join("nanos.parquet");
+                let mut writer =
+                    ArrowWriter::try_new(File::create(&file_path).unwrap(), arrow_schema, None)
+                        .unwrap();
+                writer.write(&batch).unwrap();
+                writer.close().unwrap();
+                let name_mapping = (!with_field_ids).then(|| {
+                    Arc::new(NameMapping::new(vec![
+                        MappedField::new(Some(1), vec!["ts".to_string()], vec![]),
+                        MappedField::new(Some(2), vec!["id".to_string()], vec![]),
+                    ]))
+                });
+                for (field_ids, column_indices) in [
+                    (vec![1], vec![0]),
+                    (vec![1, 2], vec![0, 1]),
+                    (vec![2, 1], vec![1, 0]),
+                ] {
+                    let actual = read_int96_batches_with_name_mapping(
+                        file_path.to_str().unwrap(),
+                        schema.clone(),
+                        field_ids,
+                        name_mapping.clone(),
+                    )
+                    .await;
+                    let expected = vec![expected_batch.project(&column_indices).unwrap()];
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_int96_with_unselected_list_views() {
+        use arrow_array::TimestampMicrosecondArray;
+        use arrow_schema::TimeUnit;
+        use parquet::arrow::{ARROW_SCHEMA_META_KEY, encode_arrow_schema};
+        use parquet::data_type::{Int32Type, Int96Type};
+        use parquet::file::metadata::KeyValue;
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+
+        use crate::arrow::schema::UTC_TIME_ZONE;
+        use crate::arrow::schema_to_arrow_schema;
+
         let schema = Arc::new(
             Schema::builder()
-                .with_schema_id(1)
                 .with_fields(vec![
-                    NestedField::optional(1, "ts", Type::Primitive(PrimitiveType::Timestamp))
+                    NestedField::optional(1, "ts", Type::Primitive(PrimitiveType::Timestamptz))
                         .into(),
                     NestedField::required(2, "id", Type::Primitive(PrimitiveType::Int)).into(),
                 ])
                 .build()
                 .unwrap(),
         );
+        for with_field_ids in [true, false] {
+            let field = |name, data_type, nullable, id: i32| {
+                let field = Field::new(name, data_type, nullable);
+                if with_field_ids {
+                    field.with_metadata(HashMap::from([(
+                        PARQUET_FIELD_ID_META_KEY.to_string(),
+                        id.to_string(),
+                    )]))
+                } else {
+                    field
+                }
+            };
+            let element = Arc::new(field("element", DataType::Int32, true, 4));
+            let message = if with_field_ids {
+                "message schema {
+                    optional group items (LIST) = 3 {
+                        repeated group list { optional int32 element = 4; }
+                    }
+                    optional int96 ts = 1;
+                    required int32 id = 2;
+                }"
+            } else {
+                "message schema {
+                    optional group items (LIST) {
+                        repeated group list { optional int32 element; }
+                    }
+                    optional int96 ts;
+                    required int32 id;
+                }"
+            };
+            let name_mapping =
+                (!with_field_ids).then(|| {
+                    Arc::new(NameMapping::new(vec![
+                        MappedField::new(Some(3), vec!["items".to_string()], vec![
+                            MappedField::new(Some(4), vec!["element".to_string()], vec![]),
+                        ]),
+                        MappedField::new(Some(1), vec!["ts".to_string()], vec![]),
+                        MappedField::new(Some(2), vec!["id".to_string()], vec![]),
+                    ]))
+                });
+            for list_type in [
+                DataType::ListView(element.clone()),
+                DataType::LargeListView(element),
+            ] {
+                let parquet_schema = parse_message_type(message).unwrap();
+                let hint = ArrowSchema::new(vec![
+                    field("items", list_type, true, 3),
+                    field(
+                        "ts",
+                        DataType::Timestamp(TimeUnit::Nanosecond, None),
+                        true,
+                        1,
+                    ),
+                    field("id", DataType::Int32, false, 2),
+                ]);
+                let properties = WriterProperties::builder()
+                    .set_key_value_metadata(Some(vec![KeyValue::new(
+                        ARROW_SCHEMA_META_KEY.to_string(),
+                        encode_arrow_schema(&hint),
+                    )]))
+                    .build();
+                let tmp_dir = TempDir::new().unwrap();
+                let file_path = tmp_dir.path().join("list_view.parquet");
+                let mut writer = SerializedFileWriter::new(
+                    File::create(&file_path).unwrap(),
+                    Arc::new(parquet_schema),
+                    Arc::new(properties),
+                )
+                .unwrap();
+                let mut row_group = writer.next_row_group().unwrap();
+                let mut column = row_group.next_column().unwrap().unwrap();
+                column
+                    .typed::<Int32Type>()
+                    .write_batch(&[7], Some(&[3]), Some(&[0]))
+                    .unwrap();
+                column.close().unwrap();
+                let (int96, micros) = make_int96_test_value();
+                let mut column = row_group.next_column().unwrap().unwrap();
+                column
+                    .typed::<Int96Type>()
+                    .write_batch(&[int96], Some(&[1]), None)
+                    .unwrap();
+                column.close().unwrap();
+                let mut column = row_group.next_column().unwrap().unwrap();
+                column
+                    .typed::<Int32Type>()
+                    .write_batch(&[42], None, None)
+                    .unwrap();
+                column.close().unwrap();
+                row_group.close().unwrap();
+                writer.close().unwrap();
 
-        let tmp_dir = TempDir::new().unwrap();
-        let table_location = tmp_dir.path().to_str().unwrap().to_string();
-        let (file_path, expected_micros) =
-            write_int96_parquet_file(&table_location, "with_ids.parquet", true);
+                let expected_batch =
+                    RecordBatch::try_new(Arc::new(schema_to_arrow_schema(&schema).unwrap()), vec![
+                        Arc::new(
+                            TimestampMicrosecondArray::from(vec![micros])
+                                .with_timezone(UTC_TIME_ZONE),
+                        ),
+                        Arc::new(Int32Array::from(vec![42])),
+                    ])
+                    .unwrap();
+                for (field_ids, column_indices) in [(vec![2], vec![1]), (vec![1, 2], vec![0, 1])] {
+                    let actual = read_int96_batches_with_name_mapping(
+                        file_path.to_str().unwrap(),
+                        schema.clone(),
+                        field_ids,
+                        name_mapping.clone(),
+                    )
+                    .await;
+                    let expected = vec![expected_batch.project(&column_indices).unwrap()];
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
 
-        assert_int96_read_matches(&file_path, schema, vec![1, 2], &expected_micros).await;
+    #[tokio::test]
+    async fn test_read_int96_timestamps_with_field_ids() {
+        for timestamp_type in [PrimitiveType::Timestamp, PrimitiveType::Timestamptz] {
+            assert_int96_microsecond_projections(timestamp_type, true, None).await;
+        }
     }
 
     #[tokio::test]
     async fn test_read_int96_timestamps_without_field_ids() {
+        for timestamp_type in [PrimitiveType::Timestamp, PrimitiveType::Timestamptz] {
+            assert_int96_microsecond_projections(timestamp_type, false, None).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_int96_timestamps_with_name_mapping() {
+        let name_mapping = Arc::new(NameMapping::new(vec![
+            MappedField::new(Some(1), vec!["ts".to_string()], vec![]),
+            MappedField::new(Some(2), vec!["id".to_string()], vec![]),
+        ]));
+        for timestamp_type in [PrimitiveType::Timestamp, PrimitiveType::Timestamptz] {
+            assert_int96_microsecond_projections(timestamp_type, false, Some(name_mapping.clone()))
+                .await;
+        }
+    }
+
+    async fn assert_int96_microsecond_projections(
+        timestamp_type: PrimitiveType,
+        with_field_ids: bool,
+        name_mapping: Option<Arc<NameMapping>>,
+    ) {
+        use arrow_array::TimestampMicrosecondArray;
+
+        use crate::arrow::schema::UTC_TIME_ZONE;
+        use crate::arrow::schema_to_arrow_schema;
+
+        let timezone = (timestamp_type == PrimitiveType::Timestamptz).then_some(UTC_TIME_ZONE);
         let schema = Arc::new(
             Schema::builder()
                 .with_schema_id(1)
                 .with_fields(vec![
-                    NestedField::optional(1, "ts", Type::Primitive(PrimitiveType::Timestamp))
-                        .into(),
+                    NestedField::optional(1, "ts", Type::Primitive(timestamp_type)).into(),
                     NestedField::required(2, "id", Type::Primitive(PrimitiveType::Int)).into(),
                 ])
                 .build()
                 .unwrap(),
         );
-
         let tmp_dir = TempDir::new().unwrap();
-        let table_location = tmp_dir.path().to_str().unwrap().to_string();
-        let (file_path, expected_micros) =
-            write_int96_parquet_file(&table_location, "no_ids.parquet", false);
+        let (file_path, expected_micros) = write_int96_parquet_file(
+            tmp_dir.path().to_str().unwrap(),
+            "timestamps.parquet",
+            with_field_ids,
+        );
+        let ids: Vec<i32> = (0..expected_micros.len() as i32).collect();
+        let expected_batch =
+            RecordBatch::try_new(Arc::new(schema_to_arrow_schema(&schema).unwrap()), vec![
+                Arc::new(
+                    TimestampMicrosecondArray::from(expected_micros).with_timezone_opt(timezone),
+                ),
+                Arc::new(Int32Array::from(ids)),
+            ])
+            .unwrap();
+        for (field_ids, column_indices) in [
+            (vec![1], vec![0]),
+            (vec![1, 2], vec![0, 1]),
+            (vec![2, 1], vec![1, 0]),
+        ] {
+            let actual = read_int96_batches_with_name_mapping(
+                &file_path,
+                schema.clone(),
+                field_ids,
+                name_mapping.clone(),
+            )
+            .await;
+            let expected = vec![expected_batch.project(&column_indices).unwrap()];
+            assert_eq!(actual, expected);
+        }
+    }
 
-        assert_int96_read_matches(&file_path, schema, vec![1, 2], &expected_micros).await;
+    #[tokio::test]
+    async fn test_read_int96_nanosecond_timestamps() {
+        for timestamp_type in [PrimitiveType::TimestampNs, PrimitiveType::TimestamptzNs] {
+            for with_field_ids in [true, false] {
+                assert_int96_nanosecond_projections(timestamp_type.clone(), with_field_ids).await;
+            }
+        }
+    }
+
+    async fn assert_int96_nanosecond_projections(
+        timestamp_type: PrimitiveType,
+        with_field_ids: bool,
+    ) {
+        use arrow_array::TimestampNanosecondArray;
+        use parquet::data_type::{Int32Type, Int96, Int96Type};
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+
+        use crate::arrow::schema::UTC_TIME_ZONE;
+        use crate::arrow::schema_to_arrow_schema;
+
+        let timezone = (timestamp_type == PrimitiveType::TimestamptzNs).then_some(UTC_TIME_ZONE);
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "ts", Type::Primitive(timestamp_type)).into(),
+                    NestedField::required(2, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let message = if with_field_ids {
+            "message schema { optional int96 ts = 1; required int32 id = 2; }"
+        } else {
+            "message schema { optional int96 ts; required int32 id; }"
+        };
+        let parquet_schema = parse_message_type(message).unwrap();
+        let name_mapping = (!with_field_ids).then(|| {
+            Arc::new(NameMapping::new(vec![
+                MappedField::new(Some(1), vec!["ts".to_string()], vec![]),
+                MappedField::new(Some(2), vec!["id".to_string()], vec![]),
+            ]))
+        });
+        let nanos = vec![Some(1), None, Some(2_000_006_001_i64)];
+        let int96_values: Vec<Int96> = nanos
+            .iter()
+            .flatten()
+            .map(|nanos| {
+                let mut value = Int96::new();
+                value.set_data(
+                    *nanos as u32,
+                    (nanos >> 32) as u32,
+                    UNIX_EPOCH_JULIAN as u32,
+                );
+                value
+            })
+            .collect();
+        let ids = vec![0, 1, 2];
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = tmp_dir.path().join("nanosecond_timestamps.parquet");
+        let mut writer = SerializedFileWriter::new(
+            File::create(&file_path).unwrap(),
+            Arc::new(parquet_schema),
+            Default::default(),
+        )
+        .unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int96Type>()
+            .write_batch(&int96_values, Some(&[1, 0, 1]), None)
+            .unwrap();
+        column.close().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int32Type>()
+            .write_batch(&ids, None, None)
+            .unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        let expected_batch =
+            RecordBatch::try_new(Arc::new(schema_to_arrow_schema(&schema).unwrap()), vec![
+                Arc::new(TimestampNanosecondArray::from(nanos).with_timezone_opt(timezone)),
+                Arc::new(Int32Array::from(ids)),
+            ])
+            .unwrap();
+        for (field_ids, column_indices) in [
+            (vec![1], vec![0]),
+            (vec![1, 2], vec![0, 1]),
+            (vec![2, 1], vec![1, 0]),
+        ] {
+            let actual = read_int96_batches_with_name_mapping(
+                file_path.to_str().unwrap(),
+                schema.clone(),
+                field_ids,
+                name_mapping.clone(),
+            )
+            .await;
+            let expected = vec![expected_batch.project(&column_indices).unwrap()];
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_int96_with_mixed_timestamp_types_in_struct() {
+        for with_field_ids in [true, false] {
+            assert_int96_mixed_timestamp_types_in_struct(with_field_ids).await;
+        }
+    }
+
+    async fn assert_int96_mixed_timestamp_types_in_struct(with_field_ids: bool) {
+        use arrow_array::{StructArray, TimestampMicrosecondArray, TimestampNanosecondArray};
+        use parquet::data_type::{Int64Type, Int96Type};
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+
+        use crate::arrow::schema::UTC_TIME_ZONE;
+        use crate::arrow::schema_to_arrow_schema;
+        use crate::spec::StructType;
+
+        let message = if with_field_ids {
+            "message schema {
+                required int64 id = 1;
+                required group data = 2 {
+                    optional int64 micros (TIMESTAMP(MICROS,false)) = 3;
+                    optional int96 legacy = 4;
+                }
+                optional int64 nanos (TIMESTAMP(NANOS,true)) = 5;
+                optional int96 trailing = 6;
+            }"
+        } else {
+            "message schema {
+                required int64 id;
+                required group data {
+                    optional int64 micros (TIMESTAMP(MICROS,false));
+                    optional int96 legacy;
+                }
+                optional int64 nanos (TIMESTAMP(NANOS,true));
+                optional int96 trailing;
+            }"
+        };
+        let parquet_schema = parse_message_type(message).unwrap();
+        let name_mapping = (!with_field_ids).then(|| {
+            Arc::new(NameMapping::new(vec![
+                MappedField::new(Some(1), vec!["id".to_string()], vec![]),
+                MappedField::new(Some(2), vec!["data".to_string()], vec![
+                    MappedField::new(Some(3), vec!["micros".to_string()], vec![]),
+                    MappedField::new(Some(4), vec!["legacy".to_string()], vec![]),
+                ]),
+                MappedField::new(Some(5), vec!["nanos".to_string()], vec![]),
+                MappedField::new(Some(6), vec!["trailing".to_string()], vec![]),
+            ]))
+        });
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(
+                        2,
+                        "data",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(
+                                3,
+                                "micros",
+                                Type::Primitive(PrimitiveType::Timestamp),
+                            )
+                            .into(),
+                            NestedField::optional(
+                                4,
+                                "legacy",
+                                Type::Primitive(PrimitiveType::Timestamptz),
+                            )
+                            .into(),
+                        ])),
+                    )
+                    .into(),
+                    NestedField::optional(
+                        5,
+                        "nanos",
+                        Type::Primitive(PrimitiveType::TimestamptzNs),
+                    )
+                    .into(),
+                    NestedField::optional(6, "trailing", Type::Primitive(PrimitiveType::Timestamp))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let (int96_value, expected_micros) = make_int96_test_value();
+        let nanos = vec![1_000_003_001_i64, -1_000_003_001, 0];
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = tmp_dir.path().join("mixed_timestamps.parquet");
+        let mut writer = SerializedFileWriter::new(
+            File::create(&file_path).unwrap(),
+            Arc::new(parquet_schema),
+            Default::default(),
+        )
+        .unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int64Type>()
+            .write_batch(&[0, 1, 2], None, None)
+            .unwrap();
+        column.close().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int64Type>()
+            .write_batch(&[17, -17], Some(&[1, 0, 1]), None)
+            .unwrap();
+        column.close().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int96Type>()
+            .write_batch(&[int96_value, int96_value], Some(&[1, 0, 1]), None)
+            .unwrap();
+        column.close().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int64Type>()
+            .write_batch(&nanos, Some(&[1; 3]), None)
+            .unwrap();
+        column.close().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int96Type>()
+            .write_batch(&[int96_value; 3], Some(&[1; 3]), None)
+            .unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        let DataType::Struct(fields) = arrow_schema.field(1).data_type() else {
+            panic!("Expected struct field");
+        };
+        let expected_batch = RecordBatch::try_new(arrow_schema.clone(), vec![
+            Arc::new(Int64Array::from(vec![0, 1, 2])),
+            Arc::new(StructArray::new(
+                fields.clone(),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(vec![
+                        Some(17),
+                        None,
+                        Some(-17),
+                    ])),
+                    Arc::new(
+                        TimestampMicrosecondArray::from(vec![
+                            Some(expected_micros),
+                            None,
+                            Some(expected_micros),
+                        ])
+                        .with_timezone(UTC_TIME_ZONE),
+                    ),
+                ],
+                None,
+            )),
+            Arc::new(TimestampNanosecondArray::from(nanos).with_timezone(UTC_TIME_ZONE)),
+            Arc::new(TimestampMicrosecondArray::from(vec![expected_micros; 3])),
+        ])
+        .unwrap();
+
+        for (field_ids, column_indices) in [
+            (vec![1, 2, 5, 6], vec![0, 1, 2, 3]),
+            (vec![2], vec![1]),
+            (vec![6, 2, 5], vec![3, 1, 2]),
+        ] {
+            let actual = read_int96_batches_with_name_mapping(
+                file_path.to_str().unwrap(),
+                schema.clone(),
+                field_ids,
+                name_mapping.clone(),
+            )
+            .await;
+            let expected = vec![expected_batch.project(&column_indices).unwrap()];
+            assert_eq!(actual, expected);
+        }
     }
 
     #[tokio::test]
@@ -3022,11 +3755,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_int96_timestamps_in_list() {
+        assert_read_int96_timestamps_in_list(PrimitiveType::Timestamp).await;
+    }
+
+    #[tokio::test]
+    async fn test_read_int96_timestamptz_in_list() {
+        assert_read_int96_timestamps_in_list(PrimitiveType::Timestamptz).await;
+    }
+
+    async fn assert_read_int96_timestamps_in_list(timestamp_type: PrimitiveType) {
         use arrow_array::{ListArray, TimestampMicrosecondArray};
+        use arrow_buffer::OffsetBuffer;
         use parquet::basic::{Repetition, Type as PhysicalType};
         use parquet::data_type::Int96Type;
         use parquet::file::writer::SerializedFileWriter;
         use parquet::schema::types::Type as SchemaType;
+
+        use crate::arrow::schema::UTC_TIME_ZONE;
+        use crate::arrow::schema_to_arrow_schema;
 
         let tmp_dir = TempDir::new().unwrap();
         let table_location = tmp_dir.path().to_str().unwrap().to_string();
@@ -3094,7 +3840,7 @@ mod tests {
                             element_field: NestedField::optional(
                                 2,
                                 "element",
-                                Type::Primitive(PrimitiveType::Timestamp),
+                                Type::Primitive(timestamp_type.clone()),
                             )
                             .into(),
                         }),
@@ -3105,35 +3851,45 @@ mod tests {
                 .unwrap(),
         );
 
-        let batches = read_int96_batches(&file_path, iceberg_schema, vec![1]).await;
-
-        assert_eq!(batches.len(), 1);
-        let list_array = batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .expect("Expected ListArray");
-        let ts_array = list_array
-            .values()
-            .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>()
-            .expect("Expected TimestampMicrosecondArray inside list");
-
-        assert_eq!(
-            ts_array.value(0),
-            expected_micros,
-            "INT96 in list: got {}, expected {expected_micros}",
-            ts_array.value(0)
+        let batches = read_int96_batches(&file_path, iceberg_schema.clone(), vec![1]).await;
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&iceberg_schema).unwrap());
+        let DataType::List(element) = arrow_schema.field(0).data_type() else {
+            panic!("Expected list field");
+        };
+        let timezone = (timestamp_type == PrimitiveType::Timestamptz).then_some(UTC_TIME_ZONE);
+        let values = Arc::new(
+            TimestampMicrosecondArray::from(vec![expected_micros]).with_timezone_opt(timezone),
         );
+        let list = ListArray::new(
+            element.clone(),
+            OffsetBuffer::from_lengths([1]),
+            values,
+            None,
+        );
+        let expected = vec![RecordBatch::try_new(arrow_schema, vec![Arc::new(list)]).unwrap()];
+        assert_eq!(batches, expected);
     }
 
     #[tokio::test]
     async fn test_read_int96_timestamps_in_map() {
-        use arrow_array::{MapArray, TimestampMicrosecondArray};
+        assert_read_int96_timestamps_in_map(PrimitiveType::Timestamp).await;
+    }
+
+    #[tokio::test]
+    async fn test_read_int96_timestamptz_in_map() {
+        assert_read_int96_timestamps_in_map(PrimitiveType::Timestamptz).await;
+    }
+
+    async fn assert_read_int96_timestamps_in_map(timestamp_type: PrimitiveType) {
+        use arrow_array::{MapArray, StructArray, TimestampMicrosecondArray};
+        use arrow_buffer::OffsetBuffer;
         use parquet::basic::{Repetition, Type as PhysicalType};
         use parquet::data_type::{ByteArrayType, Int96Type};
         use parquet::file::writer::SerializedFileWriter;
         use parquet::schema::types::Type as SchemaType;
+
+        use crate::arrow::schema::UTC_TIME_ZONE;
+        use crate::arrow::schema_to_arrow_schema;
 
         let tmp_dir = TempDir::new().unwrap();
         let table_location = tmp_dir.path().to_str().unwrap().to_string();
@@ -3227,7 +3983,7 @@ mod tests {
                             value_field: NestedField::optional(
                                 3,
                                 "value",
-                                Type::Primitive(PrimitiveType::Timestamp),
+                                Type::Primitive(timestamp_type.clone()),
                             )
                             .into(),
                         }),
@@ -3238,26 +3994,35 @@ mod tests {
                 .unwrap(),
         );
 
-        let batches = read_int96_batches(&file_path, iceberg_schema, vec![1]).await;
-
-        assert_eq!(batches.len(), 1);
-        let map_array = batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<MapArray>()
-            .expect("Expected MapArray");
-        let ts_array = map_array
-            .values()
-            .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>()
-            .expect("Expected TimestampMicrosecondArray as map values");
-
-        assert_eq!(
-            ts_array.value(0),
-            expected_micros,
-            "INT96 in map: got {}, expected {expected_micros}",
-            ts_array.value(0)
+        let batches = read_int96_batches(&file_path, iceberg_schema.clone(), vec![1]).await;
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&iceberg_schema).unwrap());
+        let DataType::Map(entry_field, sorted) = arrow_schema.field(0).data_type() else {
+            panic!("Expected map field");
+        };
+        let DataType::Struct(fields) = entry_field.data_type() else {
+            panic!("Expected map entries struct");
+        };
+        let timezone = (timestamp_type == PrimitiveType::Timestamptz).then_some(UTC_TIME_ZONE);
+        let entries = StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["event_time"])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![expected_micros])
+                        .with_timezone_opt(timezone),
+                ),
+            ],
+            None,
         );
+        let map = MapArray::new(
+            entry_field.clone(),
+            OffsetBuffer::from_lengths([1]),
+            entries,
+            None,
+            *sorted,
+        );
+        let expected = vec![RecordBatch::try_new(arrow_schema, vec![Arc::new(map)]).unwrap()];
+        assert_eq!(batches, expected);
     }
 
     /// Writes `id` (Int32) plus a wide string column (field id 2) whose bytes dominate
@@ -3306,6 +4071,139 @@ mod tests {
                 .build()
                 .unwrap(),
         )
+    }
+
+    /// Regression test for https://github.com/apache/iceberg-rust/issues/3393: list views are
+    /// read as lists, with embedded field IDs, through a name mapping, and with fallback IDs.
+    #[tokio::test]
+    async fn test_read_list_view_columns() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{LargeListViewArray, ListViewArray, StructArray};
+
+        use crate::spec::{ListType, MappedField, NameMapping, StructType};
+
+        // Writes `1: lv list_view<3: struct<4: a int, 5: b int>>, 2: id int` with the IDs, or
+        // without them and as a `LargeListView`. The IDs follow the column order, so fallback
+        // IDs match them too.
+        let tmp_dir = TempDir::new().unwrap();
+        let write = |with_ids: bool| {
+            let field = |name: &str, data_type, id: i32| {
+                let id = with_ids.then(|| (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()));
+                Arc::new(
+                    Field::new(name, data_type, true)
+                        .with_metadata(id.into_iter().collect::<HashMap<_, _>>()),
+                )
+            };
+            let structs = Arc::new(StructArray::new(
+                vec![
+                    field("a", DataType::Int32, 4),
+                    field("b", DataType::Int32, 5),
+                ]
+                .into(),
+                vec![
+                    Arc::new(Int32Array::from(vec![10, 20, 30])) as ArrayRef,
+                    Arc::new(Int32Array::from(vec![-10, -20, -30])) as ArrayRef,
+                ],
+                None,
+            ));
+            let element = field("element", structs.data_type().clone(), 3);
+            let (lv_type, lv): (_, ArrayRef) = if with_ids {
+                let lv = ListViewArray::new(
+                    element.clone(),
+                    vec![0, 1, 2].into(),
+                    vec![1; 3].into(),
+                    structs,
+                    None,
+                );
+                (DataType::ListView(element), Arc::new(lv))
+            } else {
+                let lv = LargeListViewArray::new(
+                    element.clone(),
+                    vec![0, 1, 2].into(),
+                    vec![1; 3].into(),
+                    structs,
+                    None,
+                );
+                (DataType::LargeListView(element), Arc::new(lv))
+            };
+            let schema = Arc::new(ArrowSchema::new(vec![
+                field("lv", lv_type, 1),
+                field("id", DataType::Int32, 2),
+            ]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![
+                lv,
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+            ])
+            .unwrap();
+            let path = format!("{}/{with_ids}.parquet", tmp_dir.path().to_str().unwrap());
+            let mut writer =
+                ArrowWriter::try_new(File::create(&path).unwrap(), schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            path
+        };
+
+        let int = |id, name: &str| {
+            NestedField::optional(id, name, Type::Primitive(PrimitiveType::Int)).into()
+        };
+        let element_type = Type::Struct(StructType::new(vec![int(4, "a"), int(5, "b")]));
+        let element = NestedField::list_element(3, element_type, false).into();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "lv", Type::List(ListType::new(element))).into(),
+                    int(2, "id"),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let mapped =
+            |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
+        let name_mapping = Arc::new(NameMapping::new(vec![
+            mapped(1, "lv", vec![mapped(3, "element", vec![
+                mapped(4, "a", vec![]),
+                mapped(5, "b", vec![]),
+            ])]),
+            mapped(2, "id", vec![]),
+        ]));
+        let task = |path: String, name_mapping| {
+            FileScanTask::builder()
+                .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(path)
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(Arc::clone(&schema))
+                .with_project_field_ids(vec![1, 2])
+                .with_name_mapping(name_mapping)
+                .with_case_sensitive(false)
+                .build()
+                .unwrap()
+        };
+
+        let without_ids = write(false);
+        let values = [
+            Int32Array::from(vec![10, 20, 30]),
+            Int32Array::from(vec![-10, -20, -30]),
+        ];
+        // Fallback IDs are top-level only, so the struct's fields read as null.
+        let nulls = [Int32Array::new_null(3), Int32Array::new_null(3)];
+        for (task, [a, b]) in [
+            (task(write(true), None), &values),
+            (task(without_ids.clone(), Some(name_mapping)), &values),
+            (task(without_ids, None), &nulls),
+        ] {
+            let (result, _) = scan_task(task).await;
+            let lv = result[0].column(0).as_list::<i32>();
+            assert_eq!(lv.value_offsets(), &[0, 1, 2, 3]);
+            let structs = lv.values().as_struct();
+            assert_eq!(structs.column(0).as_primitive::<Int32Type>(), a);
+            assert_eq!(structs.column(1).as_primitive::<Int32Type>(), b);
+            assert_eq!(
+                result[0].column(1).as_primitive::<Int32Type>(),
+                &Int32Array::from(vec![1, 2, 3])
+            );
+        }
     }
 
     /// Builds a scan task over `file_path` projecting `project_field_ids`.
@@ -3519,7 +4417,11 @@ mod tests {
         // reads `id` for its own evaluation even though `id` is not projected; the surviving
         // rows must keep their ABSOLUTE positions (0 and 2), not renumbered (0 and 1).
         let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
-            .with_row_selection_enabled(true)
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_selection_enabled(true)
+                    .build(),
+            )
             .build();
         let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
         let batches: Vec<RecordBatch> = reader
@@ -3905,5 +4807,341 @@ mod tests {
         // A bare COUNT(*)-style empty projection must still report the row count.
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, 3);
+    }
+
+    /// The reads a data file needs must finish even when nothing polls the scan,
+    /// and a dropped scan must stop reading (#3276).
+    mod open_progress {
+        use std::ops::Range;
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use futures::StreamExt;
+        use futures::stream::BoxStream;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use serde::{Deserialize, Serialize};
+
+        use super::*;
+        use crate::Result;
+        use crate::arrow::ParquetReadOptions;
+        use crate::arrow::scan_metrics::ScanMetrics;
+        use crate::expr::{Bind, Predicate, Reference};
+        use crate::io::{
+            FileIOBuilder, FileMetadata, FileRead, FileWrite, InputFile, MemoryStorage, OutputFile,
+            Storage, StorageConfig, StorageFactory,
+        };
+        use crate::scan::ArrowRecordBatchStream;
+        use crate::spec::Datum;
+
+        const CONCURRENCY: usize = 2;
+        /// Smaller than a footer, so one open takes more than one request.
+        const METADATA_SIZE_HINT: usize = 64;
+        /// Bytes one open reads: the hint, then the footer and its indexes.
+        /// The footer stores the writer's `created_by` version, so a `parquet`
+        /// upgrade can change this.
+        const OPEN_BYTES: u64 = 546;
+        /// Scheduler turns, far more than a request needs. A bound only because
+        /// `#[tokio::test]` runs the test and the spawned reads on one thread.
+        const YIELDS: usize = 100;
+
+        #[derive(Debug, Default)]
+        struct Reads {
+            last_start: Option<u64>,
+            started: usize,
+            finished: usize,
+        }
+
+        /// What the storage was asked for, and how much of it came back.
+        /// `ScanMetrics` counts a read when the request goes out, so it cannot
+        /// tell a read that hangs from one that answers.
+        #[derive(Debug, Clone, Default)]
+        struct ReadLog(Arc<Mutex<Reads>>);
+
+        impl ReadLog {
+            /// Where the newest read began, which says which read it is.
+            fn last_start(&self) -> Option<u64> {
+                self.0.lock().unwrap().last_start
+            }
+
+            fn in_flight(&self) -> usize {
+                let reads = self.0.lock().unwrap();
+                reads.started - reads.finished
+            }
+        }
+
+        /// In-memory files whose reads take a scheduler turn to answer.
+        #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+        struct DeferredStorage {
+            #[serde(skip)]
+            files: MemoryStorage,
+            #[serde(skip)]
+            log: ReadLog,
+        }
+
+        struct DeferredRead {
+            contents: Bytes,
+            log: ReadLog,
+        }
+
+        #[async_trait]
+        impl FileRead for DeferredRead {
+            async fn read(&self, range: Range<u64>) -> Result<Bytes> {
+                {
+                    let mut reads = self.log.0.lock().unwrap();
+                    reads.last_start = Some(range.start);
+                    reads.started += 1;
+                }
+                // The yield stands in for a request in flight: it finishes only
+                // if something still drives the read.
+                tokio::task::yield_now().await;
+                self.log.0.lock().unwrap().finished += 1;
+                Ok(self
+                    .contents
+                    .slice(range.start as usize..range.end as usize))
+            }
+        }
+
+        #[async_trait]
+        #[typetag::serde]
+        impl Storage for DeferredStorage {
+            async fn reader(&self, path: &str) -> Result<Box<dyn FileRead>> {
+                Ok(Box::new(DeferredRead {
+                    contents: self.files.read(path).await?,
+                    log: self.log.clone(),
+                }))
+            }
+
+            fn new_input(&self, path: &str) -> Result<InputFile> {
+                Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
+            }
+
+            async fn exists(&self, path: &str) -> Result<bool> {
+                self.files.exists(path).await
+            }
+
+            async fn metadata(&self, path: &str) -> Result<FileMetadata> {
+                self.files.metadata(path).await
+            }
+
+            async fn read(&self, path: &str) -> Result<Bytes> {
+                self.files.read(path).await
+            }
+
+            async fn write(&self, path: &str, bs: Bytes) -> Result<()> {
+                self.files.write(path, bs).await
+            }
+
+            async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
+                self.files.writer(path).await
+            }
+
+            async fn delete(&self, path: &str) -> Result<()> {
+                self.files.delete(path).await
+            }
+
+            async fn delete_prefix(&self, path: &str) -> Result<()> {
+                self.files.delete_prefix(path).await
+            }
+
+            async fn delete_stream(&self, paths: BoxStream<'static, String>) -> Result<()> {
+                self.files.delete_stream(paths).await
+            }
+
+            fn new_output(&self, path: &str) -> Result<OutputFile> {
+                Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
+            }
+        }
+
+        #[derive(Debug, Default, Serialize, Deserialize)]
+        struct DeferredStorageFactory {
+            #[serde(skip)]
+            storage: DeferredStorage,
+        }
+
+        #[typetag::serde]
+        impl StorageFactory for DeferredStorageFactory {
+            fn build(&self, _config: &StorageConfig) -> Result<Arc<dyn Storage>> {
+                Ok(Arc::new(self.storage.clone()))
+            }
+        }
+
+        /// A scan of `files` copies of `contents`, the metrics that count the bytes
+        /// it has read, and the log of what the storage saw.
+        async fn deferred_scan_of(
+            contents: Bytes,
+            files: usize,
+            predicate: Option<Predicate>,
+        ) -> (ScanMetrics, ReadLog, ArrowRecordBatchStream) {
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_schema_id(1)
+                    .with_fields(vec![
+                        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            );
+            let bound = predicate.map(|p| p.bind(Arc::clone(&schema), false).unwrap());
+
+            let storage = DeferredStorage::default();
+            let log = storage.log.clone();
+            let mut tasks = Vec::with_capacity(files);
+            for file_num in 0..files {
+                let path = format!("memory:/data/file_{file_num}.parquet");
+                storage.write(&path, contents.clone()).await.unwrap();
+                tasks.push(
+                    FileScanTask::builder()
+                        .with_data_file_path(path)
+                        .with_file_size_in_bytes(contents.len() as u64)
+                        .with_start(0)
+                        .with_length(0)
+                        .with_data_file_format(DataFileFormat::Parquet)
+                        .with_schema(Arc::clone(&schema))
+                        .with_project_field_ids(vec![1])
+                        .with_predicate(bound.clone())
+                        .with_case_sensitive(false)
+                        .build()
+                        .unwrap(),
+                );
+            }
+
+            let file_io = FileIOBuilder::new(Arc::new(DeferredStorageFactory { storage })).build();
+
+            let reader = ArrowReaderBuilder::new(file_io, Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_data_file_concurrency_limit(CONCURRENCY)
+                        .with_bloom_filter_enabled(bound.is_some())
+                        .with_parquet_options(
+                            ParquetReadOptions::builder()
+                                .with_metadata_size_hint(METADATA_SIZE_HINT)
+                                .build(),
+                        )
+                        .build(),
+                )
+                .build();
+            let tasks =
+                Box::pin(futures::stream::iter(tasks.into_iter().map(Ok))) as FileScanTaskStream;
+            let result = reader.read(tasks).unwrap();
+            (result.metrics().clone(), log, result.stream())
+        }
+
+        /// `CONCURRENCY` identical files and no predicate, so the open is the only read.
+        async fn deferred_scan() -> (ScanMetrics, ArrowRecordBatchStream) {
+            let tmp_dir = TempDir::new().unwrap();
+            let on_disk = write_plain_parquet(
+                tmp_dir.path().to_str().unwrap(),
+                "data.parquet",
+                vec![],
+                vec![],
+            );
+            let contents = Bytes::from(std::fs::read(on_disk).unwrap());
+            let (metrics, _, scan) = deferred_scan_of(contents, CONCURRENCY, None).await;
+            (metrics, scan)
+        }
+
+        /// Gives the scheduler turns until `done` is true, or `YIELDS` turns pass.
+        async fn spin(done: impl Fn() -> bool) {
+            for _ in 0..YIELDS {
+                if done() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// An open must finish its requests even when the scan is never polled again.
+        #[tokio::test]
+        async fn test_open_proceeds_without_the_scan_being_polled() {
+            let (metrics, scan) = deferred_scan().await;
+            let mut scan = Box::pin(scan);
+            let every_open = OPEN_BYTES * CONCURRENCY as u64;
+
+            // One poll starts an open per concurrency slot. Nothing polls the
+            // scan after this, so only a spawned open can read any further.
+            let _ = futures::poll!(scan.next());
+            spin(|| metrics.bytes_read() >= every_open).await;
+            assert_eq!(
+                metrics.bytes_read(),
+                every_open,
+                "the opens stopped where the scan stopped polling"
+            );
+        }
+
+        /// A dropped scan must stop opening files.
+        #[tokio::test]
+        async fn test_dropped_scan_stops_opening_files() {
+            let (metrics, scan) = deferred_scan().await;
+            let mut scan = Box::pin(scan);
+            let every_open = OPEN_BYTES * CONCURRENCY as u64;
+
+            // Drop while the opens are part way through, or there is nothing to abort.
+            let _ = futures::poll!(scan.next());
+            spin(|| metrics.bytes_read() > 0).await;
+            let in_flight = metrics.bytes_read();
+            assert!(in_flight > 0, "no open reached the storage");
+            assert!(in_flight < every_open, "the opens finished before the drop");
+
+            drop(scan);
+            spin(|| false).await;
+            assert_eq!(
+                metrics.bytes_read(),
+                in_flight,
+                "a dropped scan read {} more bytes",
+                metrics.bytes_read() - in_flight
+            );
+        }
+
+        /// The bloom filter fetch is the next read after the open, and runs in the
+        /// same buffered future, so it must finish on its own too.
+        #[tokio::test]
+        async fn test_bloom_filter_fetch_proceeds_without_the_scan_being_polled() {
+            let tmp_dir = TempDir::new().unwrap();
+            let props = WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_bloom_filter_enabled(true)
+                .build();
+            let on_disk = write_parquet_with(
+                tmp_dir.path().to_str().unwrap(),
+                "bloom.parquet",
+                vec![],
+                vec![],
+                props,
+            );
+            let bloom_offset =
+                ParquetRecordBatchReaderBuilder::try_new(File::open(&on_disk).unwrap())
+                    .unwrap()
+                    .metadata()
+                    .row_group(0)
+                    .column(0)
+                    .bloom_filter_offset()
+                    .expect("the writer put a bloom filter on `id`") as u64;
+
+            let contents = Bytes::from(std::fs::read(&on_disk).unwrap());
+            let predicate = Reference::new("id").equal_to(Datum::int(2));
+            let (_, log, scan) = deferred_scan_of(contents, 1, Some(predicate)).await;
+            let mut scan = Box::pin(scan);
+
+            // Poll only until the open is done and the bloom filter fetch is the
+            // read in flight. Any later poll would drive that fetch itself.
+            let at_the_bloom_filter = || log.last_start() == Some(bloom_offset);
+            for _ in 0..YIELDS {
+                if at_the_bloom_filter() {
+                    break;
+                }
+                let _ = futures::poll!(scan.next());
+                tokio::task::yield_now().await;
+            }
+            assert!(at_the_bloom_filter(), "the bloom filter was never read");
+
+            // Nothing polls the scan from here, so only a spawned fetch can finish.
+            spin(|| log.in_flight() == 0).await;
+            assert_eq!(
+                log.in_flight(),
+                0,
+                "a read was left in flight where the scan stopped polling"
+            );
+        }
     }
 }
