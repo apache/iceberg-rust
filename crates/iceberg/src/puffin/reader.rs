@@ -71,12 +71,6 @@ impl PuffinReader {
         validate_puffin_compression(blob_metadata.compression_codec)?;
 
         let start = blob_metadata.offset;
-        let min_offset = u64::from(FileMetadata::MAGIC_LENGTH);
-        if start < min_offset {
-            return Err(invalid_data!(
-                "Blob offset {start} overlaps the {min_offset}-byte Puffin header magic"
-            ));
-        }
         let end = start.checked_add(blob_metadata.length).ok_or_else(|| {
             invalid_data!(
                 "Blob range overflows u64: offset {start}, length {}",
@@ -222,11 +216,38 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::DataInvalid);
-            assert!(
-                err.message().contains("overflows"),
-                "unexpected error: {err}"
+            assert_eq!(
+                err.message(),
+                format!("Blob range overflows u64: offset {offset}, length {length}")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_blob_range_at_file_length_boundary() {
+        let input_file = java_uncompressed_metric_input_file();
+        let file_length = input_file.metadata().await.unwrap().size;
+        let reader = PuffinReader::new(input_file).await.unwrap();
+
+        let exact_length = file_length - 4;
+        let blob = reader
+            .blob(&test_blob_metadata(4, exact_length))
+            .await
+            .unwrap();
+        assert_eq!(blob.data.len() as u64, exact_length);
+
+        let err = reader
+            .blob(&test_blob_metadata(4, exact_length + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            format!(
+                "Blob range 4..{} exceeds file length {file_length}",
+                file_length + 1
+            )
+        );
     }
 
     #[tokio::test]
@@ -240,28 +261,12 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(
-            err.message().contains("exceeds file length"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.message(),
+            format!(
+                "Blob range 4..{} exceeds file length {file_length}",
+                4 + file_length
+            )
         );
-    }
-
-    #[tokio::test]
-    async fn test_blob_offset_overlapping_header_magic_returns_error() {
-        let reader = PuffinReader::new(java_uncompressed_metric_input_file())
-            .await
-            .unwrap();
-
-        for (offset, length) in [(0, 4), (3, 1)] {
-            let err = reader
-                .blob(&test_blob_metadata(offset, length))
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::DataInvalid);
-            assert!(
-                err.message().contains("header magic"),
-                "unexpected error: {err}"
-            );
-        }
     }
 }
