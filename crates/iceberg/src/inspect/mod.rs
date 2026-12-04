@@ -21,6 +21,7 @@ mod files;
 mod history;
 mod manifests;
 mod metadata_table;
+mod readable_metrics;
 mod snapshots;
 
 pub use files::FilesTable;

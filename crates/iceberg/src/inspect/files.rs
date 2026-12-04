@@ -27,6 +27,7 @@ use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, FieldRef, Schema as ArrowSchema};
 use futures::{StreamExt, stream};
 
+use super::readable_metrics::{readable_metrics_array, readable_metrics_schema};
 use crate::arrow::{datum_array, schema_to_arrow_schema};
 use crate::partitioning::compute_unified_partition_type;
 use crate::scan::ArrowRecordBatchStream;
@@ -208,8 +209,18 @@ impl<'a> FilesTable<'a> {
             );
         }
 
-        Schema::builder()
+        let base_schema = Schema::builder()
             .with_fields(fields.into_iter().map(NestedFieldRef::from))
+            .build()?;
+
+        // Built from the complete base schema so that the ids it allocates, which start
+        // above the base schema's highest field id, cannot collide with a base field id.
+        let readable_metrics =
+            readable_metrics_schema(self.table.metadata().current_schema(), &base_schema)?;
+
+        base_schema
+            .into_builder()
+            .with_fields([readable_metrics])
             .build()
     }
 
@@ -373,6 +384,20 @@ impl<'a> FilesTable<'a> {
                     })?;
                 partition_column(field, partition_type, partition_positions, files)?
             }
+            "readable_metrics" => {
+                let readable_metrics =
+                    schema.field_by_name("readable_metrics").ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Unexpected,
+                            "The files table schema has no readable_metrics field",
+                        )
+                    })?;
+                readable_metrics_array(
+                    self.table.metadata().current_schema(),
+                    readable_metrics,
+                    files,
+                )?
+            }
             other => {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -529,7 +554,7 @@ fn counts_map(
 /// Builds a `map<int, binary>` column of bounds, e.g. `lower_bounds`.
 ///
 /// The bounds are re-encoded to the single-value serialization they were read from, since
-/// this column reports them raw.
+/// this column reports them raw; `readable_metrics` is where they are reported decoded.
 fn bounds_map(
     field: &FieldRef,
     files: &[DataFile],
@@ -664,6 +689,79 @@ mod tests {
             .unwrap()
     }
 
+    fn as_struct(field: &NestedFieldRef) -> &StructType {
+        match &*field.field_type {
+            Type::Struct(struct_type) => struct_type,
+            other => panic!("expected a struct, got {other}"),
+        }
+    }
+
+    #[test]
+    fn test_readable_metrics_is_the_last_field() {
+        let schema = files_table_schema();
+        let fields = schema.as_struct().fields();
+
+        let readable_metrics = fields.last().unwrap();
+        assert_eq!(readable_metrics.name, "readable_metrics");
+
+        let columns: Vec<&str> = as_struct(readable_metrics)
+            .fields()
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect();
+        assert_eq!(columns, vec![
+            "a", "bool", "dbl", "i32", "i64", "x", "y", "z"
+        ]);
+    }
+
+    #[test]
+    fn test_readable_metrics_column_subfields() {
+        let schema = files_table_schema();
+        let readable_metrics = schema.field_by_name("readable_metrics").unwrap();
+        let column = as_struct(readable_metrics).field_by_name("a").unwrap();
+        let metrics = as_struct(column);
+
+        let subfields: Vec<(&str, &Type)> = metrics
+            .fields()
+            .iter()
+            .map(|field| (field.name.as_str(), &*field.field_type))
+            .collect();
+        assert_eq!(subfields, vec![
+            ("column_size", &Type::Primitive(PrimitiveType::Long)),
+            ("value_count", &Type::Primitive(PrimitiveType::Long)),
+            ("null_value_count", &Type::Primitive(PrimitiveType::Long)),
+            ("nan_value_count", &Type::Primitive(PrimitiveType::Long)),
+            // Bounds take the data column's own type.
+            ("lower_bound", &Type::Primitive(PrimitiveType::String)),
+            ("upper_bound", &Type::Primitive(PrimitiveType::String)),
+        ]);
+    }
+
+    /// The fixture is partitioned, so the base schema's highest field id comes from the
+    /// partition struct (1000), not from the fixed base fields (145).
+    #[test]
+    fn test_readable_metrics_ids_clear_the_partition_field_ids() {
+        let schema = files_table_schema();
+
+        // `Schema::build` rejects duplicate field ids, so reaching here already proves the
+        // allocated ids are unique within the whole files table schema.
+        assert!(schema.field_by_name("partition").is_some());
+
+        let readable_metrics = schema.field_by_name("readable_metrics").unwrap();
+        for column in as_struct(readable_metrics).fields() {
+            assert!(column.id > 1000, "{} has id {}", column.name, column.id);
+            for metric in as_struct(column).fields() {
+                assert!(
+                    metric.id > 1000,
+                    "{}.{} has id {}",
+                    column.name,
+                    metric.name,
+                    metric.id
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_schema_converts_to_arrow() {
         let schema = files_table_schema();
@@ -673,6 +771,7 @@ mod tests {
             arrow_schema.fields().len(),
             schema.as_struct().fields().len()
         );
+        assert!(arrow_schema.field_with_name("readable_metrics").is_ok());
     }
 
     fn column_of<'a>(batch: &'a RecordBatch, name: &str) -> &'a ArrayRef {
@@ -814,8 +913,15 @@ mod tests {
             Some(300)
         ]);
 
-        // The fixture's files carry no metrics, so the maps are empty.
+        // The fixture's files carry no metrics, so the maps are empty and every readable
+        // metric is null.
         assert!(count_entries(batch, "column_sizes", 0).is_empty());
+        let readable_metrics = struct_column(batch, "readable_metrics");
+        let x_metrics = field_of(&readable_metrics, "x");
+        let x_metrics = x_metrics.as_any().downcast_ref::<StructArray>().unwrap();
+        for metric in x_metrics.columns() {
+            assert!(metric.is_null(0) && metric.is_null(1));
+        }
     }
 
     #[tokio::test]
@@ -949,5 +1055,25 @@ mod tests {
         let z_bucket = z_bucket.as_any().downcast_ref::<Int32Array>().unwrap();
         assert_eq!(z_bucket.value(0), 27);
         assert!(z_bucket.is_null(1));
+
+        // `readable_metrics` reports the same numbers as the raw maps, by column name.
+        let readable_metrics = struct_column(&batch, "readable_metrics");
+        let x_metrics = field_of(&readable_metrics, "x");
+        let x_metrics = x_metrics.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(i64s_of(&field_of(x_metrics, "column_size")), vec![
+            Some(512),
+            None
+        ]);
+        assert_eq!(i64s_of(&field_of(x_metrics, "lower_bound")), vec![
+            Some(1),
+            None
+        ]);
+        // `a` is field id 4, whose only metric here is its size.
+        let a_metrics = field_of(&readable_metrics, "a");
+        let a_metrics = a_metrics.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(i64s_of(&field_of(a_metrics, "column_size")), vec![
+            Some(256),
+            None
+        ]);
     }
 }
