@@ -2967,6 +2967,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "flate2",
  "futures",
  "http 1.5.0",
  "iceberg",
