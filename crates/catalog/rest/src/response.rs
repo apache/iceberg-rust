@@ -21,7 +21,7 @@ use std::fmt::{Debug, Formatter};
 use std::io::Read;
 
 use flate2::read::GzDecoder;
-use http::header::{CONTENT_ENCODING, CONTENT_LENGTH};
+use http::header::CONTENT_ENCODING;
 use http::{HeaderMap, StatusCode};
 use iceberg::{Error, ErrorKind, Result};
 use reqwest::Response;
@@ -57,10 +57,12 @@ impl Debug for HttpResponse {
 }
 
 impl HttpResponse {
-    /// Reads `response` into memory.
+    /// Reads `response` into memory, decompressing a `Content-Encoding: gzip`
+    /// body. Headers are returned as received, so they describe the encoded
+    /// body rather than the decompressed one.
     pub(crate) async fn read(response: Response) -> Result<Self> {
         let status = response.status();
-        let mut headers = response.headers().clone();
+        let headers = response.headers().clone();
         // `bytes()` builds its error without a URL, so keep the one the
         // response came from.
         let url = response.url().clone();
@@ -71,8 +73,6 @@ impl HttpResponse {
             .to_vec();
         if is_gzip(&headers) && !body.is_empty() {
             body = gunzip(&body)?;
-            headers.remove(CONTENT_ENCODING);
-            headers.remove(CONTENT_LENGTH);
         }
         Ok(Self {
             status,
