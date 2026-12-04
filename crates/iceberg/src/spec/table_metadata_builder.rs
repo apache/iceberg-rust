@@ -137,7 +137,7 @@ impl TableMetadataBuilder {
             .add_current_schema(fresh_schema)?
             .add_default_partition_spec(fresh_spec.into_unbound())?
             .add_default_sort_order(fresh_sort_order)?
-            .set_properties(properties)
+            .extend_properties(properties)
     }
 
     /// Creates a new table metadata builder from the given metadata to modify it.
@@ -323,8 +323,16 @@ impl TableMetadataBuilder {
     ///
     /// # Errors
     /// - If properties contains a reserved property
-    /// - If properties changes `encryption.key-id` on an encrypted table
-    pub fn set_properties(mut self, properties: HashMap<String, String>) -> Result<Self> {
+    /// - If properties sets `encryption.key-id` on an existing v3+ table
+    pub fn set_properties(self, properties: HashMap<String, String>) -> Result<Self> {
+        if let Some(key_id) = properties.get(TableProperties::PROPERTY_ENCRYPTION_KEY_ID) {
+            self.check_encryption_key_id_unchanged(Some(key_id))?;
+        }
+        self.extend_properties(properties)
+    }
+
+    /// [`Self::set_properties`] without the `encryption.key-id` check, for table creation.
+    fn extend_properties(mut self, properties: HashMap<String, String>) -> Result<Self> {
         // List of specified properties that are RESERVED and should not be persisted.
         let reserved_properties = properties
             .keys()
@@ -336,17 +344,6 @@ impl TableMetadataBuilder {
             return Err(invalid_data!(
                 "Table properties should not contain reserved properties, but got: [{}]",
                 reserved_properties.join(", ")
-            ));
-        }
-
-        if let (Some(current), Some(new)) = (
-            self.encryption_key_id(),
-            properties.get(TableProperties::PROPERTY_ENCRYPTION_KEY_ID),
-        ) && current != new
-        {
-            return Err(invalid_data!(
-                "Cannot change {} of an encrypted table",
-                TableProperties::PROPERTY_ENCRYPTION_KEY_ID
             ));
         }
 
@@ -386,13 +383,8 @@ impl TableMetadataBuilder {
             ));
         }
 
-        if self.encryption_key_id().is_some()
-            && properties.contains(TableProperties::PROPERTY_ENCRYPTION_KEY_ID)
-        {
-            return Err(invalid_data!(
-                "Cannot remove {} from an encrypted table",
-                TableProperties::PROPERTY_ENCRYPTION_KEY_ID
-            ));
+        if properties.contains(TableProperties::PROPERTY_ENCRYPTION_KEY_ID) {
+            self.check_encryption_key_id_unchanged(None)?;
         }
 
         for property in &properties {
@@ -1450,14 +1442,21 @@ impl TableMetadataBuilder {
         Ok((fresh_spec, fresh_sort_order))
     }
 
-    fn encryption_key_id(&self) -> Option<&String> {
+    fn check_encryption_key_id_unchanged(&self, key_id: Option<&String>) -> Result<()> {
         // Pre-v3 tables can't be encrypted, and must be able to drop a stray key ID.
-        if self.metadata.format_version < FormatVersion::V3 {
-            return None;
+        if self.metadata.format_version < FormatVersion::V3
+            || self
+                .metadata
+                .properties
+                .get(TableProperties::PROPERTY_ENCRYPTION_KEY_ID)
+                == key_id
+        {
+            return Ok(());
         }
-        self.metadata
-            .properties
-            .get(TableProperties::PROPERTY_ENCRYPTION_KEY_ID)
+        Err(invalid_data!(
+            "Cannot change {} after a table is created",
+            TableProperties::PROPERTY_ENCRYPTION_KEY_ID
+        ))
     }
 
     fn check_format_compatibility(&self) -> Result<()> {
@@ -2332,12 +2331,18 @@ mod tests {
     fn test_build_accepts_encryption_properties_on_v3() {
         let properties = string_map(&[KEY_ID, KEY_LENGTH]);
 
-        let metadata = builder_without_changes(FormatVersion::V3)
-            .set_properties(properties.clone())
-            .unwrap()
-            .build()
-            .unwrap()
-            .metadata;
+        let metadata = TableMetadataBuilder::new(
+            schema(),
+            partition_spec(),
+            sort_order(),
+            TEST_LOCATION.to_string(),
+            FormatVersion::V3,
+            properties.clone(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
 
         assert_eq!(metadata.properties, properties);
     }
@@ -2384,7 +2389,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert_eq!(
             err.message(),
-            "Cannot remove encryption.key-id from an encrypted table"
+            "Cannot change encryption.key-id after a table is created"
         );
     }
 
@@ -2397,7 +2402,20 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert_eq!(
             err.message(),
-            "Cannot change encryption.key-id of an encrypted table"
+            "Cannot change encryption.key-id after a table is created"
+        );
+    }
+
+    #[test]
+    fn test_set_properties_rejects_adding_encryption_key_id_to_existing_table() {
+        let err = builder_without_changes(FormatVersion::V3)
+            .set_properties(string_map(&[KEY_ID]))
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot change encryption.key-id after a table is created"
         );
     }
 
