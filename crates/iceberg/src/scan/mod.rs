@@ -184,6 +184,7 @@ pub struct TableScanBuilder<'a> {
     filter: Option<Predicate>,
     concurrency_limit_manifest_entries: usize,
     concurrency_limit_manifest_files: usize,
+    ignore_delete_file_sizes: bool,
 }
 
 impl<'a> TableScanBuilder<'a> {
@@ -199,6 +200,7 @@ impl<'a> TableScanBuilder<'a> {
             filter: None,
             concurrency_limit_manifest_entries: num_cpus,
             concurrency_limit_manifest_files: num_cpus,
+            ignore_delete_file_sizes: false,
         }
     }
 
@@ -326,6 +328,20 @@ impl<'a> TableScanBuilder<'a> {
         self
     }
 
+    /// Sets whether planned delete files omit the file size recorded in their manifest entry.
+    /// Defaults to `false`.
+    ///
+    /// Enable this for tables whose recorded delete file sizes can't be trusted, such as
+    /// tables with position delete files rewritten by `rewrite_table_path` before Iceberg
+    /// Java 1.12.0 (<https://github.com/apache/iceberg/issues/12554>). Each
+    /// [`FileScanTaskDeleteFile`] then reports no
+    /// [`file_size_in_bytes`](FileScanTaskDeleteFile::file_size_in_bytes), and the Parquet
+    /// delete-file loader resolves the size with one extra metadata request per delete file.
+    pub fn with_ignore_delete_file_sizes(mut self, ignore_delete_file_sizes: bool) -> Self {
+        self.ignore_delete_file_sizes = ignore_delete_file_sizes;
+        self
+    }
+
     /// Build the table scan.
     pub fn build(self) -> Result<TableScan> {
         let selected_snapshot = match self.snapshot_selection {
@@ -417,6 +433,7 @@ impl<'a> TableScanBuilder<'a> {
             unified_partition_type,
             sort_orders,
             column_stats_columns,
+            ignore_delete_file_sizes: self.ignore_delete_file_sizes,
         };
 
         Ok(TableScan {
@@ -488,7 +505,8 @@ impl TableScan {
         // used to stream the planned data file results back to the caller
         let (planned_file_tx, planned_file_rx) = channel(concurrency_limit_manifest_entries);
 
-        let (delete_file_idx, delete_file_tx) = DeleteFileIndex::new(self.runtime.clone());
+        let (delete_file_idx, delete_file_tx) =
+            DeleteFileIndex::new(self.runtime.clone(), plan_context.ignore_delete_file_sizes);
 
         let manifest_list = plan_context.get_manifest_list().await?;
 
@@ -4202,6 +4220,43 @@ mod tests {
             })
             .collect();
         assert_eq!(x, (1000..1300).collect::<Vec<i64>>());
+    }
+
+    #[tokio::test]
+    async fn test_plan_files_drops_delete_file_sizes_only_when_ignoring_them() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_multi_row_group_manifest(&[150, 299]).await;
+        let recorded_size = fs::metadata(format!("{}/pos-del.parquet", &fixture.table_location))
+            .unwrap()
+            .len();
+
+        for (scan, expected) in [
+            (fixture.table.scan(), Some(recorded_size)),
+            (
+                fixture.table.scan().with_ignore_delete_file_sizes(false),
+                Some(recorded_size),
+            ),
+            (
+                fixture.table.scan().with_ignore_delete_file_sizes(true),
+                None,
+            ),
+        ] {
+            let tasks: Vec<FileScanTask> = scan
+                .build()
+                .unwrap()
+                .plan_files()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let delete_file_sizes: Vec<Option<u64>> = tasks
+                .iter()
+                .flat_map(FileScanTask::deletes)
+                .map(FileScanTaskDeleteFile::file_size_in_bytes)
+                .collect();
+            assert_eq!(delete_file_sizes, vec![expected]);
+        }
     }
 
     /// A positional delete file registered in the manifest must be attached to the planned
