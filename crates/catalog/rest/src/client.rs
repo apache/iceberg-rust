@@ -84,6 +84,7 @@ impl HttpClient {
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
+        accept_gzip(request.headers_mut());
 
         let response = self.client.execute(request.into_inner()).await?;
         HttpResponse::read(response).await
@@ -157,6 +158,7 @@ impl HttpClient {
 
         let mut request = request.into_inner();
         request.headers_mut().extend(self.extra_headers.clone());
+        accept_gzip(request.headers_mut());
         HttpResponse::read(self.client.execute(request).await?).await
     }
 
@@ -164,6 +166,13 @@ impl HttpClient {
     pub(crate) fn disable_header_redaction(&self) -> bool {
         self.disable_header_redaction
     }
+}
+
+/// Asks for a gzip-compressed response unless the caller already chose an encoding.
+fn accept_gzip(headers: &mut HeaderMap) {
+    headers
+        .entry(reqwest::header::ACCEPT_ENCODING)
+        .or_insert(reqwest::header::HeaderValue::from_static("gzip"));
 }
 
 /// Deserializes a catalog response into the given [`DeserializeOwned`] type.
