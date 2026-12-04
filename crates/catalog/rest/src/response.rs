@@ -18,9 +18,12 @@
 //! The response type REST catalog requests come back as.
 
 use std::fmt::{Debug, Formatter};
+use std::io::Read;
 
+use flate2::read::GzDecoder;
+use http::header::CONTENT_ENCODING;
 use http::{HeaderMap, StatusCode};
-use iceberg::Result;
+use iceberg::{Error, ErrorKind, Result};
 use reqwest::Response;
 
 use crate::client::format_headers_redacted;
@@ -54,21 +57,27 @@ impl Debug for HttpResponse {
 }
 
 impl HttpResponse {
-    /// Reads `response` into memory.
+    /// Reads `response` into memory, decompressing a `Content-Encoding: gzip`
+    /// body. Headers are returned as received, so they describe the encoded
+    /// body rather than the decompressed one.
     pub(crate) async fn read(response: Response) -> Result<Self> {
         let status = response.status();
         let headers = response.headers().clone();
         // `bytes()` builds its error without a URL, so keep the one the
         // response came from.
         let url = response.url().clone();
+        let mut body = response
+            .bytes()
+            .await
+            .map_err(|err| err.with_url(url))?
+            .to_vec();
+        if is_gzip(&headers) && !body.is_empty() {
+            body = gunzip(&body)?;
+        }
         Ok(Self {
             status,
             headers,
-            body: response
-                .bytes()
-                .await
-                .map_err(|err| err.with_url(url))?
-                .to_vec(),
+            body,
         })
     }
 
@@ -95,6 +104,27 @@ impl HttpResponse {
     pub fn body(&self) -> &[u8] {
         &self.body
     }
+}
+
+fn is_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("gzip"))
+}
+
+fn gunzip(body: &[u8]) -> Result<Vec<u8>> {
+    let mut decompressed = Vec::new();
+    GzDecoder::new(body)
+        .read_to_end(&mut decompressed)
+        .map_err(|e| {
+            Error::new(
+                ErrorKind::Unexpected,
+                "Failed to decompress gzip response from rest catalog server",
+            )
+            .with_source(e)
+        })?;
+    Ok(decompressed)
 }
 
 #[cfg(test)]
