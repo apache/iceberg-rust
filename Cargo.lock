@@ -2552,7 +2552,8 @@ dependencies = [
 [[package]]
 name = "hive_metastore"
 version = "0.4.0"
-source = "git+https://github.com/Xuanwo/hive_metastore_rs?rev=b904cc7da48d49de060c53a1220ec12def9fcd31#b904cc7da48d49de060c53a1220ec12def9fcd31"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05f1f409c1d648f0f91ef54f9ca112f7130232e4fe27e31a32dcbdc22e768774"
 dependencies = [
  "socket2 0.6.4",
  "tokio",
