@@ -22,14 +22,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
 use super::{
-    SnapshotCommitInput, current_manifests, generate_snapshot_id, manifest_list_path,
-    manifest_path, new_manifest_writer, validate_partition_value, write_snapshot_commit,
+    AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
+    manifest_list_path, validate_partition_value, write_added_manifest, write_snapshot_commit,
 };
 use crate::error::{Result, invalid_data};
-use crate::spec::{
-    DataFile, FormatVersion, ManifestContentType, ManifestEntry, ManifestFile, ManifestStatus,
-    Operation, PartitionSpecRef,
-};
+use crate::spec::{DataFile, ManifestContentType, ManifestFile, Operation, PartitionSpecRef};
 use crate::table::Table;
 use crate::transaction::ActionCommit;
 
@@ -76,18 +73,6 @@ pub(crate) struct SimpleSnapshotProducer {
     owned_artifacts: HashSet<String>,
 }
 
-/// The manifests written for one append's added files.
-///
-/// Reusable while the table's format version is unchanged. Per spec, sequence
-/// number inheritance does not apply to v1 manifests, so one written before a
-/// concurrent upgrade cannot carry the v2 sequence number a retry assigns and
-/// must be rewritten. The schema is not a guard: the manifest's embedded schema
-/// describes the files it was written for, which do not change.
-struct AddedManifests {
-    manifests: Vec<ManifestFile>,
-    format_version: FormatVersion,
-}
-
 struct DataFileGroup<'a> {
     partition_spec: PartitionSpecRef,
     data_files: Vec<&'a DataFile>,
@@ -113,7 +98,17 @@ impl SimpleSnapshotProducer {
 
         let mut manifests = current_manifests(table).await?;
         if !self.intent.data_files.is_empty() {
-            manifests.extend(self.added_manifests(table, snapshot_id).await?);
+            let mut ctx = AttemptContext {
+                table,
+                snapshot_id,
+                commit_uuid: self.commit_uuid,
+                manifest_counter: &mut self.manifest_counter,
+                owned_artifacts: &mut self.owned_artifacts,
+            };
+            manifests.extend(
+                Self::added_manifests(&self.intent.data_files, &mut self.added_manifests, &mut ctx)
+                    .await?,
+            );
         }
 
         let manifest_list_path = self.next_manifest_list_path(table, snapshot_id)?;
@@ -125,6 +120,7 @@ impl SimpleSnapshotProducer {
             properties: self.intent.snapshot_properties.clone(),
             added_files: &self.intent.data_files,
             removed_files: &[],
+            removed_delete_files: &[],
             manifests,
             truncate_full_table: false,
         })
@@ -147,57 +143,45 @@ impl SimpleSnapshotProducer {
     /// Returns the manifests for the added files, writing them only if no
     /// reusable set exists for the current format version.
     async fn added_manifests(
-        &mut self,
-        table: &Table,
-        snapshot_id: i64,
+        data_files: &[DataFile],
+        cache: &mut Option<AddedManifests>,
+        ctx: &mut AttemptContext<'_>,
     ) -> Result<Vec<ManifestFile>> {
-        let format_version = table.metadata().format_version();
+        let format_version = ctx.format_version();
 
-        if let Some(cached) = &self.added_manifests
-            && cached.format_version == format_version
+        if let Some(cached) = cache
+            && cached.format_version() == format_version
         {
-            for manifest in &cached.manifests {
-                if table
-                    .metadata()
-                    .partition_spec_by_id(manifest.partition_spec_id)
-                    .is_none()
-                {
-                    return Err(invalid_data!(
-                        "Cannot find partition spec {} for cached manifest {}",
-                        manifest.partition_spec_id,
-                        manifest.manifest_path
-                    ));
-                }
-            }
-            return Ok(cached.manifests.clone());
+            cached.check_partition_specs(ctx.table)?;
+            return Ok(cached.manifests().to_vec());
         }
 
-        let data_files_by_spec = validated_added_data_files(table, &self.intent.data_files)?;
+        let data_files_by_spec = validated_added_data_files(ctx.table, data_files)?;
 
         // TODO(#3499): roll a group over at the target manifest size, and
         // write the resulting manifests concurrently.
         let mut manifests = Vec::with_capacity(data_files_by_spec.len());
         for group in data_files_by_spec {
-            let path = manifest_path(table, self.commit_uuid, self.manifest_counter)?;
-            self.manifest_counter += 1;
-            // Record ownership before writing: a partial file is an orphan to clean up too.
-            self.owned_artifacts.insert(path.clone());
+            let path = ctx.next_manifest_path()?;
             manifests.push(
                 write_added_manifest(
-                    table,
+                    ctx.table,
                     path,
-                    snapshot_id,
-                    group.partition_spec,
-                    &group.data_files,
+                    ctx.snapshot_id,
+                    ManifestContentType::Data,
+                    group.partition_spec.spec_id(),
+                    group.data_files.iter().copied(),
                 )
                 .await?,
             );
         }
 
-        self.added_manifests = Some(AddedManifests {
-            manifests: manifests.clone(),
-            format_version,
-        });
+        *cache = Some(
+            AddedManifests::builder()
+                .manifests(manifests.clone())
+                .format_version(format_version)
+                .build(),
+        );
         Ok(manifests)
     }
 }
@@ -241,41 +225,6 @@ fn validated_added_data_files<'a>(
             })
         })
         .collect()
-}
-
-/// Writes one data manifest at `path` for `data_files`, all of which must
-/// belong to `partition_spec`, and returns its manifest-list entry.
-async fn write_added_manifest(
-    table: &Table,
-    path: String,
-    snapshot_id: i64,
-    partition_spec: PartitionSpecRef,
-    data_files: &[&DataFile],
-) -> Result<ManifestFile> {
-    let metadata = table.metadata();
-    let mut writer = new_manifest_writer(
-        table,
-        path,
-        snapshot_id,
-        ManifestContentType::Data,
-        metadata.current_schema().clone(),
-        partition_spec,
-    )?;
-    let format_version = metadata.format_version();
-    for data_file in data_files {
-        let builder = ManifestEntry::builder()
-            .status(ManifestStatus::Added)
-            .data_file((*data_file).clone());
-        let entry = if format_version == FormatVersion::V1 {
-            builder.snapshot_id(snapshot_id).build()
-        } else {
-            // For format version > 1, the snapshot id is inherited from the
-            // manifest list, so a rebase does not require rewriting the manifest.
-            builder.build()
-        };
-        writer.add_entry(entry)?;
-    }
-    writer.write_manifest_file().await
 }
 
 #[cfg(test)]
