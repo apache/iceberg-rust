@@ -18,6 +18,7 @@
 //! The module contains the file writer for parquet file format.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
@@ -318,9 +319,12 @@ pub struct ParquetWriter {
 }
 
 /// Used to aggregate min and max value of each column.
+///
+/// A file bound covers every row group. `None` marks a column with a row
+/// group whose bound is unknown, so the file gets no bound for it.
 struct MinMaxColAggregator {
-    lower_bounds: HashMap<i32, Datum>,
-    upper_bounds: HashMap<i32, Datum>,
+    lower_bounds: HashMap<i32, Option<Datum>>,
+    upper_bounds: HashMap<i32, Option<Datum>>,
     // None means at least one non-null row group has no bounding box: file bounds are unknown.
     geo_bounds: HashMap<i32, (PrimitiveType, Option<GeospatialBounds>)>,
     schema: SchemaRef,
@@ -410,26 +414,36 @@ impl MinMaxColAggregator {
         }
     }
 
-    fn update_state_min(&mut self, field_id: i32, datum: Datum) {
-        self.lower_bounds
-            .entry(field_id)
-            .and_modify(|e| {
-                if *e > datum {
-                    *e = datum.clone()
-                }
-            })
-            .or_insert(datum);
+    /// A row group of `field_id` has no statistics.
+    fn drop_bounds(&mut self, field_id: i32) {
+        self.update_state_min(field_id, None);
+        self.update_state_max(field_id, None);
     }
 
-    fn update_state_max(&mut self, field_id: i32, datum: Datum) {
-        self.upper_bounds
-            .entry(field_id)
-            .and_modify(|e| {
-                if *e < datum {
-                    *e = datum.clone()
-                }
-            })
-            .or_insert(datum);
+    fn update_state_min(&mut self, field_id: i32, datum: Option<Datum>) {
+        match self.lower_bounds.entry(field_id) {
+            Entry::Vacant(e) => {
+                e.insert(datum);
+            }
+            Entry::Occupied(mut e) => match (e.get_mut(), datum) {
+                (bound, None) => *bound = None,
+                (Some(bound), Some(datum)) if *bound > datum => *bound = datum,
+                _ => {}
+            },
+        }
+    }
+
+    fn update_state_max(&mut self, field_id: i32, datum: Option<Datum>) {
+        match self.upper_bounds.entry(field_id) {
+            Entry::Vacant(e) => {
+                e.insert(datum);
+            }
+            Entry::Occupied(mut e) => match (e.get_mut(), datum) {
+                (bound, None) => *bound = None,
+                (Some(bound), Some(datum)) if *bound < datum => *bound = datum,
+                _ => {}
+            },
+        }
     }
 
     /// Update bounds from a column chunk.
@@ -450,80 +464,100 @@ impl MinMaxColAggregator {
             ));
         };
 
-        match ty {
-            PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) => {
-                // Null-only row groups do not contribute coordinates.
-                if column.num_values() == 0
-                    || column
-                        .statistics()
-                        .and_then(Statistics::null_count_opt)
-                        .is_some_and(|nulls| nulls == column.num_values() as u64)
-                {
-                    return Ok(());
-                }
-                // Parquet bounds already account for the logical type's edge interpolation.
-                let bbox = column
-                    .geo_statistics()
-                    .and_then(|stats| stats.bounding_box());
-                self.geo_bounds
-                    .entry(field_id)
-                    .and_modify(|(_, state)| {
-                        if let (Some(bounds), Some(bbox)) = (state.as_mut(), bbox) {
-                            bounds.merge(bbox);
-                        } else {
-                            *state = None;
-                        }
-                    })
-                    .or_insert_with(|| (ty.clone(), bbox.map(GeospatialBounds::from)));
-                return Ok(());
-            }
-            _ => {}
+        // Null-only row groups do not contribute values.
+        if column.num_values() == 0
+            || column
+                .statistics()
+                .and_then(Statistics::null_count_opt)
+                .is_some_and(|nulls| nulls == column.num_values() as u64)
+        {
+            return Ok(());
         }
+
+        if let PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) = ty {
+            // Parquet bounds already account for the logical type's edge interpolation.
+            let bbox = column
+                .geo_statistics()
+                .and_then(|stats| stats.bounding_box());
+            self.geo_bounds
+                .entry(field_id)
+                .and_modify(|(_, state)| {
+                    if let (Some(bounds), Some(bbox)) = (state.as_mut(), bbox) {
+                        bounds.merge(bbox);
+                    } else {
+                        *state = None;
+                    }
+                })
+                .or_insert_with(|| (ty.clone(), bbox.map(GeospatialBounds::from)));
+            return Ok(());
+        }
+
         let Some(value) = column.statistics() else {
+            self.drop_bounds(field_id);
             return Ok(());
         };
         let ty = ty.clone();
 
-        if value.min_is_exact() {
-            let Some(min_datum) = get_parquet_stat_min_as_datum(&ty, value)? else {
-                return Err(Error::new(
-                    ErrorKind::Unexpected,
-                    format!("Statistics {value} is not match with field type {ty}."),
-                ));
+        // A truncated string or binary min is a prefix of the min, and a
+        // truncated max is a prefix with its last character incremented, so
+        // both are still bounds. A truncated fixed value has the wrong length.
+        // Deprecated min and max fields compare bytes as signed.
+        let truncated_is_bound = matches!(ty, PrimitiveType::String | PrimitiveType::Binary)
+            && !value.is_min_max_deprecated();
+        let min_datum =
+            if value.min_bytes_opt().is_some() && (value.min_is_exact() || truncated_is_bound) {
+                let Some(min_datum) = get_parquet_stat_min_as_datum(&ty, value)? else {
+                    return Err(Error::new(
+                        ErrorKind::Unexpected,
+                        format!("Statistics {value} is not match with field type {ty}."),
+                    ));
+                };
+                Some(min_datum)
+            } else {
+                None
             };
-
-            // Iceberg bounds must not be NaN.
-            if !min_datum.is_nan() {
-                self.update_state_min(field_id, min_datum);
-            }
+        // Iceberg bounds must not be NaN.
+        if !min_datum.as_ref().is_some_and(Datum::is_nan) {
+            self.update_state_min(field_id, min_datum);
         }
 
-        if value.max_is_exact() {
-            let Some(max_datum) = get_parquet_stat_max_as_datum(&ty, value)? else {
-                return Err(Error::new(
-                    ErrorKind::Unexpected,
-                    format!("Statistics {value} is not match with field type {ty}."),
-                ));
+        let max_datum =
+            if value.max_bytes_opt().is_some() && (value.max_is_exact() || truncated_is_bound) {
+                let Some(max_datum) = get_parquet_stat_max_as_datum(&ty, value)? else {
+                    return Err(Error::new(
+                        ErrorKind::Unexpected,
+                        format!("Statistics {value} is not match with field type {ty}."),
+                    ));
+                };
+                Some(max_datum)
+            } else {
+                None
             };
-
-            if !max_datum.is_nan() {
-                self.update_state_max(field_id, max_datum);
-            }
+        if !max_datum.as_ref().is_some_and(Datum::is_nan) {
+            self.update_state_max(field_id, max_datum);
         }
 
         Ok(())
     }
 
     /// Returns lower and upper bounds
-    fn produce(mut self) -> (HashMap<i32, Datum>, HashMap<i32, Datum>) {
+    fn produce(self) -> (HashMap<i32, Datum>, HashMap<i32, Datum>) {
+        let known = |bounds: HashMap<i32, Option<Datum>>| -> HashMap<i32, Datum> {
+            bounds
+                .into_iter()
+                .filter_map(|(field_id, bound)| Some((field_id, bound?)))
+                .collect()
+        };
+        let (mut lower_bounds, mut upper_bounds) =
+            (known(self.lower_bounds), known(self.upper_bounds));
         for (field_id, (ty, bounds)) in self.geo_bounds {
             if let Some(bounds) = bounds {
                 let (lower, upper) = bounds.into_datums(ty);
-                self.lower_bounds.insert(field_id, lower);
-                self.upper_bounds.insert(field_id, upper);
+                lower_bounds.insert(field_id, lower);
+                upper_bounds.insert(field_id, upper);
             }
         }
-        (self.lower_bounds, self.upper_bounds)
+        (lower_bounds, upper_bounds)
     }
 }
 
@@ -888,6 +922,7 @@ mod tests {
     use parquet::basic::{
         BrotliLevel, Compression, EdgeInterpolationAlgorithm, GzipLevel, LogicalType, ZstdLevel,
     };
+    use parquet::data_type::{ByteArray, FixedLenByteArray};
     use parquet::file::statistics::ValueStatistics;
     use parquet::schema::types::ColumnPath;
     use parquet_geospatial::testing::wkb_point_xy;
@@ -1073,6 +1108,61 @@ mod tests {
         let mut visitor = IndexByParquetPathName::new();
         let err = visit_schema(&schema, &mut visitor).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{err}");
+    }
+
+    /// Strings longer than parquet's 64 byte statistics are the min of one row
+    /// group and the max of the other. The file bounds still cover them.
+    #[tokio::test]
+    async fn test_truncated_statistics_bound_the_file() -> Result<()> {
+        let temp_dir = TempDir::new().unwrap();
+        let file_io = FileIO::new_with_fs();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("s", DataType::Utf8, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )])),
+        ]));
+        let low = "a".repeat(100);
+        let high = "z".repeat(100);
+        let values = [low.as_str(), "c", "b", high.as_str()];
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(arrow_array::StringArray::from(values.to_vec())) as ArrayRef,
+            ])?;
+        let output_file =
+            file_io.new_output(format!("{}/bounds.parquet", temp_dir.path().display()))?;
+        let mut pw = ParquetWriterBuilder::new(
+            WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2))
+                .build(),
+            Arc::new(schema.as_ref().try_into().unwrap()),
+        )
+        .build(output_file)
+        .await?;
+        pw.write(&batch).await?;
+        let data_file = pw
+            .close()
+            .await?
+            .into_iter()
+            .next()
+            .unwrap()
+            .content(DataContentType::Data)
+            .partition(Struct::empty())
+            .partition_spec_id(0)
+            .build()
+            .unwrap();
+
+        // parquet truncates statistics to 64 bytes and increments the last
+        // character of a truncated max.
+        assert_eq!(
+            data_file.lower_bounds(),
+            &HashMap::from([(1, Datum::string("a".repeat(64)))])
+        );
+        assert_eq!(
+            data_file.upper_bounds(),
+            &HashMap::from([(1, Datum::string(format!("{}{{", "z".repeat(63))))])
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -3069,6 +3159,25 @@ mod tests {
         Ok(())
     }
 
+    fn column_chunk(
+        schema: &SchemaRef,
+        column: usize,
+        statistics: Option<Statistics>,
+        num_values: i64,
+    ) -> ColumnChunkMetaData {
+        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&schema_to_arrow_schema(schema).unwrap())
+            .unwrap();
+        let builder =
+            ColumnChunkMetaData::builder(parquet_schema.column(column)).set_num_values(num_values);
+        match statistics {
+            Some(statistics) => builder.set_statistics(statistics),
+            None => builder,
+        }
+        .build()
+        .unwrap()
+    }
+
     #[test]
     fn test_min_max_aggregator() {
         let schema = Arc::new(
@@ -3082,35 +3191,167 @@ mod tests {
                 .build()
                 .expect("Failed to create schema"),
         );
-        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
-            .convert(&schema_to_arrow_schema(&schema).unwrap())
-            .unwrap();
-        let mut min_max_agg = MinMaxColAggregator::new(schema);
-        let create_statistics = |min, max| {
-            ColumnChunkMetaData::builder(parquet_schema.column(0))
-                .set_statistics(Statistics::Int32(ValueStatistics::new(
-                    min, max, None, None, false,
-                )))
-                .build()
-                .unwrap()
+        let mut min_max_agg = MinMaxColAggregator::new(schema.clone());
+        let create_statistics = |min, max, null_count| {
+            column_chunk(
+                &schema,
+                0,
+                Some(Statistics::Int32(ValueStatistics::new(
+                    min,
+                    Some(max),
+                    None,
+                    Some(null_count),
+                    false,
+                ))),
+                2,
+            )
         };
         min_max_agg
-            .update(0, &create_statistics(None, Some(42)))
+            .update(0, &create_statistics(Some(0), 42, 0))
             .unwrap();
         min_max_agg
-            .update(0, &create_statistics(Some(0), Some(i32::MAX)))
+            .update(0, &create_statistics(Some(i32::MIN), i32::MAX, 0))
             .unwrap();
+        // A non-null row group without a min leaves the lower bound unknown.
         min_max_agg
-            .update(0, &create_statistics(Some(i32::MIN), None))
-            .unwrap();
-        min_max_agg
-            .update(0, &create_statistics(None, None))
+            .update(0, &create_statistics(None, 7, 1))
             .unwrap();
 
         let (lower_bounds, upper_bounds) = min_max_agg.produce();
 
-        assert_eq!(lower_bounds, HashMap::from([(0, Datum::int(i32::MIN))]));
+        assert_eq!(lower_bounds, HashMap::new());
         assert_eq!(upper_bounds, HashMap::from([(0, Datum::int(i32::MAX))]));
+    }
+
+    #[test]
+    fn test_min_max_aggregator_skips_null_row_groups() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "s", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let mut min_max_agg = MinMaxColAggregator::new(schema.clone());
+        let null_statistics =
+            Statistics::ByteArray(ValueStatistics::new(None, None, None, Some(3), false));
+        min_max_agg
+            .update(1, &column_chunk(&schema, 0, Some(null_statistics), 3))
+            .unwrap();
+        min_max_agg
+            .update(1, &column_chunk(&schema, 0, None, 0))
+            .unwrap();
+        let statistics = Statistics::ByteArray(ValueStatistics::new(
+            Some(ByteArray::from("a")),
+            Some(ByteArray::from("b")),
+            None,
+            Some(0),
+            false,
+        ));
+        min_max_agg
+            .update(1, &column_chunk(&schema, 0, Some(statistics), 2))
+            .unwrap();
+
+        assert_eq!(
+            min_max_agg.produce(),
+            (
+                HashMap::from([(1, Datum::string("a"))]),
+                HashMap::from([(1, Datum::string("b"))])
+            )
+        );
+    }
+
+    fn fixed_and_string_schema() -> SchemaRef {
+        Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "f", Type::Primitive(PrimitiveType::Fixed(65))).into(),
+                    NestedField::required(2, "s", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        )
+    }
+
+    /// parquet truncates every min of a fixed column longer than 64 bytes. It
+    /// keeps a max exact only when its 64 byte prefix cannot be incremented.
+    #[test]
+    fn test_min_max_aggregator_truncated_fixed_drops_bounds() {
+        let schema = fixed_and_string_schema();
+        let mut min_max_agg = MinMaxColAggregator::new(schema.clone());
+        let create_statistics = |min: Vec<u8>, max: Vec<u8>, max_is_exact: bool| {
+            column_chunk(
+                &schema,
+                0,
+                Some(Statistics::FixedLenByteArray(
+                    ValueStatistics::new(
+                        Some(FixedLenByteArray::from(min)),
+                        Some(FixedLenByteArray::from(max)),
+                        None,
+                        None,
+                        false,
+                    )
+                    .with_min_is_exact(false)
+                    .with_max_is_exact(max_is_exact),
+                )),
+                1,
+            )
+        };
+        min_max_agg
+            .update(1, &create_statistics(vec![0; 64], vec![1; 64], false))
+            .unwrap();
+        let mut exact_max = vec![0xFF; 64];
+        exact_max.push(1);
+        min_max_agg
+            .update(1, &create_statistics(vec![0xFF; 64], exact_max, true))
+            .unwrap();
+
+        assert_eq!(min_max_agg.produce(), (HashMap::new(), HashMap::new()));
+    }
+
+    #[test]
+    fn test_min_max_aggregator_row_group_without_statistics_drops_bounds() {
+        let schema = fixed_and_string_schema();
+        let mut min_max_agg = MinMaxColAggregator::new(schema.clone());
+        min_max_agg
+            .update(2, &column_chunk(&schema, 1, None, 1))
+            .unwrap();
+        let statistics = Statistics::ByteArray(ValueStatistics::new(
+            Some(ByteArray::from("a")),
+            Some(ByteArray::from("b")),
+            None,
+            None,
+            false,
+        ));
+        min_max_agg
+            .update(2, &column_chunk(&schema, 1, Some(statistics), 1))
+            .unwrap();
+
+        assert_eq!(min_max_agg.produce(), (HashMap::new(), HashMap::new()));
+    }
+
+    /// Deprecated min and max fields order bytes as signed, so "\u{e9}" < "a".
+    #[test]
+    fn test_min_max_aggregator_deprecated_string_statistics_drop_bounds() {
+        let schema = fixed_and_string_schema();
+        let mut min_max_agg = MinMaxColAggregator::new(schema.clone());
+        let statistics = Statistics::ByteArray(
+            ValueStatistics::new(
+                Some(ByteArray::from("\u{e9}")),
+                Some(ByteArray::from("a")),
+                None,
+                None,
+                true,
+            )
+            .with_min_is_exact(false)
+            .with_max_is_exact(false),
+        );
+        min_max_agg
+            .update(2, &column_chunk(&schema, 1, Some(statistics), 2))
+            .unwrap();
+
+        assert_eq!(min_max_agg.produce(), (HashMap::new(), HashMap::new()));
     }
 
     #[test]
@@ -3125,25 +3366,34 @@ mod tests {
                 .build()
                 .expect("Failed to create schema"),
         );
-        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
-            .convert(&schema_to_arrow_schema(&schema).unwrap())
-            .unwrap();
-        let mut min_max_agg = MinMaxColAggregator::new(schema);
+        let mut min_max_agg = MinMaxColAggregator::new(schema.clone());
         let float_stats = |min, max| {
-            ColumnChunkMetaData::builder(parquet_schema.column(0))
-                .set_statistics(Statistics::Float(ValueStatistics::new(
-                    min, max, None, None, false,
-                )))
-                .build()
-                .unwrap()
+            column_chunk(
+                &schema,
+                0,
+                Some(Statistics::Float(ValueStatistics::new(
+                    min,
+                    max,
+                    None,
+                    Some(0),
+                    false,
+                ))),
+                1,
+            )
         };
         let double_stats = |min, max| {
-            ColumnChunkMetaData::builder(parquet_schema.column(1))
-                .set_statistics(Statistics::Double(ValueStatistics::new(
-                    min, max, None, None, false,
-                )))
-                .build()
-                .unwrap()
+            column_chunk(
+                &schema,
+                1,
+                Some(Statistics::Double(ValueStatistics::new(
+                    min,
+                    max,
+                    None,
+                    Some(0),
+                    false,
+                ))),
+                1,
+            )
         };
 
         min_max_agg
