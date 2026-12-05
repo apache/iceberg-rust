@@ -35,7 +35,7 @@ use crate::spec::{TableMetadata, TableMetadataBuilder};
 use crate::table::Table;
 use crate::{
     Catalog, CatalogBuilder, MetadataLocation, Namespace, NamespaceIdent, Result, TableCommit,
-    TableCreation, TableIdent, delete_removed_metadata_files,
+    TableCreation, TableIdent, UpdateTableResult, delete_removed_metadata_files,
 };
 
 /// Memory catalog warehouse location
@@ -400,7 +400,7 @@ impl Catalog for MemoryCatalog {
     }
 
     /// Update a table in the catalog.
-    async fn update_table(&self, commit: TableCommit) -> Result<Table> {
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         let mut root_namespace_state = self.root_namespace_state.lock().await;
 
         let current_table = self
@@ -430,7 +430,10 @@ impl Catalog for MemoryCatalog {
         )
         .await;
 
-        Ok(updated_table)
+        Ok(UpdateTableResult::builder()
+            .metadata_location(metadata_location.to_string())
+            .metadata(updated_table.metadata_ref())
+            .build())
     }
 }
 

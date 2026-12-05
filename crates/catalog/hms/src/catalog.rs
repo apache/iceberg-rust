@@ -32,7 +32,7 @@ use iceberg::spec::{TableMetadata, TableMetadataBuilder};
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, Result,
-    Runtime, TableCommit, TableCreation, TableIdent,
+    Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
 };
 use volo_thrift::MaybeException;
 
@@ -742,7 +742,7 @@ impl Catalog for HmsCatalog {
         ))
     }
 
-    async fn update_table(&self, _commit: TableCommit) -> Result<Table> {
+    async fn update_table(&self, _commit: TableCommit) -> Result<UpdateTableResult> {
         Err(Error::new(
             ErrorKind::FeatureUnsupported,
             "Updating a table is not supported yet",

@@ -30,6 +30,7 @@ use crate::runtime::Runtime;
 use crate::scan::TableScanBuilder;
 use crate::spec::{
     ManifestListReader, ManifestReader, SchemaRef, SnapshotRef, TableMetadata, TableMetadataRef,
+    TableProperties,
 };
 use crate::{Result, TableIdent};
 
@@ -192,6 +193,7 @@ impl TableBuilder {
             object_cache,
             runtime,
             encryption_manager,
+            kms_client: kms_client.map(KmsClient),
         })
     }
 }
@@ -207,6 +209,18 @@ pub struct Table {
     object_cache: Arc<ObjectCache>,
     runtime: Runtime,
     encryption_manager: Option<Arc<EncryptionManager>>,
+    kms_client: Option<KmsClient>,
+}
+
+/// A table's KMS client, left out of its `Debug` output as
+/// [`EncryptionManager`] leaves it out.
+#[derive(Clone)]
+struct KmsClient(Arc<dyn KeyManagementClient>);
+
+impl std::fmt::Debug for KmsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KmsClient")
+    }
 }
 
 impl Table {
@@ -214,6 +228,43 @@ impl Table {
     pub(crate) fn with_metadata(mut self, metadata: TableMetadataRef) -> Self {
         self.metadata = metadata;
         self
+    }
+
+    /// Returns this table with a commit's `metadata`, and an encryption manager
+    /// rebuilt from it with this table's KMS client.
+    pub(crate) fn with_committed_metadata(
+        &self,
+        metadata: TableMetadataRef,
+        metadata_location: String,
+    ) -> Table {
+        // Without a key id there is no manager to build, nor a KMS client to
+        // warn about.
+        let kms_client = self
+            .kms_client
+            .as_ref()
+            .filter(|_| {
+                (metadata.properties()).contains_key(TableProperties::PROPERTY_ENCRYPTION_KEY_ID)
+            })
+            .map(|kms| &kms.0);
+        // The commit is saved, so a manager that can't be built must not fail it.
+        let encryption_manager = EncryptionManager::from_table_metadata(kms_client, &metadata)
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    "Keeping the encryption manager of table {} after a commit: {err}",
+                    self.identifier
+                );
+                self.encryption_manager.clone()
+            });
+        Table {
+            metadata,
+            metadata_location: Some(metadata_location),
+            object_cache: Arc::new(
+                self.object_cache
+                    .with_encryption_manager(encryption_manager.clone()),
+            ),
+            encryption_manager,
+            ..self.clone()
+        }
     }
 
     /// Sets the [`Table`] metadata location and returns an updated instance.
@@ -671,5 +722,19 @@ mod tests {
             .build()
             .unwrap();
         assert!(table.encryption_manager().is_none());
+    }
+
+    #[tokio::test]
+    async fn table_debug_omits_the_kms_client() {
+        let table = Table::builder()
+            .file_io(FileIO::new_with_memory())
+            .metadata(load_test_metadata("TableMetadataV3ValidMinimal.json"))
+            .identifier(TableIdent::from_strs(["ns", "plain"]).unwrap())
+            .kms_client(make_kms())
+            .runtime(Runtime::try_current().unwrap())
+            .build()
+            .unwrap();
+
+        assert!(!format!("{table:?}").contains("MemoryKeyManagementClient"));
     }
 }
