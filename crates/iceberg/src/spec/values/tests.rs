@@ -1942,36 +1942,23 @@ fn test_datum_long_convert_to_timestamptz() {
 }
 
 #[test]
-fn test_datum_decimal_convert_to_long() {
-    let datum = Datum::decimal(decimal_new(12345, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::long(12345);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_decimal_convert_to_long_above_max() {
-    let datum = Datum::decimal(decimal_from_i128_with_scale(LONG_MAX as i128 + 1, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Long, PrimitiveLiteral::AboveMax);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_decimal_convert_to_long_below_min() {
-    let datum = Datum::decimal(decimal_from_i128_with_scale(LONG_MIN as i128 - 1, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Long, PrimitiveLiteral::BelowMin);
-
-    assert_eq!(result, expected);
+fn test_datum_decimal_convert_to_long_fails() {
+    for decimal in [
+        decimal_new(12345, 0),
+        decimal_new(150, 2),
+        decimal_from_i128_with_scale(LONG_MAX as i128 + 1, 0),
+        decimal_from_i128_with_scale(LONG_MIN as i128 - 1, 0),
+    ] {
+        let datum = Datum::decimal(decimal).unwrap();
+        assert_eq!(
+            datum
+                .to(&Primitive(PrimitiveType::Long))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DataInvalid,
+            "{decimal}"
+        );
+    }
 }
 
 #[test]

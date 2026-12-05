@@ -1171,9 +1171,6 @@ impl Datum {
                         Ok(Datum::timestamptz_micros(*val))
                     }
                     // Let's wait with nano's until this clears up: https://github.com/apache/iceberg/pull/11775
-                    (PrimitiveLiteral::Int128(val), _, PrimitiveType::Long) => {
-                        Ok(Datum::i128_to_i64(*val))
-                    }
                     (
                         PrimitiveLiteral::Int128(val),
                         PrimitiveType::Decimal {
