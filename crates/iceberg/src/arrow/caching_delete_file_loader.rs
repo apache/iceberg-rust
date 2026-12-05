@@ -32,8 +32,6 @@ use crate::arrow::{arrow_primitive_to_literal, arrow_schema_to_schema};
 use crate::delete_vector::DeleteVector;
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::invalid_data;
-use crate::expr::Predicate::AlwaysTrue;
-use crate::expr::{Predicate, Reference};
 use crate::io::FileIO;
 use crate::runtime::Runtime;
 use crate::scan::{ArrowRecordBatchStream, FileScanTaskDeleteFile};
@@ -43,6 +41,58 @@ use crate::spec::{
     VariantType, visit_schema_with_partner,
 };
 use crate::{Error, ErrorKind, Result};
+
+/// A single composite equality-delete key: one entry per column, in the
+/// column order of [`EqDeleteSet::fields`]. `None` encodes a SQL null.
+#[derive(Hash, Eq, PartialEq, Debug, Clone)]
+pub(crate) struct EqDeleteKey(pub(crate) Vec<Option<Datum>>);
+
+/// The parsed contents of equality-delete files sharing one column layout.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EqDeleteSet {
+    pub(crate) keys: HashSet<EqDeleteKey>,
+    pub(crate) fields: Vec<(String, i32, Type)>,
+}
+
+impl EqDeleteSet {
+    fn new(fields: Vec<(String, i32, Type)>) -> Self {
+        Self {
+            keys: HashSet::new(),
+            fields,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Check if the layout of `other` matches `self`'s layout by Id and Type.
+    pub(crate) fn layout_matches(&self, other: &EqDeleteSet) -> bool {
+        self.fields.len() == other.fields.len()
+            && self
+                .fields
+                .iter()
+                .zip(other.fields.iter())
+                .all(|((_, id, ty), (_, other_id, other_ty))| id == other_id && ty == other_ty)
+    }
+
+    /// Merges `other`'s keys into this set if the layouts match, errors if
+    /// they do not match.
+    pub(crate) fn union(&mut self, other: &EqDeleteSet) -> Result<()> {
+        if !self.layout_matches(other) {
+            return Err(Error::new(
+                ErrorKind::Unexpected,
+                format!(
+                    "Cannot union equality-delete sets with different layouts: \
+                     {:?} vs {:?}",
+                    self.fields, other.fields
+                ),
+            ));
+        }
+        self.keys.extend(other.keys.iter().cloned());
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct CachingDeleteFileLoader {
@@ -65,7 +115,7 @@ enum DeleteFileContext {
     FreshEqDel {
         batch_stream: ArrowRecordBatchStream,
         equality_ids: HashSet<i32>,
-        sender: tokio::sync::oneshot::Sender<Predicate>,
+        sender: tokio::sync::oneshot::Sender<Arc<EqDeleteSet>>,
     },
     // A V3 deletion vector: the raw deletion-vector-v1 blob bytes, the data file whose rows it
     // deletes, and the manifest's expected cardinality. The blob is decoded and validated in the
@@ -133,17 +183,17 @@ impl CachingDeleteFileLoader {
     ///    another concurrently processing data file scan task. If it is, we skip it.
     ///    If not, the DeleteFilter is updated to contain a notifier to prevent other data file
     ///    tasks from starting to load the same equality delete file. We spawn a task to load
-    ///    the EQ delete's record batch stream, convert it to a predicate, update the delete filter,
-    ///    and notify any task that was waiting for it.
+    ///    the EQ delete's record batch stream, convert it to an equality-delete set, update the
+    ///    delete filter, and notify any task that was waiting for it.
     ///  * For a V3 deletion vector, the load phase reads the blob's byte range directly from its
     ///    Puffin file (decrypting first if the entry carries key metadata), and the parse phase
     ///    decodes it into a single `DeleteVector`.
     ///  * The parse phase parses each record batch stream according to its associated data type.
     ///    The result of this is a map of data file paths to delete vectors for the positional
     ///    delete tasks, or a single (data file path, delete vector) pair for a deletion vector
-    ///    task. For equality delete file tasks, this results in an unbound Predicate.
-    ///  * The unbound Predicates resulting from equality deletes are sent to their associated oneshot
-    ///    channel to store them in the right place in the delete file managers state.
+    ///    task. For equality delete file tasks, this results in an equality-delete set.
+    ///  * The equality-delete sets resulting from equality deletes are sent to their associated
+    ///    oneshot channel to store them in the right place in the delete file managers state.
     ///  * The results of all of these futures are awaited on in parallel with the specified
     ///    level of concurrency and collected into a vec. We then combine all the delete
     ///    vector maps that resulted from any positional delete or delete vector files into a
@@ -165,7 +215,7 @@ impl CachingDeleteFileLoader {
     ///                     Pos Del                       Del Vec                    EQ Del
     ///                       |                             |                          |
     ///              [parse pos del stream]         [parse del vec puffin]       [parse eq del]
-    ///          HashMap<String, RoaringTreeMap>        DeleteVector             (Predicate, Sender)
+    ///          HashMap<String, RoaringTreeMap>        DeleteVector             (EqDeleteSet, Sender)
     ///                       |                             |                          |
     ///                       |                             |                 [persist to state]
     ///                       |                             |                          ()
@@ -308,7 +358,18 @@ impl CachingDeleteFileLoader {
             }
 
             DataContentType::EqualityDeletes => {
-                let equality_ids_vec = task.equality_ids().unwrap().to_vec();
+                let equality_ids_vec = task
+                    .equality_ids()
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::DataInvalid,
+                            format!(
+                                "Equality delete file '{}' is missing equality_ids",
+                                task.file_path()
+                            ),
+                        )
+                    })?
+                    .to_vec();
                 // Check the ids before claiming the load, so this error does not leave the file
                 // `Loading` for later reads of it.
                 validate_equality_ids(&schema, &equality_ids_vec)?;
@@ -483,16 +544,16 @@ impl CachingDeleteFileLoader {
                 batch_stream,
                 equality_ids,
             } => {
-                let predicate =
+                let eq_delete_set =
                     Self::parse_equality_deletes_record_batch_stream(batch_stream, equality_ids)
                         .await?;
 
                 sender
-                    .send(predicate)
-                    .map_err(|err| {
+                    .send(Arc::new(eq_delete_set))
+                    .map_err(|_| {
                         Error::new(
                             ErrorKind::Unexpected,
-                            "Could not send eq delete predicate to state",
+                            "Could not send eq delete set to state",
                         )
                     })
                     .map(|_| ParsedDeleteFileContext::EqDel)
@@ -603,8 +664,8 @@ impl CachingDeleteFileLoader {
     async fn parse_equality_deletes_record_batch_stream(
         mut stream: ArrowRecordBatchStream,
         equality_ids: HashSet<i32>,
-    ) -> Result<Predicate> {
-        let mut row_predicates = Vec::new();
+    ) -> Result<EqDeleteSet> {
+        let mut eq_delete_set: Option<EqDeleteSet> = None;
         let mut batch_schema_iceberg: Option<Schema> = None;
         let accessor = EqDelRecordBatchPartnerAccessor;
 
@@ -612,7 +673,7 @@ impl CachingDeleteFileLoader {
             let record_batch = record_batch?;
 
             if record_batch.num_columns() == 0 {
-                return Ok(AlwaysTrue);
+                return Ok(EqDeleteSet::new(Vec::new()));
             }
 
             let schema = match &batch_schema_iceberg {
@@ -630,55 +691,36 @@ impl CachingDeleteFileLoader {
             let mut processor = EqDelColumnProcessor::new(&equality_ids, schema);
             visit_schema_with_partner(schema, &root_array, &mut processor, &accessor)?;
 
-            let mut datum_columns_with_names = processor.finish()?;
-            if datum_columns_with_names.is_empty() {
+            let mut datum_columns = processor.finish()?;
+            if datum_columns.is_empty() {
                 continue;
             }
 
-            // Iceberg spec (Equality Delete Files): a null data value never equals a non-null
-            // delete value, so a row with a null equality column must be kept. Build the keep
-            // predicate as `col IS NULL OR col != v` (`col IS NOT NULL` for a null delete value);
-            // a bare `col != v` drops nulls.
+            let eq_delete_set = eq_delete_set.get_or_insert_with(|| {
+                let fields = datum_columns
+                    .iter()
+                    .map(|(_, name, id, field_type)| (name.clone(), *id, field_type.clone()))
+                    .collect();
+                EqDeleteSet::new(fields)
+            });
+
+            // Each delete record is one composite key tuple over all equality columns, in
+            // `fields` order. A null cell is a first-class tuple element (`None`): per the
+            // Iceberg spec a null data value equals only a null delete value.
             #[allow(clippy::len_zero)]
-            while datum_columns_with_names[0].0.len() > 0 {
-                let mut row_keep_predicate = Predicate::AlwaysFalse;
-                for &mut (ref mut column, ref field_name) in &mut datum_columns_with_names {
-                    if let Some(item) = column.next() {
-                        let reference = Reference::new(field_name.clone());
-                        let cell_keep_predicate = if let Some(datum) = item? {
-                            reference
-                                .clone()
-                                .is_null()
-                                .or(reference.not_equal_to(datum.clone()))
-                        } else {
-                            reference.is_not_null()
-                        };
-                        row_keep_predicate = row_keep_predicate.or(cell_keep_predicate);
+            while datum_columns[0].0.len() > 0 {
+                let mut key = Vec::with_capacity(datum_columns.len());
+                for (column, _, _, _) in datum_columns.iter_mut() {
+                    match column.next() {
+                        Some(item) => key.push(item?),
+                        None => key.push(None),
                     }
                 }
-                row_predicates.push(row_keep_predicate);
+                eq_delete_set.keys.insert(EqDeleteKey(key));
             }
         }
 
-        // All row predicates are combined to a single predicate by creating a balanced binary tree.
-        // Using a simple fold would result in a deeply nested predicate that can cause a stack overflow.
-        while row_predicates.len() > 1 {
-            let mut next_level = Vec::with_capacity(row_predicates.len().div_ceil(2));
-            let mut iter = row_predicates.into_iter();
-            while let Some(p1) = iter.next() {
-                if let Some(p2) = iter.next() {
-                    next_level.push(p1.and(p2));
-                } else {
-                    next_level.push(p1);
-                }
-            }
-            row_predicates = next_level;
-        }
-
-        match row_predicates.pop() {
-            Some(p) => Ok(p),
-            None => Ok(AlwaysTrue),
-        }
+        Ok(eq_delete_set.unwrap_or_else(|| EqDeleteSet::new(Vec::new())))
     }
 }
 
@@ -717,7 +759,7 @@ fn push_struct_nulls_down(array: &ArrayRef) -> Result<ArrayRef> {
 struct EqDelColumnProcessor<'a> {
     equality_ids: &'a HashSet<i32>,
     schema: &'a Schema,
-    collected_columns: Vec<(ArrayRef, String, Type)>,
+    collected_columns: Vec<(ArrayRef, String, i32, Type)>,
 }
 
 impl<'a> EqDelColumnProcessor<'a> {
@@ -736,11 +778,13 @@ impl<'a> EqDelColumnProcessor<'a> {
         Vec<(
             Box<dyn ExactSizeIterator<Item = Result<Option<Datum>>>>,
             String,
+            i32,
+            Type,
         )>,
     > {
         self.collected_columns
             .into_iter()
-            .map(|(array, field_name, field_type)| {
+            .map(|(array, field_name, field_id, field_type)| {
                 let primitive_type = field_type
                     .as_primitive_type()
                     .ok_or_else(|| {
@@ -765,7 +809,7 @@ impl<'a> EqDelColumnProcessor<'a> {
                         .transpose()
                     }));
 
-                Ok((datum_iterator, field_name))
+                Ok((datum_iterator, field_name, field_id, field_type))
             })
             .collect::<Result<Vec<_>>>()
     }
@@ -791,6 +835,7 @@ impl SchemaWithPartnerVisitor<ArrayRef> for EqDelColumnProcessor<'_> {
             self.collected_columns.push((
                 partner.clone(),
                 name.to_string(),
+                field.id,
                 field.field_type.as_ref().clone(),
             ));
         }
@@ -908,7 +953,7 @@ mod tests {
         Storage, StorageConfig, StorageFactory,
     };
     use crate::scan::FileScanTaskDeleteFile;
-    use crate::spec::{DataContentType, DataFileFormat, Schema};
+    use crate::spec::{DataContentType, DataFileFormat, Datum, PrimitiveType, Schema, Type};
     use crate::test_utils::encode_dv_blob;
 
     #[test]
@@ -979,9 +1024,31 @@ mod tests {
         .await
         .expect("error parsing batch stream");
 
-        let expected = "((((((y IS NULL) OR (y != 1)) OR ((z IS NULL) OR (z != 100))) OR ((a IS NULL) OR (a != \"HELP\"))) OR ((s.sa IS NULL) OR (s.sa != 4))) OR ((b IS NULL) OR (b != 62696E6172795F64617461))) AND ((((((y IS NULL) OR (y != 2)) OR (z IS NOT NULL)) OR (a IS NOT NULL)) OR ((s.sa IS NULL) OR (s.sa != 5))) OR (b IS NOT NULL))".to_string();
+        assert_eq!(parsed_eq_delete.fields, vec![
+            ("y".to_string(), 2, Type::Primitive(PrimitiveType::Long)),
+            ("z".to_string(), 3, Type::Primitive(PrimitiveType::Long)),
+            ("a".to_string(), 4, Type::Primitive(PrimitiveType::String)),
+            ("s.sa".to_string(), 6, Type::Primitive(PrimitiveType::Int)),
+            ("b".to_string(), 8, Type::Primitive(PrimitiveType::Binary)),
+        ]);
 
-        assert_eq!(parsed_eq_delete.to_string(), expected);
+        let expected_keys = HashSet::from([
+            EqDeleteKey(vec![
+                Some(Datum::long(1)),
+                Some(Datum::long(100)),
+                Some(Datum::string("HELP")),
+                Some(Datum::int(4)),
+                Some(Datum::binary(b"binary_data".to_vec())),
+            ]),
+            EqDeleteKey(vec![
+                Some(Datum::long(2)),
+                None,
+                None,
+                Some(Datum::int(5)),
+                None,
+            ]),
+        ]);
+        assert_eq!(parsed_eq_delete.keys, expected_keys);
     }
 
     // An equality delete keyed on a nullable column must not delete rows whose value in that
@@ -989,7 +1056,7 @@ mod tests {
     // delete value. Mirrors Iceberg-Java's
     // TestSparkReaderDeletes.testEqualityDeleteWithSchemaEvolution.
     #[tokio::test]
-    async fn test_equality_delete_predicate_preserves_null_rows() {
+    async fn test_equality_delete_set_preserves_null_rows() {
         let schema = Arc::new(arrow_schema::Schema::new(vec![simple_field(
             "status",
             DataType::Utf8,
@@ -1003,23 +1070,28 @@ mod tests {
             .unwrap();
         let stream: ArrowRecordBatchStream = futures::stream::iter(vec![Ok(batch)]).boxed();
 
-        let predicate = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
+        let set = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             stream,
             HashSet::from_iter(vec![3]),
         )
         .await
         .expect("error parsing equality delete stream");
 
+        assert_eq!(set.fields, vec![(
+            "status".to_string(),
+            3,
+            Type::Primitive(PrimitiveType::String)
+        )]);
         assert_eq!(
-            predicate.to_string(),
-            "(status IS NULL) OR (status != \"INACTIVE\")"
+            set.keys,
+            HashSet::from([EqDeleteKey(vec![Some(Datum::string("INACTIVE"))])])
         );
     }
 
     // A delete row with a null value in the column matches only rows whose value is null (Iceberg
     // spec, Equality Delete Files), so the keep predicate is `col IS NOT NULL`.
     #[tokio::test]
-    async fn test_equality_delete_predicate_matches_null_delete_value() {
+    async fn test_equality_delete_set_matches_null_delete_value() {
         let schema = Arc::new(arrow_schema::Schema::new(vec![simple_field(
             "status",
             DataType::Utf8,
@@ -1032,20 +1104,20 @@ mod tests {
         .unwrap();
         let stream: ArrowRecordBatchStream = futures::stream::iter(vec![Ok(batch)]).boxed();
 
-        let predicate = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
+        let set = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             stream,
             HashSet::from_iter(vec![3]),
         )
         .await
         .expect("error parsing equality delete stream");
 
-        assert_eq!(predicate.to_string(), "status IS NOT NULL");
+        assert_eq!(set.keys, HashSet::from([EqDeleteKey(vec![None])]));
     }
 
     // A delete row with several equality columns keeps a data row that differs in any one of them,
     // so the per-column keep predicates are OR-ed.
     #[tokio::test]
-    async fn test_equality_delete_predicate_multiple_columns() {
+    async fn test_equality_delete_set_multiple_columns() {
         let schema = Arc::new(arrow_schema::Schema::new(vec![
             simple_field("id", DataType::Int64, true, "1"),
             simple_field("status", DataType::Utf8, true, "3"),
@@ -1057,23 +1129,33 @@ mod tests {
         .unwrap();
         let stream: ArrowRecordBatchStream = futures::stream::iter(vec![Ok(batch)]).boxed();
 
-        let predicate = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
+        let set = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             stream,
             HashSet::from_iter(vec![1, 3]),
         )
         .await
         .expect("error parsing equality delete stream");
 
+        assert_eq!(set.fields, vec![
+            ("id".to_string(), 1, Type::Primitive(PrimitiveType::Long)),
+            (
+                "status".to_string(),
+                3,
+                Type::Primitive(PrimitiveType::String)
+            ),
+        ]);
         assert_eq!(
-            predicate.to_string(),
-            "((id IS NULL) OR (id != 1)) OR ((status IS NULL) OR (status != \"X\"))"
+            set.keys,
+            HashSet::from([EqDeleteKey(vec![
+                Some(Datum::long(1)),
+                Some(Datum::string("X")),
+            ])])
         );
     }
 
-    // A data row is kept only if it matches none of the delete rows, so the per-row keep
-    // predicates are AND-ed.
+    // Each delete row is a distinct key; a data row is deleted if it matches any of them.
     #[tokio::test]
-    async fn test_equality_delete_predicate_multiple_delete_rows() {
+    async fn test_equality_delete_set_multiple_delete_rows() {
         let schema = Arc::new(arrow_schema::Schema::new(vec![simple_field(
             "status",
             DataType::Utf8,
@@ -1087,7 +1169,7 @@ mod tests {
         .unwrap();
         let stream: ArrowRecordBatchStream = futures::stream::iter(vec![Ok(batch)]).boxed();
 
-        let predicate = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
+        let set = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             stream,
             HashSet::from_iter(vec![3]),
         )
@@ -1095,8 +1177,11 @@ mod tests {
         .expect("error parsing equality delete stream");
 
         assert_eq!(
-            predicate.to_string(),
-            "((status IS NULL) OR (status != \"A\")) AND ((status IS NULL) OR (status != \"B\"))"
+            set.keys,
+            HashSet::from([
+                EqDeleteKey(vec![Some(Datum::string("A"))]),
+                EqDeleteKey(vec![Some(Datum::string("B"))]),
+            ])
         );
     }
 
@@ -1449,10 +1534,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
-            .build_equality_delete_predicate(&known_task)
+            .build_equality_delete_sets(&known_task)
             .await
             .unwrap();
-        assert!(known.is_some());
+        assert_eq!(known.len(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         // Unknown size: one metadata request, and none when a second data
@@ -1460,15 +1545,15 @@ mod tests {
         let loader = CachingDeleteFileLoader::new(file_io, 10, Runtime::current());
         for (name, expected_calls) in [("first.parquet", 1), ("second.parquet", 1)] {
             let task = data_task(name, equality_delete(None));
-            let predicate = loader
+            let sets = loader
                 .load_deletes(task.deletes(), task.schema_ref())
                 .await
                 .unwrap()
                 .unwrap()
-                .build_equality_delete_predicate(&task)
+                .build_equality_delete_sets(&task)
                 .await
                 .unwrap();
-            assert_eq!(predicate, known, "{name}");
+            assert_eq!(sets, known, "{name}");
             assert_eq!(calls.load(Ordering::SeqCst), expected_calls, "{name}");
         }
     }
@@ -1836,11 +1921,11 @@ mod tests {
 
         // Verify both delete types can be processed together
         let result = delete_filter
-            .build_equality_delete_predicate(&file_scan_task)
+            .build_equality_delete_sets(&file_scan_task)
             .await;
         assert!(
             result.is_ok(),
-            "Failed to build equality delete predicate: {:?}",
+            "Failed to build equality delete sets: {:?}",
             result.err()
         );
     }
@@ -1884,13 +1969,14 @@ mod tests {
 
         let eq_ids = HashSet::from_iter(vec![2]);
 
-        let result = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
+        let set = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             record_batch_stream,
             eq_ids,
         )
-        .await;
+        .await
+        .expect("error parsing equality delete stream");
 
-        assert!(result.is_ok());
+        assert_eq!(set.keys.len(), 20_000);
     }
 
     #[tokio::test]
@@ -2576,12 +2662,12 @@ mod tests {
     }
 
     /// Loads one equality delete file with `equality_ids` through `load_deletes` and returns the
-    /// predicate the delete filter builds for a scan of `schema`.
-    async fn load_eq_delete_predicate(
+    /// sets the delete filter builds for a scan of `schema`.
+    async fn load_eq_delete_sets(
         path: &str,
         equality_ids: Vec<i32>,
         schema: SchemaRef,
-    ) -> Result<Option<crate::expr::BoundPredicate>> {
+    ) -> Result<Vec<Arc<EqDeleteSet>>> {
         use crate::scan::FileScanTask;
 
         let eq_del = eq_delete_task(path, equality_ids);
@@ -2602,45 +2688,24 @@ mod tests {
             .load_deletes(task.deletes(), task.schema_ref())
             .await
             .unwrap()?;
-        filter.build_equality_delete_predicate(&task).await
+        filter.build_equality_delete_sets(&task).await
     }
 
-    /// Field ids of the references in a bound predicate.
-    fn bound_field_ids(predicate: &crate::expr::BoundPredicate, ids: &mut Vec<i32>) {
-        use crate::expr::BoundPredicate;
-        match predicate {
-            BoundPredicate::And(expr) | BoundPredicate::Or(expr) => {
-                for input in expr.inputs() {
-                    bound_field_ids(input, ids);
-                }
-            }
-            BoundPredicate::Not(expr) => bound_field_ids(expr.inputs()[0], ids),
-            BoundPredicate::Unary(expr) => ids.push(expr.term().field().id),
-            BoundPredicate::Binary(expr) => ids.push(expr.term().field().id),
-            BoundPredicate::Set(expr) => ids.push(expr.term().field().id),
-            BoundPredicate::AlwaysTrue | BoundPredicate::AlwaysFalse => {}
-        }
-    }
-
-    /// The predicate for deleting `s.f = 7`, bound to field 3 and not to the top-level `f`.
-    fn assert_keeps_rows_unless_nested_f_is_7(
-        predicate: Option<crate::expr::BoundPredicate>,
-        schema: SchemaRef,
-    ) {
-        use crate::expr::Bind;
-
-        let predicate = predicate.expect("an equality delete predicate");
-        let s_f = Reference::new("s.f");
-        let expected = s_f
-            .clone()
-            .is_null()
-            .or(s_f.not_equal_to(Datum::long(7)))
-            .bind(schema, true)
-            .unwrap();
-        assert_eq!(predicate, expected);
-        let mut ids = Vec::new();
-        bound_field_ids(&predicate, &mut ids);
-        assert_eq!(ids, vec![3, 3]);
+    /// One set with `keys` over the `long` fields in `fields`, given as full name and field id.
+    fn long_eq_delete_sets(
+        fields: &[(&str, i32)],
+        keys: &[&[Option<i64>]],
+    ) -> Vec<Arc<EqDeleteSet>> {
+        vec![Arc::new(EqDeleteSet {
+            keys: keys
+                .iter()
+                .map(|key| EqDeleteKey(key.iter().map(|value| value.map(Datum::long)).collect()))
+                .collect(),
+            fields: fields
+                .iter()
+                .map(|(name, id)| (name.to_string(), *id, Type::Primitive(PrimitiveType::Long)))
+                .collect(),
+        })]
     }
 
     /// An equality delete task for the file at `path` on `equality_ids`.
@@ -2758,10 +2823,8 @@ mod tests {
         let path = format!("{}/eq-delete.parquet", tmp_dir.path().to_str().unwrap());
         write_struct_layout_eq_delete(&path, "f", "3", true, vec![7], None);
 
-        let predicate = load_eq_delete_predicate(&path, vec![3], schema.clone())
-            .await
-            .unwrap();
-        assert_keeps_rows_unless_nested_f_is_7(predicate, schema);
+        let sets = load_eq_delete_sets(&path, vec![3], schema).await.unwrap();
+        assert_eq!(sets, long_eq_delete_sets(&[("s.f", 3)], &[&[Some(7)]]));
     }
 
     /// A delete file from `EqualityDeleteWriter`, which writes `s.f` as a top-level column.
@@ -2772,31 +2835,21 @@ mod tests {
         let rows = nested_rows_batch(&schema, &[(Some(1), Some((Some(7), 0)))]);
         let path = write_eq_delete_with_writer(&tmp_dir, schema.clone(), vec![3], rows).await;
 
-        let predicate = load_eq_delete_predicate(&path, vec![3], schema.clone())
-            .await
-            .unwrap();
-        assert_keeps_rows_unless_nested_f_is_7(predicate, schema);
+        let sets = load_eq_delete_sets(&path, vec![3], schema).await.unwrap();
+        assert_eq!(sets, long_eq_delete_sets(&[("s.f", 3)], &[&[Some(7)]]));
     }
 
     /// A delete row with a null `s` on the required `s.g`. The file stores 0 for `g` under the
-    /// null `s`, which loads as `s.g IS NOT NULL`, not as `s.g != 0`.
+    /// null `s`, which loads as a null key, not as 0.
     #[tokio::test]
     async fn test_required_nested_field_under_null_struct_loads_as_null() {
-        use crate::expr::Bind;
-
         let tmp_dir = TempDir::new().unwrap();
         let schema = nested_eq_delete_table_schema();
         let path = format!("{}/eq-delete.parquet", tmp_dir.path().to_str().unwrap());
         write_struct_layout_eq_delete(&path, "g", "4", false, vec![0], Some(vec![false]));
 
-        let predicate = load_eq_delete_predicate(&path, vec![4], schema.clone())
-            .await
-            .unwrap();
-        let expected = Reference::new("s.g")
-            .is_not_null()
-            .bind(schema, true)
-            .unwrap();
-        assert_eq!(predicate, Some(expected));
+        let sets = load_eq_delete_sets(&path, vec![4], schema).await.unwrap();
+        assert_eq!(sets, long_eq_delete_sets(&[("s.g", 4)], &[&[None]]));
     }
 
     /// The nesting worked out for the first batch of a file is reused for the next ones.
@@ -2898,26 +2951,18 @@ mod tests {
     /// one `s`.
     #[tokio::test]
     async fn test_two_equality_fields_under_one_parent_from_equality_delete_writer() {
-        use crate::expr::Bind;
-
         let tmp_dir = TempDir::new().unwrap();
         let schema = nested_eq_delete_table_schema();
         let rows = nested_rows_batch(&schema, &[(Some(1), Some((Some(7), 5)))]);
         let path = write_eq_delete_with_writer(&tmp_dir, schema.clone(), vec![3, 4], rows).await;
 
-        let predicate = load_eq_delete_predicate(&path, vec![3, 4], schema.clone())
+        let sets = load_eq_delete_sets(&path, vec![3, 4], schema)
             .await
             .unwrap();
-        let s_f = Reference::new("s.f");
-        let s_g = Reference::new("s.g");
-        let expected = s_f
-            .clone()
-            .is_null()
-            .or(s_f.not_equal_to(Datum::long(7)))
-            .or(s_g.clone().is_null().or(s_g.not_equal_to(Datum::long(5))))
-            .bind(schema, true)
-            .unwrap();
-        assert_eq!(predicate, Some(expected));
+        assert_eq!(
+            sets,
+            long_eq_delete_sets(&[("s.f", 3), ("s.g", 4)], &[&[Some(7), Some(5)]])
+        );
     }
 
     /// `f` (id 1) and the required `a.b.c` (id 4, in `b` with id 3, in `a` with id 2).
@@ -2981,35 +3026,23 @@ mod tests {
         .unwrap()
     }
 
-    fn keep_unless_a_b_c_is(value: i64) -> Predicate {
-        let c = Reference::new("a.b.c");
-        c.clone().is_null().or(c.not_equal_to(Datum::long(value)))
-    }
-
     /// `a.b.c` from `EqualityDeleteWriter`, a top-level column that goes back under `b` and `a`.
     #[tokio::test]
     async fn test_two_level_nested_equality_delete_from_equality_delete_writer() {
-        use crate::expr::Bind;
-
         let tmp_dir = TempDir::new().unwrap();
         let schema = two_level_eq_delete_table_schema();
         let rows = two_level_rows_batch(vec![7], vec![true], vec![true]);
         let path = write_eq_delete_with_writer(&tmp_dir, schema.clone(), vec![4], rows).await;
 
-        let predicate = load_eq_delete_predicate(&path, vec![4], schema.clone())
-            .await
-            .unwrap();
-        let expected = keep_unless_a_b_c_is(7).bind(schema, true).unwrap();
-        assert_eq!(predicate, Some(expected));
+        let sets = load_eq_delete_sets(&path, vec![4], schema).await.unwrap();
+        assert_eq!(sets, long_eq_delete_sets(&[("a.b.c", 4)], &[&[Some(7)]]));
     }
 
     /// `a.b.c` under its parents, the way Java writes it. The required `c` reads back as a
     /// value under a null `a` and under a null `b`, and loads as null there, so those rows give
-    /// `a.b.c IS NOT NULL`.
+    /// a null key.
     #[tokio::test]
     async fn test_two_level_nested_equality_delete_in_struct_layout_with_null_parents() {
-        use crate::expr::Bind;
-
         let tmp_dir = TempDir::new().unwrap();
         let schema = two_level_eq_delete_table_schema();
         let path = format!("{}/eq-delete.parquet", tmp_dir.path().to_str().unwrap());
@@ -3022,25 +3055,17 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
 
-        let predicate = load_eq_delete_predicate(&path, vec![4], schema.clone())
-            .await
-            .unwrap();
-        let c_is_not_null = Reference::new("a.b.c").is_not_null();
-        let expected = c_is_not_null
-            .clone()
-            .and(c_is_not_null)
-            .and(keep_unless_a_b_c_is(7))
-            .bind(schema, true)
-            .unwrap();
-        assert_eq!(predicate, Some(expected));
+        let sets = load_eq_delete_sets(&path, vec![4], schema).await.unwrap();
+        assert_eq!(
+            sets,
+            long_eq_delete_sets(&[("a.b.c", 4)], &[&[None], &[Some(7)]])
+        );
     }
 
     /// `s.f` under a required `s`: the `s` put back over a flat `s.f` is required too, and the
     /// delete loads the same as under an optional `s`.
     #[tokio::test]
     async fn test_nested_equality_delete_under_required_parent() {
-        use crate::expr::Bind;
-
         let schema = Arc::new(
             Schema::builder()
                 .with_fields(vec![
@@ -3093,17 +3118,8 @@ mod tests {
         ])
         .unwrap();
         let path = write_eq_delete_with_writer(&tmp_dir, schema.clone(), vec![3], rows).await;
-        let predicate = load_eq_delete_predicate(&path, vec![3], schema.clone())
-            .await
-            .unwrap();
-        let s_f = Reference::new("s.f");
-        let expected = s_f
-            .clone()
-            .is_null()
-            .or(s_f.not_equal_to(Datum::long(7)))
-            .bind(schema, true)
-            .unwrap();
-        assert_eq!(predicate, Some(expected));
+        let sets = load_eq_delete_sets(&path, vec![3], schema).await.unwrap();
+        assert_eq!(sets, long_eq_delete_sets(&[("s.f", 3)], &[&[Some(7)]]));
     }
 
     /// An equality id the scan schema does not have is an error, not a column to skip. The check
