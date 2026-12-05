@@ -25,7 +25,8 @@ use tokio::sync::oneshot::{Receiver, channel};
 
 use super::delete_filter::{DeleteFilter, PosDelLoadAction, PosDelLoadGuard};
 use crate::arrow::delete_file_loader::{
-    BasicDeleteFileLoader, evolve_equality_delete_stream, validate_equality_ids,
+    BasicDeleteFileLoader, equality_delete_schema, evolve_equality_delete_stream,
+    validate_equality_ids,
 };
 use crate::arrow::scan_metrics::ScanMetrics;
 use crate::arrow::{arrow_primitive_to_literal, arrow_schema_to_schema};
@@ -65,6 +66,8 @@ enum DeleteFileContext {
     FreshEqDel {
         batch_stream: ArrowRecordBatchStream,
         equality_ids: HashSet<i32>,
+        /// The table schema pruned to the equality fields; the batches are read as this schema.
+        delete_schema: Arc<Schema>,
         sender: tokio::sync::oneshot::Sender<Predicate>,
     },
     // A V3 deletion vector: the raw deletion-vector-v1 blob bytes, the data file whose rows it
@@ -337,6 +340,7 @@ impl CachingDeleteFileLoader {
                 Ok(DeleteFileContext::FreshEqDel {
                     batch_stream: evolved_stream,
                     sender,
+                    delete_schema: equality_delete_schema(&schema, &equality_ids_vec)?,
                     equality_ids: HashSet::from_iter(equality_ids_vec),
                 })
             }
@@ -482,10 +486,14 @@ impl CachingDeleteFileLoader {
                 sender,
                 batch_stream,
                 equality_ids,
+                delete_schema,
             } => {
-                let predicate =
-                    Self::parse_equality_deletes_record_batch_stream(batch_stream, equality_ids)
-                        .await?;
+                let predicate = Self::parse_equality_deletes_record_batch_stream(
+                    batch_stream,
+                    equality_ids,
+                    Some(delete_schema),
+                )
+                .await?;
 
                 sender
                     .send(predicate)
@@ -600,12 +608,19 @@ impl CachingDeleteFileLoader {
         }
     }
 
+    /// Builds the keep predicate of an equality delete file.
+    ///
+    /// `delete_schema` gives the Iceberg types of the equality columns. It is the table schema
+    /// pruned to the equality fields, as in Java's `DeleteFilter`: the delete file's Arrow
+    /// schema cannot tell a uuid column written as plain `FIXED_LEN_BYTE_ARRAY(16)` from a
+    /// `fixed(16)` one. Without it, the types are derived from the batches' Arrow schema.
     async fn parse_equality_deletes_record_batch_stream(
         mut stream: ArrowRecordBatchStream,
         equality_ids: HashSet<i32>,
+        delete_schema: Option<Arc<Schema>>,
     ) -> Result<Predicate> {
         let mut row_predicates = Vec::new();
-        let mut batch_schema_iceberg: Option<Schema> = None;
+        let mut batch_schema_iceberg: Option<Schema> = delete_schema.map(Arc::unwrap_or_clone);
         let accessor = EqDelRecordBatchPartnerAccessor;
 
         while let Some(record_batch) = stream.next().await {
@@ -975,6 +990,7 @@ mod tests {
         let parsed_eq_delete = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             record_batch_stream,
             eq_ids,
+            None,
         )
         .await
         .expect("error parsing batch stream");
@@ -1006,6 +1022,7 @@ mod tests {
         let predicate = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             stream,
             HashSet::from_iter(vec![3]),
+            None,
         )
         .await
         .expect("error parsing equality delete stream");
@@ -1035,6 +1052,7 @@ mod tests {
         let predicate = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             stream,
             HashSet::from_iter(vec![3]),
+            None,
         )
         .await
         .expect("error parsing equality delete stream");
@@ -1060,6 +1078,7 @@ mod tests {
         let predicate = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             stream,
             HashSet::from_iter(vec![1, 3]),
+            None,
         )
         .await
         .expect("error parsing equality delete stream");
@@ -1090,6 +1109,7 @@ mod tests {
         let predicate = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             stream,
             HashSet::from_iter(vec![3]),
+            None,
         )
         .await
         .expect("error parsing equality delete stream");
@@ -1887,6 +1907,7 @@ mod tests {
         let result = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             record_batch_stream,
             eq_ids,
+            None,
         )
         .await;
 
@@ -3229,5 +3250,78 @@ mod tests {
 
         let left = scan_nested_rows(&tmp_dir, vec![eq_delete_task(&path, vec![4])]).await;
         assert_eq!(left, vec![Some(1), Some(7), Some(3)]);
+    }
+
+    /// A uuid equality column written as plain `FIXED_LEN_BYTE_ARRAY(16)`, without the Parquet
+    /// `UUID` annotation (and so without `arrow.uuid`), as released versions write it. Its type
+    /// comes from the table schema, not from the delete file (#3607).
+    #[tokio::test]
+    async fn test_uuid_equality_delete_without_uuid_annotation() {
+        use crate::expr::Bind;
+        use crate::scan::FileScanTask;
+
+        let tmp_dir = TempDir::new().unwrap();
+        let path = format!(
+            "{}/eq-delete-uuid.parquet",
+            tmp_dir.path().to_str().unwrap()
+        );
+        let uuid = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+
+        let delete_schema = Arc::new(arrow_schema::Schema::new(vec![simple_field(
+            "u",
+            DataType::FixedSizeBinary(16),
+            false,
+            "1",
+        )]));
+        let batch = RecordBatch::try_new(delete_schema.clone(), vec![Arc::new(
+            arrow_array::FixedSizeBinaryArray::try_from_iter(std::iter::once(uuid.as_bytes()))
+                .unwrap(),
+        ) as ArrayRef])
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), delete_schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "u", Type::Primitive(PrimitiveType::Uuid)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(0)
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(format!("{path}.data"))
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema.clone())
+            .with_project_field_ids(vec![1])
+            .with_deletes(vec![eq_delete_task(&path, vec![1])])
+            .with_case_sensitive(true)
+            .build()
+            .unwrap();
+        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
+        let filter = loader
+            .load_deletes(task.deletes(), task.schema_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        let predicate = filter
+            .build_equality_delete_predicate(&task)
+            .await
+            .unwrap()
+            .expect("an equality delete predicate");
+
+        let u = Reference::new("u");
+        let expected = u
+            .clone()
+            .is_null()
+            .or(u.not_equal_to(Datum::uuid(uuid)))
+            .bind(schema, true)
+            .unwrap();
+        assert_eq!(predicate, expected);
     }
 }
