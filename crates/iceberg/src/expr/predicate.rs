@@ -1117,6 +1117,14 @@ mod tests {
     }
 
     #[test]
+    fn test_bind_less_than_date_to_int_column() {
+        let schema = table_schema_simple();
+        let expr = Reference::new("bar").less_than(Datum::date(5));
+        let bound_expr = expr.bind(schema, true);
+        assert!(bound_expr.is_err());
+    }
+
+    #[test]
     fn test_bind_less_than_or_eq() {
         let schema = table_schema_simple();
         let expr = Reference::new("bar").less_than_or_equal_to(Datum::int(10));
