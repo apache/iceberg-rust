@@ -285,7 +285,9 @@ impl RestCatalogClient {
         props.extend(user_props.clone());
         props.extend(catalog_config.overrides);
         let config = RestCatalogProperties::from_properties(&props)?;
-        let http_client = http_client.update_with(&config);
+        let http_client = http_client
+            .update_with(&config)
+            .with_idempotency_key_lifetime(catalog_config.idempotency_key_lifetime.as_deref());
         // The manager is handed an unauthenticated client: its own
         // requests must not be signed by the session it is deriving.
         let catalog_session = auth_manager.catalog_session(&http_client, &props).await?;
@@ -573,7 +575,7 @@ impl RestSessionCatalog {
 
         let mut request_builder = client
             .http_client
-            .request(Method::DELETE, client.table_endpoint(table));
+            .mutation_request(Method::DELETE, client.table_endpoint(table));
 
         if purge {
             request_builder = request_builder.query(&[("purgeRequested", "true")]);
@@ -752,7 +754,7 @@ impl SessionCatalog for RestSessionCatalog {
         let request = HttpRequest::build(
             client
                 .http_client
-                .request(Method::POST, client.namespaces_endpoint())
+                .mutation_request(Method::POST, client.namespaces_endpoint())
                 .json(&CreateNamespaceRequest {
                     namespace: namespace.clone(),
                     properties,
@@ -852,7 +854,7 @@ impl SessionCatalog for RestSessionCatalog {
         let request = HttpRequest::build(
             client
                 .http_client
-                .request(Method::DELETE, client.namespace_endpoint(namespace)),
+                .mutation_request(Method::DELETE, client.namespace_endpoint(namespace)),
         )?;
 
         let http_response = client.query_catalog(context, request).await?;
@@ -942,7 +944,7 @@ impl SessionCatalog for RestSessionCatalog {
         let request = HttpRequest::build(
             client
                 .http_client
-                .request(Method::POST, client.tables_endpoint(namespace))
+                .mutation_request(Method::POST, client.tables_endpoint(namespace))
                 .json(&CreateTableRequest {
                     name: creation.name,
                     location: creation.location,
@@ -1151,7 +1153,7 @@ impl SessionCatalog for RestSessionCatalog {
         let request = HttpRequest::build(
             client
                 .http_client
-                .request(Method::POST, client.rename_table_endpoint())
+                .mutation_request(Method::POST, client.rename_table_endpoint())
                 .json(&RenameTableRequest {
                     source: src.clone(),
                     destination: dest.clone(),
@@ -1189,7 +1191,7 @@ impl SessionCatalog for RestSessionCatalog {
         let request = HttpRequest::build(
             client
                 .http_client
-                .request(
+                .mutation_request(
                     Method::POST,
                     client.register_table_endpoint(table_ident.namespace()),
                 )
@@ -1260,7 +1262,7 @@ impl SessionCatalog for RestSessionCatalog {
         let request = HttpRequest::build(
             client
                 .http_client
-                .request(Method::POST, client.table_endpoint(commit.identifier()))
+                .mutation_request(Method::POST, client.table_endpoint(commit.identifier()))
                 .json(&CommitTableRequest {
                     identifier: Some(commit.identifier().clone()),
                     requirements: commit.take_requirements(),
@@ -1505,6 +1507,7 @@ mod tests {
 
     use super::*;
     use crate::auth::AuthSession;
+    use crate::client::IDEMPOTENCY_KEY;
     use crate::properties::{
         REST_CATALOG_PROP_PAGE_SIZE, REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS,
         REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES, REST_CATALOG_PROP_WAREHOUSE,
@@ -3727,6 +3730,129 @@ mod tests {
 
         config_mock.assert_async().await;
         create_ns_mock.assert_async().await;
+    }
+
+    async fn create_idempotent_config_mock(server: &mut ServerGuard) -> Mock {
+        server
+            .mock("GET", "/v1/config")
+            .with_body(r#"{"overrides": {}, "defaults": {}, "idempotency-key-lifetime": "PT30M"}"#)
+            .create_async()
+            .await
+    }
+
+    /// Mocks `POST /v1/namespaces` answering `status` once, recording each `Idempotency-Key`.
+    async fn create_ns_mock_recording_keys(
+        server: &mut ServerGuard,
+        status: usize,
+        keys: &Arc<Mutex<HashSet<String>>>,
+    ) -> Mock {
+        let keys = Arc::clone(keys);
+        server
+            .mock("POST", "/v1/namespaces")
+            .match_request(move |request| {
+                if let Some(key) = request.header(IDEMPOTENCY_KEY).first() {
+                    keys.lock()
+                        .unwrap()
+                        .insert(key.to_str().unwrap().to_string());
+                }
+                true
+            })
+            .with_status(status)
+            .with_body(r#"{"namespace": ["ns"]}"#)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_mutations_carry_idempotency_key_when_advertised() {
+        let mut server = Server::new_async().await;
+        let _config = create_idempotent_config_mock(&mut server).await;
+        let keys = Arc::new(Mutex::new(HashSet::new()));
+        let first = create_ns_mock_recording_keys(&mut server, 200, &keys).await;
+        let second = create_ns_mock_recording_keys(&mut server, 200, &keys).await;
+        let get = server
+            .mock("GET", "/v1/namespaces/ns")
+            .match_header(IDEMPOTENCY_KEY, Matcher::Missing)
+            .with_body(r#"{"namespace": ["ns"]}"#)
+            .create_async()
+            .await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+        let (context, ns) = (
+            SessionContext::empty(),
+            NamespaceIdent::new("ns".to_string()),
+        );
+
+        catalog
+            .create_namespace(&context, &ns, HashMap::new())
+            .await
+            .unwrap();
+        catalog
+            .create_namespace(&context, &ns, HashMap::new())
+            .await
+            .unwrap();
+        catalog.get_namespace(&context, &ns).await.unwrap();
+
+        first.assert_async().await;
+        second.assert_async().await;
+        get.assert_async().await;
+        let versions: Vec<usize> = keys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|key| uuid::Uuid::parse_str(key).unwrap().get_version_num())
+            .collect();
+        assert_eq!(versions, [7, 7]);
+    }
+
+    #[tokio::test]
+    async fn test_mutations_omit_idempotency_key_when_not_advertised() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let create = server
+            .mock("POST", "/v1/namespaces")
+            .match_header(IDEMPOTENCY_KEY, Matcher::Missing)
+            .with_body(r#"{"namespace": ["ns"]}"#)
+            .create_async()
+            .await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        catalog
+            .create_namespace(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns".to_string()),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+
+        create.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_keyed_request_retried_with_the_same_key() {
+        let mut server = Server::new_async().await;
+        let _config = create_idempotent_config_mock(&mut server).await;
+        let keys = Arc::new(Mutex::new(HashSet::new()));
+        let unavailable = create_ns_mock_recording_keys(&mut server, 503, &keys).await;
+        let created = create_ns_mock_recording_keys(&mut server, 200, &keys).await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        catalog
+            .create_namespace(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns".to_string()),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+
+        unavailable.assert_async().await;
+        created.assert_async().await;
+        assert_eq!(keys.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

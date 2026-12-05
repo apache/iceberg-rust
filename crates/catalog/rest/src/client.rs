@@ -17,16 +17,29 @@
 
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
+use std::time::Duration;
 
+use backon::{BackoffBuilder, ExponentialBuilder};
 use iceberg::{Error, ErrorKind, Result};
 use reqwest::header::HeaderMap;
-use reqwest::{Client, IntoUrl, Method, RequestBuilder};
+use reqwest::{Client, IntoUrl, Method, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
+use uuid::Uuid;
 
 use crate::auth::AuthSession;
 use crate::properties::RestCatalogProperties;
 use crate::request::HttpRequest;
 use crate::response::HttpResponse;
+
+pub(crate) const IDEMPOTENCY_KEY: &str = "idempotency-key";
+
+const RETRYABLE_STATUSES: [StatusCode; 5] = [
+    StatusCode::TOO_MANY_REQUESTS,
+    StatusCode::INTERNAL_SERVER_ERROR,
+    StatusCode::BAD_GATEWAY,
+    StatusCode::SERVICE_UNAVAILABLE,
+    StatusCode::GATEWAY_TIMEOUT,
+];
 
 /// The catalog's HTTP client, handed to an [`AuthManager`] so its own
 /// requests share the catalog's connection pool and configuration.
@@ -40,6 +53,9 @@ pub struct HttpClient {
     extra_headers: HeaderMap,
     /// Whether to disable header redaction in error logs (defaults to false for security).
     disable_header_redaction: bool,
+    /// Set when the server advertises idempotency keys; bounds retries of
+    /// requests that carry one.
+    idempotency_key_lifetime: Option<Duration>,
 }
 
 impl Debug for HttpClient {
@@ -95,6 +111,7 @@ impl HttpClient {
             client,
             extra_headers: cfg.extra_headers().clone(),
             disable_header_redaction: cfg.disable_header_redaction(),
+            idempotency_key_lifetime: None,
         }
     }
 
@@ -104,7 +121,21 @@ impl HttpClient {
             client: self.client,
             extra_headers: cfg.extra_headers().clone(),
             disable_header_redaction: cfg.disable_header_redaction(),
+            idempotency_key_lifetime: self.idempotency_key_lifetime,
         }
+    }
+
+    /// Applies the `idempotency-key-lifetime` advertised by the server, an
+    /// ISO-8601 duration. An invalid value is ignored with a warning.
+    pub(crate) fn with_idempotency_key_lifetime(mut self, lifetime: Option<&str>) -> Self {
+        self.idempotency_key_lifetime = lifetime.and_then(|lifetime| {
+            let parsed = parse_iso8601_duration(lifetime);
+            if parsed.is_none() {
+                tracing::warn!("Ignoring invalid idempotency-key-lifetime: {lifetime}");
+            }
+            parsed
+        });
+        self
     }
 
     /// Testing only: the bearer token `session` would attach.
@@ -136,6 +167,16 @@ impl HttpClient {
             .headers(self.extra_headers.clone())
     }
 
+    /// Like [`Self::request`], adding an `Idempotency-Key` when the server
+    /// advertises idempotency keys.
+    pub(crate) fn mutation_request<U: IntoUrl>(&self, method: Method, url: U) -> RequestBuilder {
+        let request = self.request(method, url);
+        match self.idempotency_key_lifetime {
+            Some(_) => request.header(IDEMPOTENCY_KEY, Uuid::now_v7().to_string()),
+            None => request,
+        }
+    }
+
     /// Sends `request` to the Iceberg REST catalog, authenticated by this
     /// client's session.
     pub(crate) async fn query_catalog(
@@ -149,13 +190,71 @@ impl HttpClient {
 
         let mut request = request.into_inner();
         request.headers_mut().extend(self.extra_headers.clone());
-        HttpResponse::read(self.client.execute(request).await?).await
+
+        let Some(lifetime) = self
+            .idempotency_key_lifetime
+            .filter(|_| request.headers().contains_key(IDEMPOTENCY_KEY))
+        else {
+            return HttpResponse::read(self.client.execute(request).await?).await;
+        };
+        let mut delays = ExponentialBuilder::new()
+            .with_min_delay(Duration::from_secs(1))
+            .with_max_delay(Duration::from_secs(64))
+            .with_max_times(5)
+            .with_jitter()
+            .with_total_delay(Some(lifetime))
+            .build();
+        loop {
+            let attempt = request.try_clone().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Unexpected,
+                    "Cannot retry a request with a streaming body",
+                )
+            })?;
+            let result = self.client.execute(attempt).await;
+            let retryable = match &result {
+                Ok(response) => RETRYABLE_STATUSES.contains(&response.status()),
+                Err(e) => e.is_connect() || e.is_timeout(),
+            };
+            match delays.next() {
+                Some(delay) if retryable => tokio::time::sleep(delay).await,
+                _ => return HttpResponse::read(result?).await,
+            }
+        }
     }
 
     /// Returns whether header redaction is disabled for this client.
     pub(crate) fn disable_header_redaction(&self) -> bool {
         self.disable_header_redaction
     }
+}
+
+/// Parses an ISO-8601 duration of days and time, e.g. `PT30M` or `P1DT12H`.
+fn parse_iso8601_duration(s: &str) -> Option<Duration> {
+    let s = s.strip_prefix('P')?;
+    let (days, time) = s.split_once('T').unwrap_or((s, ""));
+    let mut secs = 0.0;
+    for (part, units) in [(days, "D"), (time, "HMS")] {
+        let mut rest = part;
+        for unit in units.chars() {
+            if let Some((value, tail)) = rest.split_once(unit) {
+                let scale = match unit {
+                    'D' => 86_400.0,
+                    'H' => 3_600.0,
+                    'M' => 60.0,
+                    _ => 1.0,
+                };
+                secs += value.parse::<f64>().ok()? * scale;
+                rest = tail;
+            }
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+    }
+    Duration::try_from_secs_f64(secs)
+        .ok()
+        .filter(|d| !d.is_zero())
 }
 
 /// Deserializes a catalog response into the given [`DeserializeOwned`] type.
@@ -248,6 +347,21 @@ mod tests {
     use super::*;
     use crate::catalog::RestCatalogTestFixture;
 
+    #[test]
+    fn test_parse_iso8601_duration() {
+        assert_eq!(
+            parse_iso8601_duration("PT30M"),
+            Some(Duration::from_secs(1_800))
+        );
+        assert_eq!(
+            parse_iso8601_duration("P1DT2H0.5S"),
+            Some(Duration::from_secs_f64(93_600.5))
+        );
+        for invalid in ["", "30M", "PT", "PT0S", "PT-5M", "P1W", "PT5X"] {
+            assert_eq!(parse_iso8601_duration(invalid), None, "{invalid}");
+        }
+    }
+
     #[tokio::test]
     async fn test_a_truncated_body_error_names_the_url() {
         // `bytes()` builds its error without a URL, so `read` attaches the one
@@ -317,7 +431,7 @@ mod tests {
         headers.insert("authorization", "Bearer leaked".parse().unwrap());
         headers.insert("x-request-id", "abc123".parse().unwrap());
         let response = HttpResponse::new(
-            http::StatusCode::IM_A_TEAPOT,
+            StatusCode::IM_A_TEAPOT,
             headers,
             br#"{"error": "nope"}"#.to_vec(),
         );
