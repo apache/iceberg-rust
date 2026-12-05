@@ -109,6 +109,8 @@ impl CatalogBuilder for RestCatalogBuilder {
 
 impl RestCatalogBuilder {
     /// Configures the catalog with a custom HTTP client.
+    ///
+    /// With SigV4 signing, the client must not follow redirects.
     pub fn with_client(mut self, client: Client) -> Self {
         self.inner = self.inner.with_client(client);
         self
@@ -261,13 +263,30 @@ impl RestCatalogClient {
     /// catalog authentication session shared by one REST catalog instance.
     async fn init(
         user_props: &HashMap<String, String>,
-        client: Client,
+        client: Option<Client>,
         auth_manager_override: Option<Arc<dyn AuthManager>>,
     ) -> Result<Self> {
         let user_config = RestCatalogProperties::for_handshake(user_props)?;
         let auth_manager =
             Self::resolve_auth_manager(&user_config, user_props, auth_manager_override)?;
-        let http_client = HttpClient::new(client, &user_config);
+        let signs_requests = auth_manager.signs_requests();
+        let client = match client {
+            Some(client) => {
+                if signs_requests {
+                    tracing::warn!(
+                        "Requests are signed, so the injected HTTP client must not follow redirects: \
+                         a redirect to another host would carry the request's credentials"
+                    );
+                }
+                client
+            }
+            None if signs_requests => Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            None => Client::default(),
+        };
+        let http_client =
+            HttpClient::new(client, &user_config).with_signed_requests(signs_requests);
         // The init session lives only for the config handshake, so a
         // manager whose session guards a one-shot resource can release
         // it before deriving the catalog session.
@@ -547,12 +566,8 @@ impl RestSessionCatalog {
         kms_client: Option<Arc<dyn KeyManagementClient>>,
     ) -> Result<Self> {
         let props = config.into_props();
-        let client = RestCatalogClient::init(
-            &props,
-            Client::default(),
-            auth_manager_override.map(Arc::from),
-        )
-        .await?;
+        let client =
+            RestCatalogClient::init(&props, None, auth_manager_override.map(Arc::from)).await?;
         Ok(Self {
             name: "test".to_string(),
             client,
@@ -1344,6 +1359,8 @@ pub struct RestSessionCatalogBuilder {
 
 impl RestSessionCatalogBuilder {
     /// Configures the catalog with a custom HTTP client.
+    ///
+    /// With SigV4 signing, the client must not follow redirects.
     pub fn with_client(mut self, client: Client) -> Self {
         self.client = Some(client);
         self
@@ -1460,12 +1477,9 @@ impl RestSessionCatalogBuilder {
                 Some(factory) => Some(factory.create_kms_client(&props).await?),
                 None => None,
             };
-            let client = RestCatalogClient::init(
-                &props,
-                self.client.unwrap_or_default(),
-                self.auth_manager.map(Arc::from),
-            )
-            .await?;
+            let client =
+                RestCatalogClient::init(&props, self.client, self.auth_manager.map(Arc::from))
+                    .await?;
             Ok(RestSessionCatalog {
                 name,
                 client,
@@ -1790,7 +1804,7 @@ mod tests {
         table_mock.assert_async().await;
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     struct PlainContextSession;
 
     #[async_trait]
@@ -1857,6 +1871,33 @@ mod tests {
             }
             Ok(Arc::new(ContextSession(context.session_id().to_string())))
         }
+    }
+
+    #[cfg(feature = "sigv4")]
+    fn test_sigv4_manager() -> crate::auth::SigV4AuthManager {
+        use aws_credential_types::provider::SharedCredentialsProvider;
+
+        use crate::auth::SigV4AuthManager;
+
+        SigV4AuthManager::new(Arc::new(NoopAuthManager)).with_credentials_provider(
+            SharedCredentialsProvider::new(aws_credential_types::Credentials::new(
+                "ak",
+                "sk",
+                None::<String>,
+                None,
+                "test",
+            )),
+        )
+    }
+
+    /// `pairs` plus a signing region.
+    #[cfg(feature = "sigv4")]
+    fn sigv4_test_props<const N: usize>(pairs: [(&str, &str); N]) -> HashMap<String, String> {
+        pairs
+            .into_iter()
+            .chain([(crate::auth::REST_CATALOG_PROP_SIGNING_REGION, "us-east-1")])
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     async fn test_catalog_with<M>(
@@ -3482,6 +3523,209 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message().contains(REST_CATALOG_PROP_AUTH_TYPE));
+    }
+
+    #[cfg(feature = "sigv4")]
+    #[tokio::test]
+    async fn test_a_signing_manager_does_not_follow_redirects() {
+        let mut server = Server::new_async().await;
+        let redirect = server
+            .mock("GET", "/v1/config")
+            .with_status(307)
+            .with_header("location", "https://elsewhere.example.com/v1/config")
+            .create_async()
+            .await;
+
+        let config = RestCatalogTestFixture::builder()
+            .uri(server.url())
+            .props(sigv4_test_props([]))
+            .build();
+        let manager = Box::new(test_sigv4_manager());
+        let err = RestSessionCatalog::new(config, Some(manager), None, Runtime::current(), None)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("307"), "{err}");
+        redirect.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_a_non_signing_manager_still_follows_redirects() {
+        let mut server = Server::new_async().await;
+        let redirect = server
+            .mock("GET", "/v1/config")
+            .with_status(307)
+            .with_header("location", "/v1/config-final")
+            .create_async()
+            .await;
+        let final_config = server
+            .mock("GET", "/v1/config-final")
+            .with_status(200)
+            .with_body(r#"{"overrides": {}, "defaults": {}}"#)
+            .create_async()
+            .await;
+        let namespaces = server
+            .mock("GET", "/v1/namespaces")
+            .with_status(200)
+            .with_body(r#"{"namespaces": []}"#)
+            .create_async()
+            .await;
+
+        let config = RestCatalogTestFixture::builder().uri(server.url()).build();
+        test_catalog_with(config, NoopAuthManager)
+            .await
+            .list_namespaces(&SessionContext::empty(), None)
+            .await
+            .unwrap();
+
+        redirect.assert_async().await;
+        final_config.assert_async().await;
+        namespaces.assert_async().await;
+    }
+
+    /// Hands out copies of `session`, which it says sign if `signs`.
+    #[derive(Debug)]
+    struct StubManager<S> {
+        session: S,
+        signs: bool,
+    }
+
+    #[async_trait]
+    impl<S: AuthSession + Clone> AuthManager for StubManager<S> {
+        async fn init_session(
+            &self,
+            _: &HttpClient,
+            _: &HashMap<String, String>,
+        ) -> Result<Box<dyn AuthSession>> {
+            Ok(Box::new(self.session.clone()))
+        }
+
+        async fn catalog_session(
+            &self,
+            _: &HttpClient,
+            _: &HashMap<String, String>,
+        ) -> Result<Arc<dyn AuthSession>> {
+            Ok(Arc::new(self.session.clone()))
+        }
+
+        fn signs_requests(&self) -> bool {
+            self.signs
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_signing_manager_warns_about_an_injected_client() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let mut warned = Vec::new();
+        for client in [None, Some(Client::new())] {
+            let log = crate::test_utils::CapturedLog::default();
+            let _guard = tracing::subscriber::set_default(log.clone());
+            let mut builder = RestSessionCatalogBuilder::default().with_auth_manager(StubManager {
+                session: PlainContextSession,
+                signs: true,
+            });
+            if let Some(client) = client {
+                builder = builder.with_client(client);
+            }
+            let props = RestCatalogTestFixture::builder()
+                .uri(server.url())
+                .build()
+                .into_props();
+            builder.load("test", props).await.unwrap();
+            warned.push(log.0.lock().unwrap().contains("must not follow redirects"));
+        }
+
+        assert_eq!(warned, [false, true]);
+    }
+
+    #[tokio::test]
+    async fn test_header_prop_overrides_a_header_the_session_sets() {
+        #[derive(Debug, Clone)]
+        struct BearerSession;
+
+        #[async_trait]
+        impl AuthSession for BearerSession {
+            async fn authenticate(&self, request: &mut HttpRequest) -> Result<()> {
+                request
+                    .headers_mut()
+                    .insert("authorization", HeaderValue::from_static("Bearer session"));
+                Ok(())
+            }
+        }
+
+        let mut server = Server::new_async().await;
+        let config_mock = server
+            .mock("GET", "/v1/config")
+            .match_header("authorization", "Basic xyz")
+            .with_body(r#"{"overrides": {}, "defaults": {}}"#)
+            .create_async()
+            .await;
+        let namespaces_mock = server
+            .mock("GET", "/v1/namespaces")
+            .match_header("authorization", "Basic xyz")
+            .with_body(r#"{"namespaces": []}"#)
+            .create_async()
+            .await;
+        let config = RestCatalogTestFixture::builder()
+            .uri(server.url())
+            .props(HashMap::from([(
+                "header.authorization".to_string(),
+                "Basic xyz".to_string(),
+            )]))
+            .build();
+
+        let manager = StubManager {
+            session: BearerSession,
+            signs: false,
+        };
+        test_catalog_with(config, manager)
+            .await
+            .list_namespaces(&SessionContext::empty(), None)
+            .await
+            .unwrap();
+
+        config_mock.assert_async().await;
+        namespaces_mock.assert_async().await;
+    }
+
+    #[cfg(feature = "sigv4")]
+    #[tokio::test]
+    async fn test_configured_authorization_header_does_not_clobber_the_signature() {
+        use mockito::{Matcher, Mock};
+
+        let mut server = Server::new_async().await;
+        let signed = |m: Mock| {
+            m.match_header("authorization", Matcher::Regex("^AWS4-HMAC-SHA256 ".into()))
+                .match_header("original-authorization", "Bearer configured")
+        };
+        let config_mock = signed(server.mock("GET", "/v1/config"))
+            .with_status(200)
+            .with_body(r#"{"overrides": {}, "defaults": {}}"#)
+            .create_async()
+            .await;
+        let namespaces_mock = signed(server.mock("GET", "/v1/namespaces"))
+            .with_status(200)
+            .with_body(r#"{"namespaces": []}"#)
+            .create_async()
+            .await;
+
+        let config = RestCatalogTestFixture::builder()
+            .uri(server.url())
+            .props(sigv4_test_props([(
+                "header.authorization",
+                "Bearer configured",
+            )]))
+            .build();
+        let catalog = test_catalog_with(config, test_sigv4_manager()).await;
+
+        catalog
+            .list_namespaces(&SessionContext::empty(), None)
+            .await
+            .unwrap();
+
+        config_mock.assert_async().await;
+        namespaces_mock.assert_async().await;
     }
 
     #[tokio::test]
