@@ -140,6 +140,14 @@ pub struct FileScanTask {
 
     #[builder(default, setter(transform = |stats: Option<FileScanTaskColumnStats>| stats.map(Box::new)))]
     column_stats: Option<Box<FileScanTaskColumnStats>>,
+    /// Split offsets recorded on the data file (spec field 132): the byte offsets at which
+    /// the file can be split for parallel reading, in Parquet the start of each row group.
+    /// An engine that splits large files into several tasks uses these so a split boundary
+    /// never falls inside a row group. `Some` is always well defined (non-empty, strictly
+    /// ascending, below `file_size_in_bytes`), enforced by [`Self::validate`]; `None` when
+    /// the writer did not record them or recorded a list that is not.
+    #[builder(default)]
+    split_offsets: Option<Vec<u64>>,
 
     /// Whether this scan task should treat column names as case-sensitive when binding predicates.
     case_sensitive: bool,
@@ -257,6 +265,17 @@ impl FileScanTask {
         self.sort_order_id
     }
 
+    /// The data file's split offsets, see [`DataFile::split_offsets()`](crate::spec::DataFile::split_offsets).
+    ///
+    /// `Some` is always well defined: non-empty, strictly ascending, and with its last
+    /// offset below [`Self::file_size_in_bytes`], as Java's `BaseContentScanTask.split`
+    /// requires before it cuts a file on them. Planning drops a list a writer recorded that
+    /// fails that check, and building or deserializing a task with one is an error, so an
+    /// engine cutting a file at these offsets never cuts past its end or out of order.
+    pub fn split_offsets(&self) -> Option<&[u64]> {
+        self.split_offsets.as_deref()
+    }
+
     /// Returns the sort order this file's rows are sorted by, if resolved.
     pub fn sort_order(&self) -> Option<&SortOrderRef> {
         self.sort_order.as_ref()
@@ -280,6 +299,15 @@ impl FileScanTask {
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(offsets) = &self.split_offsets
+            && !split_offsets_are_well_defined(offsets, self.file_size_in_bytes)
+        {
+            return Err(invalid_data!(
+                "FileScanTask split offsets must be non-empty, strictly ascending, and below the file size {}, got {:?}",
+                self.file_size_in_bytes,
+                offsets
+            ));
+        }
         match (self.partition.as_ref(), self.partition_spec.as_deref()) {
             (None, None) => Ok(()),
             (None, Some(partition_spec)) if partition_spec.is_unpartitioned() => Ok(()),
@@ -312,6 +340,17 @@ impl From<FileScanTask> for Result<FileScanTask> {
         task.validate()?;
         Ok(task)
     }
+}
+
+/// Whether `offsets` can split a file of `file_size_in_bytes` bytes: non-empty, strictly
+/// ascending, and below the file size. Java's `BaseContentScanTask.split` cuts on the
+/// recorded offsets only under the same conditions and otherwise falls back to fixed-size
+/// splits; the spec requires the list to be sorted ascending.
+pub(crate) fn split_offsets_are_well_defined(offsets: &[u64], file_size_in_bytes: u64) -> bool {
+    offsets
+        .last()
+        .is_some_and(|&last| last < file_size_in_bytes)
+        && offsets.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 #[derive(Debug)]
@@ -488,6 +527,8 @@ mod _serde {
         #[serde(default)]
         sort_order_id: Option<i32>,
         #[serde(default)]
+        split_offsets: Option<Vec<u64>>,
+        #[serde(default)]
         sort_order: Option<SortOrderRef>,
         #[serde(default)]
         column_stats: Option<FileScanTaskColumnStats>,
@@ -524,6 +565,8 @@ mod _serde {
         unified_partition_type: Option<&'a Arc<StructType>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         sort_order_id: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        split_offsets: Option<&'a [u64]>,
         #[serde(skip_serializing_if = "Option::is_none")]
         sort_order: Option<&'a SortOrderRef>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -576,6 +619,7 @@ mod _serde {
                 name_mapping: value.name_mapping.as_ref(),
                 unified_partition_type: value.unified_partition_type.as_ref(),
                 sort_order_id: value.sort_order_id,
+                split_offsets: value.split_offsets.as_deref(),
                 sort_order: value.sort_order.as_ref(),
                 column_stats: value.column_stats.as_deref(),
                 case_sensitive: value.case_sensitive,
@@ -627,6 +671,7 @@ mod _serde {
                 .with_name_mapping(value.name_mapping)
                 .with_unified_partition_type(value.unified_partition_type)
                 .with_sort_order_id(value.sort_order_id)
+                .with_split_offsets(value.split_offsets)
                 .with_sort_order(value.sort_order)
                 .with_column_stats(value.column_stats)
                 .with_case_sensitive(value.case_sensitive)
@@ -1105,6 +1150,62 @@ mod tests {
             Some(Arc::new(PartitionSpec::unpartition_spec())),
         )
         .unwrap();
+    }
+
+    fn build_file_scan_task_with_split_offsets(
+        split_offsets: Option<Vec<u64>>,
+    ) -> Result<FileScanTask> {
+        FileScanTask::builder()
+            .with_file_size_in_bytes(100)
+            .with_start(0)
+            .with_length(100)
+            .with_data_file_path("data_file_path".to_string())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(Arc::new(Schema::builder().build().unwrap()))
+            .with_project_field_ids(vec![])
+            .with_split_offsets(split_offsets)
+            .with_case_sensitive(false)
+            .build()
+    }
+
+    #[test]
+    fn test_file_scan_task_builder_accepts_well_defined_split_offsets() {
+        let task = build_file_scan_task_with_split_offsets(Some(vec![4, 50, 99])).unwrap();
+
+        assert_eq!(task.split_offsets(), Some(&[4, 50, 99][..]));
+    }
+
+    #[test]
+    fn test_file_scan_task_builder_rejects_split_offsets_that_are_not_well_defined() {
+        let cases: [(&[u64], &str); 5] = [
+            (&[], "[]"),
+            (&[4, 100], "[4, 100]"),
+            (&[4, 101], "[4, 101]"),
+            (&[4, 50, 20], "[4, 50, 20]"),
+            (&[4, 4], "[4, 4]"),
+        ];
+
+        let errors: Vec<_> = cases
+            .iter()
+            .map(|(offsets, _)| {
+                let err =
+                    build_file_scan_task_with_split_offsets(Some(offsets.to_vec())).unwrap_err();
+                (err.kind(), err.message().to_string())
+            })
+            .collect();
+
+        let expected: Vec<_> = cases
+            .iter()
+            .map(|(_, rendered)| {
+                (
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "FileScanTask split offsets must be non-empty, strictly ascending, and below the file size 100, got {rendered}"
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(errors, expected);
     }
 
     #[test]

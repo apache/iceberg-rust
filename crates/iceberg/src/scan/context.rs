@@ -27,9 +27,10 @@ use crate::io::object_cache::ObjectCache;
 use crate::scan::{
     BoundPredicates, ColumnStatsColumns, ExpressionEvaluatorCache, FileScanTask,
     FileScanTaskColumnStats, ManifestEvaluatorCache, PartitionFilterCache,
+    split_offsets_are_well_defined,
 };
 use crate::spec::{
-    ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList, NameMapping,
+    DataFile, ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList, NameMapping,
     PartitionSpecRef, PrimitiveType, SchemaRef, SnapshotRef, SortOrderRef, StructType,
     TableMetadataRef,
 };
@@ -228,6 +229,7 @@ impl ManifestEntryContext {
             .with_column_stats(self.column_stats_columns.as_deref().map(|columns| {
                 FileScanTaskColumnStats::from_data_file(self.manifest_entry.data_file(), columns)
             }))
+            .with_split_offsets(well_defined_split_offsets(self.manifest_entry.data_file()))
             .build()
     }
 
@@ -247,6 +249,21 @@ impl ManifestEntryContext {
             scan_task,
         })
     }
+}
+
+/// The data file's split offsets when they are well defined, see
+/// [`split_offsets_are_well_defined`]. Some writers recorded offsets that do not belong to
+/// the file, are out of order or are negative, and an engine splitting on those would cut
+/// past the file's end or produce ranges Java never would, so such a list is dropped rather
+/// than handed to the task. Java's `BaseContentScanTask.split` likewise ignores offsets it
+/// cannot use instead of failing the scan.
+fn well_defined_split_offsets(data_file: &DataFile) -> Option<Vec<u64>> {
+    let offsets: Vec<u64> = data_file
+        .split_offsets()?
+        .iter()
+        .map(|&offset| u64::try_from(offset).ok())
+        .collect::<Option<_>>()?;
+    split_offsets_are_well_defined(&offsets, data_file.file_size_in_bytes()).then_some(offsets)
 }
 
 /// PlanContext wraps a [`SnapshotRef`] alongside all the other
