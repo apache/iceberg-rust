@@ -34,6 +34,7 @@ use iceberg::{
     SessionCatalog, SessionContext, TableCommit, TableCreation, TableIdent,
 };
 use itertools::Itertools;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use reqwest::{Client, Method, StatusCode, Url, header};
 
 use crate::auth::{AUTH_TYPE_OAUTH2, AuthManager, AuthSession, NoopAuthManager, OAuth2Manager};
@@ -51,6 +52,13 @@ use crate::types::{
     CreateTableRequest, ListNamespaceResponse, ListTablesResponse, LoadTableResult,
     NamespaceResponse, RegisterTableRequest, RenameTableRequest,
 };
+
+/// Everything but RFC 3986 unreserved characters is escaped in a namespace level.
+const NAMESPACE_LEVEL: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 /// Tables loaded with an `ETag`, keyed by session id and identifier. Loads that
 /// vend short-lived storage credentials are not cached, since a `304` cannot
@@ -232,12 +240,19 @@ impl RestCatalogClient {
         &self.urls.namespaces
     }
 
+    fn namespace_path(&self, ns: &NamespaceIdent) -> String {
+        ns.as_ref()
+            .iter()
+            .map(|level| utf8_percent_encode(level, NAMESPACE_LEVEL))
+            .join(self.config.namespace_separator())
+    }
+
     fn namespace_endpoint(&self, ns: &NamespaceIdent) -> String {
-        self.url_prefixed(&["namespaces", &ns.to_url_string()])
+        self.url_prefixed(&["namespaces", &self.namespace_path(ns)])
     }
 
     fn tables_endpoint(&self, ns: &NamespaceIdent) -> String {
-        self.url_prefixed(&["namespaces", &ns.to_url_string(), "tables"])
+        self.url_prefixed(&["namespaces", &self.namespace_path(ns), "tables"])
     }
 
     fn rename_table_endpoint(&self) -> &str {
@@ -245,13 +260,13 @@ impl RestCatalogClient {
     }
 
     fn register_table_endpoint(&self, ns: &NamespaceIdent) -> String {
-        self.url_prefixed(&["namespaces", &ns.to_url_string(), "register"])
+        self.url_prefixed(&["namespaces", &self.namespace_path(ns), "register"])
     }
 
     fn table_endpoint(&self, table: &TableIdent) -> String {
         self.url_prefixed(&[
             "namespaces",
-            &table.namespace.to_url_string(),
+            &self.namespace_path(&table.namespace),
             "tables",
             &table.name,
         ])
@@ -687,6 +702,9 @@ impl SessionCatalog for RestSessionCatalog {
     ) -> Result<Vec<NamespaceIdent>> {
         let client = &self.client;
         let endpoint = client.namespaces_endpoint();
+        // Decoded because the HTTP client encodes query values itself.
+        let separator = percent_decode_str(client.config.namespace_separator()).decode_utf8_lossy();
+        let parent = parent.map(|ns| ns.as_ref().join(&separator));
         let mut namespaces = Vec::new();
         // An empty initial token explicitly opts in to pagination.
         let mut next_token = client.config.page_size().map(|_| String::new());
@@ -699,8 +717,8 @@ impl SessionCatalog for RestSessionCatalog {
             }
 
             // Filter on `parent={namespace}` if a parent namespace exists.
-            if let Some(ns) = parent {
-                request = request.query(&[("parent", ns.to_url_string())]);
+            if let Some(parent) = &parent {
+                request = request.query(&[("parent", parent)]);
             }
 
             if let Some(token) = next_token {
@@ -1506,7 +1524,8 @@ mod tests {
     use super::*;
     use crate::auth::AuthSession;
     use crate::properties::{
-        REST_CATALOG_PROP_PAGE_SIZE, REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS,
+        REST_CATALOG_PROP_NAMESPACE_SEPARATOR, REST_CATALOG_PROP_PAGE_SIZE,
+        REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS,
         REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES, REST_CATALOG_PROP_WAREHOUSE,
     };
     use crate::request::HttpRequest;
@@ -3865,6 +3884,57 @@ mod tests {
 
         config_mock.assert_async().await;
         drop_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_namespace_separator() {
+        let namespace = NamespaceIdent::from_strs(["a b", "c/d%", "e.f"]).unwrap();
+        for (overrides, separator, parent) in [
+            (json!({}), "%1F", "a b\u{1f}c/d%\u{1f}e.f"),
+            (
+                json!({REST_CATALOG_PROP_NAMESPACE_SEPARATOR: "%2E"}),
+                "%2E",
+                "a b.c/d%.e.f",
+            ),
+        ] {
+            let mut server = Server::new_async().await;
+            let config_mock = server
+                .mock("GET", "/v1/config")
+                .with_status(200)
+                .with_body(json!({"defaults": {}, "overrides": overrides}).to_string())
+                .create_async()
+                .await;
+            let path = ["a%20b", "c%2Fd%25", "e.f"].join(separator);
+            let drop_ns_mock = server
+                .mock("DELETE", format!("/v1/namespaces/{path}").as_str())
+                .with_status(204)
+                .create_async()
+                .await;
+            // Decoded once by the matcher, so a double-encoded value would not match.
+            let list_ns_mock = server
+                .mock("GET", "/v1/namespaces")
+                .match_query(Matcher::UrlEncoded("parent".into(), parent.into()))
+                .with_status(200)
+                .with_body(r#"{"namespaces": []}"#)
+                .create_async()
+                .await;
+            let catalog =
+                session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+            catalog
+                .drop_namespace(&SessionContext::empty(), &namespace)
+                .await
+                .unwrap();
+            let children = catalog
+                .list_namespaces(&SessionContext::empty(), Some(&namespace))
+                .await
+                .unwrap();
+
+            assert!(children.is_empty());
+            config_mock.assert_async().await;
+            drop_ns_mock.assert_async().await;
+            list_ns_mock.assert_async().await;
+        }
     }
 
     #[tokio::test]
