@@ -35,9 +35,10 @@ constructor:</p>
     ) -&gt; iceberg::Result&lt;Self&gt;;
 }</code></pre></div>
 <p><code>from_properties</code> borrows the source map, parses every modeled property, and
-uses its annotated default when a property is absent. Unknown keys are ignored.
-An invalid value returns an <code>iceberg::Error</code> with <code>ErrorKind::DataInvalid</code> and a
-message containing its primary property key.</p>
+uses its annotated default when an optional property is absent. Unknown keys
+are ignored. A missing required property or an invalid value returns an
+<code>iceberg::Error</code> with <code>ErrorKind::DataInvalid</code> and a message containing its
+primary property key.</p>
 <p>Adding <code>getter</code> to a field generates a public immutable accessor with the field
 name. Primitive <code>Copy</code> types, references, pointers, and compositions of those
 types return <code>T</code>; other types return <code>&amp;T</code>. Because a procedural macro cannot
@@ -237,16 +238,21 @@ ordinary Rust derives:</p>
     <span class="prelude-val">Ok</span>(())
 }</code></pre></div><h4 id="property-declarations"><a class="doc-anchor" href="#property-declarations">§</a>Property declarations</h4>
 <p>All field settings must be grouped under <code>#[property(...)]</code>. This keeps <code>key</code>,
-<code>default</code>, <code>prefix</code>, <code>nested</code>, parser hooks, additional keys, and getter
-generation in one attribute and avoids collisions with ordinary Rust derives.</p>
-<p>Exact-key fields require a <code>default</code>. The <code>prefix</code> setting requires
-<code>HashMap&lt;String, T&gt;</code> and returns the entries matched by the prefix, or an empty
-map when none match. <code>nested</code> embeds another <code>Properties</code> struct while reading
-the same flat map. Neither prefix nor nested fields accept a <code>default</code>.
-<code>parse_with</code> customizes parsing for one exact-key field; on an <code>Option&lt;T&gt;</code> field,
-the parser produces <code>T</code> and the macro wraps a present value in <code>Some</code>.
-<code>parse_properties_with</code> receives the complete property map, and its required
-<code>additional_keys</code> setting supplies the list of secondary keys.</p>
+<code>default</code>, <code>required</code>, <code>prefix</code>, <code>nested</code>, parser hooks, additional keys, and
+getter generation in one attribute and avoids collisions with ordinary Rust
+derives.</p>
+<p>Exact-key fields must declare either <code>default</code> or <code>required</code> (mutually
+exclusive). Required fields cannot have type <code>Option&lt;T&gt;</code>; when the key (and any
+<code>additional_keys</code>) is absent, parsing fails with <code>ErrorKind::DataInvalid</code>. The
+<code>prefix</code> setting requires <code>HashMap&lt;String, T&gt;</code> and returns the entries matched
+by the prefix, or an empty map when none match. <code>nested</code> embeds another
+<code>Properties</code> struct while reading the same flat map. Neither prefix nor nested
+fields accept <code>default</code> or <code>required</code>. <code>parse_with</code> customizes parsing for one
+exact-key field; on an <code>Option&lt;T&gt;</code> field, the parser produces <code>T</code> and the macro
+wraps a present value in <code>Some</code>. <code>parse_properties_with</code> receives the complete
+property map, and its required <code>additional_keys</code> setting supplies the list of
+secondary keys (taking <code>(properties, key, additional_keys, default)</code> with
+<code>default</code>, or <code>(properties, key, additional_keys)</code> with <code>required</code>).</p>
 <p>Boolean values are parsed case-insensitively. Other values require <code>FromStr</code>
 unless a custom parser is supplied. String-literal and path defaults are
 converted into their field type with <code>Into</code>.</p>
@@ -258,8 +264,9 @@ custom parsers and adds the primary property key as error context.</p>
 flat property map. Its struct-shaped fields are declarations used to generate
 getters rather than stored fields. Constructing the view does not parse
 anything; each generated getter parses and returns only its declared property.
-Missing properties use their annotated defaults, while invalid configured
-values return an error from the corresponding getter.</p>
+Missing optional properties use their annotated defaults, while missing
+required properties and invalid configured values return an error from the
+corresponding getter.</p>
 
 <div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="kw">use </span>std::collections::HashMap;
 
@@ -311,10 +318,10 @@ keep a raw generated method private and expose a public method that adds
 application-specific behavior, as shown by <code>write_metadata_path</code> above.</p>
 <p>Non-<code>Copy</code> values are returned by value because the view does not retain parsed
 results, so calling the same getter repeatedly reparses that field.</p>
-<p>The view supports exact keys, optional values, case-insensitive booleans,
-prefixed maps, nested views, <code>parse_with</code>, and <code>parse_properties_with</code> using the
-same property declaration syntax as <code>Properties</code>. A nested field’s type must be
-another view type, such as <code>CommitProperties&lt;'_&gt;</code>. The nested getter returns a
-view tied directly to the source map’s lifetime, so it remains usable after the
-parent view is dropped.</p>
+<p>The view supports exact keys, required fields, optional values,
+case-insensitive booleans, prefixed maps, nested views, <code>parse_with</code>, and
+<code>parse_properties_with</code> using the same property declaration syntax as
+<code>Properties</code>. A nested field’s type must be another view type, such as
+<code>CommitProperties&lt;'_&gt;</code>. The nested getter returns a view tied directly to the
+source map’s lifetime, so it remains usable after the parent view is dropped.</p>
 </div></details><h2 id="macros" class="section-header">Macros<a href="#macros" class="anchor">§</a></h2><dl class="item-table"><dt><a class="macro" href="macro.properties_view.html" title="macro iceberg_property_macro::properties_view">properties_<wbr>view</a></dt><dd>Defines a borrowed view that parses properties independently through generated getters.</dd></dl><h2 id="derives" class="section-header">Derive Macros<a href="#derives" class="anchor">§</a></h2><dl class="item-table"><dt><a class="derive" href="derive.Properties.html" title="derive iceberg_property_macro::Properties">Properties</a></dt><dd>Derives property-map parsing and opt-in read-only accessors for a struct.</dd></dl></section></div></main></body></html>
