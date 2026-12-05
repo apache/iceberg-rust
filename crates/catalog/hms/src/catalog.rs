@@ -88,18 +88,6 @@ impl CatalogBuilder for HmsCatalogBuilder {
 
         async move {
             let catalog_properties = HmsCatalogProperties::from_properties(&props)?;
-            if catalog_properties.address.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    "Catalog address is required",
-                ));
-            }
-            if catalog_properties.warehouse.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    "Catalog warehouse is required",
-                ));
-            }
             let runtime = match self.runtime {
                 Some(rt) => rt,
                 None => Runtime::try_current()?,
@@ -120,6 +108,26 @@ impl CatalogBuilder for HmsCatalogBuilder {
     }
 }
 
+fn parse_address(value: &str) -> Result<String> {
+    if value.is_empty() {
+        return Err(Error::new(
+            ErrorKind::DataInvalid,
+            "Catalog address is required",
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn parse_warehouse(value: &str) -> Result<String> {
+    if value.is_empty() {
+        return Err(Error::new(
+            ErrorKind::DataInvalid,
+            "Catalog warehouse is required",
+        ));
+    }
+    Ok(value.to_string())
+}
+
 fn parse_thrift_transport(value: &str) -> Result<HmsThriftTransport> {
     Ok(if value.eq_ignore_ascii_case(THRIFT_TRANSPORT_FRAMED) {
         HmsThriftTransport::Framed
@@ -133,7 +141,7 @@ fn parse_thrift_transport(value: &str) -> Result<HmsThriftTransport> {
 /// HMS catalog properties parsed from the `load` property map.
 #[derive(Debug, Properties)]
 pub(crate) struct HmsCatalogProperties {
-    #[property(key = HMS_CATALOG_PROP_URI, default = "")]
+    #[property(key = HMS_CATALOG_PROP_URI, required, parse_with = parse_address)]
     address: String,
     #[property(
         key = HMS_CATALOG_PROP_THRIFT_TRANSPORT,
@@ -141,7 +149,7 @@ pub(crate) struct HmsCatalogProperties {
         parse_with = parse_thrift_transport
     )]
     thrift_transport: HmsThriftTransport,
-    #[property(key = HMS_CATALOG_PROP_WAREHOUSE, default = "")]
+    #[property(key = HMS_CATALOG_PROP_WAREHOUSE, required, parse_with = parse_warehouse)]
     warehouse: String,
 }
 
@@ -780,14 +788,24 @@ mod tests {
 
     #[test]
     fn test_catalog_properties_defaults() {
-        let properties = HmsCatalogProperties::from_properties(&HashMap::new()).unwrap();
+        let properties = HmsCatalogProperties::from_properties(&HashMap::from([
+            (
+                HMS_CATALOG_PROP_URI.to_string(),
+                "127.0.0.1:9083".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                "s3://warehouse".to_string(),
+            ),
+        ]))
+        .unwrap();
 
-        assert_eq!(properties.address, "");
+        assert_eq!(properties.address, "127.0.0.1:9083");
         assert_eq!(
             discriminant(&properties.thrift_transport),
             discriminant(&HmsThriftTransport::Buffered)
         );
-        assert_eq!(properties.warehouse, "");
+        assert_eq!(properties.warehouse, "s3://warehouse");
     }
 
     #[rstest]
@@ -798,10 +816,20 @@ mod tests {
     #[case::unknown_fallback("unknown", HmsThriftTransport::Buffered)]
     #[case::empty_fallback("", HmsThriftTransport::Buffered)]
     fn test_thrift_transport_parsing(#[case] raw: &str, #[case] expected: HmsThriftTransport) {
-        let properties = HmsCatalogProperties::from_properties(&HashMap::from([(
-            HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
-            raw.to_string(),
-        )]))
+        let properties = HmsCatalogProperties::from_properties(&HashMap::from([
+            (
+                HMS_CATALOG_PROP_URI.to_string(),
+                "127.0.0.1:9083".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
+                raw.to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                "s3://warehouse".to_string(),
+            ),
+        ]))
         .unwrap();
 
         assert_eq!(
@@ -813,7 +841,7 @@ mod tests {
     #[rstest]
     #[case::missing_address(
         &[(HMS_CATALOG_PROP_WAREHOUSE, "memory:///warehouse")],
-        "Catalog address is required"
+        "Missing required property: uri"
     )]
     #[case::empty_address(
         &[
@@ -824,7 +852,7 @@ mod tests {
     )]
     #[case::missing_warehouse(
         &[(HMS_CATALOG_PROP_URI, "127.0.0.1:9083")],
-        "Catalog warehouse is required"
+        "Missing required property: warehouse"
     )]
     #[case::empty_warehouse(
         &[
