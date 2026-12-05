@@ -45,6 +45,7 @@ iceberg = { workspace = true }
 iceberg-property-macro = { workspace = true }
 itertools = { workspace = true }
 moka = { workspace = true, features = ["sync"] }
+percent-encoding = { workspace = true }
 reqwest = { workspace = true, features = ["form", "query"] }
 serde = { workspace = true }
 serde_derive = { workspace = true }

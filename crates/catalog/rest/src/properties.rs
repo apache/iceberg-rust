@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use iceberg::{Error, ErrorKind, Result};
 use iceberg_property_macro::Properties;
+use percent_encoding::percent_decode_str;
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 
 use crate::auth::{AUTH_TYPE_NONE, AUTH_TYPE_OAUTH2};
@@ -67,6 +68,10 @@ pub const REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES: &str = "rest-table-cache.ma
 /// milliseconds (defaults to 5 minutes; must be positive and at most 1000 years).
 pub const REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS: &str =
     "rest-table-cache.expire-after-write-ms";
+
+/// URL-encoded separator joining namespace levels in request paths, usually
+/// advertised by the server.
+pub(crate) const REST_CATALOG_PROP_NAMESPACE_SEPARATOR: &str = "namespace-separator";
 
 const REST_CATALOG_PROP_HEADER_PREFIX: &str = "header.";
 
@@ -119,6 +124,14 @@ pub(crate) struct RestCatalogProperties {
         getter
     )]
     table_cache_expire_after_write: Duration,
+    /// URL-encoded separator joining namespace levels in request paths.
+    #[property(
+        key = REST_CATALOG_PROP_NAMESPACE_SEPARATOR,
+        default = "%1F",
+        parse_with = parse_namespace_separator,
+        getter
+    )]
+    namespace_separator: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,6 +167,7 @@ impl Debug for RestCatalogProperties {
                 "table_cache_expire_after_write",
                 &self.table_cache_expire_after_write,
             )
+            .field("namespace_separator", &self.namespace_separator)
             .finish_non_exhaustive()
     }
 }
@@ -167,6 +181,7 @@ impl RestCatalogProperties {
             REST_CATALOG_PROP_PAGE_SIZE,
             REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES,
             REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS,
+            REST_CATALOG_PROP_NAMESPACE_SEPARATOR,
         ] {
             props.remove(key);
         }
@@ -266,6 +281,19 @@ fn parse_table_cache_expiry(value: &str) -> Result<Duration> {
         })
 }
 
+fn parse_namespace_separator(value: &str) -> Result<String> {
+    if !value.is_empty() && percent_decode_str(value).decode_utf8().is_ok() {
+        return Ok(value.to_string());
+    }
+    Err(Error::new(
+        ErrorKind::DataInvalid,
+        format!(
+            "Invalid {REST_CATALOG_PROP_NAMESPACE_SEPARATOR}: {value:?}; expected a non-empty, \
+             URL-encoded UTF-8 string"
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use mockito::Server;
@@ -303,6 +331,7 @@ mod tests {
             (REST_CATALOG_PROP_PAGE_SIZE, "25"),
             (REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES, "10"),
             (REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS, "500"),
+            (REST_CATALOG_PROP_NAMESPACE_SEPARATOR, "%2E"),
             ("custom.property", "retained-by-catalog"),
         ])
         .into_iter()
@@ -323,6 +352,7 @@ mod tests {
             page_size: Some(25),
             table_cache_max_entries: 10,
             table_cache_expire_after_write: Duration::from_millis(500),
+            namespace_separator: "%2E".to_string(),
         };
 
         assert_eq!(
@@ -343,6 +373,7 @@ mod tests {
             page_size: None,
             table_cache_max_entries: 100,
             table_cache_expire_after_write: Duration::from_millis(300_000),
+            namespace_separator: "%1F".to_string(),
         };
 
         assert_eq!(
@@ -399,6 +430,8 @@ mod tests {
     #[case(REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES, "18446744073709551616")]
     #[case(REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS, "invalid")]
     #[case(REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS, "-1")]
+    #[case(REST_CATALOG_PROP_NAMESPACE_SEPARATOR, "")]
+    #[case(REST_CATALOG_PROP_NAMESPACE_SEPARATOR, "%FF")]
     #[case("header.invalid name", "value")]
     #[case("header.authorization", "secret\nvalue")]
     fn test_catalog_properties_invalid_values(#[case] key: &str, #[case] value: &str) {

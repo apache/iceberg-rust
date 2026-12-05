@@ -2915,6 +2915,7 @@ dependencies = [
  "itertools 0.13.0",
  "mockito",
  "moka",
+ "percent-encoding",
  "reqwest",
  "rstest",
  "serde",
