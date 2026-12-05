@@ -587,6 +587,7 @@ impl FileScanTaskReader {
                 &iceberg_field_ids,
                 &field_id_map,
                 task.schema(),
+                &self.dictionary_field_ids,
             )?;
             record_batch_stream_builder = record_batch_stream_builder.with_row_filter(row_filter);
 

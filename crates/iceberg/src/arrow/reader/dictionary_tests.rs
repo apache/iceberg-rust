@@ -389,6 +389,8 @@ async fn dictionary_nested_field_id_is_rejected() {
 #[case::starts_with(Reference::new("name").starts_with(Datum::string("name-1")))]
 #[case::is_null(Reference::new("name").is_null())]
 #[case::not_null(Reference::new("name").is_not_null())]
+#[case::gt(Reference::new("name").greater_than(Datum::string("name-2")))]
+#[case::lt(Reference::new("name").less_than(Datum::string("name-2")))]
 #[tokio::test]
 async fn dictionary_predicates_select_the_same_rows(#[case] predicate: Predicate) {
     let dir = TempDir::new().unwrap();
@@ -404,9 +406,42 @@ async fn dictionary_predicates_select_the_same_rows(#[case] predicate: Predicate
     };
 
     let utf8 = read(&[], tasks()).await.map(|b| b.columns().to_vec());
-    let dictionary = read(&[2], tasks()).await.map(|b| as_utf8(&b));
+    let dictionary_batch = read(&[2], tasks()).await;
+    if let Some(batch) = &dictionary_batch {
+        assert_eq!(column_types(batch), vec![
+            DataType::Int32,
+            dictionary_string_type()
+        ]);
+    }
 
-    assert_eq!(dictionary, utf8);
+    assert_eq!(dictionary_batch.map(|b| as_utf8(&b)), utf8);
+}
+
+#[tokio::test]
+async fn dictionary_predicate_with_unreferenced_dictionary_field_ids() {
+    let dir = TempDir::new().unwrap();
+    let files = [
+        write_data_file(&dir, "dict.parquet", true),
+        write_data_file(&dir, "plain.parquet", false),
+    ];
+    let predicate = Reference::new("name").greater_than(Datum::string("name-2"));
+    let tasks = || {
+        files
+            .iter()
+            .map(|f| task(f, vec![1, 2, 3], Some(predicate.clone())))
+            .collect::<Vec<_>>()
+    };
+
+    let utf8 = read(&[], tasks()).await.unwrap();
+    // Fields 3 and 4 are not referenced by the predicate; field 4 is also not projected.
+    let dictionary = read(&[2, 3, 4], tasks()).await.unwrap();
+
+    assert_eq!(column_types(&dictionary), vec![
+        DataType::Int32,
+        dictionary_string_type(),
+        dictionary_string_type(),
+    ]);
+    assert_eq!(as_utf8(&dictionary), utf8.columns().to_vec());
 }
 
 #[tokio::test]
