@@ -1564,12 +1564,6 @@ mod tests {
     #[tokio::test]
     async fn test_plan_files_carries_well_defined_split_offsets_from_the_manifest_entry() {
         let mut fixture = TableTestFixture::new();
-
-        // Java's `BaseFile.splitOffsets()` hands offsets on only when the list is non-empty
-        // and its last offset is below the file size; the task carries the same set. The
-        // cases: the usual recording (one offset per row group), the last offset just
-        // inside the file, an empty list, a file whose writer did not record them, the last
-        // offset at the file size, and one past it.
         fixture
             .setup_manifest_files_with_split_offsets(|file_size| {
                 let file_size = i64::try_from(file_size).unwrap();
@@ -1580,6 +1574,9 @@ mod tests {
                     None,
                     Some(vec![4, file_size]),
                     Some(vec![4, file_size + 1]),
+                    Some(vec![4, 200, 100]),
+                    Some(vec![4, 4]),
+                    Some(vec![-1, 4]),
                 ]
             })
             .await;
@@ -1596,39 +1593,23 @@ mod tests {
             .await
             .unwrap();
         tasks.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
-        assert_eq!(tasks.len(), 6);
-        let file_size = i64::try_from(tasks[0].file_size_in_bytes()).unwrap();
+        let file_size = tasks[0].file_size_in_bytes();
+        let split_offsets: Vec<_> = tasks
+            .iter()
+            .map(|task| task.split_offsets().map(<[u64]>::to_vec))
+            .collect();
 
-        assert_eq!(
-            tasks[0].split_offsets(),
-            Some(&[4, 100, 200][..]),
-            "offsets recorded on the data file reach the task unchanged"
-        );
-        assert_eq!(
-            tasks[1].split_offsets(),
-            Some(&[4, file_size - 1][..]),
-            "a last offset just below the file size is well defined"
-        );
-        assert_eq!(
-            tasks[2].split_offsets(),
+        assert_eq!(split_offsets, vec![
+            Some(vec![4, 100, 200]),
+            Some(vec![4, file_size - 1]),
             None,
-            "an empty list carries nothing to split on, so it is None, as in Java"
-        );
-        assert_eq!(
-            tasks[3].split_offsets(),
             None,
-            "a file without recorded offsets carries None"
-        );
-        assert_eq!(
-            tasks[4].split_offsets(),
             None,
-            "a last offset at the file size is not below it and is dropped"
-        );
-        assert_eq!(
-            tasks[5].split_offsets(),
             None,
-            "a last offset past the file size is dropped, so no split cuts past the end"
-        );
+            None,
+            None,
+            None,
+        ]);
     }
 
     #[tokio::test]
@@ -3069,7 +3050,7 @@ mod tests {
                 vec![],
             )]))))
             .with_unified_partition_type(Some(unified_partition_type))
-            .with_split_offsets(Some(vec![4, 1_048_580]))
+            .with_split_offsets(Some(vec![4, 100]))
             .with_sort_order_id(Some(1))
             .with_sort_order(Some(sort_order))
             .with_column_stats(Some(
@@ -3097,6 +3078,26 @@ mod tests {
             .build()
             .unwrap();
         assert_file_scan_task_serde_round_trip(task);
+    }
+
+    #[test]
+    fn test_file_scan_task_deserialize_rejects_split_offsets_that_are_not_well_defined() {
+        let task = file_scan_task_with_partition(
+            PrimitiveType::Long,
+            Transform::Identity,
+            Literal::long(42),
+        );
+        let mut serialized = serde_json::to_value(&task).unwrap();
+        serialized["split_offsets"] = serde_json::json!([4, 1_048_580]);
+
+        let err = serde_json::from_value::<FileScanTask>(serialized).unwrap_err();
+
+        assert!(
+            err.to_string().contains(
+                "FileScanTask split offsets must be non-empty, strictly ascending, and below the file size 123, got [4, 1048580]"
+            ),
+            "{err}"
+        );
     }
 
     #[test]
