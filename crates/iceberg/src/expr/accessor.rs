@@ -68,16 +68,14 @@ impl StructAccessor {
                     "Expected Literal to be Primitive",
                 )),
             },
-            Some(inner) => {
-                if let Some(Literal::Struct(wrapped)) = &container[self.position] {
-                    inner.get(wrapped)
-                } else {
-                    Err(Error::new(
-                        ErrorKind::Unexpected,
-                        "Nested accessor should only be wrapping a Struct",
-                    ))
-                }
-            }
+            Some(inner) => match &container[self.position] {
+                None => Ok(None),
+                Some(Literal::Struct(wrapped)) => inner.get(wrapped),
+                Some(_) => Err(Error::new(
+                    ErrorKind::Unexpected,
+                    "Nested accessor should only be wrapping a Struct",
+                )),
+            },
         }
     }
 }
@@ -148,6 +146,14 @@ mod tests {
             Some(Literal::Struct(nested_test_struct)),
         ]);
 
+        assert_eq!(accessor.get(&test_struct).unwrap(), None);
+    }
+
+    #[test]
+    fn test_nested_accessor_null_parent_struct() {
+        let nested_accessor = StructAccessor::new(0, PrimitiveType::Boolean);
+        let accessor = StructAccessor::wrap(1, Box::new(nested_accessor));
+        let test_struct = Struct::from_iter(vec![Some(Literal::bool(false)), None]);
         assert_eq!(accessor.get(&test_struct).unwrap(), None);
     }
 }
