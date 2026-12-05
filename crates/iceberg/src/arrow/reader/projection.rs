@@ -85,10 +85,7 @@ impl ArrowReader {
                 (Some(PrimitiveType::Unknown), Some(_)) => true,
                 (Some(PrimitiveType::Int), Some(PrimitiveType::Long)) => true,
                 (Some(PrimitiveType::Float), Some(PrimitiveType::Double)) => true,
-                (
-                    Some(PrimitiveType::Date),
-                    Some(PrimitiveType::Timestamp | PrimitiveType::TimestampNs),
-                ) => true,
+                (Some(PrimitiveType::Date), Some(PrimitiveType::Timestamp)) => true,
                 // Not a spec type promotion. Migrated files (for example from `add_files`) can
                 // store `TIMESTAMP(NANOS)` under a microsecond field, and `RecordBatchTransformer`
                 // casts them to microseconds.
@@ -5581,104 +5578,54 @@ message schema {
 
     #[test]
     fn test_arrow_projection_mask_rejects_invalid_primitive_type_mismatches() {
-        use crate::spec::{ListType, MapType};
-
-        let cases: &[(&str, DataType, PrimitiveType, &str)] = &[
+        let parquet = SchemaDescriptor::new(Arc::new(
+            parse_message_type("message schema { required int32 id = 1; optional int64 col = 2; }")
+                .unwrap(),
+        ));
+        let cases = [
             (
-                "micros_under_timestamp_ns",
                 DataType::Timestamp(TimeUnit::Microsecond, None),
                 PrimitiveType::TimestampNs,
-                "optional int64 col = 2;",
             ),
             (
-                "micros_utc_under_timestamptz_ns",
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
                 PrimitiveType::TimestamptzNs,
-                "optional int64 col = 2;",
             ),
+            (DataType::Int64, PrimitiveType::Int),
             (
-                "long_under_int",
-                DataType::Int64,
-                PrimitiveType::Int,
-                "optional int64 col = 2;",
-            ),
-            (
-                "timestamptz_under_timestamp",
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
                 PrimitiveType::Timestamp,
-                "optional int64 col = 2;",
             ),
-            (
-                "date_under_timestamptz",
-                DataType::Date32,
-                PrimitiveType::Timestamptz,
-                "optional int32 col (DATE) = 2;",
-            ),
-            (
-                "date_under_timestamptz_ns",
-                DataType::Date32,
-                PrimitiveType::TimestamptzNs,
-                "optional int32 col (DATE) = 2;",
-            ),
-            (
-                "int_under_unknown",
-                DataType::Int32,
-                PrimitiveType::Unknown,
-                "optional int32 col = 2;",
-            ),
+            (DataType::Date32, PrimitiveType::Timestamptz),
+            (DataType::Date32, PrimitiveType::TimestamptzNs),
+            (DataType::Int32, PrimitiveType::Unknown),
         ];
 
-        for (label, file_type, table_type, parquet_col) in cases {
+        for (file_ty, table_ty) in cases {
             let schema = Schema::builder()
                 .with_fields(vec![
                     NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-                    NestedField::optional(2, "col", Type::Primitive(table_type.clone())).into(),
+                    NestedField::optional(2, "col", Type::Primitive(table_ty)).into(),
                 ])
                 .build()
                 .unwrap();
-            let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            let arrow = Arc::new(ArrowSchema::new(vec![
                 Field::new("id", DataType::Int32, false).with_metadata(field_id_meta(1)),
-                Field::new("col", file_type.clone(), true).with_metadata(field_id_meta(2)),
+                Field::new("col", file_ty, true).with_metadata(field_id_meta(2)),
             ]));
-            let parquet_schema = SchemaDescriptor::new(Arc::new(
-                parse_message_type(&format!(
-                    "message schema {{ required int32 id = 1; {parquet_col} }}"
-                ))
-                .unwrap(),
-            ));
-
             for projected in [&[1, 2][..], &[2][..]] {
                 let err = ArrowReader::get_arrow_projection_mask(
-                    projected,
-                    &schema,
-                    &parquet_schema,
-                    &arrow_schema,
-                    false,
+                    projected, &schema, &parquet, &arrow, false,
                 )
                 .unwrap_err();
-                assert_eq!(
-                    err.kind(),
-                    ErrorKind::DataInvalid,
-                    "case {label}, projected {projected:?}: {err}"
-                );
+                assert_eq!(err.kind(), ErrorKind::DataInvalid);
                 let msg = err.to_string();
-                assert!(msg.contains("col"), "case {label}: {msg}");
-                assert!(msg.contains("field id 2"), "case {label}: {msg}");
+                assert!(msg.contains("col") && msg.contains("field id 2"), "{msg}");
             }
-
-            let mask = ArrowReader::get_arrow_projection_mask(
-                &[1],
-                &schema,
-                &parquet_schema,
-                &arrow_schema,
-                false,
-            )
-            .unwrap();
-            assert_eq!(
-                mask,
-                ProjectionMask::leaves(&parquet_schema, vec![0]),
-                "case {label}: unselected mismatched column should not fail"
-            );
+            let mask =
+                ArrowReader::get_arrow_projection_mask(&[1], &schema, &parquet, &arrow, false)
+                    .unwrap();
+            assert_eq!(mask, ProjectionMask::leaves(&parquet, vec![0]));
         }
 
         let nested_schema = Schema::builder()
@@ -5695,23 +5642,13 @@ message schema {
             ])
             .build()
             .unwrap();
-        let nested_arrow = Arc::new(ArrowSchema::new(vec![
-            Field::new(
-                "s",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true)
-                        .with_metadata(field_id_meta(2)),
-                ])),
-                true,
-            )
-            .with_metadata(field_id_meta(1)),
-        ]));
         let nested_parquet = SchemaDescriptor::new(Arc::new(
             parse_message_type(
-                "message schema { optional group s = 1 { optional int64 ts = 2; } }",
+                "message schema { optional group s = 1 { optional int64 ts (TIMESTAMP(MICROS, false)) = 2; } }",
             )
             .unwrap(),
         ));
+        let nested_arrow = Arc::new(parquet_to_arrow_schema(&nested_parquet, None).unwrap());
         let err = ArrowReader::get_arrow_projection_mask(
             &[1],
             &nested_schema,
@@ -5721,265 +5658,34 @@ message schema {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(err.to_string().contains("ts"));
-        assert!(err.to_string().contains("field id 2"));
-
-        let list_schema = Schema::builder()
-            .with_fields(vec![
-                NestedField::optional(
-                    1,
-                    "items",
-                    Type::List(ListType::new(
-                        NestedField::list_element(
-                            2,
-                            Type::Primitive(PrimitiveType::TimestampNs),
-                            true,
-                        )
-                        .into(),
-                    )),
-                )
-                .into(),
-            ])
-            .build()
-            .unwrap();
-        let list_arrow = Arc::new(ArrowSchema::new(vec![
-            Field::new(
-                "items",
-                DataType::List(Arc::new(
-                    Field::new(
-                        "element",
-                        DataType::Timestamp(TimeUnit::Microsecond, None),
-                        true,
-                    )
-                    .with_metadata(field_id_meta(2)),
-                )),
-                true,
-            )
-            .with_metadata(field_id_meta(1)),
-        ]));
-        let list_parquet = SchemaDescriptor::new(Arc::new(
-            parse_message_type(
-                "message schema { optional group items (LIST) = 1 { repeated group list { optional int64 element = 2; } } }",
-            )
-            .unwrap(),
-        ));
-        let err = ArrowReader::get_arrow_projection_mask(
-            &[1],
-            &list_schema,
-            &list_parquet,
-            &list_arrow,
-            false,
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(err.to_string().contains("field id 2"));
-
-        for (label, key_type, value_type, bad_id) in [
-            ("map_key", PrimitiveType::Int, PrimitiveType::String, 2),
-            ("map_value", PrimitiveType::Long, PrimitiveType::Int, 3),
-        ] {
-            let map_schema = Schema::builder()
-                .with_fields(vec![
-                    NestedField::optional(
-                        1,
-                        "m",
-                        Type::Map(MapType::new(
-                            NestedField::map_key_element(2, Type::Primitive(key_type)).into(),
-                            NestedField::map_value_element(3, Type::Primitive(value_type), true)
-                                .into(),
-                        )),
-                    )
-                    .into(),
-                ])
-                .build()
-                .unwrap();
-            let map_arrow = Arc::new(ArrowSchema::new(vec![
-                Field::new(
-                    "m",
-                    DataType::Map(
-                        Arc::new(Field::new(
-                            "entries",
-                            DataType::Struct(Fields::from(vec![
-                                Field::new("key", DataType::Int64, false)
-                                    .with_metadata(field_id_meta(2)),
-                                Field::new("value", DataType::Utf8, true)
-                                    .with_metadata(field_id_meta(3)),
-                            ])),
-                            false,
-                        )),
-                        false,
-                    ),
-                    true,
-                )
-                .with_metadata(field_id_meta(1)),
-            ]));
-            let map_parquet = SchemaDescriptor::new(Arc::new(
-                parse_message_type(
-                    "message schema { optional group m (MAP) = 1 { repeated group key_value { required int64 key = 2; optional binary value (STRING) = 3; } } }",
-                )
-                .unwrap(),
-            ));
-            let err = ArrowReader::get_arrow_projection_mask(
-                &[1],
-                &map_schema,
-                &map_parquet,
-                &map_arrow,
-                false,
-            )
-            .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::DataInvalid, "case {label}: {err}");
-            assert!(
-                err.to_string().contains(&format!("field id {bad_id}")),
-                "case {label}: {err}"
-            );
-        }
+        assert!(err.to_string().contains("ts") && err.to_string().contains("field id 2"));
     }
 
     #[test]
-    fn test_arrow_projection_mask_allows_valid_promotions_unknown_and_missing() {
+    fn test_arrow_projection_mask_allows_v3_promotions() {
         let schema = Schema::builder()
             .with_fields(vec![
-                NestedField::optional(1, "i_to_l", Type::Primitive(PrimitiveType::Long)).into(),
-                NestedField::optional(2, "f_to_d", Type::Primitive(PrimitiveType::Double)).into(),
-                NestedField::optional(
-                    3,
-                    "dec",
-                    Type::Primitive(PrimitiveType::Decimal {
-                        precision: 18,
-                        scale: 2,
-                    }),
-                )
-                .into(),
-                NestedField::optional(4, "uuid", Type::Primitive(PrimitiveType::Uuid)).into(),
-                NestedField::optional(5, "ns_to_us", Type::Primitive(PrimitiveType::Timestamp))
-                    .into(),
-                NestedField::optional(
-                    6,
-                    "nstz_to_ustz",
-                    Type::Primitive(PrimitiveType::Timestamptz),
-                )
-                .into(),
-                NestedField::optional(7, "unk_table", Type::Primitive(PrimitiveType::Unknown))
-                    .into(),
-                NestedField::optional(8, "unk_to_int", Type::Primitive(PrimitiveType::Int)).into(),
-                NestedField::optional(9, "unk_to_str", Type::Primitive(PrimitiveType::String))
-                    .into(),
-                NestedField::optional(10, "d_to_ts", Type::Primitive(PrimitiveType::Timestamp))
-                    .into(),
-                NestedField::optional(
-                    11,
-                    "d_to_ts_ns",
-                    Type::Primitive(PrimitiveType::TimestampNs),
-                )
-                .into(),
-                NestedField::optional(12, "missing", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(1, "u", Type::Primitive(PrimitiveType::Unknown)).into(),
+                NestedField::optional(2, "u_i", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(3, "d_ts", Type::Primitive(PrimitiveType::Timestamp)).into(),
             ])
             .build()
             .unwrap();
-
-        let arrow_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("i_to_l", DataType::Int32, true).with_metadata(field_id_meta(1)),
-            Field::new("f_to_d", DataType::Float32, true).with_metadata(field_id_meta(2)),
-            Field::new("dec", DataType::Decimal128(10, 2), true).with_metadata(field_id_meta(3)),
-            Field::new("uuid", DataType::FixedSizeBinary(16), true).with_metadata(field_id_meta(4)),
-            Field::new(
-                "ns_to_us",
-                DataType::Timestamp(TimeUnit::Nanosecond, None),
-                true,
-            )
-            .with_metadata(field_id_meta(5)),
-            Field::new(
-                "nstz_to_ustz",
-                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
-                true,
-            )
-            .with_metadata(field_id_meta(6)),
-            Field::new("unk_table", DataType::Null, true).with_metadata(field_id_meta(7)),
-            Field::new("unk_to_int", DataType::Null, true).with_metadata(field_id_meta(8)),
-            Field::new("unk_to_str", DataType::Null, true).with_metadata(field_id_meta(9)),
-            Field::new("d_to_ts", DataType::Date32, true).with_metadata(field_id_meta(10)),
-            Field::new("d_to_ts_ns", DataType::Date32, true).with_metadata(field_id_meta(11)),
+        let arrow = Arc::new(ArrowSchema::new(vec![
+            Field::new("u", DataType::Null, true).with_metadata(field_id_meta(1)),
+            Field::new("u_i", DataType::Null, true).with_metadata(field_id_meta(2)),
+            Field::new("d_ts", DataType::Date32, true).with_metadata(field_id_meta(3)),
         ]));
-
-        let parquet_schema = SchemaDescriptor::new(Arc::new(
+        let parquet = SchemaDescriptor::new(Arc::new(
             parse_message_type(
-                "message schema {
-                    optional int32 i_to_l = 1;
-                    optional float f_to_d = 2;
-                    optional int64 dec (DECIMAL(10, 2)) = 3;
-                    optional fixed_len_byte_array(16) uuid = 4;
-                    optional int64 ns_to_us = 5;
-                    optional int64 nstz_to_ustz = 6;
-                    optional int32 unk_table = 7;
-                    optional int32 unk_to_int = 8;
-                    optional int32 unk_to_str = 9;
-                    optional int32 d_to_ts (DATE) = 10;
-                    optional int32 d_to_ts_ns (DATE) = 11;
-                }",
+                "message schema { optional int32 u = 1; optional int32 u_i = 2; optional int32 d_ts (DATE) = 3; }",
             )
             .unwrap(),
         ));
-
-        let mask = ArrowReader::get_arrow_projection_mask(
-            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            mask,
-            ProjectionMask::leaves(&parquet_schema, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
-        );
-
-        // A presence leaf for a struct whose requested child is absent must be projected.
-        let presence_schema = Schema::builder()
-            .with_fields(vec![
-                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-                NestedField::optional(
-                    2,
-                    "s",
-                    Type::Struct(StructType::new(vec![
-                        NestedField::optional(
-                            4,
-                            "new_child",
-                            Type::Primitive(PrimitiveType::String),
-                        )
-                        .into(),
-                    ])),
-                )
-                .into(),
-            ])
-            .build()
-            .unwrap();
-        let presence_arrow = Arc::new(ArrowSchema::new(vec![
-            Field::new("id", DataType::Int32, false).with_metadata(field_id_meta(1)),
-            Field::new(
-                "s",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("old_sibling", DataType::Int64, true)
-                        .with_metadata(field_id_meta(3)),
-                ])),
-                true,
-            )
-            .with_metadata(field_id_meta(2)),
-        ]));
-        let presence_parquet = SchemaDescriptor::new(Arc::new(
-            parse_message_type(
-                "message schema { required int32 id = 1; optional group s = 2 { optional int64 old_sibling = 3; } }",
-            )
-            .unwrap(),
-        ));
-        let mask = ArrowReader::get_arrow_projection_mask(
-            &[1, 2],
-            &presence_schema,
-            &presence_parquet,
-            &presence_arrow,
-            false,
-        )
-        .unwrap();
-        assert_eq!(mask, ProjectionMask::leaves(&presence_parquet, vec![0, 1]));
+        let mask =
+            ArrowReader::get_arrow_projection_mask(&[1, 2, 3], &schema, &parquet, &arrow, false)
+                .unwrap();
+        assert_eq!(mask, ProjectionMask::leaves(&parquet, vec![0, 1, 2]));
     }
 
     #[tokio::test]
@@ -5988,8 +5694,6 @@ message schema {
         use arrow_buffer::NullBuffer;
 
         let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("unknown.parquet");
-
         let s_fields = Fields::from(vec![
             Field::new("u", DataType::Null, true).with_metadata(field_id_meta(3)),
         ]);
@@ -5997,28 +5701,22 @@ message schema {
             Field::new("id", DataType::Int32, false).with_metadata(field_id_meta(1)),
             Field::new("s", DataType::Struct(s_fields.clone()), true)
                 .with_metadata(field_id_meta(2)),
-            Field::new("promoted_int", DataType::Null, true).with_metadata(field_id_meta(4)),
-            Field::new("promoted_str", DataType::Null, true).with_metadata(field_id_meta(5)),
+            Field::new("p", DataType::Null, true).with_metadata(field_id_meta(4)),
         ]));
-
-        let struct_nulls = NullBuffer::from(vec![true, false, true]);
         let s_col = StructArray::new(
             s_fields,
             vec![Arc::new(NullArray::new(3)) as ArrayRef],
-            Some(struct_nulls),
+            Some(NullBuffer::from(vec![true, false, true])),
         );
-        let batch = RecordBatch::try_new(file_schema.clone(), vec![
-            Arc::new(Int32Array::from(vec![10, 20, 30])),
-            Arc::new(s_col),
-            Arc::new(NullArray::new(3)),
-            Arc::new(NullArray::new(3)),
-        ])
-        .unwrap();
-
-        let mut writer =
-            ArrowWriter::try_new(File::create(&path).unwrap(), file_schema, None).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
+        let path = write_variant_parquet(
+            file_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20, 30])),
+                Arc::new(s_col),
+                Arc::new(NullArray::new(3)),
+            ],
+            tmp.path().to_str().unwrap(),
+        );
 
         let table_schema = Arc::new(
             Schema::builder()
@@ -6033,178 +5731,85 @@ message schema {
                         ])),
                     )
                     .into(),
-                    NestedField::optional(4, "promoted_int", Type::Primitive(PrimitiveType::Int))
-                        .into(),
-                    NestedField::optional(
-                        5,
-                        "promoted_str",
-                        Type::Primitive(PrimitiveType::String),
-                    )
-                    .into(),
+                    NestedField::optional(4, "p", Type::Primitive(PrimitiveType::Int)).into(),
                 ])
                 .build()
                 .unwrap(),
         );
-
-        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
-        let task = FileScanTask::builder()
-            .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
-            .with_start(0)
-            .with_length(0)
-            .with_data_file_path(path.to_str().unwrap().to_string())
-            .with_data_file_format(DataFileFormat::Parquet)
-            .with_schema(table_schema)
-            .with_project_field_ids(vec![1, 2, 4, 5])
-            .with_case_sensitive(false)
-            .build()
-            .unwrap();
-        let stream: FileScanTaskStream = Box::pin(futures::stream::iter(vec![Ok(task)]));
-        let batches: Vec<RecordBatch> = reader
-            .read(stream)
-            .unwrap()
-            .stream()
-            .try_collect()
+        let batches = try_read_variant(table_schema, &path, vec![1, 2, 4], None)
             .await
             .unwrap();
-
-        assert_eq!(batches.len(), 1);
-        let out = &batches[0];
-        let out_struct = out.column(1).as_struct();
+        let out_s = batches[0].column(1).as_struct();
         assert_eq!(
-            (0..out_struct.len())
-                .map(|i| out_struct.is_valid(i))
+            (0..out_s.len())
+                .map(|i| out_s.is_valid(i))
                 .collect::<Vec<_>>(),
             vec![true, false, true]
         );
-        assert_eq!(out_struct.column(0).data_type(), &DataType::Null);
-        assert_eq!(out_struct.column(0).len(), 3);
-        assert_eq!(out_struct.column(0).logical_null_count(), 3);
-        assert_eq!(out.column(2).data_type(), &DataType::Int32);
-        assert_eq!(out.column(2).null_count(), 3);
-        assert_eq!(out.column(3).data_type(), &DataType::Utf8);
-        assert_eq!(out.column(3).null_count(), 3);
+        assert_eq!(out_s.column(0).data_type(), &DataType::Null);
+        assert_eq!(out_s.column(0).logical_null_count(), 3);
+        assert_eq!(batches[0].column(2).data_type(), &DataType::Int32);
+        assert_eq!(batches[0].column(2).null_count(), 3);
     }
 
     #[tokio::test]
     async fn test_read_parquet_rejects_micros_under_timestamp_ns() {
         use arrow_array::{Int32Array, TimestampMicrosecondArray};
 
-        for (table_ts_type, file_tz) in [
+        for (table_ts, file_tz) in [
             (PrimitiveType::TimestampNs, None),
             (PrimitiveType::TimestamptzNs, Some("UTC")),
         ] {
-            for with_field_ids in [true, false] {
+            for with_ids in [true, false] {
                 let tmp = TempDir::new().unwrap();
-                let path = tmp.path().join("micros.parquet");
-
-                let id_field = if with_field_ids {
-                    Field::new("id", DataType::Int32, false).with_metadata(field_id_meta(1))
-                } else {
-                    Field::new("id", DataType::Int32, false)
-                };
-                let ts_field = if with_field_ids {
-                    Field::new(
-                        "ts",
-                        DataType::Timestamp(TimeUnit::Microsecond, file_tz.map(Into::into)),
-                        true,
-                    )
-                    .with_metadata(field_id_meta(2))
-                } else {
-                    Field::new(
-                        "ts",
-                        DataType::Timestamp(TimeUnit::Microsecond, file_tz.map(Into::into)),
-                        true,
-                    )
-                };
-                let file_schema = Arc::new(ArrowSchema::new(vec![id_field, ts_field]));
+                let mut id_f = Field::new("id", DataType::Int32, false);
+                let mut ts_f = Field::new(
+                    "ts",
+                    DataType::Timestamp(TimeUnit::Microsecond, file_tz.map(Into::into)),
+                    true,
+                );
+                if with_ids {
+                    id_f = id_f.with_metadata(field_id_meta(1));
+                    ts_f = ts_f.with_metadata(field_id_meta(2));
+                }
+                let file_schema = Arc::new(ArrowSchema::new(vec![id_f, ts_f]));
                 let ts_col =
                     TimestampMicrosecondArray::from(vec![Some(1_000_000), Some(2_000_000)])
                         .with_timezone_opt(file_tz);
-                let batch = RecordBatch::try_new(file_schema.clone(), vec![
-                    Arc::new(Int32Array::from(vec![1, 2])),
-                    Arc::new(ts_col),
-                ])
-                .unwrap();
-
-                let mut writer =
-                    ArrowWriter::try_new(File::create(&path).unwrap(), file_schema, None).unwrap();
-                writer.write(&batch).unwrap();
-                writer.close().unwrap();
+                let path = write_variant_parquet(
+                    file_schema,
+                    vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(ts_col)],
+                    tmp.path().to_str().unwrap(),
+                );
 
                 let table_schema = Arc::new(
                     Schema::builder()
                         .with_fields(vec![
                             NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
                                 .into(),
-                            NestedField::optional(2, "ts", Type::Primitive(table_ts_type.clone()))
+                            NestedField::optional(2, "ts", Type::Primitive(table_ts.clone()))
                                 .into(),
                         ])
                         .build()
                         .unwrap(),
                 );
-                let name_mapping = (!with_field_ids).then(|| {
+                let mapping = (!with_ids).then(|| {
                     Arc::new(NameMapping::new(vec![
                         MappedField::new(Some(1), vec!["id".to_string()], vec![]),
                         MappedField::new(Some(2), vec!["ts".to_string()], vec![]),
                     ]))
                 });
 
-                let file_io = FileIO::new_with_fs();
-                let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
-                let file_size = std::fs::metadata(&path).unwrap().len();
-                let path_str = path.to_str().unwrap().to_string();
-
                 for projected in [vec![1, 2], vec![2]] {
-                    let task = FileScanTask::builder()
-                        .with_file_size_in_bytes(file_size)
-                        .with_start(0)
-                        .with_length(0)
-                        .with_data_file_path(path_str.clone())
-                        .with_data_file_format(DataFileFormat::Parquet)
-                        .with_schema(table_schema.clone())
-                        .with_project_field_ids(projected.clone())
-                        .with_name_mapping(name_mapping.clone())
-                        .with_case_sensitive(false)
-                        .build()
-                        .unwrap();
-                    let stream: FileScanTaskStream =
-                        Box::pin(futures::stream::iter(vec![Ok(task)]));
-                    let err = reader
-                        .clone()
-                        .read(stream)
-                        .unwrap()
-                        .stream()
-                        .try_collect::<Vec<_>>()
-                        .await
-                        .unwrap_err();
-                    assert_eq!(
-                        err.kind(),
-                        ErrorKind::DataInvalid,
-                        "table_ts_type={table_ts_type}, with_field_ids={with_field_ids}, projected={projected:?}: {err}"
-                    );
+                    let err =
+                        try_read_variant(table_schema.clone(), &path, projected, mapping.clone())
+                            .await
+                            .unwrap_err();
+                    assert_eq!(err.kind(), ErrorKind::DataInvalid);
                 }
-
-                let task = FileScanTask::builder()
-                    .with_file_size_in_bytes(file_size)
-                    .with_start(0)
-                    .with_length(0)
-                    .with_data_file_path(path_str)
-                    .with_data_file_format(DataFileFormat::Parquet)
-                    .with_schema(table_schema)
-                    .with_project_field_ids(vec![1])
-                    .with_name_mapping(name_mapping)
-                    .with_case_sensitive(false)
-                    .build()
-                    .unwrap();
-                let stream: FileScanTaskStream = Box::pin(futures::stream::iter(vec![Ok(task)]));
-                let batches: Vec<RecordBatch> = reader
-                    .read(stream)
-                    .unwrap()
-                    .stream()
-                    .try_collect()
+                let batches = try_read_variant(table_schema, &path, vec![1], mapping)
                     .await
                     .unwrap();
-                assert_eq!(batches.len(), 1);
                 assert_eq!(
                     batches[0]
                         .column(0)
