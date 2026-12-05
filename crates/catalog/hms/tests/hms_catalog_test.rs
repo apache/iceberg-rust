@@ -23,11 +23,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use hive_metastore::Client as HmsClient;
+use hive_metastore::model::PrincipalType;
 use iceberg::io::{
     FileIOBuilder, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION,
     S3_SECRET_ACCESS_KEY,
 };
-use iceberg::{Catalog, CatalogBuilder, Namespace, NamespaceIdent};
+use iceberg::{Catalog, CatalogBuilder, Namespace, NamespaceIdent, TableIdent};
 use iceberg_catalog_hms::{
     HMS_CATALOG_PROP_THRIFT_TRANSPORT, HMS_CATALOG_PROP_URI, HMS_CATALOG_PROP_WAREHOUSE,
     HmsCatalog, HmsCatalogBuilder, THRIFT_TRANSPORT_BUFFERED,
@@ -40,6 +42,10 @@ use tracing::info;
 type Result<T> = std::result::Result<T, iceberg::Error>;
 
 async fn get_catalog() -> HmsCatalog {
+    get_catalog_with_warehouse("s3a://warehouse/hive").await
+}
+
+async fn get_catalog_with_warehouse(warehouse: &str) -> HmsCatalog {
     set_up();
 
     let hms_endpoint = get_hms_endpoint();
@@ -53,7 +59,7 @@ async fn get_catalog() -> HmsCatalog {
         ),
         (
             HMS_CATALOG_PROP_WAREHOUSE.to_string(),
-            "s3a://warehouse/hive".to_string(),
+            warehouse.to_string(),
         ),
         (S3_ENDPOINT.to_string(), object_store_endpoint),
         (S3_ACCESS_KEY_ID.to_string(), "admin".to_string()),
@@ -112,6 +118,309 @@ async fn test_get_default_namespace() -> Result<()> {
     let result = catalog.get_namespace(ns.name()).await?;
 
     assert_eq!(expected, result);
+
+    Ok(())
+}
+
+async fn raw_hms_client() -> HmsClient {
+    let endpoint = get_hms_endpoint();
+    let uri = if endpoint.contains("://") {
+        endpoint
+    } else {
+        format!("thrift://{endpoint}")
+    };
+    HmsClient::builder().uri(uri).build().unwrap()
+}
+
+#[tokio::test]
+async fn test_update_namespace_uses_full_property_set() -> Result<()> {
+    let catalog = get_catalog().await;
+    let namespace = NamespaceIdent::new("catalog_update_namespace_full_set_hms".into());
+    let name = namespace.as_ref()[0].as_str();
+
+    let _ = catalog.drop_namespace(&namespace).await;
+
+    let properties = HashMap::from([
+        (
+            "comment".to_string(),
+            "created for full property update".to_string(),
+        ),
+        (
+            "hive.metastore.database.owner".to_string(),
+            "public".to_string(),
+        ),
+        (
+            "hive.metastore.database.owner-type".to_string(),
+            "Role".to_string(),
+        ),
+        ("custom.keep".to_string(), "keep-me".to_string()),
+        ("custom.remove".to_string(), "remove-me".to_string()),
+        ("custom.change".to_string(), "old-value".to_string()),
+    ]);
+    catalog.create_namespace(&namespace, properties).await?;
+
+    let hms = raw_hms_client().await;
+    let before = hms.get_database(name).await.unwrap();
+    let before_location = before
+        .location_uri
+        .as_deref()
+        .expect("HMS returns a location");
+    assert!(before_location.starts_with("s3a://"));
+    assert_eq!(before.owner_name.as_deref(), Some("public"));
+    assert_eq!(before.owner_type, Some(PrincipalType::ROLE));
+
+    // Start from the full property set the catalog reports, then edit only
+    // custom keys. Removing a key must remove it from HMS as well.
+    let mut updated = catalog
+        .get_namespace(&namespace)
+        .await?
+        .properties()
+        .clone();
+    updated.remove("custom.remove");
+    updated.insert("custom.change".to_string(), "new-value".to_string());
+    updated.insert("custom.add".to_string(), "added-value".to_string());
+
+    catalog.update_namespace(&namespace, updated).await?;
+
+    let after = hms.get_database(name).await.unwrap();
+    let mut expected = before.clone();
+    expected.parameters = std::collections::BTreeMap::from([
+        ("custom.keep".to_string(), "keep-me".to_string()),
+        ("custom.change".to_string(), "new-value".to_string()),
+        ("custom.add".to_string(), "added-value".to_string()),
+    ]);
+    assert_eq!(
+        after, expected,
+        "the full property update must replace custom parameters and keep every other HMS field"
+    );
+    assert_eq!(
+        after.location_uri, before.location_uri,
+        "a qualified namespace location must survive the update byte-for-byte"
+    );
+
+    let fetched = catalog.get_namespace(&namespace).await?;
+    assert!(
+        !fetched.properties().contains_key("custom.remove"),
+        "a custom parameter removed from the full set must not survive"
+    );
+    assert_eq!(
+        fetched.properties().get("custom.keep"),
+        Some(&"keep-me".to_string())
+    );
+    assert_eq!(
+        fetched.properties().get("custom.change"),
+        Some(&"new-value".to_string())
+    );
+    assert_eq!(
+        fetched.properties().get("custom.add"),
+        Some(&"added-value".to_string())
+    );
+    assert_eq!(
+        fetched.properties().get("location"),
+        Some(&before_location.to_string()),
+        "the public location must match the unchanged stored URI"
+    );
+
+    // A full set with no custom keys clears the whole parameter map.
+    let mut cleared = fetched.properties().clone();
+    for key in ["custom.keep", "custom.change", "custom.add"] {
+        cleared.remove(key);
+    }
+    catalog.update_namespace(&namespace, cleared).await?;
+
+    let after_clear = hms.get_database(name).await.unwrap();
+    assert!(
+        after_clear.parameters.is_empty(),
+        "an empty custom property set must clear all managed parameters"
+    );
+    assert_eq!(after_clear.location_uri, before.location_uri);
+    assert_eq!(after_clear.owner_name, before.owner_name);
+    assert_eq!(after_clear.owner_type, before.owner_type);
+
+    let fetched = catalog.get_namespace(&namespace).await?;
+    assert!(!fetched.properties().contains_key("custom.keep"));
+    assert_eq!(
+        fetched.properties().get("location"),
+        Some(&before_location.to_string())
+    );
+
+    catalog.drop_namespace(&namespace).await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_ambiguous_write_keeps_typed_hms_error_source() {
+    use std::error::Error as _;
+
+    use tokio::io::AsyncReadExt;
+
+    // A peer that reads part of a request and disconnects leaves the outcome
+    // of a write unknown. The catalog must keep that ambiguity inspectable
+    // instead of flattening it into a string.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = [0_u8; 512];
+            let _ = socket.read(&mut request).await;
+            drop(socket);
+        }
+    });
+
+    let props = HashMap::from([
+        (
+            HMS_CATALOG_PROP_URI.to_string(),
+            format!("thrift://{address}"),
+        ),
+        (
+            HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
+            THRIFT_TRANSPORT_BUFFERED.to_string(),
+        ),
+        (
+            HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+            "memory://hive".to_string(),
+        ),
+    ]);
+    let catalog = HmsCatalogBuilder::default()
+        .with_storage_factory(Arc::new(iceberg::io::MemoryStorageFactory))
+        .load("hms", props)
+        .await
+        .unwrap();
+
+    // `create_table` with an explicit location writes the metadata file and
+    // then sends `create_table`, the first HMS RPC it makes. The in-memory
+    // storage keeps this test on the catalog and error boundary.
+    let schema = iceberg::spec::Schema::builder()
+        .with_fields(vec![
+            iceberg::spec::NestedField::required(
+                1,
+                "id",
+                iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Long),
+            )
+            .into(),
+        ])
+        .build()
+        .unwrap();
+    let creation = iceberg::TableCreation::builder()
+        .name("ambiguous_write_table".to_string())
+        .schema(schema)
+        .location("memory://ambiguous_write_table".to_string())
+        .build();
+
+    let error = catalog
+        .create_table(&NamespaceIdent::new("default".into()), creation)
+        .await
+        .expect_err("the peer never replies to the write");
+
+    assert_eq!(error.kind(), iceberg::ErrorKind::Unexpected);
+    assert!(
+        !error.retryable(),
+        "an ambiguous write must not be retried automatically"
+    );
+
+    let source = error
+        .source()
+        .and_then(|source| source.downcast_ref::<hive_metastore::Error>())
+        .expect("the typed HMS error must remain the source");
+    assert!(
+        source.is_uncertain(),
+        "a mutating failure after request bytes must report an uncertain outcome: {source:?}"
+    );
+
+    let outcome = source
+        .uncertain_outcome()
+        .expect("uncertain outcome payload");
+    assert_eq!(outcome.operation(), "create_table");
+    let cause = outcome.error();
+    assert!(
+        cause.is_transport() || cause.is_timeout(),
+        "expected a typed transport or timeout cause, got {cause:?}"
+    );
+    let mut underlying = outcome.source().expect("underlying failure");
+    loop {
+        if underlying
+            .downcast_ref::<hive_metastore::error::TransportError>()
+            .is_some()
+            || underlying.downcast_ref::<std::io::Error>().is_some()
+        {
+            break;
+        }
+        underlying = underlying
+            .source()
+            .expect("the underlying transport failure must stay reachable");
+    }
+}
+
+#[tokio::test]
+async fn test_namespace_without_location_uses_hms_default() -> Result<()> {
+    // The catalog warehouse intentionally differs from the HMS server root
+    // (`s3a://warehouse/hive/` in the test fixture). An omitted namespace
+    // location must let HMS choose its own default rather than synthesizing a
+    // path from the catalog warehouse.
+    let catalog = get_catalog_with_warehouse("s3a://warehouse/iceberg-warehouse").await;
+    let namespace = NamespaceIdent::new("catalog_namespace_hms_default_location".into());
+    let name = namespace.as_ref()[0].as_str();
+    let _ = catalog.drop_namespace(&namespace).await;
+
+    catalog.create_namespace(&namespace, HashMap::new()).await?;
+
+    let hms = raw_hms_client().await;
+    let database = hms.get_database(name).await.unwrap();
+    let location = database
+        .location_uri
+        .as_deref()
+        .expect("HMS chooses the database location");
+    assert!(
+        location.starts_with("s3a://warehouse/hive/"),
+        "the omitted location must default under the HMS server root, got {location}"
+    );
+    assert!(location.ends_with(".db"));
+    assert_eq!(
+        catalog
+            .get_namespace(&namespace)
+            .await?
+            .properties()
+            .get("location"),
+        Some(&location.to_string())
+    );
+
+    // A table created without a location uses the namespace location returned
+    // by HMS, so its metadata lives under the server root as well.
+    let schema = iceberg::spec::Schema::builder()
+        .with_fields(vec![
+            iceberg::spec::NestedField::required(
+                1,
+                "id",
+                iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Long),
+            )
+            .into(),
+        ])
+        .build()
+        .unwrap();
+    let creation = iceberg::TableCreation::builder()
+        .name("location_default_table".to_string())
+        .schema(schema)
+        .build();
+    let table = catalog.create_table(&namespace, creation).await?;
+
+    let expected_table_location = format!("{location}/location_default_table");
+    assert_eq!(table.metadata().location(), expected_table_location);
+    let metadata_location = table
+        .metadata_location()
+        .expect("created tables have a metadata location");
+    assert!(
+        metadata_location.starts_with(&format!("{expected_table_location}/metadata/")),
+        "the metadata file must live under the HMS-selected namespace location, got {metadata_location}"
+    );
+
+    catalog
+        .purge_table(&TableIdent::new(
+            namespace.clone(),
+            "location_default_table".to_string(),
+        ))
+        .await?;
+    catalog.drop_namespace(&namespace).await?;
 
     Ok(())
 }
