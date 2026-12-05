@@ -515,6 +515,13 @@ impl MinMaxColAggregator {
         };
         let ty = ty.clone();
         let timestamp_unit = parquet_timestamp_unit(column.column_descr());
+        let is_int64_timestamp = matches!(
+            ty,
+            PrimitiveType::Timestamp
+                | PrimitiveType::Timestamptz
+                | PrimitiveType::TimestampNs
+                | PrimitiveType::TimestamptzNs
+        ) && matches!(value, Statistics::Int64(_));
 
         if value.min_is_exact() {
             match get_parquet_stat_min_as_datum(&ty, value, timestamp_unit)? {
@@ -524,7 +531,13 @@ impl MinMaxColAggregator {
                         self.update_state_min(field_id, min_datum);
                     }
                 }
-                None => self.drop_state_min(field_id),
+                None if is_int64_timestamp => self.drop_state_min(field_id),
+                None => {
+                    return Err(Error::new(
+                        ErrorKind::Unexpected,
+                        format!("Statistics {value} is not match with field type {ty}."),
+                    ));
+                }
             }
         }
 
@@ -535,7 +548,13 @@ impl MinMaxColAggregator {
                         self.update_state_max(field_id, max_datum);
                     }
                 }
-                None => self.drop_state_max(field_id),
+                None if is_int64_timestamp => self.drop_state_max(field_id),
+                None => {
+                    return Err(Error::new(
+                        ErrorKind::Unexpected,
+                        format!("Statistics {value} is not match with field type {ty}."),
+                    ));
+                }
             }
         }
 
@@ -3520,6 +3539,126 @@ mod tests {
                     "{primitive_type} min-overflow {name}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_min_max_aggregator_errors_on_non_timestamp_type_mismatch() {
+        use parquet::data_type::ByteArray;
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::required(2, "ts", Type::Primitive(PrimitiveType::Timestamp))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = arrow_schema::Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+        ]);
+        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&arrow_schema)
+            .unwrap();
+
+        let mismatched_stats = |min: Option<&str>, max: Option<&str>| {
+            Statistics::ByteArray(ValueStatistics::new(
+                min.map(ByteArray::from),
+                max.map(ByteArray::from),
+                None,
+                None,
+                false,
+            ))
+        };
+
+        for (field_id, col_idx, min, max) in [
+            (1, 0, Some("a"), None),
+            (1, 0, None, Some("z")),
+            (2, 1, Some("a"), Some("z")),
+        ] {
+            let chunk = ColumnChunkMetaData::builder(parquet_schema.column(col_idx))
+                .set_statistics(mismatched_stats(min, max))
+                .build()
+                .unwrap();
+            let mut agg = MinMaxColAggregator::new(schema.clone());
+            let err = agg.update(field_id, &chunk).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::Unexpected,
+                "field_id={field_id} min={min:?} max={max:?}"
+            );
+        }
+
+        // Unrepresentable Int64 timestamp bounds cleanly drop only the affected side.
+        for (primitive_type, tz, factor, overflow_max) in [
+            (PrimitiveType::Timestamp, None, 1_000_i64, i64::MAX),
+            (
+                PrimitiveType::Timestamptz,
+                Some("UTC".into()),
+                1_000_i64,
+                i64::MAX,
+            ),
+            (
+                PrimitiveType::TimestampNs,
+                None,
+                1_000_000_i64,
+                9_223_372_036_855_i64,
+            ),
+            (
+                PrimitiveType::TimestamptzNs,
+                Some("UTC".into()),
+                1_000_000_i64,
+                9_223_372_036_855_i64,
+            ),
+        ] {
+            let ts_schema = Arc::new(
+                Schema::builder()
+                    .with_schema_id(1)
+                    .with_fields(vec![
+                        NestedField::required(1, "ts", Type::Primitive(primitive_type.clone()))
+                            .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            );
+            let ts_arrow = arrow_schema::Schema::new(vec![Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, tz),
+                false,
+            )]);
+            let ts_parquet = parquet::arrow::ArrowSchemaConverter::new()
+                .convert(&ts_arrow)
+                .unwrap();
+            let chunk = ColumnChunkMetaData::builder(ts_parquet.column(0))
+                .set_statistics(Statistics::Int64(ValueStatistics::new(
+                    Some(10),
+                    Some(overflow_max),
+                    None,
+                    None,
+                    false,
+                )))
+                .build()
+                .unwrap();
+            let mut agg = MinMaxColAggregator::new(ts_schema);
+            agg.update(1, &chunk).unwrap();
+            let (lower, upper) = agg.produce();
+            assert_eq!(
+                lower.get(&1),
+                Some(&Datum::new(
+                    primitive_type.clone(),
+                    PrimitiveLiteral::Long(10 * factor),
+                )),
+                "{primitive_type}"
+            );
+            assert_eq!(upper.get(&1), None, "{primitive_type}");
         }
     }
 

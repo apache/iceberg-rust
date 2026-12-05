@@ -224,6 +224,7 @@ impl ArrowReader {
         for field in projected_arrow_schema.flattened_fields() {
             if let DataType::Timestamp(TimeUnit::Millisecond, _) = field.data_type()
                 && let Some(field_id) = parquet_field_id(field)
+                && leaf_field_id_set.contains(&field_id)
                 && let Some(table_field) = iceberg_schema_of_task.field_by_id(field_id)
             {
                 let file_type = arrow_type_to_type(field.data_type())?;
@@ -4457,6 +4458,69 @@ message schema {
             .unwrap(),
             ProjectionMask::leaves(&parquet_schema, vec![6])
         );
+    }
+
+    #[test]
+    fn test_projection_mask_ignores_mismatched_millis_presence_leaf() {
+        let parquet_schema = SchemaDescriptor::new(Arc::new(
+            parse_message_type(
+                "
+                message schema {
+                  required int32 id = 1;
+                  optional group s = 2 {
+                    optional int64 ts (TIMESTAMP(MILLIS, false)) = 3;
+                  }
+                }
+                ",
+            )
+            .unwrap(),
+        ));
+        let file_arrow = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
+        let table = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(
+                    2,
+                    "s",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(3, "ts", Type::Primitive(PrimitiveType::Timestamptz))
+                            .into(),
+                        NestedField::optional(4, "added", Type::Primitive(PrimitiveType::Int))
+                            .into(),
+                    ])),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+
+        // Project `id` and `s.added` (missing from file) while retaining `s` for validity:
+        // `s.ts` is kept only as a presence leaf and must not fail the millisecond type check.
+        let projected = super::ProjectedFields {
+            leaf_ids: vec![1, 4],
+            struct_ids: HashSet::from([2]),
+        };
+        let mask = ArrowReader::get_arrow_projection_mask_with_field_ids(
+            &projected,
+            &table,
+            &parquet_schema,
+            &file_arrow,
+            |file_type, requested_type| file_type == requested_type,
+        )
+        .unwrap();
+        assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![0, 1]));
+
+        // Projecting `s.ts` itself still rejects the TIMESTAMP(MILLIS) mismatch.
+        let err = ArrowReader::get_arrow_projection_mask(
+            &[1, 2],
+            &table,
+            &parquet_schema,
+            &file_arrow,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
     /// Cases from Java's `ReadFormatModelTests` for #17320, without initial-defaults:

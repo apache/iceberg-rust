@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use fnv::FnvHashSet;
 use parquet::basic::TimeUnit;
-use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 
 use crate::arrow::{
@@ -74,24 +74,15 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         visit(&mut evaluator, filter)
     }
 
-    fn stats_for_field_id(&self, field_id: i32) -> Option<&Statistics> {
+    fn column_for_field_id(&self, field_id: i32) -> Option<&ColumnChunkMetaData> {
         let parquet_column_index = *self
             .iceberg_field_id_to_parquet_column_index
             .get(&field_id)?;
-        self.row_group_metadata
-            .column(parquet_column_index)
-            .statistics()
+        Some(self.row_group_metadata.column(parquet_column_index))
     }
 
-    fn timestamp_unit(&self, field_id: i32) -> Option<TimeUnit> {
-        let parquet_column_index = *self
-            .iceberg_field_id_to_parquet_column_index
-            .get(&field_id)?;
-        parquet_timestamp_unit(
-            self.row_group_metadata
-                .column(parquet_column_index)
-                .column_descr(),
-        )
+    fn stats_for_field_id(&self, field_id: i32) -> Option<&Statistics> {
+        self.column_for_field_id(field_id)?.statistics()
     }
 
     fn null_count(&self, field_id: i32) -> Option<u64> {
@@ -120,8 +111,11 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
     fn stats_and_type_for_field_id(
         &self,
         field_id: i32,
-    ) -> Result<Option<(&Statistics, PrimitiveType)>> {
-        let Some(stats) = self.stats_for_field_id(field_id) else {
+    ) -> Result<Option<(&Statistics, PrimitiveType, Option<TimeUnit>)>> {
+        let Some(column) = self.column_for_field_id(field_id) else {
+            return Ok(None);
+        };
+        let Some(stats) = column.statistics() else {
             // No statistics for column
             return Ok(None);
         };
@@ -146,23 +140,31 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
             ));
         };
 
-        Ok(Some((stats, primitive_type.clone())))
+        Ok(Some((
+            stats,
+            primitive_type.clone(),
+            parquet_timestamp_unit(column.column_descr()),
+        )))
     }
 
     fn min_value(&self, field_id: i32) -> Result<Option<Datum>> {
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
+        let Some((stats, primitive_type, timestamp_unit)) =
+            self.stats_and_type_for_field_id(field_id)?
+        else {
             return Ok(None);
         };
 
-        get_parquet_stat_min_as_datum(&primitive_type, stats, self.timestamp_unit(field_id))
+        get_parquet_stat_min_as_datum(&primitive_type, stats, timestamp_unit)
     }
 
     fn max_value(&self, field_id: i32) -> Result<Option<Datum>> {
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
+        let Some((stats, primitive_type, timestamp_unit)) =
+            self.stats_and_type_for_field_id(field_id)?
+        else {
             return Ok(None);
         };
 
-        get_parquet_stat_max_as_datum(&primitive_type, stats, self.timestamp_unit(field_id))
+        get_parquet_stat_max_as_datum(&primitive_type, stats, timestamp_unit)
     }
 
     fn visit_inequality(
