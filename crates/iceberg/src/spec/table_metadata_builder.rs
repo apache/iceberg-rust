@@ -570,6 +570,7 @@ impl TableMetadataBuilder {
     ///
     /// # Errors
     /// - The snapshot id is unknown.
+    /// - `ref_name` is `main` and `reference` is a tag.
     pub fn set_ref(mut self, ref_name: &str, reference: SnapshotReference) -> Result<Self> {
         if self
             .metadata
@@ -586,6 +587,11 @@ impl TableMetadataBuilder {
                 reference.snapshot_id
             ));
         };
+        if ref_name == MAIN_BRANCH && !reference.is_branch() {
+            return Err(invalid_data!(
+                "Cannot set '{MAIN_BRANCH}' to a tag, it must be a branch"
+            ));
+        }
 
         // Update last_updated_ms to the exact timestamp of the snapshot if it was added in this commit
         let is_added_snapshot = self.changes.iter().any(|update| {
@@ -2478,6 +2484,70 @@ mod tests {
             snapshot_id: 1,
             timestamp_ms: snapshot.timestamp_ms()
         }])
+    }
+
+    #[test]
+    fn test_set_ref_rejects_main_as_tag() {
+        let builder = builder_without_changes(FormatVersion::V2);
+        let snapshot = Snapshot::builder()
+            .with_snapshot_id(1)
+            .with_timestamp_ms(builder.metadata.last_updated_ms + 1)
+            .with_sequence_number(1)
+            .with_schema_id(0)
+            .with_manifest_list("/snap-1.avro")
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .build();
+        let metadata = builder
+            .set_branch_snapshot(snapshot, MAIN_BRANCH)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let tag = SnapshotReference {
+            snapshot_id: 1,
+            retention: SnapshotRetention::Tag {
+                max_ref_age_ms: None,
+            },
+        };
+
+        let err = metadata
+            .clone()
+            .into_builder(None)
+            .set_ref(MAIN_BRANCH, tag.clone())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(
+            err.to_string()
+                .contains("Cannot set 'main' to a tag, it must be a branch"),
+            "{err}"
+        );
+
+        let err = metadata
+            .clone()
+            .into_builder(None)
+            .set_ref(MAIN_BRANCH, SnapshotReference {
+                snapshot_id: 10,
+                ..tag.clone()
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Cannot set 'main' to unknown snapshot: '10'"),
+            "{err}"
+        );
+
+        let metadata = metadata
+            .into_builder(None)
+            .set_ref("release", tag.clone())
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(metadata.refs.get("release"), Some(&tag));
+        assert!(metadata.refs[MAIN_BRANCH].is_branch());
     }
 
     #[test]
