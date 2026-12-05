@@ -87,9 +87,6 @@ use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdat
 pub struct Transaction {
     table: Table,
     actions: Vec<TransactionActionEntry>,
-    /// Newly added `(snapshot_id, manifest_list)` pairs submitted in prior commit
-    /// attempts so retries can recognize a commit whose response was lost.
-    submitted_snapshots: Vec<(i64, String)>,
 }
 
 impl Transaction {
@@ -98,7 +95,6 @@ impl Transaction {
         Self {
             table: table.clone(),
             actions: vec![],
-            submitted_snapshots: vec![],
         }
     }
 
@@ -222,13 +218,13 @@ impl Transaction {
         let backoff = Self::build_backoff(table_props)?;
         let tx = self;
 
-        (|mut tx: Transaction| async {
-            let result = tx.do_commit(catalog).await;
-            (tx, result)
+        (|(mut tx, mut submitted_snapshots): (Transaction, Vec<(i64, String)>)| async {
+            let result = tx.do_commit(catalog, &mut submitted_snapshots).await;
+            ((tx, submitted_snapshots), result)
         })
         .retry(backoff)
         .sleep(tokio::time::sleep)
-        .context(tx)
+        .context((tx, Vec::new()))
         .when(|e| e.retryable())
         .await
         .1
@@ -247,13 +243,17 @@ impl Transaction {
             .build())
     }
 
-    async fn do_commit(&mut self, catalog: &dyn Catalog) -> Result<Table> {
+    async fn do_commit(
+        &mut self,
+        catalog: &dyn Catalog,
+        submitted_snapshots: &mut Vec<(i64, String)>,
+    ) -> Result<Table> {
         let refreshed = catalog.load_table(self.table.identifier()).await?;
 
         // Any surviving witness proves an earlier attempt landed: a `TableCommit`
         // is atomic on the catalog, even when it adds several snapshots and one of
         // them was expired concurrently.
-        if self.submitted_snapshots.iter().any(|(id, manifest_list)| {
+        if submitted_snapshots.iter().any(|(id, manifest_list)| {
             refreshed
                 .metadata()
                 .snapshot_by_id(*id)
@@ -284,26 +284,25 @@ impl Transaction {
             )?;
         }
 
-        self.submitted_snapshots
-            .extend(existing_updates.iter().filter_map(|update| {
-                match update {
-                    TableUpdate::AddSnapshot { snapshot }
-                        if !snapshot.manifest_list().is_empty()
-                            && self
-                                .table
-                                .metadata()
-                                .snapshot_by_id(snapshot.snapshot_id())
-                                .is_none()
-                            && current_table
-                                .metadata()
-                                .snapshot_by_id(snapshot.snapshot_id())
-                                .is_some_and(|s| s.manifest_list() == snapshot.manifest_list()) =>
-                    {
-                        Some((snapshot.snapshot_id(), snapshot.manifest_list().to_string()))
-                    }
-                    _ => None,
+        submitted_snapshots.extend(existing_updates.iter().filter_map(|update| {
+            match update {
+                TableUpdate::AddSnapshot { snapshot }
+                    if !snapshot.manifest_list().is_empty()
+                        && self
+                            .table
+                            .metadata()
+                            .snapshot_by_id(snapshot.snapshot_id())
+                            .is_none()
+                        && current_table
+                            .metadata()
+                            .snapshot_by_id(snapshot.snapshot_id())
+                            .is_some_and(|s| s.manifest_list() == snapshot.manifest_list()) =>
+                {
+                    Some((snapshot.snapshot_id(), snapshot.manifest_list().to_string()))
                 }
-            }));
+                _ => None,
+            }
+        }));
 
         let table_commit = TableCommit::builder()
             .ident(self.table.identifier().to_owned())
@@ -1086,12 +1085,6 @@ mod tests {
                     .with_retryable(true))
                 }
                 FaultMode::PostCommitConflictThenExpireOneSnapshot if call == 1 => {
-                    // `Transaction` checks each action's requirements against the
-                    // intermediate table. A catalog re-checks them all against its
-                    // own base, which the second append's requirement (the first
-                    // append's snapshot, created by this same commit) cannot
-                    // satisfy, so this test double applies the updates alone.
-                    let _ = commit.take_requirements();
                     let committed = self.inner.update_table(commit).await?;
                     let current_snapshot_id = committed
                         .metadata()
