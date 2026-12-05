@@ -97,6 +97,7 @@ fn build_storage_for_scheme(
             Ok(OpenDalStorage::S3 {
                 config: Arc::new(config),
                 multipart_part_size: crate::s3::s3_multipart_part_size_parse(props)?,
+                delete_batch_size: crate::s3::s3_delete_batch_size_parse(props)?,
                 customized_credential_load: customized_credential_load.clone(),
                 client_config: crate::s3::s3_client_config(props, client_config)?,
             })
@@ -106,6 +107,7 @@ fn build_storage_for_scheme(
             let config = crate::gcs::gcs_config_parse(props.clone())?;
             Ok(OpenDalStorage::Gcs {
                 config: Arc::new(config),
+                delete_batch_size: crate::gcs::gcs_delete_batch_size_parse(props)?,
                 client_config,
             })
         }
