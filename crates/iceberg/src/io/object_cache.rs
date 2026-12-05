@@ -143,9 +143,9 @@ impl ObjectCache {
         Some(self.cache.get_or_init(|| {
             moka::future::Cache::builder()
                 .weigher(|_, val: &CachedItem| match val {
-                    CachedItem::ManifestList(item) => size_of_val(item.as_ref()),
-                    CachedItem::Manifest(item) => size_of_val(item.as_ref()),
-                } as u32)
+                    CachedItem::ManifestList(item) => manifest_list_weight(item.estimated_size()),
+                    CachedItem::Manifest(item) => size_of_val(item.as_ref()) as u32,
+                })
                 .max_capacity(self.cache_size_bytes)
                 .build()
         }))
@@ -253,6 +253,10 @@ impl ObjectCache {
 
         Ok(CachedItem::ManifestList(Arc::new(manifest_list)))
     }
+}
+
+fn manifest_list_weight(size: usize) -> u32 {
+    u32::try_from(size).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -497,6 +501,43 @@ mod tests {
             "1.parquet"
         );
         assert!(object_cache.cache.get().is_none());
+    }
+
+    #[test]
+    fn test_manifest_list_weight_saturates() {
+        assert_eq!(manifest_list_weight(42), 42);
+        assert_eq!(manifest_list_weight(usize::MAX), u32::MAX);
+    }
+
+    #[tokio::test]
+    async fn test_manifest_list_cache_respects_capacity() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let snapshot = fixture.table.metadata().current_snapshot().unwrap();
+        let metadata = fixture.table.metadata_ref();
+        let key = CachedObjectKey::ManifestList(snapshot.manifest_list().to_string());
+
+        for (capacity, expected_cached) in [(4096, true), (64, false)] {
+            let object_cache = ObjectCache::new_with_capacity(
+                fixture.table.file_io().clone(),
+                capacity,
+                None,
+                test_runtime(),
+            );
+            let list = object_cache
+                .get_manifest_list(snapshot, &metadata)
+                .await
+                .unwrap();
+            assert_eq!(list.entries().len(), 1);
+
+            let cache = object_cache.cache().unwrap();
+            cache.run_pending_tasks().await;
+            assert_eq!(
+                cache.contains_key(&key),
+                expected_cached,
+                "capacity {capacity}"
+            );
+        }
     }
 
     #[tokio::test]

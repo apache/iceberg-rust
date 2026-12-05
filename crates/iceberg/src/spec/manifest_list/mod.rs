@@ -89,6 +89,39 @@ impl ManifestList {
         &self.entries
     }
 
+    /// Estimates the list’s inline and owned heap bytes, excluding allocator and cache overhead.
+    pub(crate) fn estimated_size(&self) -> usize {
+        let mut size = size_of::<Self>().saturating_add(
+            self.entries
+                .capacity()
+                .saturating_mul(size_of::<ManifestFile>()),
+        );
+
+        for entry in &self.entries {
+            size = size.saturating_add(entry.manifest_path.capacity());
+            if let Some(metadata) = &entry.key_metadata {
+                size = size.saturating_add(metadata.capacity());
+            }
+            if let Some(summaries) = &entry.partitions {
+                size = size.saturating_add(
+                    summaries
+                        .capacity()
+                        .saturating_mul(size_of::<FieldSummary>()),
+                );
+                for summary in summaries {
+                    for bound in [&summary.lower_bound, &summary.upper_bound]
+                        .into_iter()
+                        .flatten()
+                    {
+                        size = size.saturating_add(bound.capacity());
+                    }
+                }
+            }
+        }
+
+        size
+    }
+
     /// Take ownership of the entries in the manifest list, consuming it
     pub fn consume_entries(self) -> impl IntoIterator<Item = ManifestFile> {
         Box::new(self.entries.into_iter())
@@ -107,6 +140,45 @@ mod test {
     use super::*;
     use crate::io::FileIO;
     use crate::spec::{Datum, FieldSummary, ManifestContentType, ManifestFile};
+
+    #[test]
+    fn test_manifest_list_estimated_size() {
+        let empty = ManifestList {
+            entries: Vec::new(),
+        };
+        assert_eq!(empty.estimated_size(), size_of::<ManifestList>());
+
+        let mut list = ManifestList::parse_with_version(
+            include_bytes!("../../../testdata/manifests_lists/manifest-list-v2-1.avro"),
+            FormatVersion::V2,
+        )
+        .unwrap();
+        list.entries.truncate(1);
+        list.entries.reserve(4);
+
+        let entry = &mut list.entries[0];
+        entry.manifest_path = String::with_capacity(32);
+        let mut summaries = Vec::with_capacity(3);
+        summaries.push(FieldSummary {
+            lower_bound: Some(ByteBuf::with_capacity(16)),
+            upper_bound: Some(ByteBuf::with_capacity(24)),
+            ..Default::default()
+        });
+        let summaries_size = summaries.capacity() * size_of::<FieldSummary>();
+        entry.partitions = Some(summaries);
+        entry.key_metadata = Some(Vec::with_capacity(48));
+
+        assert_eq!(
+            list.estimated_size(),
+            size_of::<ManifestList>()
+                + list.entries.capacity() * size_of::<ManifestFile>()
+                + summaries_size
+                + 32
+                + 16
+                + 24
+                + 48
+        );
+    }
 
     #[tokio::test]
     async fn test_parse_manifest_list_v1() {
