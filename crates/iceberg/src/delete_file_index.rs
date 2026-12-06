@@ -1457,6 +1457,7 @@ mod tests {
                 tx.try_send(DeleteFileContext {
                     manifest_entry: build_added_manifest_entry(1, delete).into(),
                     partition_spec_id: 0,
+                    partition_spec: unpartitioned_spec(),
                 })
                 .unwrap();
             }
