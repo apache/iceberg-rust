@@ -384,27 +384,25 @@ impl Bind for Predicate {
             }
             Predicate::Unary(expr) => {
                 let bound_expr = expr.bind(schema.clone(), case_sensitive)?;
+                let field = bound_expr.term.field();
+                let never_null = field.required && schema.all_ancestors_required(field.id);
 
                 match &bound_expr.op {
                     &PredicateOperator::IsNull => {
-                        if bound_expr.term.field().required
-                            && schema.all_ancestors_required(bound_expr.term.field().id)
-                        {
+                        if never_null {
                             return Ok(BoundPredicate::AlwaysFalse);
                         }
                     }
                     &PredicateOperator::NotNull => {
-                        if bound_expr.term.field().required
-                            && schema.all_ancestors_required(bound_expr.term.field().id)
-                        {
+                        if never_null {
                             return Ok(BoundPredicate::AlwaysTrue);
                         }
                     }
                     &PredicateOperator::IsNan | &PredicateOperator::NotNan => {
-                        if !bound_expr.term.field().field_type.is_floating_type() {
+                        if !field.field_type.is_floating_type() {
                             return Err(invalid_data!(
                                 "Expecting floating point type, but found {}",
-                                bound_expr.term.field().field_type
+                                field.field_type
                             ));
                         }
                     }
