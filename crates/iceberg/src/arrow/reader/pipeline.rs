@@ -570,6 +570,7 @@ impl FileScanTaskReader {
                 predicate,
                 &iceberg_field_ids,
                 &field_id_map,
+                record_batch_stream_builder.schema(),
                 task.schema(),
                 task.partition_spec().map(Arc::as_ref),
                 task.partition(),
