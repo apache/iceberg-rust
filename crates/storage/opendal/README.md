@@ -21,6 +21,32 @@
 
 OpenDAL-based storage backend implementations for [Apache Iceberg Rust](https://rust.iceberg.apache.org/).
 
+## GCS Requester Pays
+
+Enable `opendal-gcs` and set `gcs.user-project` to the project ID or number that
+should pay for GCS requests. Both `OpenDalStorageFactory::Gcs` and
+`OpenDalResolvingStorageFactory` forward this property to OpenDAL.
+
+```rust
+use std::sync::Arc;
+
+use iceberg::io::{FileIOBuilder, GCS_USER_PROJECT};
+use iceberg_storage_opendal::OpenDalStorageFactory;
+
+let file_io = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::Gcs))
+    .with_prop(GCS_USER_PROJECT, "billing-project")
+    .build();
+```
+
+The property defaults to unset. The billing project is independent of
+`gcs.project-id` and the credentials' project. Empty or whitespace-only values
+return an error when the GCS operator is built on first use.
+
+The caller needs the usual storage permissions and `serviceusage.services.use`
+on the billing project. Supplying this property can also bill requests to ordinary
+buckets to the selected project. See the
+[GCS Requester Pays documentation](https://cloud.google.com/storage/docs/requester-pays).
+
 ## Supported Storage Backends
 
 | Storage Backend      | Feature Flag     | Status          | Description                                   |
