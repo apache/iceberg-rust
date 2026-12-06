@@ -158,9 +158,9 @@ pub(crate) fn validate_equality_ids(schema: &Schema, equality_ids: &[i32]) -> Re
 /// Reads an equality delete file as `schema` pruned to its equality fields, the way Java's
 /// `DeleteFilter` selects them, so a field nested in a struct keeps its parent struct.
 ///
-/// Java writes a nested equality field under its parent structs, while `EqualityDeleteWriter`
-/// writes it as a top-level column. Such a column is put back under its parents before schema
-/// evolution, so both layouts read the same way.
+/// Java writes a nested equality field under its parent structs, while earlier versions of
+/// `EqualityDeleteWriter` wrote it as a top-level column. Such a column is put back under its
+/// parents before schema evolution, so both layouts read the same way.
 pub(crate) fn evolve_equality_delete_stream(
     record_batch_stream: ArrowRecordBatchStream,
     schema: &Schema,

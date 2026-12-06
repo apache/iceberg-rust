@@ -20,15 +20,16 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Field, SchemaRef as ArrowSchemaRef};
+use arrow_array::{Array, ArrayRef, RecordBatch, StructArray};
+use arrow_cast::cast;
+use arrow_schema::{DataType, Field, FieldRef, Fields, SchemaRef as ArrowSchemaRef};
 use itertools::Itertools;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
 use crate::arrow::record_batch_projector::RecordBatchProjector;
 use crate::arrow::schema_to_arrow_schema;
 use crate::error::invalid_data;
-use crate::spec::{DataFile, PartitionKey, Schema, SchemaRef};
+use crate::spec::{DataFile, PartitionKey, Schema, SchemaRef, Type, prune_columns};
 use crate::writer::file_writer::FileWriterBuilder;
 use crate::writer::file_writer::location_generator::{FileNameGenerator, LocationGenerator};
 use crate::writer::file_writer::rolling_writer::{RollingFileWriter, RollingFileWriterBuilder};
@@ -66,8 +67,142 @@ where
 pub struct EqualityDeleteWriterConfig {
     // Field ids used to determine row equality in equality delete files.
     equality_ids: Vec<i32>,
-    // Projector used to project the data chunk into specific fields.
-    projector: RecordBatchProjector,
+    // Builds the delete rows from a data chunk.
+    projection: DeleteProjection,
+}
+
+/// The delete rows of an equality delete file: the equality fields, with a field nested in a
+/// struct kept under its parent structs, the way Java's `DeleteFilter` reads them by field id.
+#[derive(Clone, Debug)]
+struct DeleteProjection {
+    schema: ArrowSchemaRef,
+    columns: Vec<DeleteColumn>,
+}
+
+/// One column of the delete rows, taken from the data chunk column at `index`. A struct keeps
+/// its validity and only the children that lead to an equality field.
+#[derive(Clone, Debug)]
+enum DeleteColumn {
+    Leaf {
+        index: usize,
+        data_type: DataType,
+    },
+    Struct {
+        index: usize,
+        fields: Fields,
+        children: Vec<DeleteColumn>,
+    },
+}
+
+impl DeleteProjection {
+    fn try_new(
+        schema: &Schema,
+        equality_ids: &[i32],
+        original_arrow_schema: &ArrowSchemaRef,
+    ) -> Result<Self> {
+        let Type::Struct(pruned) = prune_columns(schema, equality_ids.iter().copied(), false)?
+        else {
+            return Err(Error::new(
+                ErrorKind::Unexpected,
+                "pruning a schema did not return a struct",
+            ));
+        };
+        let pruned = Schema::builder()
+            .with_fields(pruned.fields().to_vec())
+            .build()?;
+        let delete_schema = Arc::new(schema_to_arrow_schema(&pruned)?);
+        let columns = delete_schema
+            .fields()
+            .iter()
+            .map(|field| DeleteColumn::try_new(field, original_arrow_schema.fields()))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            schema: delete_schema,
+            columns,
+        })
+    }
+
+    fn project(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| column.build(batch.columns()))
+            .collect::<Result<Vec<_>>>()?;
+        RecordBatch::try_new(self.schema.clone(), columns).map_err(|err| invalid_data!("{err}"))
+    }
+}
+
+impl DeleteColumn {
+    fn try_new(field: &FieldRef, input_fields: &Fields) -> Result<Self> {
+        let id = field_id(field)?.ok_or_else(|| {
+            Error::new(ErrorKind::Unexpected, "Field metadata is missing.")
+                .with_context("field", field.name().to_string())
+        })?;
+        let index = input_fields
+            .iter()
+            .position(|input| matches!(field_id(input), Ok(Some(input_id)) if input_id == id))
+            .ok_or_else(|| {
+                Error::new(ErrorKind::Unexpected, "Field not found")
+                    .with_context("field", field.name().to_string())
+            })?;
+        Ok(match (field.data_type(), input_fields[index].data_type()) {
+            (DataType::Struct(fields), DataType::Struct(input_children)) => DeleteColumn::Struct {
+                index,
+                fields: fields.clone(),
+                children: fields
+                    .iter()
+                    .map(|child| DeleteColumn::try_new(child, input_children))
+                    .collect::<Result<_>>()?,
+            },
+            (data_type, _) => DeleteColumn::Leaf {
+                index,
+                data_type: data_type.clone(),
+            },
+        })
+    }
+
+    fn build(&self, columns: &[ArrayRef]) -> Result<ArrayRef> {
+        match self {
+            DeleteColumn::Leaf { index, data_type } => {
+                let column = &columns[*index];
+                match (column.data_type(), data_type) {
+                    (DataType::LargeBinary, DataType::Binary) => cast(column, data_type)
+                        .map_err(|err| invalid_data!("Failed to cast column to Binary: {err}")),
+                    _ => Ok(column.clone()),
+                }
+            }
+            DeleteColumn::Struct {
+                index,
+                fields,
+                children,
+            } => {
+                let input = columns[*index]
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .ok_or_else(|| {
+                        Error::new(ErrorKind::Unexpected, "Cannot convert Array to StructArray")
+                    })?;
+                let children = children
+                    .iter()
+                    .map(|child| child.build(input.columns()))
+                    .collect::<Result<Vec<_>>>()?;
+                let array = StructArray::try_new(fields.clone(), children, input.nulls().cloned())
+                    .map_err(|err| invalid_data!("{err}"))?;
+                Ok(Arc::new(array))
+            }
+        }
+    }
+}
+
+fn field_id(field: &Field) -> Result<Option<i64>> {
+    field
+        .metadata()
+        .get(PARQUET_FIELD_ID_META_KEY)
+        .map(|id| {
+            id.parse::<i64>()
+                .map_err(|e| Error::new(ErrorKind::Unexpected, e.to_string()))
+        })
+        .transpose()
 }
 
 /// Validates equality delete field ids before constructing the writer config.
@@ -106,8 +241,9 @@ impl EqualityDeleteWriterConfig {
         validate_equality_ids(&equality_ids, &original_schema)?;
 
         let original_arrow_schema = Arc::new(schema_to_arrow_schema(&original_schema)?);
-        let projector = RecordBatchProjector::new(
-            original_arrow_schema,
+        // Checks that every equality field can be projected.
+        RecordBatchProjector::new(
+            original_arrow_schema.clone(),
             &equality_ids,
             // Equality delete fields follow identifier-field type restrictions,
             // except optional columns and columns nested under optional structs are allowed.
@@ -136,15 +272,18 @@ impl EqualityDeleteWriterConfig {
             },
             |_field: &Field| true,
         )?;
+        let projection =
+            DeleteProjection::try_new(&original_schema, &equality_ids, &original_arrow_schema)?;
         Ok(Self {
             equality_ids,
-            projector,
+            projection,
         })
     }
 
-    /// Return projected Schema
+    /// The schema of the delete rows: the equality fields, with a field nested in a struct
+    /// kept under its parent structs as in the table schema.
     pub fn projected_arrow_schema_ref(&self) -> &ArrowSchemaRef {
-        self.projector.projected_schema_ref()
+        &self.projection.schema
     }
 }
 
@@ -160,7 +299,7 @@ where
     async fn build(&self, partition_key: Option<PartitionKey>) -> Result<Self::R> {
         Ok(EqualityDeleteFileWriter {
             inner: Some(self.inner.build()),
-            projector: self.config.projector.clone(),
+            projection: self.config.projection.clone(),
             equality_ids: self.config.equality_ids.clone(),
             partition_key,
         })
@@ -175,7 +314,7 @@ pub struct EqualityDeleteFileWriter<
     F: FileNameGenerator,
 > {
     inner: Option<RollingFileWriter<B, L, F>>,
-    projector: RecordBatchProjector,
+    projection: DeleteProjection,
     equality_ids: Vec<i32>,
     partition_key: Option<PartitionKey>,
 }
@@ -188,7 +327,7 @@ where
     F: FileNameGenerator,
 {
     async fn write(&mut self, batch: RecordBatch) -> Result<()> {
-        let batch = self.projector.project_batch(batch)?;
+        let batch = self.projection.project(&batch)?;
         if let Some(writer) = self.inner.as_mut() {
             writer.write(&self.partition_key, &batch).await
         } else {
@@ -231,7 +370,9 @@ mod test {
     use std::sync::Arc;
 
     use arrow_array::types::Int32Type;
-    use arrow_array::{ArrayRef, BooleanArray, Int32Array, Int64Array, RecordBatch, StructArray};
+    use arrow_array::{
+        Array, ArrayRef, BooleanArray, Int32Array, Int64Array, RecordBatch, StructArray,
+    };
     use arrow_buffer::NullBuffer;
     use arrow_schema::{DataType, Field, Fields};
     use arrow_select::concat::concat_batches;
@@ -456,7 +597,7 @@ mod test {
             EqualityDeleteWriterConfig::new(equality_ids, Arc::new(schema)).unwrap();
         let delete_schema =
             arrow_schema_to_schema(equality_config.projected_arrow_schema_ref()).unwrap();
-        let projector = equality_config.projector.clone();
+        let projection = equality_config.projection.clone();
 
         // prepare writer
         let pb =
@@ -479,7 +620,7 @@ mod test {
         let data_file = res.into_iter().next().unwrap();
 
         // check
-        let to_write_projected = projector.project_batch(to_write)?;
+        let to_write_projected = projection.project(&to_write)?;
         check_parquet_data_file_with_equality_delete_write(
             &file_io,
             &data_file,
@@ -949,18 +1090,104 @@ mod test {
         let equality_ids = vec![0_i32, 2, 5];
         let equality_config =
             EqualityDeleteWriterConfig::new(equality_ids, Arc::new(schema)).unwrap();
-        let projector = equality_config.projector.clone();
 
-        // check
-        let to_write_projected = projector.project_batch(to_write)?;
-        let expect_batch =
-            RecordBatch::try_new(equality_config.projected_arrow_schema_ref().clone(), vec![
-                Arc::new(Int32Array::from(vec![None, Some(2), Some(3)])) as ArrayRef,
-                Arc::new(Int32Array::from(vec![Some(1), None, None])) as ArrayRef,
-                Arc::new(Int32Array::from(vec![None, None, None])) as ArrayRef,
+        // Every field is an equality field or leads to one, so the delete rows are the chunk
+        // itself, with each null struct kept.
+        assert_eq!(equality_config.projection.project(&to_write)?, to_write);
+        Ok(())
+    }
+
+    /// A field nested in a struct is written under its parent struct, as Java writes and reads
+    /// it, and not as a top-level column. Other fields of the struct are left out.
+    #[tokio::test]
+    async fn test_equality_delete_keeps_parent_struct_of_nested_field() -> Result<(), anyhow::Error>
+    {
+        let temp_dir = TempDir::new().unwrap();
+        let file_io = FileIO::new_with_fs();
+        let location_gen = DefaultLocationGenerator::with_data_location(
+            temp_dir.path().to_str().unwrap().to_string(),
+        );
+        let file_name_gen =
+            DefaultFileNameGenerator::new("test".to_string(), None, DataFileFormat::Parquet);
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(
+                    2,
+                    "s",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(3, "f", Type::Primitive(PrimitiveType::Int)).into(),
+                        NestedField::optional(4, "g", Type::Primitive(PrimitiveType::Long)).into(),
+                    ])),
+                )
+                .into(),
             ])
+            .build()
             .unwrap();
-        assert_eq!(to_write_projected, expect_batch);
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        let DataType::Struct(s_fields) = arrow_schema.field(1).data_type().clone() else {
+            unreachable!()
+        };
+        let to_write = RecordBatch::try_new(arrow_schema, vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+            Arc::new(StructArray::new(
+                s_fields,
+                vec![
+                    Arc::new(Int32Array::from(vec![Some(10), Some(20), None])) as ArrayRef,
+                    Arc::new(Int64Array::from(vec![Some(7), None, Some(0)])) as ArrayRef,
+                ],
+                Some(NullBuffer::from(vec![true, true, false])),
+            )) as ArrayRef,
+        ])
+        .unwrap();
+
+        let equality_config = EqualityDeleteWriterConfig::new(vec![4], Arc::new(schema)).unwrap();
+        let delete_schema =
+            arrow_schema_to_schema(equality_config.projected_arrow_schema_ref()).unwrap();
+        let g_field = NestedField::optional(4, "g", Type::Primitive(PrimitiveType::Long));
+        assert_eq!(delete_schema.as_struct().fields().to_vec(), vec![Arc::new(
+            NestedField::optional(2, "s", Type::Struct(StructType::new(vec![g_field.into()])))
+        )]);
+
+        let pb =
+            ParquetWriterBuilder::new(WriterProperties::builder().build(), Arc::new(delete_schema));
+        let rolling_writer_builder = RollingFileWriterBuilder::new_with_default_file_size(
+            pb,
+            file_io.clone(),
+            location_gen,
+            file_name_gen,
+        );
+        let mut writer =
+            EqualityDeleteFileWriterBuilder::new(rolling_writer_builder, equality_config)
+                .build(None)
+                .await?;
+        writer.write(to_write).await?;
+        let data_file = writer.close().await?.pop().unwrap();
+        assert_eq!(data_file.equality_ids(), Some(vec![4]));
+
+        let input = file_io
+            .new_input(data_file.file_path.clone())?
+            .read()
+            .await?;
+        let batches = ParquetRecordBatchReaderBuilder::try_new(input)?
+            .build()?
+            .collect::<Result<Vec<_>, _>>()?;
+        let read = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(read.num_columns(), 1);
+        assert_eq!(read.schema().field(0).name(), "s");
+        let s = read
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert_eq!(s.fields().len(), 1);
+        assert_eq!(s.fields()[0].name(), "g");
+        assert_eq!(
+            s.logical_nulls(),
+            Some(NullBuffer::from(vec![true, true, false]))
+        );
+        let g = s.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(g.iter().take(2).collect::<Vec<_>>(), vec![Some(7), None]);
         Ok(())
     }
 }
