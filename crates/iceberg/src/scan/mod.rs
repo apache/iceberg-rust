@@ -4259,6 +4259,49 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_to_arrow_reads_delete_file_with_wrong_recorded_size_only_when_ignoring_sizes() {
+        let mut fixture = TableTestFixture::new();
+        fixture
+            .setup_multi_row_group_manifest_with_delete_size_offset(&[150, 299], -8)
+            .await;
+
+        let read_pos = |ignore_delete_file_sizes: bool| {
+            let scan = fixture
+                .table
+                .scan()
+                .select([RESERVED_COL_NAME_POS])
+                .with_ignore_delete_file_sizes(ignore_delete_file_sizes)
+                .build()
+                .unwrap();
+            async move {
+                let batches: Vec<RecordBatch> = scan
+                    .to_arrow(ArrowReaderOptions::default())
+                    .await?
+                    .try_collect()
+                    .await?;
+                Ok::<_, crate::Error>(
+                    batches
+                        .iter()
+                        .flat_map(|b| {
+                            b.column_by_name(RESERVED_COL_NAME_POS)
+                                .unwrap()
+                                .as_primitive::<arrow_array::types::Int64Type>()
+                                .values()
+                                .to_vec()
+                        })
+                        .collect::<Vec<i64>>(),
+                )
+            }
+        };
+
+        assert!(read_pos(false).await.is_err());
+        assert_eq!(
+            read_pos(true).await.unwrap(),
+            (0..150).chain(151..299).collect::<Vec<i64>>()
+        );
+    }
+
     /// A positional delete file registered in the manifest must be attached to the planned
     /// `FileScanTask` and applied on read, while surviving `_pos` values stay file-absolute.
     #[tokio::test]
