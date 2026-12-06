@@ -19,13 +19,14 @@ use std::collections::HashMap;
 
 use itertools::Itertools;
 
-use super::{DataContentType, DataFile, PartitionSpecRef};
+use super::{DataContentType, DataFile, DataFileFormat, PartitionSpecRef};
 use crate::error::invalid_data;
 use crate::spec::{ManifestContentType, ManifestFile, Operation, SchemaRef, Summary};
 use crate::{Error, ErrorKind, Result};
 
 const ADDED_DATA_FILES: &str = "added-data-files";
 const ADDED_DELETE_FILES: &str = "added-delete-files";
+const ADDED_DVS: &str = "added-dvs";
 const ADDED_EQUALITY_DELETES: &str = "added-equality-deletes";
 const ADDED_FILE_SIZE: &str = "added-files-size";
 const ADDED_POSITION_DELETES: &str = "added-position-deletes";
@@ -35,6 +36,7 @@ const DELETED_DATA_FILES: &str = "deleted-data-files";
 const DELETED_RECORDS: &str = "deleted-records";
 const ADDED_EQUALITY_DELETE_FILES: &str = "added-equality-delete-files";
 const REMOVED_DELETE_FILES: &str = "removed-delete-files";
+const REMOVED_DVS: &str = "removed-dvs";
 const REMOVED_EQUALITY_DELETES: &str = "removed-equality-deletes";
 const REMOVED_EQUALITY_DELETE_FILES: &str = "removed-equality-delete-files";
 const REMOVED_FILE_SIZE: &str = "removed-files-size";
@@ -181,6 +183,8 @@ struct UpdateMetrics {
     removed_eq_delete_files: u64,
     added_pos_delete_files: u64,
     removed_pos_delete_files: u64,
+    added_dvs: u64,
+    removed_dvs: u64,
     added_delete_files: u32,
     removed_delete_files: u32,
     added_records: u64,
@@ -193,7 +197,7 @@ struct UpdateMetrics {
 
 impl UpdateMetrics {
     fn add_file(&mut self, data_file: &DataFile) {
-        self.added_file_size += data_file.file_size_in_bytes;
+        self.added_file_size += content_size_in_bytes(data_file);
         match data_file.content_type() {
             DataContentType::Data => {
                 self.added_data_files += 1;
@@ -201,7 +205,11 @@ impl UpdateMetrics {
             }
             DataContentType::PositionDeletes => {
                 self.added_delete_files += 1;
-                self.added_pos_delete_files += 1;
+                if is_deletion_vector(data_file) {
+                    self.added_dvs += 1;
+                } else {
+                    self.added_pos_delete_files += 1;
+                }
                 self.added_pos_deletes += data_file.record_count;
             }
             DataContentType::EqualityDeletes => {
@@ -213,7 +221,7 @@ impl UpdateMetrics {
     }
 
     fn remove_file(&mut self, data_file: &DataFile) {
-        self.removed_file_size += data_file.file_size_in_bytes;
+        self.removed_file_size += content_size_in_bytes(data_file);
         match data_file.content_type() {
             DataContentType::Data => {
                 self.removed_data_files += 1;
@@ -221,7 +229,11 @@ impl UpdateMetrics {
             }
             DataContentType::PositionDeletes => {
                 self.removed_delete_files += 1;
-                self.removed_pos_delete_files += 1;
+                if is_deletion_vector(data_file) {
+                    self.removed_dvs += 1;
+                } else {
+                    self.removed_pos_delete_files += 1;
+                }
                 self.removed_pos_deletes += data_file.record_count;
             }
             DataContentType::EqualityDeletes => {
@@ -273,6 +285,8 @@ impl UpdateMetrics {
             self.removed_pos_delete_files,
             REMOVED_POSITION_DELETE_FILES,
         );
+        set_if_positive(&mut properties, self.added_dvs, ADDED_DVS);
+        set_if_positive(&mut properties, self.removed_dvs, REMOVED_DVS);
         set_if_positive(&mut properties, self.added_delete_files, ADDED_DELETE_FILES);
         set_if_positive(
             &mut properties,
@@ -313,6 +327,8 @@ impl UpdateMetrics {
         self.removed_eq_delete_files += other.removed_eq_delete_files;
         self.added_pos_delete_files += other.added_pos_delete_files;
         self.removed_pos_delete_files += other.removed_pos_delete_files;
+        self.added_dvs += other.added_dvs;
+        self.removed_dvs += other.removed_dvs;
         self.added_delete_files += other.added_delete_files;
         self.removed_delete_files += other.removed_delete_files;
         self.added_records += other.added_records;
@@ -322,6 +338,25 @@ impl UpdateMetrics {
         self.added_eq_deletes += other.added_eq_deletes;
         self.removed_eq_deletes += other.removed_eq_deletes;
     }
+}
+
+/// A deletion vector is a position delete stored as a blob in a Puffin file.
+fn is_deletion_vector(data_file: &DataFile) -> bool {
+    data_file.content_type() == DataContentType::PositionDeletes
+        && data_file.file_format() == DataFileFormat::Puffin
+}
+
+/// The size of a file's content, as Java's `ScanTaskUtil.contentSizeInBytes`: for a
+/// deletion vector that is its blob, not the whole Puffin file it shares with others.
+fn content_size_in_bytes(data_file: &DataFile) -> u64 {
+    if is_deletion_vector(data_file)
+        && let Some(size) = data_file
+            .content_size_in_bytes()
+            .and_then(|size| u64::try_from(size).ok())
+    {
+        return size;
+    }
+    data_file.file_size_in_bytes
 }
 
 fn set_if_positive<T>(properties: &mut HashMap<String, String>, value: T, property_name: &str)
@@ -555,8 +590,8 @@ mod tests {
 
     use super::*;
     use crate::spec::{
-        DataFileFormat, Datum, Literal, NestedField, PartitionSpec, PrimitiveType, Schema, Struct,
-        Transform, Type, UnboundPartitionField,
+        DataFileBuilder, DataFileFormat, Datum, Literal, NestedField, PartitionSpec, PrimitiveType,
+        Schema, Struct, Transform, Type, UnboundPartitionField,
     };
 
     #[test]
@@ -937,6 +972,70 @@ mod tests {
         assert!(partition_summary.contains(&format!("{ADDED_FILE_SIZE}=200")));
         assert!(partition_summary.contains(&format!("{ADDED_DATA_FILES}=1")));
         assert!(partition_summary.contains(&format!("{ADDED_RECORDS}=20")));
+    }
+
+    #[test]
+    fn test_snapshot_summary_collector_counts_deletion_vectors() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = Arc::new(PartitionSpec::unpartition_spec());
+        let position_delete = |file_path: &str,
+                               file_format: DataFileFormat,
+                               file_size: u64,
+                               content_size: Option<i64>,
+                               records: u64| {
+            DataFileBuilder::default()
+                .content(DataContentType::PositionDeletes)
+                .file_path(file_path.to_string())
+                .file_format(file_format)
+                .partition(Struct::empty())
+                .partition_spec_id(0)
+                .record_count(records)
+                .file_size_in_bytes(file_size)
+                .content_offset(content_size.map(|_| 4))
+                .content_size_in_bytes(content_size)
+                .build()
+                .unwrap()
+        };
+        // Three deletion vectors stored in one Puffin file of 1000 bytes.
+        let puffin = "s3://bucket/data/deletes.puffin";
+        let dv1 = position_delete(puffin, DataFileFormat::Puffin, 1000, Some(10), 1);
+        let dv2 = position_delete(puffin, DataFileFormat::Puffin, 1000, Some(20), 2);
+        let dv3 = position_delete(puffin, DataFileFormat::Puffin, 1000, Some(30), 3);
+        let pos_delete = position_delete(
+            "s3://bucket/data/deletes.parquet",
+            DataFileFormat::Parquet,
+            100,
+            None,
+            4,
+        );
+
+        let mut collector = SnapshotSummaryCollector::default();
+        for file in [&dv1, &dv2, &pos_delete] {
+            collector.add_file(file, schema.clone(), partition_spec.clone());
+        }
+        collector.remove_file(&dv1, schema.clone(), partition_spec.clone());
+        let mut other = SnapshotSummaryCollector::default();
+        other.add_file(&dv3, schema.clone(), partition_spec.clone());
+        collector.merge(other);
+
+        let props = collector.build();
+        assert_eq!(props.get(ADDED_FILE_SIZE).unwrap(), "160");
+        assert_eq!(props.get(REMOVED_FILE_SIZE).unwrap(), "10");
+        assert_eq!(props.get(ADDED_DVS).unwrap(), "3");
+        assert_eq!(props.get(REMOVED_DVS).unwrap(), "1");
+        assert_eq!(props.get(ADDED_POSITION_DELETE_FILES).unwrap(), "1");
+        assert!(!props.contains_key(REMOVED_POSITION_DELETE_FILES));
+        assert_eq!(props.get(ADDED_DELETE_FILES).unwrap(), "4");
+        assert_eq!(props.get(REMOVED_DELETE_FILES).unwrap(), "1");
+        assert_eq!(props.get(ADDED_POSITION_DELETES).unwrap(), "10");
+        assert_eq!(props.get(REMOVED_POSITION_DELETES).unwrap(), "1");
     }
 
     #[test]
