@@ -440,18 +440,20 @@ impl CachingDeleteFileLoader {
             )
         };
 
-        let reader = match key_metadata {
+        let blob = match key_metadata {
             Some(key_metadata) => {
                 // Decryption can read more bytes from the file than the blob we asked for.
                 // Count those file reads before decryption returns just the requested blob.
-                EncryptedInputFile::new(input_file, key_metadata)
+                let reader = EncryptedInputFile::new(input_file, key_metadata)
                     .reader_with_wrapper(count_reads)
-                    .await?
+                    .await?;
+                reader.read(start..start + len).await?
             }
-            None => Box::new(count_reads(input_file.reader().await?)),
+            None => {
+                let reader = count_reads(input_file.reader().await?);
+                reader.read(start..start + len).await?
+            }
         };
-
-        let blob = reader.read(start..start + len).await?;
 
         basic_delete_file_loader
             .scan_metrics()
