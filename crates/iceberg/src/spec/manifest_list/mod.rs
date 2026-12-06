@@ -30,7 +30,6 @@ pub use reader::*;
 pub use serde_bytes::ByteBuf;
 pub use writer::*;
 
-use self::_const_schema::MANIFEST_LIST_AVRO_SCHEMA_V1;
 pub(crate) use self::_const_schema::{
     MANIFEST_CONTENT_FIELD_ID, MANIFEST_SEQUENCE_NUMBER_FIELD_ID, MIN_SEQUENCE_NUMBER_FIELD_ID,
     manifest_file_fields,
@@ -65,9 +64,11 @@ impl ManifestList {
     pub fn parse_with_version(bs: &[u8], version: FormatVersion) -> Result<ManifestList> {
         match version {
             FormatVersion::V1 => {
-                let reader = Reader::builder(bs)
-                    .reader_schema(&MANIFEST_LIST_AVRO_SCHEMA_V1)
-                    .build()?;
+                // Read with the writer schema, like V2 and V3. Resolving against
+                // `MANIFEST_LIST_AVRO_SCHEMA_V1` would null the file counts of lists
+                // written with the spec field names (`added_files_count`, used by Java
+                // since Iceberg 1.5.0) before `ManifestFileV1` can map them.
+                let reader = Reader::new(bs)?;
                 let values = Value::Array(reader.collect::<std::result::Result<Vec<Value>, _>>()?);
                 from_value::<_serde::ManifestListV1>(&values)?.try_into()
             }
@@ -161,6 +162,90 @@ mod test {
             ManifestList::parse_with_version(&bs, FormatVersion::V1).unwrap();
 
         assert_eq!(manifest_list, parsed_manifest_list);
+    }
+
+    /// Writes a V1 manifest list with one entry under `schema` and parses it.
+    fn parse_v1_entry(schema: &str, fields: Vec<(&str, Value)>) -> ManifestFile {
+        let schema = apache_avro::Schema::parse_str(schema).unwrap();
+        let mut writer = Writer::new(&schema, Vec::new()).unwrap();
+        let mut record = apache_avro::types::Record::new(&schema).unwrap();
+        for (name, value) in fields {
+            record.put(name, value);
+        }
+        writer.append_value(record).unwrap();
+        let bs = writer.into_inner().unwrap();
+
+        let manifest_list = ManifestList::parse_with_version(&bs, FormatVersion::V1).unwrap();
+        assert_eq!(manifest_list.entries().len(), 1);
+        manifest_list.entries()[0].clone()
+    }
+
+    fn required_v1_fields() -> Vec<(&'static str, Value)> {
+        vec![
+            ("manifest_path", "s3://bucket/table/metadata/m0.avro".into()),
+            ("manifest_length", 5806i64.into()),
+            ("partition_spec_id", 0i32.into()),
+            ("added_snapshot_id", 1646658105718557341i64.into()),
+        ]
+    }
+
+    const REQUIRED_V1_FIELDS: &str = r#"
+        {"name": "manifest_path", "type": "string", "field-id": 500},
+        {"name": "manifest_length", "type": "long", "field-id": 501},
+        {"name": "partition_spec_id", "type": "int", "field-id": 502},
+        {"name": "added_snapshot_id", "type": "long", "field-id": 503}"#;
+
+    #[test]
+    fn test_parse_manifest_list_v1_with_spec_field_names() {
+        // Java writes V1 manifest lists with the field names of the spec since Iceberg
+        // 1.5.0: `added_files_count` instead of `added_data_files_count`, and so on.
+        let optional = |name: &str, id: i32, of: &str| {
+            format!(
+                r#"{{"name": "{name}", "type": ["null", "{of}"], "default": null, "field-id": {id}}}"#
+            )
+        };
+        let schema = format!(
+            r#"{{"type": "record", "name": "manifest_file", "fields": [{REQUIRED_V1_FIELDS}, {}, {}, {}, {}, {}, {}]}}"#,
+            optional("added_files_count", 504, "int"),
+            optional("existing_files_count", 505, "int"),
+            optional("deleted_files_count", 506, "int"),
+            optional("added_rows_count", 512, "long"),
+            optional("existing_rows_count", 513, "long"),
+            optional("deleted_rows_count", 514, "long"),
+        );
+        let mut fields = required_v1_fields();
+        fields.extend([
+            ("added_files_count", Some(3i32).into()),
+            ("existing_files_count", Some(1i32).into()),
+            ("deleted_files_count", Some(2i32).into()),
+            ("added_rows_count", Some(30i64).into()),
+            ("existing_rows_count", Some(10i64).into()),
+            ("deleted_rows_count", Some(20i64).into()),
+        ]);
+
+        let manifest_file = parse_v1_entry(&schema, fields);
+        assert_eq!(manifest_file.added_files_count, Some(3));
+        assert_eq!(manifest_file.existing_files_count, Some(1));
+        assert_eq!(manifest_file.deleted_files_count, Some(2));
+        assert_eq!(manifest_file.added_rows_count, Some(30));
+        assert_eq!(manifest_file.existing_rows_count, Some(10));
+        assert_eq!(manifest_file.deleted_rows_count, Some(20));
+    }
+
+    #[test]
+    fn test_parse_manifest_list_v1_without_optional_fields() {
+        // A list that has none of the optional fields still parses; the counts are unknown.
+        let schema = format!(
+            r#"{{"type": "record", "name": "manifest_file", "fields": [{REQUIRED_V1_FIELDS}]}}"#
+        );
+
+        let manifest_file = parse_v1_entry(&schema, required_v1_fields());
+        assert_eq!(manifest_file.manifest_length, 5806);
+        assert_eq!(manifest_file.added_files_count, None);
+        assert_eq!(manifest_file.existing_files_count, None);
+        assert_eq!(manifest_file.deleted_files_count, None);
+        assert_eq!(manifest_file.added_rows_count, None);
+        assert_eq!(manifest_file.partitions, None);
     }
 
     #[tokio::test]
