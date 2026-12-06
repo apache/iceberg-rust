@@ -107,7 +107,7 @@ impl From<Schema> for SchemaV2 {
             identifier_field_ids: if value.identifier_field_ids.is_empty() {
                 None
             } else {
-                Some(value.identifier_field_ids.into_iter().collect())
+                Some(sorted_ids(value.identifier_field_ids))
             },
             fields: value.r#struct,
         }
@@ -121,11 +121,21 @@ impl From<Schema> for SchemaV1 {
             identifier_field_ids: if value.identifier_field_ids.is_empty() {
                 None
             } else {
-                Some(value.identifier_field_ids.into_iter().collect())
+                Some(sorted_ids(value.identifier_field_ids))
             },
             fields: value.r#struct,
         }
     }
+}
+
+/// Identifier field ids in ascending order.
+///
+/// A schema keeps them in a hash set, whose iteration order would differ between two writes
+/// of the same schema.
+fn sorted_ids(identifier_field_ids: impl IntoIterator<Item = i32>) -> Vec<i32> {
+    let mut ids: Vec<i32> = identifier_field_ids.into_iter().collect();
+    ids.sort_unstable();
+    ids
 }
 
 #[cfg(test)]
