@@ -112,7 +112,8 @@ impl ScanMetrics {
 
     /// Total bytes read from storage during this scan, including data files and delete files.
     pub fn bytes_read(&self) -> u64 {
-        self.data_bytes_read() + self.delete_bytes_read()
+        self.data_bytes_read()
+            .saturating_add(self.delete_bytes_read())
     }
 
     /// Total bytes read from data files in storage during this scan.
@@ -125,19 +126,20 @@ impl ScanMetrics {
         self.inner.delete_bytes_read.load(Ordering::Relaxed)
     }
 
-    /// Total number of data files opened during this scan
+    /// Total number of data files opened during this scan.
     pub fn data_files_opened(&self) -> u64 {
         self.inner.data_files_opened.load(Ordering::Relaxed)
     }
 
-    /// Total number of delete files opened during this scan
-    /// Delete files can be reused/shared across multiple data file scans
-    /// This does *not* include delete files that were reused from cache
+    /// Total number of delete files opened during this scan.
+    ///
+    /// Delete files can be reused across file scan tasks or cloned readers;
+    /// this does *not* include delete files reused from cache.
     pub fn delete_files_opened(&self) -> u64 {
         self.inner.delete_files_opened.load(Ordering::Relaxed)
     }
 
-    /// Total number of rows emitted from this scan
+    /// Total number of rows emitted from this scan.
     pub fn rows_emitted(&self) -> u64 {
         self.inner.rows_emitted.load(Ordering::Relaxed)
     }

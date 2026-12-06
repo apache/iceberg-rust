@@ -451,11 +451,11 @@ impl CachingDeleteFileLoader {
             None => Box::new(count_reads(input_file.reader().await?)),
         };
 
+        let blob = reader.read(start..start + len).await?;
+
         basic_delete_file_loader
             .scan_metrics()
             .add_delete_files_opened(1);
-
-        let blob = reader.read(start..start + len).await?;
 
         Ok(DeleteFileContext::DelVec {
             data_file_path,
