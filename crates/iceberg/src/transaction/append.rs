@@ -159,7 +159,7 @@ mod tests {
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, MAIN_BRANCH,
         ManifestEntry, ManifestListWriter, ManifestStatus, ManifestWriterBuilder, SnapshotRef,
-        Struct, TableMetadata, TableMetadataRef, TableProperties,
+        Struct, TableMetadata, TableProperties,
     };
     use crate::table::Table;
     use crate::test_utils::{commit_with_fresh_state, make_encrypted_table, test_runtime};
@@ -635,6 +635,13 @@ mod tests {
         .unwrap();
         let metadata = serde_json::from_str::<TableMetadata>(&json).unwrap();
 
+        let kms = MemoryKeyManagementClient::new();
+        kms.add_master_key_bytes(
+            FIXTURE_MASTER_KEY_ID,
+            SensitiveBytes::new(FIXTURE_MASTER_KEY_BYTES),
+        )
+        .unwrap();
+
         let file_io = FileIO::new_with_memory();
 
         let manifest_list_bytes = fs::read(format!(
@@ -650,25 +657,9 @@ mod tests {
             .await
             .unwrap();
 
-        encrypted_table(metadata, file_io)
-    }
-
-    /// A metadata location a commit can follow with the next version.
-    const METADATA_LOCATION: &str =
-        "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json";
-
-    /// A table over `file_io` with the fixture KMS client, and its own
-    /// encryption manager if `metadata` sets an encryption key id.
-    fn encrypted_table(metadata: impl Into<TableMetadataRef>, file_io: FileIO) -> Table {
-        let kms = MemoryKeyManagementClient::new();
-        kms.add_master_key_bytes(
-            FIXTURE_MASTER_KEY_ID,
-            SensitiveBytes::new(FIXTURE_MASTER_KEY_BYTES),
-        )
-        .unwrap();
         Table::builder()
             .metadata(metadata)
-            .metadata_location(METADATA_LOCATION)
+            .metadata_location("memory:///table/metadata/v1.json")
             .identifier(TableIdent::from_strs(["ns1", "enc"]).unwrap())
             .file_io(file_io)
             .kms_client(Arc::new(kms))
@@ -677,8 +668,11 @@ mod tests {
             .unwrap()
     }
 
-    fn unpartitioned_data_file(table: &Table) -> DataFile {
-        DataFileBuilder::default()
+    #[tokio::test]
+    async fn test_commit_with_encryption_adds_keys_and_records_snapshot_key_id() {
+        let table = make_v3_encrypted_table().await;
+
+        let data_file = DataFileBuilder::default()
             .content(DataContentType::Data)
             .file_path("test/1.parquet".to_string())
             .file_format(DataFileFormat::Parquet)
@@ -687,13 +681,7 @@ mod tests {
             .partition_spec_id(table.metadata().default_partition_spec_id())
             .partition(Struct::empty())
             .build()
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_commit_with_encryption_adds_keys_and_records_snapshot_key_id() {
-        let table = make_v3_encrypted_table().await;
-        let data_file = unpartitioned_data_file(&table);
+            .unwrap();
 
         let tx = Transaction::new(&table);
         let action = tx.fast_append().add_data_files(vec![data_file]);
@@ -739,102 +727,6 @@ mod tests {
             1,
             "append should record exactly the one new data manifest"
         );
-    }
-
-    /// A catalog that loads `loaded` and commits onto `current`.
-    fn mock_catalog(loaded: Table, current: Table) -> MockCatalog {
-        let mut catalog = MockCatalog::new();
-        catalog.expect_load_table().returning_st(move |_| {
-            let loaded = loaded.clone();
-            Box::pin(async move { Ok(loaded) })
-        });
-        catalog.expect_update_table().returning_st(move |commit| {
-            let current = current.clone();
-            Box::pin(async move { UpdateTableResult::from_table(&commit.apply(current)?) })
-        });
-        catalog
-    }
-
-    #[tokio::test]
-    async fn test_committed_table_reads_a_snapshot_another_writer_encrypted() {
-        let table = make_v3_encrypted_table().await;
-        // Another writer, with its own encryption manager, appends first.
-        let other = encrypted_table(table.metadata_ref(), table.file_io().clone());
-        let data_file = unpartitioned_data_file(&table);
-        let tx = Transaction::new(&other);
-        let appended = tx
-            .fast_append()
-            .add_data_files(vec![data_file])
-            .apply(tx)
-            .unwrap()
-            .commit(&mock_catalog(other.clone(), other.clone()))
-            .await
-            .unwrap();
-
-        // This writer's property update lands on top of that append.
-        let catalog = mock_catalog(table.clone(), appended);
-        let tx = Transaction::new(&table);
-        let committed = tx
-            .update_table_properties()
-            .set("key".to_string(), "value".to_string())
-            .apply(tx)
-            .unwrap()
-            .commit(&catalog)
-            .await
-            .unwrap();
-
-        let snapshot = committed.metadata().current_snapshot().unwrap();
-        committed
-            .object_cache()
-            .get_manifest_list(snapshot, &committed.metadata_ref())
-            .await
-            .expect("the other writer's manifest list should decrypt");
-    }
-
-    /// Commits `encryption.key-id` to `table` and returns the committed table.
-    async fn turn_encryption_on(table: Table) -> Table {
-        let tx = Transaction::new(&table);
-        tx.update_table_properties()
-            .set(
-                TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string(),
-                FIXTURE_MASTER_KEY_ID.to_string(),
-            )
-            .apply(tx)
-            .unwrap()
-            .commit(&mock_catalog(table.clone(), table))
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_committed_table_gets_an_encryption_manager_when_encryption_is_turned_on() {
-        let table = encrypted_table(
-            make_v3_minimal_table().metadata_ref(),
-            FileIO::new_with_memory(),
-        );
-        assert!(table.encryption_manager().is_none());
-
-        let committed = turn_encryption_on(table).await;
-
-        assert!(committed.encryption_manager().is_some());
-    }
-
-    #[tokio::test]
-    async fn test_commit_succeeds_when_the_table_has_no_kms_client_for_it() {
-        let table = make_v3_minimal_table().with_metadata_location(METADATA_LOCATION.to_string());
-
-        let committed = turn_encryption_on(table).await;
-
-        let key_id = TableProperties::PROPERTY_ENCRYPTION_KEY_ID;
-        assert_eq!(
-            committed
-                .metadata()
-                .properties()
-                .get(key_id)
-                .map(String::as_str),
-            Some(FIXTURE_MASTER_KEY_ID)
-        );
-        assert!(committed.encryption_manager().is_none());
     }
 
     #[tokio::test]

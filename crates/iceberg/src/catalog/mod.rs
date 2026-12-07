@@ -448,9 +448,9 @@ impl TableCommit {
 #[derive(Debug, TypedBuilder)]
 pub struct UpdateTableResult {
     #[builder(setter(into))]
-    pub(crate) metadata_location: String,
+    metadata_location: String,
     #[builder(setter(into))]
-    pub(crate) metadata: TableMetadataRef,
+    metadata: TableMetadataRef,
 }
 
 impl UpdateTableResult {

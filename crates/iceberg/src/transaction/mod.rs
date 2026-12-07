@@ -277,7 +277,9 @@ impl Transaction {
         let result = catalog.update_table(table_commit).await?;
         Ok(self
             .table
-            .with_committed_metadata(result.metadata, result.metadata_location))
+            .clone()
+            .with_metadata(result.metadata_ref())
+            .with_metadata_location(result.metadata_location().to_string()))
     }
 }
 
