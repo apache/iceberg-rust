@@ -252,11 +252,10 @@ impl ManifestEntryContext {
 }
 
 /// The data file's split offsets when they are well defined, see
-/// [`split_offsets_are_well_defined`]. Some writers recorded offsets that do not belong to
-/// the file, are out of order or are negative, and an engine splitting on those would cut
-/// past the file's end or produce ranges Java never would, so such a list is dropped rather
-/// than handed to the task. Java's `BaseContentScanTask.split` likewise ignores offsets it
-/// cannot use instead of failing the scan.
+/// [`split_offsets_are_well_defined`]. A manifest can carry offsets that are negative, out of
+/// order, or past the end of the file. Such a list is dropped rather than failing the scan, as
+/// Java's `BaseContentScanTask.split` does for offsets that are not strictly ascending and
+/// `BaseFile.splitOffsets` does for offsets past the end of the file.
 fn well_defined_split_offsets(data_file: &DataFile) -> Option<Vec<u64>> {
     let offsets: Vec<u64> = data_file
         .split_offsets()?

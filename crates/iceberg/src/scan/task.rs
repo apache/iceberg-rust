@@ -268,10 +268,11 @@ impl FileScanTask {
     /// The data file's split offsets, see [`DataFile::split_offsets()`](crate::spec::DataFile::split_offsets).
     ///
     /// `Some` is always well defined: non-empty, strictly ascending, and with its last
-    /// offset below [`Self::file_size_in_bytes`], as Java's `BaseContentScanTask.split`
-    /// requires before it cuts a file on them. Planning drops a list a writer recorded that
-    /// fails that check, and building or deserializing a task with one is an error, so an
-    /// engine cutting a file at these offsets never cuts past its end or out of order.
+    /// offset below [`Self::file_size_in_bytes`], the conditions Java's `BaseFile.splitOffsets`
+    /// and `BaseContentScanTask.split` check before a file is cut on them. Planning drops a
+    /// list a writer recorded that fails that check, and building or deserializing a task
+    /// with one is an error, so an engine cutting a file at these offsets never cuts past
+    /// its end or out of order.
     pub fn split_offsets(&self) -> Option<&[u64]> {
         self.split_offsets.as_deref()
     }
@@ -343,9 +344,10 @@ impl From<FileScanTask> for Result<FileScanTask> {
 }
 
 /// Whether `offsets` can split a file of `file_size_in_bytes` bytes: non-empty, strictly
-/// ascending, and below the file size. Java's `BaseContentScanTask.split` cuts on the
-/// recorded offsets only under the same conditions and otherwise falls back to fixed-size
-/// splits; the spec requires the list to be sorted ascending.
+/// ascending, and below the file size. Java's `BaseFile.splitOffsets` returns no offsets when
+/// the last one is not below the file size, and `BaseContentScanTask.split` cuts on them only
+/// when they are strictly ascending, falling back to fixed-size splits otherwise; the spec
+/// requires the list to be sorted ascending.
 pub(crate) fn split_offsets_are_well_defined(offsets: &[u64], file_size_in_bytes: u64) -> bool {
     offsets
         .last()
