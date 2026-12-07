@@ -404,7 +404,7 @@ impl TableMetadataBuilder {
     /// # Errors
     /// - Snapshot id already exists.
     /// - For format version > 1: the snapshot has a parent and its sequence number is not above the last sequence number.
-    /// - For format version >= 3: the first-row-id of the snapshot is lower than the next-row-id of the table.
+    /// - For format version >= 3: the first-row-id of the snapshot is different from the next-row-id of the table.
     /// - For format version >= 3: added-rows is null or first-row-id is null.
     /// - For format version >= 3: next-row-id plus added-rows is above `i64::MAX`.
     ///
@@ -465,6 +465,13 @@ impl TableMetadataBuilder {
                         "Cannot add a snapshot, first-row-id is behind table next-row-id: {first_row_id} < {}",
                         self.metadata.next_row_id
                     )));
+                }
+
+                if first_row_id > self.metadata.next_row_id {
+                    return Err(invalid_data!(
+                        "Cannot add a snapshot, first-row-id is ahead of table next-row-id: {first_row_id} > {}",
+                        self.metadata.next_row_id
+                    ));
                 }
 
                 added_rows = Some(added_rows_count);
@@ -4321,6 +4328,36 @@ mod tests {
             err.message(),
             "Cannot add snapshot: the new next-row-id would exceed the maximum of the spec's long type"
         );
+    }
+
+    #[test]
+    fn test_row_lineage_first_row_id_ahead() {
+        let base = builder_without_changes(FormatVersion::V3)
+            .build()
+            .unwrap()
+            .metadata;
+        let start = base.next_row_id();
+
+        // claims [start + 1, start + 3), ahead of next-row-id
+        let ahead = Snapshot::builder()
+            .with_snapshot_id(0)
+            .with_timestamp_ms(base.last_updated_ms + 1)
+            .with_sequence_number(0)
+            .with_schema_id(0)
+            .with_manifest_list("foo")
+            .with_parent_snapshot_id(None)
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .with_row_range(start + 1, 2)
+            .build();
+
+        let err = base.into_builder(None).add_snapshot(ahead).unwrap_err();
+        assert!(err.to_string().contains(&format!(
+            "Cannot add a snapshot, first-row-id is ahead of table next-row-id: {} > {start}",
+            start + 1
+        )));
     }
 
     #[test]
