@@ -24,11 +24,12 @@ use futures::{StreamExt, TryStreamExt};
 use tokio::sync::oneshot::{Receiver, channel};
 
 use super::delete_filter::{DeleteFilter, PosDelLoadAction, PosDelLoadGuard};
+use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::delete_file_loader::{
-    BasicDeleteFileLoader, evolve_equality_delete_stream, validate_equality_ids,
+    BasicDeleteFileLoader, equality_delete_schema, evolve_equality_delete_stream,
+    validate_equality_ids,
 };
 use crate::arrow::scan_metrics::ScanMetrics;
-use crate::arrow::{arrow_primitive_to_literal, arrow_schema_to_schema};
 use crate::delete_vector::DeleteVector;
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::invalid_data;
@@ -115,6 +116,8 @@ enum DeleteFileContext {
     FreshEqDel {
         batch_stream: ArrowRecordBatchStream,
         equality_ids: HashSet<i32>,
+        /// The table schema pruned to the equality fields; the batches are read as this schema.
+        delete_schema: Arc<Schema>,
         sender: tokio::sync::oneshot::Sender<Arc<EqDeleteSet>>,
     },
     // A V3 deletion vector: the raw deletion-vector-v1 blob bytes, the data file whose rows it
@@ -383,6 +386,7 @@ impl CachingDeleteFileLoader {
 
                 // Per the Iceberg spec, evolve schema for equality deletes but only for the
                 // columns holding the equality_ids, not all table columns.
+                let delete_schema = equality_delete_schema(&schema, &equality_ids_vec)?;
                 let evolved_stream = evolve_equality_delete_stream(
                     basic_delete_file_loader
                         .parquet_to_batch_stream(
@@ -391,13 +395,13 @@ impl CachingDeleteFileLoader {
                             task.key_metadata(),
                         )
                         .await?,
-                    &schema,
-                    &equality_ids_vec,
+                    delete_schema.clone(),
                 )?;
 
                 Ok(DeleteFileContext::FreshEqDel {
                     batch_stream: evolved_stream,
                     sender,
+                    delete_schema,
                     equality_ids: HashSet::from_iter(equality_ids_vec),
                 })
             }
@@ -543,10 +547,14 @@ impl CachingDeleteFileLoader {
                 sender,
                 batch_stream,
                 equality_ids,
+                delete_schema,
             } => {
-                let eq_delete_set =
-                    Self::parse_equality_deletes_record_batch_stream(batch_stream, equality_ids)
-                        .await?;
+                let eq_delete_set = Self::parse_equality_deletes_record_batch_stream(
+                    batch_stream,
+                    equality_ids,
+                    &delete_schema,
+                )
+                .await?;
 
                 sender
                     .send(Arc::new(eq_delete_set))
@@ -661,12 +669,18 @@ impl CachingDeleteFileLoader {
         }
     }
 
+    /// Builds the key set of an equality delete file.
+    ///
+    /// `delete_schema` gives the Iceberg types of the equality columns. It is the table schema
+    /// pruned to the equality fields, as in Java's `DeleteFilter`: the delete file's Arrow
+    /// schema cannot tell a uuid column written as plain `FIXED_LEN_BYTE_ARRAY(16)` from a
+    /// `fixed(16)` one.
     async fn parse_equality_deletes_record_batch_stream(
         mut stream: ArrowRecordBatchStream,
         equality_ids: HashSet<i32>,
+        delete_schema: &Schema,
     ) -> Result<EqDeleteSet> {
         let mut eq_delete_set: Option<EqDeleteSet> = None;
-        let mut batch_schema_iceberg: Option<Schema> = None;
         let accessor = EqDelRecordBatchPartnerAccessor;
 
         while let Some(record_batch) = stream.next().await {
@@ -676,20 +690,11 @@ impl CachingDeleteFileLoader {
                 return Ok(EqDeleteSet::new(Vec::new()));
             }
 
-            let schema = match &batch_schema_iceberg {
-                Some(schema) => schema,
-                None => {
-                    let schema = arrow_schema_to_schema(record_batch.schema().as_ref())?;
-                    batch_schema_iceberg = Some(schema);
-                    batch_schema_iceberg.as_ref().unwrap()
-                }
-            };
-
             let root_array: ArrayRef =
                 push_struct_nulls_down(&(Arc::new(StructArray::from(record_batch)) as ArrayRef))?;
 
-            let mut processor = EqDelColumnProcessor::new(&equality_ids, schema);
-            visit_schema_with_partner(schema, &root_array, &mut processor, &accessor)?;
+            let mut processor = EqDelColumnProcessor::new(&equality_ids, delete_schema);
+            visit_schema_with_partner(delete_schema, &root_array, &mut processor, &accessor)?;
 
             let mut datum_columns = processor.finish()?;
             if datum_columns.is_empty() {
@@ -947,6 +952,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::arrow::arrow_schema_to_schema;
     use crate::arrow::delete_filter::tests::setup;
     use crate::io::{
         FileIOBuilder, FileMetadata, FileRead, FileWrite, InputFile, LocalFsStorage, OutputFile,
@@ -1015,11 +1021,21 @@ mod tests {
             .await
             .expect("could not get batch stream");
 
+        let delete_schema = arrow_schema_to_schema(
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                File::open(&eq_delete_file_path).unwrap(),
+            )
+            .unwrap()
+            .schema(),
+        )
+        .unwrap();
+
         let eq_ids = HashSet::from_iter(vec![2, 3, 4, 6, 8]);
 
         let parsed_eq_delete = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             record_batch_stream,
             eq_ids,
+            &delete_schema,
         )
         .await
         .expect("error parsing batch stream");
@@ -1068,11 +1084,13 @@ mod tests {
                 Arc::new(StringArray::from(vec![Some("INACTIVE")])) as ArrayRef,
             ])
             .unwrap();
+        let delete_schema = arrow_schema_to_schema(batch.schema_ref()).unwrap();
         let stream: ArrowRecordBatchStream = futures::stream::iter(vec![Ok(batch)]).boxed();
 
         let set = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             stream,
             HashSet::from_iter(vec![3]),
+            &delete_schema,
         )
         .await
         .expect("error parsing equality delete stream");
@@ -1102,11 +1120,13 @@ mod tests {
             None as Option<&str>,
         ])) as ArrayRef])
         .unwrap();
+        let delete_schema = arrow_schema_to_schema(batch.schema_ref()).unwrap();
         let stream: ArrowRecordBatchStream = futures::stream::iter(vec![Ok(batch)]).boxed();
 
         let set = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             stream,
             HashSet::from_iter(vec![3]),
+            &delete_schema,
         )
         .await
         .expect("error parsing equality delete stream");
@@ -1127,11 +1147,13 @@ mod tests {
             Arc::new(StringArray::from(vec![Some("X")])) as ArrayRef,
         ])
         .unwrap();
+        let delete_schema = arrow_schema_to_schema(batch.schema_ref()).unwrap();
         let stream: ArrowRecordBatchStream = futures::stream::iter(vec![Ok(batch)]).boxed();
 
         let set = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             stream,
             HashSet::from_iter(vec![1, 3]),
+            &delete_schema,
         )
         .await
         .expect("error parsing equality delete stream");
@@ -1167,11 +1189,13 @@ mod tests {
             Some("B"),
         ])) as ArrayRef])
         .unwrap();
+        let delete_schema = arrow_schema_to_schema(batch.schema_ref()).unwrap();
         let stream: ArrowRecordBatchStream = futures::stream::iter(vec![Ok(batch)]).boxed();
 
         let set = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             stream,
             HashSet::from_iter(vec![3]),
+            &delete_schema,
         )
         .await
         .expect("error parsing equality delete stream");
@@ -1967,11 +1991,14 @@ mod tests {
             .await
             .expect("could not get batch stream");
 
+        let delete_schema = arrow_schema_to_schema(record_batch.schema_ref()).unwrap();
+
         let eq_ids = HashSet::from_iter(vec![2]);
 
         let set = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
             record_batch_stream,
             eq_ids,
+            &delete_schema,
         )
         .await
         .expect("error parsing equality delete stream");
@@ -2871,11 +2898,12 @@ mod tests {
         let input = Box::pin(futures::stream::iter(vec![Ok(batch(7)), Ok(batch(8))]))
             as ArrowRecordBatchStream;
 
-        let batches: Vec<RecordBatch> = evolve_equality_delete_stream(input, &schema, &[3])
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
+        let batches: Vec<RecordBatch> =
+            evolve_equality_delete_stream(input, equality_delete_schema(&schema, &[3]).unwrap())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
         let values: Vec<i64> = batches
             .iter()
             .map(|batch| {
@@ -2928,11 +2956,12 @@ mod tests {
             Ok(flat(9)),
         ])) as ArrowRecordBatchStream;
 
-        let batches: Vec<RecordBatch> = evolve_equality_delete_stream(input, &schema, &[3])
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
+        let batches: Vec<RecordBatch> =
+            evolve_equality_delete_stream(input, equality_delete_schema(&schema, &[3]).unwrap())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
         let values: Vec<i64> = batches
             .iter()
             .map(|batch| {
@@ -3094,11 +3123,12 @@ mod tests {
         ])
         .unwrap();
         let input = Box::pin(futures::stream::iter(vec![Ok(flat)])) as ArrowRecordBatchStream;
-        let batches: Vec<RecordBatch> = evolve_equality_delete_stream(input, &schema, &[3])
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
+        let batches: Vec<RecordBatch> =
+            evolve_equality_delete_stream(input, equality_delete_schema(&schema, &[3]).unwrap())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
         assert!(!batches[0].schema().field(0).is_nullable());
 
         let tmp_dir = TempDir::new().unwrap();

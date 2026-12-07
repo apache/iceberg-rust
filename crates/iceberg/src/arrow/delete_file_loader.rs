@@ -155,17 +155,10 @@ pub(crate) fn validate_equality_ids(schema: &Schema, equality_ids: &[i32]) -> Re
     }
 }
 
-/// Reads an equality delete file as `schema` pruned to its equality fields, the way Java's
-/// `DeleteFilter` selects them, so a field nested in a struct keeps its parent struct.
-///
-/// Java writes a nested equality field under its parent structs, while `EqualityDeleteWriter`
-/// writes it as a top-level column. Such a column is put back under its parents before schema
-/// evolution, so both layouts read the same way.
-pub(crate) fn evolve_equality_delete_stream(
-    record_batch_stream: ArrowRecordBatchStream,
-    schema: &Schema,
-    equality_ids: &[i32],
-) -> Result<ArrowRecordBatchStream> {
+/// Returns `schema` pruned to the equality fields, keeping the parent structs of nested fields
+/// (Java's `TypeUtil.selectInIdOrder` in `DeleteFilter`). This is the schema an equality delete
+/// file is read as, and the source of the Iceberg types of its equality columns.
+pub(crate) fn equality_delete_schema(schema: &Schema, equality_ids: &[i32]) -> Result<Arc<Schema>> {
     validate_equality_ids(schema, equality_ids)?;
     let crate::spec::Type::Struct(pruned) =
         prune_columns(schema, equality_ids.iter().copied(), false)?
@@ -175,14 +168,32 @@ pub(crate) fn evolve_equality_delete_stream(
             "pruning a schema did not return a struct",
         ));
     };
-    let projection: Vec<i32> = pruned.fields().iter().map(|field| field.id).collect();
-    let pruned = Arc::new(
+    Ok(Arc::new(
         Schema::builder()
             .with_schema_id(schema.schema_id())
             .with_fields(pruned.fields().to_vec())
             .build()?,
-    );
-    let mut transformer = RecordBatchTransformerBuilder::new(pruned.clone(), &projection).build();
+    ))
+}
+
+/// Reads an equality delete file as `delete_schema`, the table schema pruned to its equality
+/// fields by [`equality_delete_schema`].
+///
+/// Java writes a nested equality field under its parent structs, while `EqualityDeleteWriter`
+/// writes it as a top-level column. Such a column is put back under its parents before schema
+/// evolution, so both layouts read the same way.
+pub(crate) fn evolve_equality_delete_stream(
+    record_batch_stream: ArrowRecordBatchStream,
+    delete_schema: Arc<Schema>,
+) -> Result<ArrowRecordBatchStream> {
+    let projection: Vec<i32> = delete_schema
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|field| field.id)
+        .collect();
+    let mut transformer =
+        RecordBatchTransformerBuilder::new(delete_schema.clone(), &projection).build();
     // The batches of a file share its schema, so the nesting is worked out once and only
     // rebuilt if a batch comes with a different schema.
     let mut nesting: Option<EqualityColumnNesting> = None;
@@ -190,7 +201,10 @@ pub(crate) fn evolve_equality_delete_stream(
         let batch = batch?;
         let nesting = match &mut nesting {
             Some(nesting) if nesting.input_schema == batch.schema() => nesting,
-            slot => slot.insert(EqualityColumnNesting::try_new(batch.schema(), &pruned)?),
+            slot => slot.insert(EqualityColumnNesting::try_new(
+                batch.schema(),
+                &delete_schema,
+            )?),
         };
         transformer.process_record_batch(nesting.apply(batch)?)
     })) as ArrowRecordBatchStream)
@@ -347,7 +361,10 @@ impl DeleteFileLoader for BasicDeleteFileLoader {
         // For equality deletes, only evolve the columns holding the equality_ids.
         // For positional deletes (equality_ids is None), use all field IDs.
         match task.equality_ids() {
-            Some(ids) => evolve_equality_delete_stream(raw_batch_stream, &schema, ids),
+            Some(ids) => evolve_equality_delete_stream(
+                raw_batch_stream,
+                equality_delete_schema(&schema, ids)?,
+            ),
             None => {
                 let field_ids: Vec<i32> = schema.field_id_to_name_map().keys().cloned().collect();
                 Self::evolve_schema(raw_batch_stream, schema, &field_ids).await

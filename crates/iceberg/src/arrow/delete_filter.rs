@@ -322,14 +322,13 @@ impl DeleteFilter {
                     .expect("group is non-empty");
                 let mut combined = (*sets.swap_remove(base)).clone();
                 for other in &sets {
-                    // The layouts always match here: every set in this group was parsed
-                    // after `evolve_equality_delete_stream` normalised its batch
-                    // stream against the same `task.schema`, so one field id has one
-                    // recorded type across the scan. `union` re-checks rather than
-                    // trusting that, because the invariant lives in the caller: the
-                    // equality-delete cache is keyed by delete-file path alone, with no
-                    // record of the schema an entry was evolved against, and
-                    // `ArrowReader` is `Clone` with a caller-supplied
+                    // The layouts always match here: every set in this group took its
+                    // column types from the same `task.schema` (`equality_delete_schema`),
+                    // so one field id has one recorded type across the scan. `union`
+                    // re-checks rather than trusting that, because the invariant lives in
+                    // the caller: the equality-delete cache is keyed by delete-file path
+                    // alone, with no record of the schema an entry was evolved against,
+                    // and `ArrowReader` is `Clone` with a caller-supplied
                     // `FileScanTaskStream`. Two tasks with different schemas through one
                     // reader would reach this point, and an error beats a wrong read.
                     combined.union(other)?;

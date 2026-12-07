@@ -2288,12 +2288,14 @@ mod tests {
             )
         };
 
-        // Delete file `i` deletes uuid `2 + i`.
+        // Delete file `i` deletes uuid `2 + i`. Two delete files, one per writer, share a set.
         for (data_annotated, delete_annotations, expected) in [
             (true, vec![true], vec![1, 3]),
             (true, vec![false], vec![1, 3]),
             (false, vec![true], vec![1, 3]),
             (false, vec![false], vec![1, 3]),
+            (true, vec![true, false], vec![1]),
+            (false, vec![true, false], vec![1]),
         ] {
             let tmp = TempDir::new().unwrap();
             let loc = tmp.path().to_str().unwrap();
