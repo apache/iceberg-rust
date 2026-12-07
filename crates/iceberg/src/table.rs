@@ -212,6 +212,10 @@ pub struct Table {
 impl Table {
     /// Sets the [`Table`] metadata and returns an updated instance with the new metadata applied.
     pub(crate) fn with_metadata(mut self, metadata: TableMetadataRef) -> Self {
+        // Reading snapshots other writers committed needs their keys.
+        if let Some(encryption_manager) = &self.encryption_manager {
+            encryption_manager.add_missing_keys(&metadata);
+        }
         self.metadata = metadata;
         self
     }
@@ -622,6 +626,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(manifest_list.entries().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn with_metadata_adds_the_new_keys_to_the_encryption_manager() {
+        let metadata = load_test_metadata("TableMetadataV3ValidEncryption.json");
+        let mut loaded = metadata.clone();
+        loaded.encryption_keys.clear();
+        let table = Table::builder()
+            .file_io(FileIO::new_with_memory())
+            .metadata(loaded)
+            .identifier(TableIdent::from_strs(["ns", "enc"]).unwrap())
+            .kms_client(make_kms())
+            .runtime(Runtime::try_current().unwrap())
+            .build()
+            .unwrap();
+
+        let table = table.with_metadata(Arc::new(metadata.clone()));
+
+        table
+            .encryption_manager()
+            .unwrap()
+            .with_encryption_keys(|keys| assert_eq!(*keys, metadata.encryption_keys));
     }
 
     #[tokio::test]
