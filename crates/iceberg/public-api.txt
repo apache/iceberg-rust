@@ -2658,6 +2658,7 @@ pub fn iceberg::spec::PartitionSpec::is_compatible_with(&self, other: &iceberg::
 pub fn iceberg::spec::PartitionSpec::is_unpartitioned(&self) -> bool
 pub fn iceberg::spec::PartitionSpec::partition_to_path(&self, data: &iceberg::spec::Struct, schema: iceberg::spec::SchemaRef) -> alloc::string::String
 pub fn iceberg::spec::PartitionSpec::partition_type(&self, schema: &iceberg::spec::Schema) -> iceberg::Result<iceberg::spec::StructType>
+pub fn iceberg::spec::PartitionSpec::resolve(&self, schema: &iceberg::spec::Schema, partition: iceberg::spec::Struct) -> iceberg::Result<iceberg::spec::Struct>
 pub fn iceberg::spec::PartitionSpec::spec_id(&self) -> i32
 pub fn iceberg::spec::PartitionSpec::unpartition_spec() -> Self
 pub fn iceberg::spec::PartitionSpec::with_spec_id(self, spec_id: i32) -> Self
