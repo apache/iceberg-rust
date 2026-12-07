@@ -18,12 +18,13 @@
 //! Persistent producer for snapshot actions that add and remove data and
 //! delete files.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
 use super::manifest_filter::ManifestFilterManager;
+use super::owned_artifacts::OwnedArtifacts;
 use super::{
     AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
     manifest_list_path, validate_partition_value, write_added_manifest, write_snapshot_commit,
@@ -35,6 +36,7 @@ use crate::spec::{
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
+use crate::transaction::action::CommitStatus;
 
 /// What a merging action asks the producer to do.
 ///
@@ -135,10 +137,10 @@ pub(crate) struct MergingSnapshotProducer {
     delete_filter: ManifestFilterManager,
     /// Manifests written for the added files, reused across attempts.
     added_manifests: Option<AddedManifests>,
-    /// Metadata files written by this producer (manifests and every attempt's
-    /// manifest list).
-    // TODO(#3417): consumed by terminal cleanup once it is wired up.
-    owned_artifacts: HashSet<String>,
+    /// Metadata files written by this producer (manifests, including
+    /// rewrites, and every attempt's manifest list), consumed by
+    /// [`MergingSnapshotProducer::cleanup`].
+    owned_artifacts: OwnedArtifacts,
 }
 
 impl MergingSnapshotProducer {
@@ -161,7 +163,7 @@ impl MergingSnapshotProducer {
             attempt: 0,
             manifest_counter: 0,
             added_manifests: None,
-            owned_artifacts: HashSet::new(),
+            owned_artifacts: OwnedArtifacts::default(),
         }
     }
 
@@ -205,7 +207,7 @@ impl MergingSnapshotProducer {
             Self::added_manifests(&self.intent, &mut self.added_manifests, &mut ctx).await?,
         );
 
-        let manifest_list_path = self.next_manifest_list_path(table, snapshot_id)?;
+        let manifest_list_path = self.next_manifest_list_path(table, snapshot_id, &manifests)?;
 
         let added_files: Vec<DataFile> = self
             .intent
@@ -265,10 +267,27 @@ impl MergingSnapshotProducer {
             .get_or_insert_with(|| generate_snapshot_id(table))
     }
 
-    fn next_manifest_list_path(&mut self, table: &Table, snapshot_id: i64) -> Result<String> {
+    /// Deletes the metadata files this producer wrote that the transaction's
+    /// terminal result does not need. `table` is the committed table when
+    /// `status` is [`CommitStatus::Committed`].
+    pub(crate) async fn cleanup(self, table: &Table, status: CommitStatus) {
+        self.owned_artifacts
+            .cleanup(table, self.snapshot_id, status)
+            .await
+    }
+
+    /// Allocates this attempt's manifest list path and records it as owned,
+    /// along with the owned manifests among `manifests`, before it is written.
+    fn next_manifest_list_path(
+        &mut self,
+        table: &Table,
+        snapshot_id: i64,
+        manifests: &[ManifestFile],
+    ) -> Result<String> {
         let path = manifest_list_path(table, snapshot_id, self.attempt, self.commit_uuid)?;
         self.attempt += 1;
-        self.owned_artifacts.insert(path.clone());
+        self.owned_artifacts
+            .record_manifest_list(path.clone(), manifests);
         Ok(path)
     }
 
@@ -591,6 +610,99 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.message().contains("test/d-deletes.parquet"), "{err}");
         assert!(err.message().contains("Puffin"), "{err}");
+    }
+
+    /// A retry that finds the table upgraded to v2 redoes the rewrite and the
+    /// added manifest. Once it commits, the first attempt's rewrite, added
+    /// manifest and manifest list are unreferenced and deleted; if the
+    /// transaction fails instead, every file the producer wrote is.
+    #[tokio::test]
+    async fn test_cleanup_covers_rewritten_and_added_manifests() {
+        use crate::spec::FormatVersion;
+        use crate::test_utils::with_snapshot;
+        use crate::transaction::action::CommitStatus;
+
+        for status in [CommitStatus::Committed, CommitStatus::Failed] {
+            let base = make_v1_table();
+            let table = append_to(&base, vec![
+                data_file(&base, "test/a.parquet", 1),
+                data_file(&base, "test/b.parquet", 1),
+            ])
+            .await;
+            let mut i = intent(Operation::Overwrite);
+            i.removed_data_files = vec![data_file(&base, "test/a.parquet", 1)];
+            i.added_data_files = vec![data_file(&base, "test/x.parquet", 1)];
+            let mut producer = MergingSnapshotProducer::new(i);
+            let first = added_snapshot(&mut producer.apply(&table).await.unwrap());
+
+            let metadata = table
+                .metadata()
+                .clone()
+                .into_builder(None)
+                .upgrade_format_version(FormatVersion::V2)
+                .unwrap()
+                .build()
+                .unwrap()
+                .metadata;
+            let upgraded = table.clone().with_metadata(std::sync::Arc::new(metadata));
+            let second = added_snapshot(&mut producer.apply(&upgraded).await.unwrap());
+
+            // The rewrite and the added manifest of each attempt.
+            let written_by = |table: Table, snapshot: SnapshotRef| async move {
+                let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+                let manifests: Vec<String> = list
+                    .entries()
+                    .iter()
+                    .filter(|m| m.added_snapshot_id == snapshot.snapshot_id())
+                    .map(|m| m.manifest_path.clone())
+                    .collect();
+                assert_eq!(manifests.len(), 2);
+                manifests
+            };
+            let first_manifests = written_by(table.clone(), first.clone()).await;
+            let second_manifests = written_by(upgraded.clone(), second.clone()).await;
+            // `a`'s source manifest came from the earlier append, not from
+            // this producer.
+            let source = table
+                .manifest_list_reader(&table.metadata().current_snapshot().unwrap().clone())
+                .load()
+                .await
+                .unwrap()
+                .entries()[0]
+                .manifest_path
+                .clone();
+
+            let terminal = match status {
+                CommitStatus::Committed => with_snapshot(&upgraded, second.clone()),
+                _ => upgraded.clone(),
+            };
+            producer.cleanup(&terminal, status).await;
+
+            let exists = |path: String| {
+                let table = table.clone();
+                async move { table.file_io().exists(&path).await.unwrap() }
+            };
+            let committed = status == CommitStatus::Committed;
+            for path in second_manifests
+                .into_iter()
+                .chain([second.manifest_list().to_string()])
+            {
+                assert_eq!(exists(path.clone()).await, committed, "{status:?}: {path}");
+            }
+            for path in first_manifests
+                .into_iter()
+                .chain([first.manifest_list().to_string()])
+            {
+                assert!(
+                    !exists(path.clone()).await,
+                    "{status:?}: {path} should be deleted"
+                );
+            }
+            assert!(
+                exists(source).await,
+                "{status:?}: a manifest not owned is kept"
+            );
+        }
     }
 
     /// Removing a file that is not live anywhere fails and names the file.
@@ -1041,12 +1153,17 @@ mod tests {
         let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
         for m in list.entries() {
             if m.added_snapshot_id == snapshot.snapshot_id() {
-                assert!(producer.owned_artifacts.contains(&m.manifest_path));
+                assert!(producer.owned_artifacts.paths().contains(&m.manifest_path));
             }
         }
-        assert!(producer.owned_artifacts.contains(snapshot.manifest_list()));
+        assert!(
+            producer
+                .owned_artifacts
+                .paths()
+                .contains(snapshot.manifest_list())
+        );
         // One rewrite, one added manifest, one manifest list.
-        assert_eq!(producer.owned_artifacts.len(), 3);
+        assert_eq!(producer.owned_artifacts.paths().len(), 3);
     }
 
     #[tokio::test]

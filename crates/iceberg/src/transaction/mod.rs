@@ -199,6 +199,11 @@ impl Transaction {
     ///
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
+    ///
+    /// Once the commit has succeeded, or has failed and will not be retried,
+    /// the metadata files the actions wrote that the result does not need are
+    /// deleted on a best-effort basis. If the catalog fails in a way that does
+    /// not tell whether the commit was applied, nothing is deleted.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -218,16 +223,34 @@ impl Transaction {
         let backoff = Self::build_backoff(table_props)?;
         let tx = self;
 
-        (|mut tx: Transaction| async {
+        let (tx, result) = (|mut tx: Transaction| async {
             let result = tx.do_commit(catalog).await;
             (tx, result)
         })
         .retry(backoff)
         .sleep(tokio::time::sleep)
         .context(tx)
-        .when(|e| e.retryable())
-        .await
-        .1
+        .when(|e: &AttemptError| e.error.retryable())
+        .await;
+
+        // The retry loop has ended, so the result is terminal: tell every
+        // action, including those that ran before a later one failed. Only
+        // the last attempt can have committed: every earlier one failed with a
+        // retryable error, which the catalog only reports for a commit it
+        // rejected.
+        let Transaction {
+            table: base,
+            actions,
+        } = tx;
+        let (status, table) = match &result {
+            Ok(committed) => (CommitStatus::Committed, committed),
+            Err(attempt_error) => (attempt_error.status, &base),
+        };
+        for entry in actions {
+            entry.cleanup(table, status).await;
+        }
+
+        result.map_err(|attempt_error| attempt_error.error)
     }
 
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
@@ -243,7 +266,28 @@ impl Transaction {
             .build())
     }
 
-    async fn do_commit(&mut self, catalog: &dyn Catalog) -> Result<Table> {
+    /// One attempt: replays the actions on the catalog's current table and
+    /// submits the result.
+    async fn do_commit(
+        &mut self,
+        catalog: &dyn Catalog,
+    ) -> std::result::Result<Table, AttemptError> {
+        // Nothing has been submitted yet, so an error up to here means the
+        // attempt did not commit.
+        let table_commit = self
+            .replay_actions(catalog)
+            .await
+            .map_err(AttemptError::not_submitted)?;
+
+        catalog
+            .update_table(table_commit)
+            .await
+            .map_err(AttemptError::from_update_table)
+    }
+
+    /// Refreshes the base table and replays every action on it, returning the
+    /// commit to submit.
+    async fn replay_actions(&mut self, catalog: &dyn Catalog) -> Result<TableCommit> {
         let refreshed = catalog.load_table(self.table.identifier()).await?;
 
         if self.table.metadata() != refreshed.metadata()
@@ -268,13 +312,56 @@ impl Transaction {
             )?;
         }
 
-        let table_commit = TableCommit::builder()
+        Ok(TableCommit::builder()
             .ident(self.table.identifier().to_owned())
             .updates(existing_updates)
             .requirements(existing_requirements)
-            .build();
+            .build())
+    }
+}
 
-        catalog.update_table(table_commit).await
+/// Why one commit attempt failed, and what that says about the catalog.
+struct AttemptError {
+    error: Error,
+    /// [`CommitStatus::Failed`] if the attempt did not commit,
+    /// [`CommitStatus::Unknown`] if it may have.
+    status: CommitStatus,
+}
+
+impl AttemptError {
+    /// The attempt failed before anything was sent to the catalog.
+    fn not_submitted(error: Error) -> Self {
+        Self {
+            error,
+            status: CommitStatus::Failed,
+        }
+    }
+
+    /// The attempt failed in [`Catalog::update_table`].
+    ///
+    /// The commit is known not to have been applied only if the catalog says
+    /// so: the error is retryable, which the retry loop already relies on to
+    /// submit the commit again, or it reports a conflict, a missing table or
+    /// a catalog that does not support commits. Any other error (a server
+    /// error, a timeout, a response that could not be read) may follow a
+    /// commit that was applied, so its outcome is unknown. Iceberg Java's
+    /// default is the same: it cleans up only after a `CleanableFailure`.
+    fn from_update_table(error: Error) -> Self {
+        let rejected = error.retryable()
+            || matches!(
+                error.kind(),
+                ErrorKind::CatalogCommitConflicts
+                    | ErrorKind::TableNotFound
+                    | ErrorKind::FeatureUnsupported
+            );
+        Self {
+            error,
+            status: if rejected {
+                CommitStatus::Failed
+            } else {
+                CommitStatus::Unknown
+            },
+        }
     }
 }
 

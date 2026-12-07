@@ -29,6 +29,7 @@
 pub(crate) mod manifest_filter;
 #[allow(dead_code)]
 pub(crate) mod merging;
+pub(crate) mod owned_artifacts;
 pub(crate) mod simple;
 
 use std::collections::{HashMap, HashSet};
@@ -38,6 +39,7 @@ use futures::stream::FuturesUnordered;
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
+use self::owned_artifacts::OwnedArtifacts;
 use crate::error::{Result, invalid_data};
 use crate::spec::{
     DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
@@ -196,7 +198,7 @@ pub(crate) struct AttemptContext<'a> {
     /// collide across attempts.
     pub(crate) manifest_counter: &'a mut u64,
     /// Metadata files the producer wrote; consumed by terminal cleanup.
-    pub(crate) owned_artifacts: &'a mut HashSet<String>,
+    pub(crate) owned_artifacts: &'a mut OwnedArtifacts,
 }
 
 impl AttemptContext<'_> {
@@ -209,7 +211,7 @@ impl AttemptContext<'_> {
     pub(crate) fn next_manifest_path(&mut self) -> Result<String> {
         let path = manifest_path(self.table, self.commit_uuid, *self.manifest_counter)?;
         *self.manifest_counter += 1;
-        self.owned_artifacts.insert(path.clone());
+        self.owned_artifacts.record_manifest(path.clone());
         Ok(path)
     }
 }
