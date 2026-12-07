@@ -4522,13 +4522,28 @@ mod tests {
         .unwrap()
         .metadata;
 
-        // Add a v3 snapshot with row lineage
-        let snapshot = Snapshot::builder()
+        // A first snapshot takes rows [0, 100), so the next one starts at 100
+        let first = Snapshot::builder()
             .with_snapshot_id(1)
             .with_timestamp_ms(v3_metadata.last_updated_ms + 1)
             .with_sequence_number(1)
             .with_schema_id(0)
             .with_manifest_list("s3://bucket/test/metadata/snap-1.avro")
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .with_row_range(0, 100)
+            .build();
+
+        // Add a v3 snapshot with row lineage
+        let snapshot = Snapshot::builder()
+            .with_snapshot_id(2)
+            .with_parent_snapshot_id(Some(1))
+            .with_timestamp_ms(v3_metadata.last_updated_ms + 2)
+            .with_sequence_number(2)
+            .with_schema_id(0)
+            .with_manifest_list("s3://bucket/test/metadata/snap-2.avro")
             .with_summary(Summary {
                 operation: Operation::Append,
                 additional_properties: HashMap::from([(
@@ -4541,10 +4556,12 @@ mod tests {
 
         let v3_with_snapshot = v3_metadata
             .into_builder(Some("s3://bucket/test/metadata/v00001.json".to_string()))
+            .add_snapshot(first)
+            .unwrap()
             .add_snapshot(snapshot)
             .unwrap()
             .set_ref("main", SnapshotReference {
-                snapshot_id: 1,
+                snapshot_id: 2,
                 retention: SnapshotRetention::Branch {
                     min_snapshots_to_keep: None,
                     max_snapshot_age_ms: None,
@@ -4557,7 +4574,7 @@ mod tests {
             .metadata;
 
         // Verify the snapshot has row_range
-        let snapshot = v3_with_snapshot.snapshots.values().next().unwrap();
+        let snapshot = v3_with_snapshot.snapshot_by_id(2).unwrap();
         assert!(
             snapshot.row_range().is_some(),
             "Snapshot should have row_range"
@@ -4576,10 +4593,10 @@ mod tests {
         // Verify we can deserialize it back
         let deserialized: TableMetadata = serde_json::from_str(&v3_json.unwrap()).unwrap();
         assert_eq!(deserialized.format_version, FormatVersion::V3);
-        assert_eq!(deserialized.snapshots.len(), 1);
+        assert_eq!(deserialized.snapshots.len(), 2);
 
         // Verify the deserialized snapshot has the correct row_range
-        let deserialized_snapshot = deserialized.snapshots.values().next().unwrap();
+        let deserialized_snapshot = deserialized.snapshot_by_id(2).unwrap();
         assert!(
             deserialized_snapshot.row_range().is_some(),
             "Deserialized snapshot should have row_range"
