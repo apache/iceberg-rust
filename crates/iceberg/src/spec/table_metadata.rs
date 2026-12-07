@@ -751,6 +751,29 @@ impl TableMetadata {
     }
 }
 
+pub(crate) fn check_encryption_key_id_unchanged(
+    base: &TableMetadata,
+    new: &TableMetadata,
+) -> Result<()> {
+    if encryption_key_id(base) != encryption_key_id(new) {
+        return Err(invalid_data!(
+            "Cannot change {} after a table is created",
+            TableProperties::PROPERTY_ENCRYPTION_KEY_ID
+        ));
+    }
+    Ok(())
+}
+
+fn encryption_key_id(metadata: &TableMetadata) -> Option<&String> {
+    // Pre-v3 tables can't be encrypted, so a stray key ID counts as none.
+    if metadata.format_version < FormatVersion::V3 {
+        return None;
+    }
+    metadata
+        .properties
+        .get(TableProperties::PROPERTY_ENCRYPTION_KEY_ID)
+}
+
 pub(super) mod _serde {
     use std::borrow::BorrowMut;
     /// This is a helper module that defines types to help with serialization/deserialization.
@@ -1606,7 +1629,10 @@ mod tests {
     use tempfile::TempDir;
     use uuid::Uuid;
 
-    use super::{FormatVersion, MetadataLog, SnapshotLog, TableMetadataBuilder};
+    use super::{
+        FormatVersion, MetadataLog, SnapshotLog, TableMetadataBuilder,
+        check_encryption_key_id_unchanged,
+    };
     use crate::catalog::MetadataLocation;
     use crate::compression::CompressionCodec;
     use crate::io::FileIO;
@@ -4701,5 +4727,151 @@ mod tests {
             .map(|field| field.name.as_str())
             .collect();
         assert_eq!(names, vec!["y", "z"]);
+    }
+
+    fn key_id_property(key_id: &str) -> HashMap<String, String> {
+        HashMap::from([(
+            TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string(),
+            key_id.to_string(),
+        )])
+    }
+
+    fn with_stray_key_id(mut metadata: TableMetadata) -> TableMetadata {
+        metadata.properties.extend(key_id_property("master-1"));
+        metadata
+    }
+
+    fn assert_rejects_key_id_change(base: &TableMetadata, new: &TableMetadata) {
+        let err = check_encryption_key_id_unchanged(base, new).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot change encryption.key-id after a table is created"
+        );
+    }
+
+    #[test]
+    fn test_check_encryption_key_id_unchanged_rejects_removing() {
+        let base = get_test_table_metadata("TableMetadataV3ValidEncryption.json");
+        let new = base
+            .clone()
+            .into_builder(None)
+            .remove_properties(&[TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string()])
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_rejects_key_id_change(&base, &new);
+    }
+
+    #[test]
+    fn test_check_encryption_key_id_unchanged_rejects_changing() {
+        let base = get_test_table_metadata("TableMetadataV3ValidEncryption.json");
+        let new = base
+            .clone()
+            .into_builder(None)
+            .set_properties(key_id_property("master-2"))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_rejects_key_id_change(&base, &new);
+    }
+
+    #[test]
+    fn test_check_encryption_key_id_unchanged_rejects_adding_to_existing_table() {
+        let base = get_test_table_metadata("TableMetadataV3ValidMinimal.json");
+        let new = base
+            .clone()
+            .into_builder(None)
+            .set_properties(key_id_property("master-1"))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_rejects_key_id_change(&base, &new);
+    }
+
+    #[test]
+    fn test_check_encryption_key_id_unchanged_rejects_setting_before_upgrade_to_v3() {
+        let base = get_test_table_metadata("TableMetadataV2Valid.json");
+        let new = base
+            .clone()
+            .into_builder(None)
+            .set_properties(key_id_property("master-1"))
+            .unwrap()
+            .upgrade_format_version(FormatVersion::V3)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_rejects_key_id_change(&base, &new);
+    }
+
+    #[test]
+    fn test_check_encryption_key_id_unchanged_rejects_setting_after_upgrade_to_v3() {
+        let base = get_test_table_metadata("TableMetadataV2Valid.json");
+        let new = base
+            .clone()
+            .into_builder(None)
+            .upgrade_format_version(FormatVersion::V3)
+            .unwrap()
+            .set_properties(key_id_property("master-1"))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_rejects_key_id_change(&base, &new);
+    }
+
+    #[test]
+    fn test_check_encryption_key_id_unchanged_rejects_stray_v2_key_id_kept_through_upgrade_to_v3() {
+        let base = with_stray_key_id(get_test_table_metadata("TableMetadataV2Valid.json"));
+        let new = base
+            .clone()
+            .into_builder(None)
+            .upgrade_format_version(FormatVersion::V3)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_rejects_key_id_change(&base, &new);
+    }
+
+    #[test]
+    fn test_check_encryption_key_id_unchanged_accepts_removing_stray_v2_key_id() {
+        let base = with_stray_key_id(get_test_table_metadata("TableMetadataV2Valid.json"));
+        let new = base
+            .clone()
+            .into_builder(None)
+            .remove_properties(&[TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string()])
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        check_encryption_key_id_unchanged(&base, &new).unwrap();
+    }
+
+    #[test]
+    fn test_check_encryption_key_id_unchanged_accepts_unchanged_key_id() {
+        let base = get_test_table_metadata("TableMetadataV3ValidEncryption.json");
+        let new = base
+            .clone()
+            .into_builder(None)
+            .set_properties(key_id_property("master-1"))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        check_encryption_key_id_unchanged(&base, &new).unwrap();
     }
 }

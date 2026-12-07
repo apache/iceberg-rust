@@ -70,7 +70,7 @@ use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWi
 pub use update_schema::AddColumn;
 
 use crate::error::Result;
-use crate::spec::TableProperties;
+use crate::spec::{TableProperties, check_encryption_key_id_unchanged};
 use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
@@ -267,6 +267,8 @@ impl Transaction {
                 &mut existing_requirements,
             )?;
         }
+
+        check_encryption_key_id_unchanged(self.table.metadata(), current_table.metadata())?;
 
         let table_commit = TableCommit::builder()
             .ident(self.table.identifier().to_owned())
@@ -882,6 +884,39 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.labels(), Some(&loaded_labels));
+    }
+
+    #[tokio::test]
+    async fn test_commit_rejects_removing_encryption_key_id() {
+        let table = make_encrypted_table().await.with_metadata_location(
+            "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
+                .to_string(),
+        );
+        let refreshed_table = table.clone();
+        let mut mock_catalog = MockCatalog::new();
+        mock_catalog
+            .expect_load_table()
+            .times(1)
+            .returning_st(move |_| {
+                let refreshed_table = refreshed_table.clone();
+                Box::pin(async move { Ok(refreshed_table) })
+            });
+        mock_catalog.expect_update_table().times(0);
+
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .update_table_properties()
+            .remove(TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string())
+            .apply(tx)
+            .unwrap();
+
+        let err = tx.commit(&mock_catalog).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot change encryption.key-id after a table is created"
+        );
     }
 
     #[tokio::test]

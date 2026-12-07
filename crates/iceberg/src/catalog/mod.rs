@@ -51,6 +51,7 @@ use crate::spec::{
     EncryptedKey, FormatVersion, PartitionStatisticsFile, Schema, SchemaId, Snapshot,
     SnapshotReference, SortOrder, StatisticsFile, TableMetadata, TableMetadataBuilder,
     TableMetadataRef, UnboundPartitionSpec, ViewFormatVersion, ViewRepresentations, ViewVersion,
+    check_encryption_key_id_unchanged,
 };
 use crate::table::Table;
 use crate::{Error, ErrorKind, Result};
@@ -439,6 +440,7 @@ impl TableCommit {
 
         // Build the new metadata
         let new_metadata = metadata_builder.build()?.metadata;
+        check_encryption_key_id_unchanged(table.metadata(), &new_metadata)?;
 
         let new_metadata_location = MetadataLocation::from_str(current_metadata_location)?
             .with_next_version()
@@ -1154,12 +1156,12 @@ mod tests {
         BlobMetadata, EncryptedKey, FormatVersion, MAIN_BRANCH, NestedField, NullOrder, Operation,
         PartitionStatisticsFile, PrimitiveType, Schema, Snapshot, SnapshotReference,
         SnapshotRetention, SortDirection, SortField, SortOrder, SqlViewRepresentation,
-        StatisticsFile, Summary, TableMetadata, TableMetadataBuilder, Transform, Type,
-        UnboundPartitionField, UnboundPartitionSpec, ViewFormatVersion, ViewRepresentation,
+        StatisticsFile, Summary, TableMetadata, TableMetadataBuilder, TableProperties, Transform,
+        Type, UnboundPartitionField, UnboundPartitionSpec, ViewFormatVersion, ViewRepresentation,
         ViewRepresentations, ViewVersion,
     };
     use crate::table::Table;
-    use crate::test_utils::test_runtime;
+    use crate::test_utils::{make_encrypted_table, test_runtime};
     use crate::{
         ErrorKind, NamespaceIdent, TableCommit, TableCreation, TableIdent, TableRequirement,
         TableUpdate,
@@ -2490,6 +2492,29 @@ mod tests {
             TableUpdate::RemoveEncryptionKey {
                 key_id: "a".to_string(),
             },
+        );
+    }
+
+    #[tokio::test]
+    async fn test_table_commit_rejects_removing_encryption_key_id() {
+        let table = make_encrypted_table().await.with_metadata_location(
+            "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
+                .to_string(),
+        );
+        let table_commit = TableCommit::builder()
+            .ident(table.identifier().to_owned())
+            .updates(vec![TableUpdate::RemoveProperties {
+                removals: vec![TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string()],
+            }])
+            .requirements(vec![])
+            .build();
+
+        let err = table_commit.apply(table).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot change encryption.key-id after a table is created"
         );
     }
 
