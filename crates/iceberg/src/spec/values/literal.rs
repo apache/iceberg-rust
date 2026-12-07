@@ -524,6 +524,12 @@ impl Literal {
                 ) => {
                     let decimal = decimal_from_str_exact(&s)?;
                     let rescaled = decimal_rescale(decimal, *scale);
+                    // Rescaling rounds digits past the scale, which would change the value.
+                    if rescaled != decimal {
+                        return Err(invalid_data!(
+                            "Decimal {s} has more fractional digits than the scale {scale}"
+                        ));
+                    }
                     Ok(Some(Literal::Primitive(PrimitiveLiteral::Int128(
                         decimal_mantissa(&rescaled),
                     ))))
