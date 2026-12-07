@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::{Array, BooleanArray, RecordBatch};
+use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{ArrowError, SchemaRef as ArrowSchemaRef};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelection};
@@ -31,9 +31,9 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
 use super::{ArrowReader, PredicateConverter};
+use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
 use crate::arrow::record_batch_transformer::{RecordBatchTransformerBuilder, constants_map};
-use crate::arrow::{arrow_primitive_to_literal, arrow_type_to_type};
 use crate::error::{Result, invalid_data};
 use crate::expr::BoundPredicate;
 use crate::expr::visitors::bound_predicate_visitor::visit;
@@ -44,15 +44,6 @@ use crate::spec::{
     prune_columns,
 };
 use crate::{Error, ErrorKind};
-
-/// One equality-delete key column of a decoded batch
-struct KeyColumn {
-    literals: Vec<Option<Literal>>,
-    /// Iceberg type of the column as stored in this data file.
-    source_primitive: PrimitiveType,
-    /// Whether the file type differs from the table type, so values need `Datum::to`.
-    needs_promotion: bool,
-}
 
 impl ArrowReader {
     /// Builds the Arrow row-filter predicate for a bound scan predicate.
@@ -169,9 +160,15 @@ impl ArrowReader {
                     .collect(),
             );
 
-            let mut column_indices: Vec<usize> = leaf_indices.iter().flatten().copied().collect();
-            column_indices.sort_unstable();
-            column_indices.dedup();
+            // The key columns this file stores, in leaf order (the filter batch's column order).
+            let mut stored: Vec<(usize, i32)> = set
+                .fields
+                .iter()
+                .zip(&leaf_indices)
+                .filter_map(|((_, id, _), leaf)| leaf.map(|leaf| (leaf, *id)))
+                .collect();
+            stored.sort_unstable();
+            let (column_indices, stored_ids): (Vec<usize>, Vec<i32>) = stored.into_iter().unzip();
             let projection_mask = ProjectionMask::leaves(parquet_schema, column_indices.clone());
 
             // Every key column is missing, so every row has the same key and one lookup
@@ -195,41 +192,49 @@ impl ArrowReader {
                 .map(|leaf| leaf.and_then(|idx| column_indices.binary_search(&idx).ok()))
                 .collect();
 
-            let target_types: Vec<Type> = set.fields.iter().map(|(_, _, ty)| ty.clone()).collect();
-            let num_cols = set.fields.len();
+            let key_types: Vec<PrimitiveType> = set
+                .fields
+                .iter()
+                .map(|(name, _, ty)| {
+                    ty.as_primitive_type().cloned().ok_or_else(|| {
+                        invalid_data!(
+                            "Equality delete key column `{name}` is not a primitive type."
+                        )
+                    })
+                })
+                .collect::<Result<_>>()?;
             let set = set.clone();
+
+            // The delete keys were read in the table schema's types, so the probe converts the
+            // key columns to it the same way.
+            let mut transformer = RecordBatchTransformerBuilder::new(
+                Arc::new(filter_schema(schema, &stored_ids)?),
+                &stored_ids,
+            )
+            .build();
 
             let predicate_func =
                 move |batch: RecordBatch| -> std::result::Result<BooleanArray, ArrowError> {
+                    let batch = transformer
+                        .process_record_batch(batch)
+                        .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
                     let num_rows = batch.num_rows();
 
-                    let mut columns: Vec<Option<KeyColumn>> = Vec::with_capacity(num_cols);
-                    for (i, target_type) in target_types.iter().enumerate() {
+                    let mut columns: Vec<Option<Vec<Option<Literal>>>> =
+                        Vec::with_capacity(key_types.len());
+                    for (i, key_type) in key_types.iter().enumerate() {
                         // A column missing from this file; its value is in `constant_key`.
                         let Some(pos) = batch_positions[i] else {
                             columns.push(None);
                             continue;
                         };
-                        let array = batch.column(pos);
-                        let source_type = arrow_type_to_type(array.data_type())
-                            .map_err(|e| ArrowError::ComputeError(e.to_string()))?;
-                        let source_primitive = source_type
-                            .as_primitive_type()
-                            .ok_or_else(|| {
-                                ArrowError::ComputeError(
-                                    "equality delete key column is not a primitive type"
-                                        .to_string(),
-                                )
-                            })?
-                            .clone();
-                        columns.push(Some(KeyColumn {
-                            // Promotion to the table type keeps these comparable with the
-                            // parsed delete keys under schema evolution.
-                            needs_promotion: source_type != *target_type,
-                            literals: arrow_primitive_to_literal(array, &source_type)
-                                .map_err(|e| ArrowError::ComputeError(e.to_string()))?,
-                            source_primitive,
-                        }));
+                        columns.push(Some(
+                            arrow_primitive_to_literal(
+                                batch.column(pos),
+                                &Type::Primitive(key_type.clone()),
+                            )
+                            .map_err(|e| ArrowError::ComputeError(e.to_string()))?,
+                        ));
                     }
 
                     // One hash lookup per row.
@@ -241,17 +246,9 @@ impl ArrowReader {
                                 continue;
                             };
                             // we can `take` because each cell is probed once.
-                            probe.0[i] = match column.literals[row].take() {
+                            probe.0[i] = match column[row].take() {
                                 Some(Literal::Primitive(primitive)) => {
-                                    let datum =
-                                        Datum::new(column.source_primitive.clone(), primitive);
-                                    Some(if column.needs_promotion {
-                                        datum
-                                            .to(&target_types[i])
-                                            .map_err(|e| ArrowError::ComputeError(e.to_string()))?
-                                    } else {
-                                        datum
-                                    })
+                                    Some(Datum::new(key_types[i].clone(), primitive))
                                 }
                                 Some(other) => {
                                     return Err(ArrowError::ComputeError(format!(
@@ -506,9 +503,11 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use arrow_array::{
-        ArrayRef, Date32Array, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array,
-        LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+        ArrayRef, Date32Array, Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array,
+        Int16Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        TimestampMicrosecondArray,
     };
+    use arrow_schema::extension::Uuid as UuidExtensionType;
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
@@ -2258,6 +2257,145 @@ mod tests {
         .await;
 
         assert_eq!(eqd_collect_i64(&result, 0), vec![1, 2]);
+    }
+
+    // Arrow reads a `uuid` column as `FixedSizeBinary(16)`, with the `arrow.uuid` extension only
+    // when the Parquet column carries the `UUID` annotation.
+    #[tokio::test]
+    async fn test_eq_delete_uuid_key_with_and_without_uuid_annotation() {
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(2, "u", Type::Primitive(PrimitiveType::Uuid)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let uuid_field = |annotated: bool| {
+            let field = eqd_field("u", DataType::FixedSizeBinary(16), 2, false);
+            if annotated {
+                field.with_extension_type(UuidExtensionType)
+            } else {
+                field
+            }
+        };
+        let uuids = |values: &[u128]| -> ArrayRef {
+            Arc::new(
+                FixedSizeBinaryArray::try_from_iter(values.iter().map(|v| v.to_be_bytes()))
+                    .unwrap(),
+            )
+        };
+
+        // Delete file `i` deletes uuid `2 + i`.
+        for (data_annotated, delete_annotations, expected) in [
+            (true, vec![true], vec![1, 3]),
+            (true, vec![false], vec![1, 3]),
+            (false, vec![true], vec![1, 3]),
+            (false, vec![false], vec![1, 3]),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let loc = tmp.path().to_str().unwrap();
+
+            let data_path = format!("{loc}/data.parquet");
+            eqd_write(
+                &data_path,
+                Arc::new(ArrowSchema::new(vec![
+                    eqd_field("id", DataType::Int64, 1, false),
+                    uuid_field(data_annotated),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                    uuids(&[1, 2, 3]),
+                ],
+            );
+
+            let mut deletes = Vec::new();
+            for (i, annotated) in delete_annotations.iter().enumerate() {
+                let del_path = format!("{loc}/eq-del-{i}.parquet");
+                eqd_write(
+                    &del_path,
+                    Arc::new(ArrowSchema::new(vec![uuid_field(*annotated)])),
+                    vec![uuids(&[2 + i as u128])],
+                );
+                deletes.push(eqd_delete_file(&del_path, vec![2]));
+            }
+
+            let result = eqd_read(&data_path, table_schema.clone(), vec![1], deletes).await;
+
+            assert_eq!(
+                eqd_collect_i64(&result, 0),
+                expected,
+                "data file annotated: {data_annotated}, delete files annotated: \
+                 {delete_annotations:?}"
+            );
+        }
+    }
+
+    // Spark writes `ShortType` as `INT32` with the `INT(16)` annotation, which Arrow reads as
+    // `Int16`. A migrated file often has no field ids; the reader then assigns them by position,
+    // and the probe needs them to convert the `Int16` column.
+    #[tokio::test]
+    async fn test_eq_delete_int16_data_column_with_int_key() {
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(2, "s", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        for with_field_ids in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let loc = tmp.path().to_str().unwrap();
+            let data_field = |name: &str, data_type: DataType, id: i32| {
+                if with_field_ids {
+                    eqd_field(name, data_type, id, false)
+                } else {
+                    Field::new(name, data_type, false)
+                }
+            };
+
+            let data_path = format!("{loc}/data.parquet");
+            eqd_write(
+                &data_path,
+                Arc::new(ArrowSchema::new(vec![
+                    data_field("id", DataType::Int64, 1),
+                    data_field("s", DataType::Int16, 2),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                    Arc::new(Int16Array::from(vec![10, 20, 30])) as ArrayRef,
+                ],
+            );
+
+            let del_path = format!("{loc}/eq-del.parquet");
+            eqd_write(
+                &del_path,
+                Arc::new(ArrowSchema::new(vec![eqd_field(
+                    "s",
+                    DataType::Int32,
+                    2,
+                    false,
+                )])),
+                vec![Arc::new(Int32Array::from(vec![20])) as ArrayRef],
+            );
+
+            let result = eqd_read(&data_path, table_schema.clone(), vec![1], vec![
+                eqd_delete_file(&del_path, vec![2]),
+            ])
+            .await;
+
+            assert_eq!(
+                eqd_collect_i64(&result, 0),
+                vec![1, 3],
+                "data file with field ids: {with_field_ids}"
+            );
+        }
     }
 
     // Two delete files that key on different columns each apply independently: a row is deleted
