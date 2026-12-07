@@ -2607,6 +2607,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_namespace_exists_with_gzip_header_and_empty_body() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock_with_exists_endpoints(&mut server).await;
+        let exists_mock = server
+            .mock("HEAD", "/v1/namespaces/ns1")
+            .with_header("content-encoding", "gzip")
+            .create_async()
+            .await;
+
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+
+        assert!(
+            catalog
+                .namespace_exists(
+                    &SessionContext::empty(),
+                    &NamespaceIdent::new("ns1".to_string())
+                )
+                .await
+                .unwrap()
+        );
+
+        config_mock.assert_async().await;
+        exists_mock.assert_async().await;
+    }
+    #[tokio::test]
     async fn test_auth_type_none_disables_auth() {
         // An explicit `rest.auth.type=none` wins over a configured token.
         let props = HashMap::from([

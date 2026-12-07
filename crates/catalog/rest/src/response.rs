@@ -21,7 +21,7 @@ use std::fmt::{Debug, Formatter};
 use std::io::Read;
 
 use flate2::read::GzDecoder;
-use http::header::CONTENT_ENCODING;
+use http::header::{CONTENT_ENCODING, CONTENT_LENGTH};
 use http::{HeaderMap, StatusCode};
 use iceberg::{Error, ErrorKind, Result};
 use reqwest::Response;
@@ -58,22 +58,23 @@ impl Debug for HttpResponse {
 
 impl HttpResponse {
     /// Reads `response` into memory, decompressing a `Content-Encoding: gzip`
-    /// body. Headers are returned as received, so they describe the encoded
-    /// body rather than the decompressed one.
+    /// body and removing its `Content-Encoding` and `Content-Length` headers,
+    /// as reqwest does when its `gzip` feature decodes the body first. Headers
+    /// therefore describe the returned body in every build.
     pub(crate) async fn read(response: Response) -> Result<Self> {
         let status = response.status();
-        let headers = response.headers().clone();
+        let mut headers = response.headers().clone();
         // `bytes()` builds its error without a URL, so keep the one the
         // response came from.
         let url = response.url().clone();
-        let mut body = response
-            .bytes()
-            .await
-            .map_err(|err| err.with_url(url))?
-            .to_vec();
-        if is_gzip(&headers) && !body.is_empty() {
-            body = gunzip(&body)?;
-        }
+        let bytes = response.bytes().await.map_err(|err| err.with_url(url))?;
+        let body = if is_gzip(&headers) && !bytes.is_empty() {
+            headers.remove(CONTENT_ENCODING);
+            headers.remove(CONTENT_LENGTH);
+            gunzip(&bytes)?
+        } else {
+            bytes.to_vec()
+        };
         Ok(Self {
             status,
             headers,
