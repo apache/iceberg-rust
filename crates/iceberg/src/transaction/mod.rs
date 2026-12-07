@@ -104,7 +104,7 @@ impl Transaction {
             metadata_builder = update.clone().apply(metadata_builder)?;
         }
 
-        Ok(table.with_metadata(Arc::new(metadata_builder.build()?.metadata)))
+        table.with_metadata(Arc::new(metadata_builder.build()?.metadata))
     }
 
     /// Applies an [`ActionCommit`] to the given [`Table`], returning a new [`Table`] with updated metadata.
@@ -278,7 +278,7 @@ impl Transaction {
         Ok(self
             .table
             .clone()
-            .with_metadata(result.metadata_ref())
+            .with_metadata(result.metadata_ref())?
             .with_metadata_location(result.metadata_location().to_string()))
     }
 }
@@ -402,7 +402,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        table.with_metadata(Arc::new(metadata))
+        table.with_metadata(Arc::new(metadata)).unwrap()
     }
 
     async fn make_v2_minimal_readonly_table() -> Table {
@@ -481,7 +481,7 @@ mod tests {
             .unwrap()
             .metadata;
 
-        table.with_metadata(Arc::new(metadata))
+        table.with_metadata(Arc::new(metadata)).unwrap()
     }
 
     /// Helper function to create a transaction with a simple update action

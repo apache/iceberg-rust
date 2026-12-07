@@ -438,7 +438,7 @@ impl TableCommit {
             .to_string();
 
         Ok(table
-            .with_metadata(Arc::new(new_metadata))
+            .with_metadata(Arc::new(new_metadata))?
             .with_metadata_location(new_metadata_location))
     }
 }

@@ -963,7 +963,7 @@ mod tests {
         metadata
             .schemas
             .insert(metadata.current_schema_id(), Arc::new(schema));
-        let table = fixture.table.with_metadata(Arc::new(metadata));
+        let table = fixture.table.with_metadata(Arc::new(metadata)).unwrap();
 
         table
             .scan()
@@ -1076,7 +1076,7 @@ mod tests {
             });
             metadata.current_snapshot_id = Some(original);
             metadata.refs.get_mut(MAIN_BRANCH).unwrap().snapshot_id = original;
-            let table = table.with_metadata(Arc::new(metadata));
+            let table = table.with_metadata(Arc::new(metadata)).unwrap();
             let scan = table.scan().as_of_time(rollback_time).build().unwrap();
             // A rollback at the same timestamp keeps the earlier history entry.
             let expected = if elapsed_ms == 0 {
@@ -1121,7 +1121,7 @@ mod tests {
         for snapshot_id in expired_ids {
             metadata.snapshots.remove(&snapshot_id);
         }
-        let table = table.with_metadata(Arc::new(metadata));
+        let table = table.with_metadata(Arc::new(metadata)).unwrap();
         // History resolution succeeds even though every qualifying snapshot expired.
         assert_eq!(
             snapshot_id_as_of_time(&table.metadata_ref(), entry.timestamp_ms).unwrap(),
@@ -1230,7 +1230,7 @@ mod tests {
             // while the current table schema also contains y and other columns.
             Arc::make_mut(metadata.snapshots.get_mut(&entry.snapshot_id).unwrap()).schema_id =
                 Some(0);
-            let table = table.with_metadata(Arc::new(metadata));
+            let table = table.with_metadata(Arc::new(metadata)).unwrap();
             let scan = table
                 .scan()
                 .as_of_time(entry.timestamp_ms)
@@ -1282,7 +1282,7 @@ mod tests {
         let mut metadata = table.metadata().clone();
         Arc::make_mut(metadata.snapshots.get_mut(&entry.snapshot_id).unwrap()).schema_id =
             Some(1234);
-        let table = table.with_metadata(Arc::new(metadata));
+        let table = table.with_metadata(Arc::new(metadata)).unwrap();
         let err = table
             .scan()
             .as_of_time(entry.timestamp_ms)
@@ -1301,7 +1301,7 @@ mod tests {
         // The older snapshot has only x, while the current snapshot has eight columns.
         let mut metadata = fixture.table.metadata().clone();
         Arc::make_mut(metadata.snapshots.get_mut(&entry.snapshot_id).unwrap()).schema_id = Some(0);
-        fixture.table = fixture.table.with_metadata(Arc::new(metadata));
+        fixture.table = fixture.table.with_metadata(Arc::new(metadata)).unwrap();
         let snapshot = fixture
             .table
             .metadata()
@@ -1584,7 +1584,7 @@ mod tests {
         metadata
             .sort_orders
             .insert(0, Arc::new(SortOrder::unsorted_order()));
-        fixture.table = fixture.table.with_metadata(Arc::new(metadata));
+        fixture.table = fixture.table.with_metadata(Arc::new(metadata)).unwrap();
 
         let expected_sort_order = fixture
             .table
@@ -2194,7 +2194,11 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = fixture.table.clone().with_metadata(Arc::new(metadata));
+        let table = fixture
+            .table
+            .clone()
+            .with_metadata(Arc::new(metadata))
+            .unwrap();
 
         // Planning and reading must succeed, and the results must match the table before
         // evolution: no rows wrongly pruned and none returned unfiltered.

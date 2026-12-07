@@ -41,7 +41,7 @@ use super::kms::KeyManagementClient;
 use crate::error::invalid_data;
 use crate::io::OutputFile;
 use crate::sensitive::SensitiveBytes;
-use crate::spec::{EncryptedKey, FormatVersion, TableMetadata, TableMetadataRef};
+use crate::spec::{EncryptedKey, FormatVersion, TableMetadataRef};
 use crate::{Error, ErrorKind, Result};
 
 /// Property key for the KEK creation timestamp (milliseconds since epoch).
@@ -141,6 +141,10 @@ impl EncryptionManager {
         Ok(Some(Arc::new(em)))
     }
 
+    pub(crate) fn kms_client(&self) -> &Arc<dyn KeyManagementClient> {
+        &self.kms_client
+    }
+
     /// Generate key metadata for a single file: a fresh DEK of the table's
     /// configured key length together with a fresh AAD prefix.
     pub fn generate_key_metadata(&self) -> StandardKeyMetadata {
@@ -232,20 +236,6 @@ impl EncryptionManager {
             .read()
             .expect("encryption_keys lock poisoned");
         f(&keys)
-    }
-
-    /// Adds the keys in `metadata` this manager doesn't hold yet, such as keys
-    /// another writer committed.
-    pub(crate) fn add_missing_keys(&self, metadata: &TableMetadata) {
-        let mut keys = self
-            .encryption_keys
-            .write()
-            .expect("encryption_keys lock poisoned");
-        for key in metadata.encryption_keys_iter() {
-            if !keys.contains_key(key.key_id()) {
-                keys.insert(key.key_id().to_string(), key.clone());
-            }
-        }
     }
 
     fn insert_encryption_key(&self, key: EncryptedKey) {

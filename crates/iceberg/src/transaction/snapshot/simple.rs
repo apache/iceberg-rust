@@ -419,7 +419,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let rebased = table.clone().with_metadata(Arc::new(metadata));
+        let rebased = table.clone().with_metadata(Arc::new(metadata)).unwrap();
 
         let mut second = producer.apply(&rebased).await.unwrap();
         let second_snapshot = added_snapshot(&mut second);
@@ -510,7 +510,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let rebased = table.with_metadata(Arc::new(metadata));
+        let rebased = table.with_metadata(Arc::new(metadata)).unwrap();
         let err = state
             .apply(&rebased)
             .await
@@ -539,7 +539,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = table.with_metadata(Arc::new(metadata));
+        let table = table.with_metadata(Arc::new(metadata)).unwrap();
         let mut unpartitioned_file = partitioned_file.clone();
         unpartitioned_file.file_path = "test/2.parquet".to_string();
         unpartitioned_file.partition_spec_id = table.metadata().default_partition_spec_id();
@@ -559,7 +559,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let upgraded = table.clone().with_metadata(Arc::new(metadata));
+        let upgraded = table.clone().with_metadata(Arc::new(metadata)).unwrap();
         assert_eq!(
             upgraded.metadata().current_schema_id(),
             table.metadata().current_schema_id()

@@ -530,7 +530,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = table.with_metadata(Arc::new(metadata));
+        let table = table.with_metadata(Arc::new(metadata)).unwrap();
 
         let table = append_to(&table, vec![data_file(&table, "test/2.parquet", 1)]).await;
 
@@ -636,7 +636,7 @@ mod tests {
         .build()
         .unwrap()
         .metadata;
-        let table = table.with_metadata(Arc::new(metadata));
+        let table = table.with_metadata(Arc::new(metadata)).unwrap();
         let deleted = DataFileBuilder::default()
             .content(DataContentType::Data)
             .file_path("test/deleted.parquet".to_string())
