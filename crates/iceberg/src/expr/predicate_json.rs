@@ -349,10 +349,15 @@ impl TryFrom<JsonValue> for FunctionReference {
     fn try_from(value: JsonValue) -> Result<Self> {
         match value {
             JsonValue::String(name) => Ok(FunctionReference::Name(name)),
-            JsonValue::Array(identifier) => Ok(FunctionReference::Identifier(strings(identifier)?)),
+            JsonValue::Array(identifier) => Ok(FunctionReference::Identifier(function_identifier(
+                identifier,
+            )?)),
             JsonValue::Object(mut object) => Ok(FunctionReference::Object {
-                catalog: object.remove(CATALOG).map(string).transpose()?,
-                identifier: strings(take_array(&mut object, IDENTIFIER)?)?,
+                catalog: match object.remove(CATALOG) {
+                    None | Some(JsonValue::Null) => None,
+                    Some(catalog) => Some(string(catalog)?),
+                },
+                identifier: function_identifier(take_array(&mut object, IDENTIFIER)?)?,
             }),
             other => Err(invalid_data!(
                 "Cannot parse a function reference from {other}"
@@ -381,7 +386,7 @@ impl From<FunctionReference> for JsonValue {
 impl TryFrom<JsonValue> for FunctionArgument {
     type Error = Error;
 
-    /// A bare boolean is a predicate, as in Java's `ExpressionParser`, because the grammar allows
+    /// A bare boolean is a predicate, as in apache/iceberg#17343, because the grammar allows
     /// either a literal or a predicate there.
     fn try_from(value: JsonValue) -> Result<Self> {
         let is_predicate = match &value {
@@ -452,7 +457,7 @@ fn term_expression(term: JsonValue) -> Result<ExpressionJson> {
     }
 }
 
-/// Converts a deprecated transform term to `apply`, the way Java's `UnboundTransform` does:
+/// Converts a deprecated transform term to `apply`, the way apache/iceberg#17343 does:
 /// `bucket[16]` becomes `iceberg_functions.bucket(16, term)`.
 fn transform_apply(transform: String, term: ExpressionJson) -> ApplyJson {
     let parameterized = transform
@@ -489,7 +494,7 @@ fn literal_object(mut object: JsonMap) -> Result<LiteralJson> {
 }
 
 /// Reads the fields of `{"type": "reference", ...}` after `type`, including the deprecated
-/// `term` field, as Java's `ExpressionParser` does.
+/// `term` field, as apache/iceberg#17343 does.
 fn reference_object(mut object: JsonMap) -> Result<ReferenceJson> {
     if let Some(id) = object.remove(ID) {
         return id
@@ -580,8 +585,12 @@ fn string(value: JsonValue) -> Result<String> {
     }
 }
 
-fn strings(values: Vec<JsonValue>) -> Result<Vec<String>> {
-    values.into_iter().map(string).collect()
+/// Reads a function identifier, which needs at least the function name.
+fn function_identifier(parts: Vec<JsonValue>) -> Result<Vec<String>> {
+    if parts.is_empty() {
+        return Err(invalid_data!("Function identifier is empty"));
+    }
+    parts.into_iter().map(string).collect()
 }
 
 impl Predicate {
@@ -662,10 +671,26 @@ impl PredicateJson {
             PredicateJson::Set { op, child, values } => {
                 let (reference, field_type) = resolve(child, schema, case_sensitive)?;
                 let literals = match values {
-                    LiteralsJson::List(literals) => literals
-                        .into_iter()
-                        .map(|literal| literal_datum(literal, field_type))
-                        .collect::<Result<_>>()?,
+                    LiteralsJson::List(literals) => {
+                        let mut literal_type = None;
+                        literals
+                            .into_iter()
+                            .map(|literal| {
+                                let datum = literal_datum(literal, field_type)?;
+                                match &literal_type {
+                                    None => literal_type = Some(datum.data_type().clone()),
+                                    Some(t) if t != datum.data_type() => {
+                                        return Err(invalid_data!(
+                                            "Set literals must have the same type, found {t} and {}",
+                                            datum.data_type()
+                                        ));
+                                    }
+                                    Some(_) => {}
+                                }
+                                Ok(datum)
+                            })
+                            .collect::<Result<_>>()?
+                    }
                     LiteralsJson::Typed { values, data_type } => {
                         let data_type = Type::Primitive(data_type);
                         values
@@ -908,6 +933,16 @@ mod tests {
     }
 
     #[test]
+    fn test_null_catalog_writes_as_missing() {
+        let apply =
+            |function: JsonValue| json!({"type": "apply", "function": function, "arguments": []});
+        assert_writes_spec_form(
+            json!({"type": "eq", "left": apply(json!({"catalog": null, "identifier": ["f"]})), "right": 1}),
+            json!({"type": "eq", "left": apply(json!({"identifier": ["f"]})), "right": 1}),
+        );
+    }
+
+    #[test]
     fn test_deprecated_predicates_write_spec_form() {
         assert_writes_spec_form(json!({"type": "true"}), json!(true));
         assert_writes_spec_form(json!({"type": "false"}), json!(false));
@@ -1030,6 +1065,8 @@ mod tests {
             json!({"type": "eq", "left": {"type": "apply", "function": 1, "arguments": []}, "right": 1}),
             json!({"type": "eq", "left": {"type": "apply", "function": [1], "arguments": []}, "right": 1}),
             json!({"type": "eq", "left": {"type": "apply", "function": {"catalog": "c"}, "arguments": []}, "right": 1}),
+            json!({"type": "eq", "left": {"type": "apply", "function": [], "arguments": []}, "right": 1}),
+            json!({"type": "eq", "left": {"type": "apply", "function": {"identifier": []}, "arguments": []}, "right": 1}),
             json!({"type": "eq", "left": {"type": "apply", "function": "f", "arguments": 1}, "right": 1}),
             json!({"type": "eq", "term": 1, "value": 1}),
             json!({"type": "eq", "term": "a"}),
@@ -1322,10 +1359,10 @@ mod tests {
             parse(json!({
                 "type": "in",
                 "child": reference("long"),
-                "values": [{"type": "literal", "value": 5, "data-type": "int"}, 6],
+                "values": [{"type": "literal", "value": 5, "data-type": "long"}, 6],
             }))
             .unwrap(),
-            Reference::new("long").is_in([Datum::int(5), Datum::long(6)])
+            Reference::new("long").is_in([Datum::long(5), Datum::long(6)])
         );
     }
 
@@ -1407,7 +1444,7 @@ mod tests {
             json!({"type": "eq", "left": reference("int"), "right": reference("long")}),
             json!({"type": "is-null", "child": 1}),
             json!({"type": "in", "child": 1, "values": [1]}),
-            // Null and NaN literals.
+            // Null literals.
             eq("int", json!(null)),
             eq("int", json!({"type": "literal", "value": null})),
             eq(
@@ -1416,8 +1453,9 @@ mod tests {
             ),
             json!({"type": "in", "child": reference("int"), "values": [1, null]}),
             json!({"type": "in", "child": reference("int"), "values": {"type": "literals", "values": [null], "data-type": "int"}}),
+            // Literals that don't match the field's type, including NaN, which JSON numbers
+            // can't represent.
             eq("double", json!("NaN")),
-            // Literals that don't match the field's type.
             eq("int", json!("1")),
             eq("int", json!(2147483648_i64)),
             eq("date", json!("2007-13-03")),
@@ -1427,6 +1465,8 @@ mod tests {
                 "int",
                 json!({"type": "literal", "value": "x", "data-type": "int"}),
             ),
+            // Set literals of different types.
+            json!({"type": "in", "child": reference("long"), "values": [{"type": "literal", "value": 5, "data-type": "int"}, 6]}),
             // Comparison with a field that isn't primitive.
             eq("s", json!({"18": 1})),
         ] {
