@@ -1,0 +1,6 @@
+error: fields cannot declare both required and default in #[property(...)]
+  --> tests/compile-fail/derive-properties/required_with_default.rs:22:5
+   |
+22 | /     #[property(key = "uri", required, default = "")]
+23 | |     uri: String,
+   | |_______________^

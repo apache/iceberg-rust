@@ -56,7 +56,7 @@ pub use action::*;
 mod append;
 mod expire_snapshots;
 mod replace_table;
-mod snapshot;
+pub(crate) mod snapshot;
 mod sort_order;
 mod update_location;
 mod update_properties;
@@ -100,7 +100,7 @@ impl Transaction {
         }
     }
 
-    fn update_table_metadata(table: Table, updates: &[TableUpdate]) -> Result<Table> {
+    pub(crate) fn update_table_metadata(table: Table, updates: &[TableUpdate]) -> Result<Table> {
         let mut metadata_builder = table.metadata().clone().into_builder(None);
         for update in updates {
             metadata_builder = update.clone().apply(metadata_builder)?;

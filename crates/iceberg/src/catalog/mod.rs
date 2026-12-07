@@ -207,6 +207,14 @@ impl NamespaceIdent {
         Self(vec![name])
     }
 
+    /// Create the namespace identifier with no levels.
+    ///
+    /// A view version has it as default namespace when the view was created without a
+    /// current namespace. [`Self::from_vec`] refuses an empty vector.
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+
     /// Create a multi-level namespace identifier from vector.
     pub fn from_vec(names: Vec<String>) -> Result<Self> {
         if names.is_empty() {
@@ -1109,8 +1117,20 @@ mod tests {
     use crate::table::Table;
     use crate::test_utils::test_runtime;
     use crate::{
-        NamespaceIdent, TableCommit, TableCreation, TableIdent, TableRequirement, TableUpdate,
+        ErrorKind, NamespaceIdent, TableCommit, TableCreation, TableIdent, TableRequirement,
+        TableUpdate,
     };
+
+    #[test]
+    fn test_empty_namespace_ident() {
+        let empty = NamespaceIdent::empty();
+        assert_eq!(empty, serde_json::from_str::<NamespaceIdent>("[]").unwrap());
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "[]");
+        assert_eq!(
+            NamespaceIdent::from_vec(vec![]).unwrap_err().kind(),
+            ErrorKind::DataInvalid
+        );
+    }
 
     #[test]
     fn test_parent_namespace() {
