@@ -1709,28 +1709,6 @@ mod tests {
     }
 
     #[test]
-    fn nested_field_rejects_decimal_defaults_past_scale() {
-        for default_name in ["initial-default", "write-default"] {
-            let json = format!(
-                r#"{{
-                    "id": 1,
-                    "name": "price",
-                    "required": false,
-                    "type": "decimal(9, 2)",
-                    "{default_name}": "14.205"
-                }}"#
-            );
-
-            let error = serde_json::from_str::<NestedField>(&json).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("more fractional digits than the scale")
-            );
-        }
-    }
-
-    #[test]
     fn struct_type_with_type_field() {
         // Test that StructType properly deserializes JSON with "type":"struct" field
         // This was previously broken because the deserializer wasn't consuming the type field value

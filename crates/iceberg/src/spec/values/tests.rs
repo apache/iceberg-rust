@@ -2274,7 +2274,7 @@ fn test_decimal_from_json_rejects_non_finite_values() {
 }
 
 #[test]
-fn test_decimal_from_json_rejects_digits_past_scale() {
+fn test_decimal_from_json_rejects_values_that_round_to_scale() {
     for (input, decimal_type) in [
         ("14.205", Type::decimal(9, 2).unwrap()),
         ("-14.205", Type::decimal(9, 2).unwrap()),
@@ -2282,6 +2282,8 @@ fn test_decimal_from_json_rejects_digits_past_scale() {
         ("0.001", Type::decimal(9, 2).unwrap()),
         ("-0.001", Type::decimal(9, 2).unwrap()),
         ("14.5", Type::decimal(9, 0).unwrap()),
+        ("1.4205E1", Type::decimal(9, 2).unwrap()),
+        ("1E-3", Type::decimal(9, 2).unwrap()),
         (
             "1234567890123456789012345678.12345678901",
             Type::decimal(38, 10).unwrap(),
@@ -2308,6 +2310,8 @@ fn test_decimal_from_json_rescales_without_changing_value() {
         ("-0", Type::decimal(9, 2).unwrap(), 0),
         ("0.000", Type::decimal(9, 2).unwrap(), 0),
         ("14.0", Type::decimal(9, 0).unwrap(), 14),
+        ("1.42E1", Type::decimal(9, 2).unwrap(), 1420),
+        ("2E+2", Type::decimal(9, 2).unwrap(), 20000),
         (
             "1234567890123456789012345678.1234567890",
             Type::decimal(38, 10).unwrap(),

@@ -527,7 +527,7 @@ impl Literal {
                     // Rescaling rounds digits past the scale, which would change the value.
                     if rescaled != decimal {
                         return Err(invalid_data!(
-                            "Decimal {s} has more fractional digits than the scale {scale}"
+                            "Decimal {s} cannot be represented at scale {scale} without rounding"
                         ));
                     }
                     Ok(Some(Literal::Primitive(PrimitiveLiteral::Int128(
