@@ -557,6 +557,8 @@ pub fn iceberg::expr::Predicate::and(self, other: iceberg::expr::Predicate) -> i
 pub fn iceberg::expr::Predicate::negate(self) -> iceberg::expr::Predicate
 pub fn iceberg::expr::Predicate::or(self, other: iceberg::expr::Predicate) -> iceberg::expr::Predicate
 pub fn iceberg::expr::Predicate::rewrite_not(self) -> iceberg::expr::Predicate
+impl iceberg::expr::Predicate
+pub fn iceberg::expr::Predicate::try_from_json(value: serde_json::value::Value, schema: &iceberg::spec::Schema, case_sensitive: bool) -> iceberg::Result<Self>
 impl core::clone::Clone for iceberg::expr::Predicate
 pub fn iceberg::expr::Predicate::clone(&self) -> iceberg::expr::Predicate
 impl core::cmp::PartialEq for iceberg::expr::Predicate
