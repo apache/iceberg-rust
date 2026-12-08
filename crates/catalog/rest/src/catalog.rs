@@ -1274,13 +1274,20 @@ impl SessionCatalog for RestSessionCatalog {
         let response: CommitTableResponse = match http_response.status() {
             StatusCode::OK => deserialize_catalog_response(http_response)?,
             status => {
-                return Err(commit_error(status).unwrap_or_else(|| {
-                    deserialize_unexpected_catalog_error(
+                let Some(error) = commit_error(status) else {
+                    return Err(deserialize_unexpected_catalog_error(
                         http_response,
                         client.http_client.disable_header_redaction(),
                     )
-                    .with_cleanable(commit_rejected(status))
-                }));
+                    .with_cleanable(commit_rejected(status)));
+                };
+                // Keep what the server said, as Iceberg Java does.
+                let body = http_response.body();
+                return Err(if body.is_empty() {
+                    error
+                } else {
+                    error.with_context("json", String::from_utf8_lossy(body))
+                });
             }
         };
 

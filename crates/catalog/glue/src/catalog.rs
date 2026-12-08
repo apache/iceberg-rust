@@ -343,7 +343,9 @@ enum UpdateFailure {
 /// What a failure says about whether the update was applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Classified {
-    /// The update was not applied.
+    /// Glue answered after a single attempt, so its answer is final: no
+    /// check of the table follows. Whether the error is cleanable depends on
+    /// the answer; see [`UpdateFailure::error`].
     Rejected,
     /// The update may have been applied; check the table to find out.
     CheckCommitStatus,
@@ -377,8 +379,10 @@ impl UpdateFailure {
             Self::ConcurrentModification | Self::EntityNotFound if attempts <= 1 => {
                 Classified::Rejected
             }
-            // Iceberg Java rethrows other service errors after one attempt
-            // without checking, and does not clean up after them either.
+            // Another service error after one attempt is not checked: the
+            // update is treated as possibly applied (see `error`), so its
+            // files are kept. Iceberg Java deletes them for some of these
+            // (AccessDenied, ValidationException, a 5xx it retries).
             Self::OtherServiceError if attempts <= 1 => Classified::Rejected,
             _ => Classified::CheckCommitStatus,
         }
@@ -415,7 +419,9 @@ impl UpdateFailure {
     ///
     /// A retry of the request may still be in flight, so the update is not
     /// known to have failed and the error is not cleanable. A conflict stays
-    /// retryable: the transaction's next attempt sees the update if it landed.
+    /// retryable: every try of the request carries the same `VersionId`, which
+    /// a conflict shows is stale, so none of them can be applied later, and a
+    /// new commit is safe.
     fn error_after_status_check(self, table: &TableIdent) -> Error {
         match self {
             Self::ConcurrentModification | Self::EntityNotFound => self.error(table, false),

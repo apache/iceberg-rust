@@ -122,6 +122,14 @@ pub trait Catalog: Debug + Sync + Send {
     async fn register_table(&self, table: &TableIdent, metadata_location: String) -> Result<Table>;
 
     /// Update a table to the catalog.
+    ///
+    /// A transaction deletes the metadata files it wrote for a failed commit
+    /// only if every failure says the commit had no effect. Mark an error
+    /// [cleanable](Error::with_cleanable) only when the commit was certainly
+    /// not applied, for example a conflict the catalog rejected or an error
+    /// raised before the request was sent. Return
+    /// [`ErrorKind::CommitStateUnknown`] when the catalog cannot tell whether
+    /// it applied the commit; such an error is never treated as cleanable.
     async fn update_table(&self, commit: TableCommit) -> Result<Table>;
 }
 
