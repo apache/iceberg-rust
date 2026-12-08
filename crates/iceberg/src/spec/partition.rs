@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
 use super::transform::Transform;
-use super::{NestedField, PrimitiveType, Schema, SchemaRef, StructType};
+use super::{NestedField, PrimitiveType, Schema, SchemaRef, StructType, index_parents};
 use crate::Result;
 use crate::error::invalid_data;
 use crate::spec::{Literal, Struct};
@@ -805,6 +805,21 @@ impl PartitionSpecBuilder {
                     field.transform.dedup_name()
                 ));
             }
+
+            let parents = index_parents(schema.as_struct())?;
+            let mut parent_id = parents.get(&source_id);
+            while let Some(id) = parent_id {
+                let parent_type = &schema
+                    .field_by_id(*id)
+                    .expect("Parent field id should exist in schema")
+                    .field_type;
+                if !parent_type.is_struct() {
+                    return Err(invalid_data!(
+                        "Invalid partition field parent: '{parent_type}'."
+                    ));
+                }
+                parent_id = parents.get(id);
+            }
         }
 
         Ok(())
@@ -879,7 +894,7 @@ impl CorePartitionSpecValidator for UnboundPartitionSpecBuilder {
 mod tests {
     use super::*;
     use crate::ErrorKind;
-    use crate::spec::{Literal, PrimitiveType, Type};
+    use crate::spec::{ListType, Literal, MapType, PrimitiveType, Type};
 
     #[test]
     fn test_partition_spec() {
@@ -1575,6 +1590,60 @@ mod tests {
             err.message(),
             "Cannot partition by non-primitive source field: 'variant'."
         );
+    }
+
+    #[test]
+    fn test_builder_disallows_source_nested_in_list_or_map() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(
+                    1,
+                    "points",
+                    Type::List(ListType::new(
+                        NestedField::list_element(
+                            2,
+                            Type::Struct(StructType::new(vec![
+                                NestedField::required(3, "x", Type::Primitive(PrimitiveType::Int))
+                                    .into(),
+                            ])),
+                            true,
+                        )
+                        .into(),
+                    )),
+                )
+                .into(),
+                NestedField::optional(
+                    4,
+                    "tags",
+                    Type::Map(MapType::new(
+                        NestedField::map_key_element(5, Type::Primitive(PrimitiveType::String))
+                            .into(),
+                        NestedField::map_value_element(
+                            6,
+                            Type::Primitive(PrimitiveType::String),
+                            true,
+                        )
+                        .into(),
+                    )),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+
+        let errors = ["points.element.x", "tags.key", "tags.value"].map(|source| {
+            PartitionSpec::builder(schema.clone())
+                .add_partition_field(source, "part", Transform::Identity)
+                .unwrap_err()
+                .message()
+                .to_string()
+        });
+
+        assert_eq!(errors, [
+            "Invalid partition field parent: 'list'.",
+            "Invalid partition field parent: 'map'.",
+            "Invalid partition field parent: 'map'.",
+        ]);
     }
 
     #[test]
