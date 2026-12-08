@@ -46,29 +46,13 @@ pub const S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN: &str = "table_bucket_arn";
 pub const S3TABLES_CATALOG_PROP_ENDPOINT_URL: &str = "endpoint_url";
 
 /// Builder for [`S3TablesCatalog`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct S3TablesCatalogBuilder {
-    table_bucket_arn: String,
-    endpoint_url: Option<String>,
+    props: HashMap<String, String>,
     client: Option<aws_sdk_s3tables::Client>,
     storage_factory: Option<Arc<dyn StorageFactory>>,
     kms_client_factory: Option<Arc<dyn KmsClientFactory>>,
     runtime: Option<Runtime>,
-}
-
-/// Default builder for [`S3TablesCatalog`].
-#[allow(clippy::derivable_impls)]
-impl Default for S3TablesCatalogBuilder {
-    fn default() -> Self {
-        Self {
-            table_bucket_arn: String::new(),
-            endpoint_url: None,
-            client: None,
-            storage_factory: None,
-            kms_client_factory: None,
-            runtime: None,
-        }
-    }
 }
 
 /// Builder methods for [`S3TablesCatalog`].
@@ -82,7 +66,10 @@ impl S3TablesCatalogBuilder {
     /// This follows the general pattern where properties specified in the `load()` method
     /// have higher priority than builder method configurations.
     pub fn with_endpoint_url(mut self, endpoint_url: impl Into<String>) -> Self {
-        self.endpoint_url = Some(endpoint_url.into());
+        self.props.insert(
+            S3TABLES_CATALOG_PROP_ENDPOINT_URL.to_string(),
+            endpoint_url.into(),
+        );
         self
     }
 
@@ -101,7 +88,10 @@ impl S3TablesCatalogBuilder {
     /// This follows the general pattern where properties specified in the `load()` method
     /// have higher priority than builder method configurations.
     pub fn with_table_bucket_arn(mut self, table_bucket_arn: impl Into<String>) -> Self {
-        self.table_bucket_arn = table_bucket_arn.into();
+        self.props.insert(
+            S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN.to_string(),
+            table_bucket_arn.into(),
+        );
         self
     }
 }
@@ -132,39 +122,29 @@ impl CatalogBuilder for S3TablesCatalogBuilder {
         let catalog_name = name.into();
 
         async move {
-            let mut catalog_properties = S3TablesCatalogProperties::from_properties(&props)?;
-            if !props.contains_key(S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN) {
-                catalog_properties.table_bucket_arn = self.table_bucket_arn;
-            }
-            if !props.contains_key(S3TABLES_CATALOG_PROP_ENDPOINT_URL) {
-                catalog_properties.endpoint_url = self.endpoint_url;
-            }
-
             if catalog_name.trim().is_empty() {
                 return Err(Error::new(
                     ErrorKind::DataInvalid,
                     "Catalog name cannot be empty",
                 ));
             }
-            if catalog_properties.table_bucket_arn.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    "Table bucket ARN is required",
-                ));
-            }
+
+            let mut merged_props = self.props;
+            merged_props.extend(props);
+            let catalog_properties = S3TablesCatalogProperties::from_properties(&merged_props)?;
 
             let runtime = match self.runtime {
                 Some(rt) => rt,
                 None => Runtime::try_current()?,
             };
             let kms_client = match self.kms_client_factory {
-                Some(factory) => Some(factory.create_kms_client(&props).await?),
+                Some(factory) => Some(factory.create_kms_client(&merged_props).await?),
                 None => None,
             };
             S3TablesCatalog::new(
                 catalog_name,
                 catalog_properties,
-                props,
+                merged_props,
                 self.client,
                 self.storage_factory,
                 runtime,
@@ -175,9 +155,24 @@ impl CatalogBuilder for S3TablesCatalogBuilder {
     }
 }
 
+fn parse_table_bucket_arn(value: &str) -> Result<String> {
+    if value.is_empty() {
+        return Err(Error::new(
+            ErrorKind::DataInvalid,
+            "Table bucket ARN is required",
+        ));
+    }
+    Ok(value.to_string())
+}
+
+/// S3Tables catalog properties parsed from the builder and `load` property maps.
 #[derive(Debug, Properties)]
 pub(crate) struct S3TablesCatalogProperties {
-    #[property(key = S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN, default = "")]
+    #[property(
+        key = S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN,
+        required,
+        parse_with = parse_table_bucket_arn
+    )]
     table_bucket_arn: String,
     #[property(key = S3TABLES_CATALOG_PROP_ENDPOINT_URL, default = None)]
     endpoint_url: Option<String>,
@@ -752,6 +747,7 @@ where T: std::error::Error + Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;
+    use std::sync::Mutex;
 
     use futures::TryStreamExt;
     use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
@@ -782,16 +778,24 @@ mod tests {
 
     #[test]
     fn test_catalog_properties_defaults() {
-        let properties = S3TablesCatalogProperties::from_properties(&HashMap::new()).unwrap();
+        let properties = S3TablesCatalogProperties::from_properties(&HashMap::from([(
+            S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN.to_string(),
+            "arn:aws:s3tables:us-east-1:123456789012:bucket/test".to_string(),
+        )]))
+        .unwrap();
 
-        assert_eq!(properties.table_bucket_arn, "");
+        assert_eq!(
+            properties.table_bucket_arn,
+            "arn:aws:s3tables:us-east-1:123456789012:bucket/test"
+        );
         assert_eq!(properties.endpoint_url, None);
     }
 
     #[tokio::test]
-    async fn test_catalog_forwards_properties_to_file_io() {
+    async fn test_catalog_forwards_builder_and_load_properties_to_file_io() {
         let table_bucket_arn = "arn:aws:s3tables:us-east-1:123456789012:bucket/property-forwarding";
         let catalog = S3TablesCatalogBuilder::default()
+            .with_endpoint_url("http://localhost:4566")
             .with_storage_factory(Arc::new(iceberg::io::MemoryStorageFactory))
             .load(
                 "s3tables",
@@ -805,15 +809,77 @@ mod tests {
             )
             .await
             .unwrap();
-        let file_io_props = catalog.file_io.config().props();
 
         assert_eq!(
-            file_io_props.get("custom.property"),
-            Some(&"value".to_string())
+            catalog.file_io.config().props(),
+            &HashMap::from([
+                (
+                    S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN.to_string(),
+                    table_bucket_arn.to_string(),
+                ),
+                (
+                    S3TABLES_CATALOG_PROP_ENDPOINT_URL.to_string(),
+                    "http://localhost:4566".to_string(),
+                ),
+                ("custom.property".to_string(), "value".to_string()),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_load_forwards_builder_and_load_properties_to_kms_factory() {
+        #[derive(Debug, Default)]
+        struct RecordingKmsClientFactory(Mutex<Option<HashMap<String, String>>>);
+
+        #[async_trait]
+        impl KmsClientFactory for RecordingKmsClientFactory {
+            async fn create_kms_client(
+                &self,
+                properties: &HashMap<String, String>,
+            ) -> Result<Arc<dyn KeyManagementClient>> {
+                *self.0.lock().unwrap() = Some(properties.clone());
+                Err(Error::new(
+                    ErrorKind::Unexpected,
+                    "KMS initialization failed",
+                ))
+            }
+        }
+
+        let builder_arn = "arn:aws:s3tables:us-west-2:123456789012:bucket/builder-bucket";
+        let factory = Arc::new(RecordingKmsClientFactory::default());
+        let error = S3TablesCatalogBuilder::default()
+            .with_table_bucket_arn(builder_arn)
+            .with_kms_client_factory(factory.clone())
+            .load(
+                "s3tables",
+                HashMap::from([
+                    (
+                        S3TABLES_CATALOG_PROP_ENDPOINT_URL.to_string(),
+                        "http://localhost:8080".to_string(),
+                    ),
+                    ("custom.property".to_string(), "value".to_string()),
+                ]),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            *factory.0.lock().unwrap(),
+            Some(HashMap::from([
+                (
+                    S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN.to_string(),
+                    builder_arn.to_string(),
+                ),
+                (
+                    S3TABLES_CATALOG_PROP_ENDPOINT_URL.to_string(),
+                    "http://localhost:8080".to_string(),
+                ),
+                ("custom.property".to_string(), "value".to_string()),
+            ]))
         );
         assert_eq!(
-            file_io_props.get(S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN),
-            Some(&table_bucket_arn.to_string())
+            (error.kind(), error.message()),
+            (ErrorKind::Unexpected, "KMS initialization failed")
         );
     }
 
@@ -1068,7 +1134,7 @@ mod tests {
         assert!(result.is_err());
         if let Err(err) = result {
             assert_eq!(err.kind(), ErrorKind::DataInvalid);
-            assert_eq!(err.message(), "Table bucket ARN is required");
+            assert_eq!(err.message(), "Missing required property: table_bucket_arn");
         }
     }
 
