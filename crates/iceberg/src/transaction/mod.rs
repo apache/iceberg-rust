@@ -104,7 +104,7 @@ impl Transaction {
             metadata_builder = update.clone().apply(metadata_builder)?;
         }
 
-        Ok(table.with_metadata(Arc::new(metadata_builder.build()?.metadata)))
+        table.with_metadata(Arc::new(metadata_builder.build()?.metadata))
     }
 
     /// Applies an [`ActionCommit`] to the given [`Table`], returning a new [`Table`] with updated metadata.
@@ -274,7 +274,12 @@ impl Transaction {
             .requirements(existing_requirements)
             .build();
 
-        catalog.update_table(table_commit).await
+        let result = catalog.update_table(table_commit).await?;
+        Ok(self
+            .table
+            .clone()
+            .with_metadata(result.metadata_ref())?
+            .with_metadata_location(result.metadata_location().to_string()))
     }
 }
 
@@ -286,7 +291,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use crate::catalog::MockCatalog;
+    use crate::catalog::{MockCatalog, UpdateTableResult};
     use crate::io::FileIO;
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
@@ -397,7 +402,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        table.with_metadata(Arc::new(metadata))
+        table.with_metadata(Arc::new(metadata)).unwrap()
     }
 
     async fn make_v2_minimal_readonly_table() -> Table {
@@ -476,7 +481,7 @@ mod tests {
             .unwrap()
             .metadata;
 
-        table.with_metadata(Arc::new(metadata))
+        table.with_metadata(Arc::new(metadata)).unwrap()
     }
 
     /// Helper function to create a transaction with a simple update action
@@ -514,7 +519,7 @@ mod tests {
                             )
                         })
                     } else {
-                        Box::pin(async move { Ok(make_v2_table()) })
+                        Box::pin(async move { UpdateTableResult::from_table(&make_v2_table()) })
                     }
                 } else {
                     // Always fail with retryable error
@@ -809,7 +814,7 @@ mod tests {
             .times(1)
             .returning_st(move |commit| {
                 let update_table = update_table.clone();
-                Box::pin(async move { commit.apply(update_table) })
+                Box::pin(async move { UpdateTableResult::from_table(&commit.apply(update_table)?) })
             });
 
         let tx = Transaction::new(&table);

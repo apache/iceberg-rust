@@ -28,7 +28,9 @@ use uuid::Uuid;
 
 use crate::sensitive::SensitiveString;
 use crate::table::Table;
-use crate::{Namespace, NamespaceIdent, Result, TableCommit, TableCreation, TableIdent};
+use crate::{
+    Namespace, NamespaceIdent, Result, TableCommit, TableCreation, TableIdent, UpdateTableResult,
+};
 
 /// Context for a session.
 ///
@@ -193,8 +195,12 @@ pub trait SessionCatalog: Debug + Send + Sync {
         metadata_location: String,
     ) -> Result<Table>;
 
-    /// Update a table to the catalog.
-    async fn update_table(&self, context: &SessionContext, commit: TableCommit) -> Result<Table>;
+    /// Update a table to the catalog, returning its metadata after the commit.
+    async fn update_table(
+        &self,
+        context: &SessionContext,
+        commit: TableCommit,
+    ) -> Result<UpdateTableResult>;
 }
 
 #[cfg(test)]

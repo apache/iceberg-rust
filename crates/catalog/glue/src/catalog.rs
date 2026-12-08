@@ -34,7 +34,8 @@ use iceberg::spec::{TableMetadata, TableMetadataBuilder};
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, Result,
-    Runtime, TableCommit, TableCreation, TableIdent, delete_removed_metadata_files,
+    Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
+    delete_removed_metadata_files,
 };
 use iceberg_property_macro::Properties;
 use iceberg_storage_opendal::OpenDalStorageFactory;
@@ -864,7 +865,7 @@ impl Catalog for GlueCatalog {
         Ok(builder.build()?)
     }
 
-    async fn update_table(&self, commit: TableCommit) -> Result<Table> {
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         let table_ident = commit.identifier().clone();
         let table_namespace = validate_namespace(table_ident.namespace())?;
 
@@ -931,7 +932,10 @@ impl Catalog for GlueCatalog {
         )
         .await;
 
-        Ok(staged_table)
+        Ok(UpdateTableResult::builder()
+            .metadata_location(staged_metadata_location_str)
+            .metadata(staged_table.metadata_ref())
+            .build())
     }
 }
 
