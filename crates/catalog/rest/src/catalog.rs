@@ -4699,6 +4699,43 @@ mod tests {
         load.assert_async().await;
     }
 
+    #[tokio::test]
+    async fn test_load_table_parse_error_does_not_expose_vended_credentials() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let mut body = load_table_body("v1");
+        body["metadata"]["format-version"] = json!(4);
+        body["config"] = json!({"s3.secret-access-key": "vended-secret-key"});
+        body["storage-credentials"] = json!([{
+            "prefix": "s3://warehouse/database/table",
+            "config": {"s3.session-token": "vended-session-token"}
+        }]);
+        let load = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body(body.to_string())
+            .create_async()
+            .await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let err = catalog
+            .load_table(&SessionContext::empty(), &test_table_ident())
+            .await
+            .unwrap_err();
+
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("vended-secret-key"), "{text}");
+            assert!(!text.contains("vended-session-token"), "{text}");
+            assert!(
+                text.contains(r#""s3.secret-access-key":"[REDACTED]""#),
+                "{text}"
+            );
+            assert!(text.contains("metadata-location"), "{text}");
+        }
+        load.assert_async().await;
+    }
+
     #[test]
     fn test_is_short_lived_credential() {
         for key in [
