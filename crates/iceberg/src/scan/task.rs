@@ -319,6 +319,7 @@ pub(crate) struct DeleteFileContext {
     pub(crate) manifest_entry: ManifestEntryRef,
     pub(crate) partition_spec_id: i32,
     /// The delete file's partition spec, or `None` if the table metadata does not have it.
+    /// Building the delete file index fails for an equality delete without one.
     pub(crate) partition_spec: Option<PartitionSpecRef>,
 }
 

@@ -249,11 +249,14 @@ impl PopulatedDeleteFileIndex {
                 DataContentType::EqualityDeletes => {
                     // The spec states that "Equality delete files stored with an unpartitioned spec are applied as global deletes".
                     // As in Java, a spec whose fields are all void transforms is unpartitioned.
-                    let unpartitioned = match &arc_ctx.partition_spec {
-                        Some(spec) => spec.is_unpartitioned(),
-                        None => partition.fields().is_empty(),
-                    };
-                    if unpartitioned {
+                    let spec = arc_ctx.partition_spec.as_ref().ok_or_else(|| {
+                        invalid_data!(
+                            "equality delete file {} uses partition spec {}, which is not in the table metadata",
+                            data_file.file_path(),
+                            arc_ctx.partition_spec_id
+                        )
+                    })?;
+                    if spec.is_unpartitioned() {
                         global_equality_deletes.push(arc_ctx);
                     } else {
                         eq_deletes_by_partition
@@ -413,7 +416,7 @@ mod tests {
             .map(|entry| DeleteFileContext {
                 manifest_entry: entry.into(),
                 partition_spec_id: 0,
-                partition_spec: None,
+                partition_spec: unpartitioned_spec(),
             })
             .collect();
 
@@ -512,7 +515,7 @@ mod tests {
             .map(|entry| DeleteFileContext {
                 manifest_entry: entry.into(),
                 partition_spec_id: spec_id,
-                partition_spec: None,
+                partition_spec: identity_spec(spec_id, PrimitiveType::Long),
             })
             .collect();
 
@@ -643,6 +646,23 @@ mod tests {
     }
 
     #[test]
+    fn test_equality_delete_without_partition_spec_is_rejected() {
+        let eq_delete =
+            build_partitioned_eq_delete(&Struct::from_iter([Some(Literal::long(1))]), 7);
+        let err = PopulatedDeleteFileIndex::new(vec![DeleteFileContext {
+            manifest_entry: build_added_manifest_entry(5, &eq_delete).into(),
+            partition_spec_id: 7,
+            partition_spec: None,
+        }])
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("uses partition spec 7, which is not in the table metadata"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn test_partition_scoped_deletes_distinguish_signed_zero() {
         let neg_zero = Struct::from_iter([Some(Literal::double(-0.0))]);
         let pos_zero = Struct::from_iter([Some(Literal::double(0.0))]);
@@ -656,7 +676,7 @@ mod tests {
         .map(|delete| DeleteFileContext {
             manifest_entry: build_added_manifest_entry(4, delete).into(),
             partition_spec_id: spec_id,
-            partition_spec: None,
+            partition_spec: identity_spec(spec_id, PrimitiveType::Double),
         })
         .collect();
 
@@ -858,7 +878,7 @@ mod tests {
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &eq_delete).into(),
                 partition_spec_id: 0,
-                partition_spec: None,
+                partition_spec: unpartitioned_spec(),
             },
         ])
         .unwrap();
@@ -1241,7 +1261,7 @@ mod tests {
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &eq_del).into(),
                 partition_spec_id: 0,
-                partition_spec: None,
+                partition_spec: unpartitioned_spec(),
             },
         ];
 
@@ -1418,6 +1438,27 @@ mod tests {
             .file_size_in_bytes(60)
             .build()
             .unwrap()
+    }
+
+    fn unpartitioned_spec() -> Option<Arc<PartitionSpec>> {
+        Some(Arc::new(PartitionSpec::unpartition_spec()))
+    }
+
+    /// An identity spec on one field `x` of the given type.
+    fn identity_spec(spec_id: i32, ty: PrimitiveType) -> Option<Arc<PartitionSpec>> {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "x", Type::Primitive(ty)).into(),
+            ])
+            .build()
+            .unwrap();
+        let spec = PartitionSpec::builder(schema)
+            .with_spec_id(spec_id)
+            .add_partition_field("x", "x", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        Some(Arc::new(spec))
     }
 
     fn build_unpartitioned_eq_delete() -> DataFile {
