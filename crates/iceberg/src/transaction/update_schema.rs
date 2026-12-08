@@ -1287,7 +1287,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        table.with_metadata(Arc::new(metadata))
+        table.with_metadata(Arc::new(metadata)).unwrap()
     }
 
     fn mapped(id: i32, name: &str, fields: Vec<MappedField>) -> MappedField {
