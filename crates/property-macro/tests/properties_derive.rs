@@ -311,3 +311,168 @@ fn coexists_with_default_serialize_and_deserialize_derives() {
     let decoded: DerivedTraitProperties = serde_json::from_str(r#"{"retries":7}"#).unwrap();
     assert_eq!(decoded.retries(), 7);
 }
+
+#[derive(Debug, PartialEq, Eq, Properties)]
+struct RequiredProperties {
+    #[property(key = "uri", required, parse_with = parse_non_empty, getter)]
+    uri: String,
+
+    #[property(key = "port", required, getter)]
+    port: u16,
+
+    #[property(key = "enabled", required, getter)]
+    enabled: bool,
+
+    #[property(key = FORMAT, default = "parquet", getter)]
+    format: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Properties)]
+struct NestedRequiredProperties {
+    #[property(nested, getter)]
+    required: RequiredProperties,
+}
+
+#[test]
+fn required_properties_parse_when_present() {
+    let raw = HashMap::from([
+        ("uri".to_string(), " 127.0.0.1:9083 ".to_string()),
+        ("port".to_string(), "9083".to_string()),
+        ("enabled".to_string(), "TRUE".to_string()),
+    ]);
+    let properties = NestedRequiredProperties::from_properties(&raw).unwrap();
+
+    assert_eq!(properties, NestedRequiredProperties {
+        required: RequiredProperties {
+            uri: "127.0.0.1:9083".to_string(),
+            port: 9083,
+            enabled: true,
+            format: "parquet".to_string(),
+        },
+    });
+    assert_eq!(properties.required().uri(), "127.0.0.1:9083");
+    assert_eq!(properties.required().port(), 9083);
+    assert!(properties.required().enabled());
+}
+
+#[test]
+fn missing_required_property_returns_data_invalid() {
+    let missing_uri = RequiredProperties::from_properties(&HashMap::from([
+        ("port".to_string(), "9083".to_string()),
+        ("enabled".to_string(), "true".to_string()),
+    ]))
+    .unwrap_err();
+    assert_eq!(
+        (missing_uri.kind(), missing_uri.message()),
+        (ErrorKind::DataInvalid, "Missing required property: uri")
+    );
+
+    let missing_port = RequiredProperties::from_properties(&HashMap::from([
+        ("uri".to_string(), "127.0.0.1:9083".to_string()),
+        ("enabled".to_string(), "true".to_string()),
+    ]))
+    .unwrap_err();
+    assert_eq!(
+        (missing_port.kind(), missing_port.message()),
+        (ErrorKind::DataInvalid, "Missing required property: port")
+    );
+
+    let missing_nested = NestedRequiredProperties::from_properties(&HashMap::new()).unwrap_err();
+    assert_eq!(
+        (missing_nested.kind(), missing_nested.message()),
+        (ErrorKind::DataInvalid, "Missing required property: uri")
+    );
+}
+
+#[test]
+fn invalid_required_property_runs_parser_and_reports_key() {
+    let empty_uri = RequiredProperties::from_properties(&HashMap::from([
+        ("uri".to_string(), "  ".to_string()),
+        ("port".to_string(), "9083".to_string()),
+        ("enabled".to_string(), "true".to_string()),
+    ]))
+    .unwrap_err();
+    assert_eq!(
+        (empty_uri.kind(), empty_uri.message()),
+        (ErrorKind::DataInvalid, "value must not be empty")
+    );
+    assert!(format!("{empty_uri}").contains("property: uri"));
+
+    let invalid_port = RequiredProperties::from_properties(&HashMap::from([
+        ("uri".to_string(), "127.0.0.1:9083".to_string()),
+        ("port".to_string(), "abc".to_string()),
+        ("enabled".to_string(), "true".to_string()),
+    ]))
+    .unwrap_err();
+    assert_eq!(invalid_port.kind(), ErrorKind::DataInvalid);
+    assert!(invalid_port.message().contains("port"));
+}
+
+fn parse_required_alias(
+    properties: &HashMap<String, String>,
+    key: &str,
+    additional_keys: &[&str],
+) -> iceberg::Result<String> {
+    let value = properties
+        .get(key)
+        .or_else(|| additional_keys.iter().find_map(|alt| properties.get(*alt)))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::DataInvalid,
+                format!("Missing required property: {key}"),
+            )
+        })?;
+    parse_non_empty(value)
+}
+
+#[derive(Debug, PartialEq, Eq, Properties)]
+struct RequiredMultiKeyProperties {
+    #[property(
+        key = "catalog.uri",
+        additional_keys = ["catalog_uri"],
+        required,
+        parse_properties_with = parse_required_alias,
+        getter
+    )]
+    uri: String,
+}
+
+#[test]
+fn required_parse_properties_with_accepts_primary_or_additional_key() {
+    let from_primary = RequiredMultiKeyProperties::from_properties(&HashMap::from([
+        ("catalog.uri".to_string(), " primary ".to_string()),
+        ("catalog_uri".to_string(), "legacy".to_string()),
+    ]))
+    .unwrap();
+    assert_eq!(from_primary.uri(), "primary");
+
+    let from_legacy = RequiredMultiKeyProperties::from_properties(&HashMap::from([(
+        "catalog_uri".to_string(),
+        " legacy ".to_string(),
+    )]))
+    .unwrap();
+    assert_eq!(from_legacy.uri(), "legacy");
+}
+
+#[test]
+fn required_parse_properties_with_reports_missing_or_invalid_values() {
+    let missing = RequiredMultiKeyProperties::from_properties(&HashMap::new()).unwrap_err();
+    assert_eq!(
+        (missing.kind(), missing.message()),
+        (
+            ErrorKind::DataInvalid,
+            "Missing required property: catalog.uri"
+        )
+    );
+
+    let invalid = RequiredMultiKeyProperties::from_properties(&HashMap::from([(
+        "catalog_uri".to_string(),
+        "   ".to_string(),
+    )]))
+    .unwrap_err();
+    assert_eq!(
+        (invalid.kind(), invalid.message()),
+        (ErrorKind::DataInvalid, "value must not be empty")
+    );
+    assert!(format!("{invalid}").contains("property: catalog.uri"));
+}
