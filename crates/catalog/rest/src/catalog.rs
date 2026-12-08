@@ -5426,7 +5426,8 @@ mod tests {
             .with_body(testdata_with_labels("load_table_response.json"))
             .create_async()
             .await;
-        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
 
         let table = catalog
             .load_table(&SessionContext::empty(), &test_table_ident())
@@ -5447,7 +5448,8 @@ mod tests {
             .with_body(testdata_with_labels("create_table_response.json"))
             .create_async()
             .await;
-        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
         let creation = TableCreation::builder()
             .name("test1".to_string())
             .schema(Schema::builder().build().unwrap())
@@ -5476,7 +5478,8 @@ mod tests {
             .with_body(testdata_with_labels("load_table_response.json"))
             .create_async()
             .await;
-        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
 
         let table = catalog
             .register_table(
@@ -5518,6 +5521,55 @@ mod tests {
         assert_eq!(config.get("region").map(String::as_str), Some("us-west-2"));
         assert_eq!(config.storage_credentials(), [credential]);
         register.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_table_keeps_labels() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let load = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .expect(2)
+            .with_status(200)
+            .with_body(testdata_with_labels("load_table_response.json"))
+            .create_async()
+            .await;
+        let update = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body_from_file(format!(
+                "{}/testdata/{}",
+                env!("CARGO_MANIFEST_DIR"),
+                "update_table_response.json"
+            ))
+            .create_async()
+            .await;
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogTestFixture::builder().uri(server.url()).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        )
+        .await
+        .unwrap();
+        let table = catalog.load_table(&test_table_ident()).await.unwrap();
+
+        let tx = Transaction::new(&table);
+        let table = tx
+            .update_table_properties()
+            .set("test.key".to_string(), "test.value".to_string())
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+
+        assert_eq!(table.labels(), Some(&expected_labels()));
+
+        load.assert_async().await;
+        update.assert_async().await;
     }
 
     #[tokio::test]

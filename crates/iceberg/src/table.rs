@@ -227,6 +227,12 @@ impl Table {
         self
     }
 
+    /// Sets the [`Table`] labels and returns an updated instance.
+    pub(crate) fn with_labels(mut self, labels: Option<Labels>) -> Self {
+        self.labels = labels;
+        self
+    }
+
     /// Returns this table bound to `runtime`, sharing its manifest cache.
     ///
     /// Tasks such as scan planning and reads are spawned on `runtime`. A table rebuilt
@@ -310,6 +316,9 @@ impl Table {
     }
 
     /// Returns the labels the catalog returned with the table, if any.
+    ///
+    /// `None` means the catalog returned no labels (or `null`); an empty labels
+    /// object gives `Some` with empty `object_labels` and `fields`.
     pub fn labels(&self) -> Option<&Labels> {
         self.labels.as_ref()
     }
