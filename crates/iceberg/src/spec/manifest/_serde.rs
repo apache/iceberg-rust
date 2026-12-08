@@ -739,32 +739,43 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_bytes_entry_skips_variant_bounds() {
-        use crate::spec::manifest::_serde::{BytesEntry, parse_bytes_entry};
-        use crate::spec::{PrimitiveType, VariantType};
-
+    fn test_read_data_files_skips_variant_bounds() {
+        use crate::spec::VariantType;
         let schema = Schema::builder()
             .with_fields(vec![
-                NestedField::optional(1, "v", Type::Variant(VariantType)).into(),
-                NestedField::optional(2, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(1, "v1", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "v2", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(3, "v3", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(4, "v", Type::Variant(VariantType)).into(),
             ])
             .build()
             .unwrap();
-        let entries = vec![
-            // Variant-encoded bound for field `v`, taken from the report in #3705.
-            BytesEntry {
-                key: 1,
-                value: serde_bytes::ByteBuf::from(vec![1, 0, 0, 2, 0, 0]),
-            },
-            BytesEntry {
-                key: 2,
-                value: serde_bytes::ByteBuf::from(7i64.to_le_bytes().to_vec()),
-            },
-        ];
+        // A lower bound from a manifest that Iceberg Java 1.12 wrote: `{"$": "etl"}`.
+        let bound = Datum::binary(vec![17, 1, 0, 1, 36, 2, 1, 0, 0, 4, 13, 101, 116, 108]);
+        let mut data_files = data_files();
+        data_files[0].lower_bounds.insert(4, bound.clone());
+        data_files[0].upper_bounds.insert(4, bound);
 
-        let result = parse_bytes_entry(entries, &schema).unwrap();
+        let mut buffer = Vec::new();
+        write_data_files_to_avro(
+            &mut buffer,
+            data_files.clone(),
+            &StructType::new(vec![]),
+            FormatVersion::V3,
+        )
+        .unwrap();
+        let actual = read_data_files_from_avro(
+            &mut Cursor::new(buffer),
+            &schema,
+            0,
+            &StructType::new(vec![]),
+            FormatVersion::V3,
+        )
+        .unwrap();
 
-        assert!(!result.contains_key(&1), "variant bound should be skipped");
-        assert_eq!(result.get(&2), Some(&Datum::long(7)));
+        let mut expected = data_files;
+        expected[0].lower_bounds.remove(&4);
+        expected[0].upper_bounds.remove(&4);
+        assert_eq!(actual, expected);
     }
 }
