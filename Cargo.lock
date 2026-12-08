@@ -3902,6 +3902,7 @@ dependencies = [
  "itertools 0.13.0",
  "mockito",
  "reqwest 0.12.28",
+ "rstest",
  "serde",
  "serde_derive",
  "serde_json",
