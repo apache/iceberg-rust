@@ -2192,6 +2192,35 @@ mod tests {
     }
 
     #[test]
+    fn test_add_schema_with_identifier_fields_reuses_existing_schema_id() {
+        let schema_with_identifiers = || {
+            Schema::builder()
+                .with_fields((1..=8).map(|id| {
+                    NestedField::required(id, format!("f{id}"), PrimitiveType::Long).into()
+                }))
+                .with_identifier_field_ids(1..=8)
+                .build()
+                .unwrap()
+        };
+        let metadata = builder_without_changes(FormatVersion::V2)
+            .add_current_schema(schema_with_identifiers())
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        let build_result = metadata
+            .clone()
+            .into_builder(None)
+            .add_schema(schema_with_identifiers())
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(build_result.metadata.schemas, metadata.schemas);
+    }
+
+    #[test]
     fn test_set_current_schema_change_is_minus_one_if_schema_was_added_in_this_change() {
         let builder = builder_without_changes(FormatVersion::V2);
 
