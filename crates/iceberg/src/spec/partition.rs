@@ -28,7 +28,7 @@ use super::transform::Transform;
 use super::{NestedField, PrimitiveType, Schema, SchemaRef, StructType};
 use crate::Result;
 use crate::error::invalid_data;
-use crate::spec::Struct;
+use crate::spec::{Literal, Struct};
 
 pub(crate) const UNPARTITIONED_LAST_ASSIGNED_ID: i32 = 999;
 pub(crate) const DEFAULT_PARTITION_SPEC_ID: i32 = 0;
@@ -178,6 +178,30 @@ impl PartitionSpec {
         }
 
         true
+    }
+
+    /// Resolves `partition` against the partition type this spec has under
+    /// `schema`, widening a value whose source column was promoted since it was
+    /// written (`int` to `long`, `float` to `double`).
+    ///
+    /// A partition value read from a manifest keeps the literal type it was
+    /// written with. Java reads manifests against the current partition type
+    /// and so never sees the difference; a caller that renders or compares a
+    /// stored value under the current schema resolves it first.
+    pub fn resolve(&self, schema: &Schema, partition: Struct) -> Result<Struct> {
+        let partition_type = self.partition_type(schema)?;
+        Ok(partition
+            .iter()
+            .zip(partition_type.fields())
+            .map(|(value, field)| {
+                value
+                    .and_then(Literal::as_primitive_literal)
+                    .zip(field.field_type.as_primitive_type())
+                    .and_then(|(literal, target)| literal.promote_to(target))
+                    .map(Literal::Primitive)
+                    .or_else(|| value.cloned())
+            })
+            .collect())
     }
 
     /// Returns partition path string containing partition type and partition
@@ -2090,6 +2114,21 @@ mod tests {
                 Literal::int(10),
                 "p=10",
             ),
+            (
+                PrimitiveType::Decimal {
+                    precision: 9,
+                    scale: 2,
+                },
+                Transform::Identity,
+                Literal::decimal(123),
+                "p=123",
+            ),
+            (
+                PrimitiveType::Uuid,
+                Transform::Identity,
+                Literal::uuid_from_str("f79c3e09-677c-4bbd-a479-3f349cb785e7").unwrap(),
+                "p=f79c3e09-677c-4bbd-a479-3f349cb785e7",
+            ),
         ] {
             let schema = Schema::builder()
                 .with_fields(vec![
@@ -2151,6 +2190,86 @@ mod tests {
         assert_eq!(
             spec.partition_to_path(&data, schema.into()),
             "id=42/name=alice/ts_hour=1970-02-11-16/empty_void=null"
+        );
+    }
+
+    #[test]
+    fn test_resolve_widens_only_promoted_values() {
+        let field = |id, name, ty| NestedField::required(id, name, Type::Primitive(ty)).into();
+        let written = Schema::builder()
+            .with_fields(vec![
+                field(1, "i", PrimitiveType::Int),
+                field(2, "f", PrimitiveType::Float),
+                field(3, "s", PrimitiveType::String),
+            ])
+            .build()
+            .unwrap();
+        let spec = PartitionSpec::builder(written)
+            .add_partition_field("i", "i", Transform::Identity)
+            .unwrap()
+            .add_partition_field("f", "f", Transform::Identity)
+            .unwrap()
+            .add_partition_field("s", "s", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let promoted = Schema::builder()
+            .with_fields(vec![
+                field(1, "i", PrimitiveType::Long),
+                field(2, "f", PrimitiveType::Double),
+                field(3, "s", PrimitiveType::String),
+            ])
+            .build()
+            .unwrap();
+
+        let stale = Struct::from_iter([Some(Literal::int(7)), Some(Literal::float(0.1_f32)), None]);
+        assert_eq!(
+            spec.resolve(&promoted, stale).unwrap(),
+            Struct::from_iter([
+                Some(Literal::long(7)),
+                Some(Literal::double(f64::from(0.1_f32))),
+                None,
+            ])
+        );
+
+        let current = Struct::from_iter([
+            Some(Literal::long(7)),
+            Some(Literal::double(0.1)),
+            Some(Literal::string("s")),
+        ]);
+        assert_eq!(spec.resolve(&promoted, current.clone()).unwrap(), current);
+    }
+
+    /// A value written before its source column was promoted renders under
+    /// the promoted type once resolved: a `float` widened to `double` prints
+    /// as Java does.
+    #[test]
+    fn test_resolve_then_partition_to_path_matches_java() {
+        let written = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "f", Type::Primitive(PrimitiveType::Float)).into(),
+            ])
+            .build()
+            .unwrap();
+        let spec = PartitionSpec::builder(written)
+            .add_partition_field("f", "f", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let promoted: SchemaRef = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "f", Type::Primitive(PrimitiveType::Double)).into(),
+            ])
+            .build()
+            .unwrap()
+            .into();
+
+        let stale = Struct::from_iter([Some(Literal::float(0.1_f32))]);
+        let resolved = spec.resolve(&promoted, stale).unwrap();
+        // Not exact in f32: the widened double is rendered.
+        assert_eq!(
+            spec.partition_to_path(&resolved, promoted),
+            "f=0.10000000149011612"
         );
     }
 

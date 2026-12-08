@@ -24,8 +24,6 @@
 //! The resulting snapshot uses [`Operation::Replace`] to indicate that files
 //! were reorganised without changing the data.
 
-use std::collections::HashMap;
-
 use async_trait::async_trait;
 
 use crate::error::{Result, invalid_data};
@@ -174,16 +172,14 @@ impl TransactionAction for RewriteFilesAction {
     type State = MergingSnapshotProducer;
 
     fn new_state(&self) -> MergingSnapshotProducer {
-        MergingSnapshotProducer::new(MergingIntent {
-            commit_uuid: None,
-            operation: Operation::Replace,
-            snapshot_properties: HashMap::new(),
-            added_data_files: self.added_data_files.clone(),
-            added_delete_files: Vec::new(),
-            removed_data_files: self.deleted_data_files.clone(),
-            removed_delete_files: Vec::new(),
-            truncate_full_table: false,
-        })
+        MergingSnapshotProducer::new(
+            MergingIntent::builder()
+                .operation(Operation::Replace)
+                .added_data_files(self.added_data_files.clone())
+                .removed_data_files(self.deleted_data_files.clone())
+                .fail_missing_delete_paths(true)
+                .build(),
+        )
     }
 
     async fn commit(

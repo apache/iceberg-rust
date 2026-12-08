@@ -35,6 +35,7 @@ use std::collections::{HashMap, HashSet};
 
 use futures::TryStreamExt;
 use futures::stream::FuturesUnordered;
+use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
 use crate::error::{Result, invalid_data};
@@ -180,6 +181,39 @@ pub(crate) async fn current_manifests(table: &Table) -> Result<Vec<ManifestFile>
         .collect())
 }
 
+/// What one attempt writes metadata files against: the table the attempt
+/// commits to, the identity every path carries, and the counters that keep
+/// paths unique across attempts.
+///
+/// Borrowed from the producer for one `apply`, so a helper cannot hold a stale
+/// table across attempts, and every file written is recorded as owned by the
+/// helper that allocates its path.
+pub(crate) struct AttemptContext<'a> {
+    pub(crate) table: &'a Table,
+    pub(crate) snapshot_id: i64,
+    pub(crate) commit_uuid: Uuid,
+    /// Numbers every manifest the producer writes. Never reset, so paths never
+    /// collide across attempts.
+    pub(crate) manifest_counter: &'a mut u64,
+    /// Metadata files the producer wrote; consumed by terminal cleanup.
+    pub(crate) owned_artifacts: &'a mut HashSet<String>,
+}
+
+impl AttemptContext<'_> {
+    pub(crate) fn format_version(&self) -> FormatVersion {
+        self.table.metadata().format_version()
+    }
+
+    /// Allocates the next manifest path and records it as owned before
+    /// anything is written, so a partial write is still cleaned up.
+    pub(crate) fn next_manifest_path(&mut self) -> Result<String> {
+        let path = manifest_path(self.table, self.commit_uuid, *self.manifest_counter)?;
+        *self.manifest_counter += 1;
+        self.owned_artifacts.insert(path.clone());
+        Ok(path)
+    }
+}
+
 /// The manifests a producer wrote for one execution's added files.
 ///
 /// Reusable while the table's format version is unchanged. Per spec, sequence
@@ -187,23 +221,55 @@ pub(crate) async fn current_manifests(table: &Table) -> Result<Vec<ManifestFile>
 /// concurrent upgrade cannot carry the v2 sequence number a retry assigns and
 /// must be rewritten. The schema is not a guard: the manifest's embedded schema
 /// describes the files it was written for, which do not change. Nor is the
-/// default partition spec: the files name their own spec, which stays valid.
+/// default partition spec: the files name their own spec, which stays valid as
+/// long as the table still has it; see [`Self::check_partition_specs`].
+#[derive(TypedBuilder)]
 pub(crate) struct AddedManifests {
     /// One per content type today. Several once added files are grouped by
     /// partition spec (#3500) or rolled over at a target size (#3499).
-    pub manifests: Vec<ManifestFile>,
-    pub format_version: FormatVersion,
+    manifests: Vec<ManifestFile>,
+    format_version: FormatVersion,
+}
+
+impl AddedManifests {
+    pub(crate) fn manifests(&self) -> &[ManifestFile] {
+        &self.manifests
+    }
+
+    pub(crate) fn format_version(&self) -> FormatVersion {
+        self.format_version
+    }
+
+    /// Fails if a partition spec these manifests were written under is no
+    /// longer in `table`: a concurrent commit removed it, so a retry rebased
+    /// onto that table cannot carry them.
+    pub(crate) fn check_partition_specs(&self, table: &Table) -> Result<()> {
+        for manifest in &self.manifests {
+            if table
+                .metadata()
+                .partition_spec_by_id(manifest.partition_spec_id)
+                .is_none()
+            {
+                return Err(invalid_data!(
+                    "Cannot find partition spec {} for cached manifest {}",
+                    manifest.partition_spec_id,
+                    manifest.manifest_path
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Writes one manifest at `path` holding `files` as `Added` entries, all of
 /// which must belong to `partition_spec_id`, and returns its manifest-list entry.
-pub(crate) async fn write_added_manifest(
+pub(crate) async fn write_added_manifest<'a>(
     table: &Table,
     path: String,
     snapshot_id: i64,
     content: ManifestContentType,
     partition_spec_id: i32,
-    files: &[DataFile],
+    files: impl IntoIterator<Item = &'a DataFile>,
 ) -> Result<ManifestFile> {
     let metadata = table.metadata();
     let partition_spec = metadata
@@ -315,24 +381,50 @@ fn build_summary(
     );
 
     for data_file in added_files {
+        let partition_spec = metadata
+            .partition_spec_by_id(data_file.partition_spec_id)
+            .ok_or_else(|| {
+                invalid_data!("Unknown partition spec id {}", data_file.partition_spec_id)
+            })?;
         collector.add_file(
             data_file,
             metadata.current_schema().clone(),
-            metadata.default_partition_spec().clone(),
+            partition_spec.clone(),
         );
     }
 
+    let mut schemas_by_spec = HashMap::new();
     for data_file in removed_files.iter().chain(removed_delete_files) {
         let partition_spec = metadata
             .partition_spec_by_id(data_file.partition_spec_id)
             .ok_or_else(|| {
                 invalid_data!("Unknown partition spec id {}", data_file.partition_spec_id)
             })?;
-        collector.remove_file(
-            data_file,
-            metadata.current_schema().clone(),
-            partition_spec.clone(),
-        );
+        // A dropped source column keeps its type, such as a decimal's scale, only in an
+        // older schema.
+        let schema = schemas_by_spec
+            .entry(data_file.partition_spec_id)
+            .or_insert_with(|| {
+                metadata
+                    .schemas_iter()
+                    .filter(|schema| {
+                        let mut source_ids = partition_spec.fields().iter().map(|f| f.source_id);
+                        source_ids.all(|id| schema.field_by_id(id).is_some())
+                    })
+                    .max_by_key(|schema| schema.schema_id())
+                    .unwrap_or(metadata.current_schema())
+                    .clone()
+            });
+        // The partition value keeps the literal type it was written with; the
+        // summary key renders it under the type the schema declares now.
+        let partition = partition_spec.resolve(schema, data_file.partition().clone())?;
+        if &partition == data_file.partition() {
+            collector.remove_file(data_file, schema.clone(), partition_spec.clone());
+        } else {
+            let mut resolved = data_file.clone();
+            resolved.partition = partition;
+            collector.remove_file(&resolved, schema.clone(), partition_spec.clone());
+        }
     }
 
     properties.extend(collector.build());
@@ -497,14 +589,17 @@ pub(crate) async fn write_snapshot_commit(
         })
         .unwrap_or_default();
 
+    // `SetSnapshotRef` replaces the whole reference, so keep the retention of `main`, as Java does.
+    let main_retention = match metadata.refs.get(MAIN_BRANCH) {
+        Some(main) if main.is_branch() => main.retention.clone(),
+        _ => SnapshotRetention::branch(None, None, None),
+    };
+
     updates.extend([
         TableUpdate::AddSnapshot { snapshot },
         TableUpdate::SetSnapshotRef {
             ref_name: MAIN_BRANCH.to_string(),
-            reference: SnapshotReference::new(
-                snapshot_id,
-                SnapshotRetention::branch(None, None, None),
-            ),
+            reference: SnapshotReference::new(snapshot_id, main_retention),
         },
     ]);
 
@@ -522,83 +617,49 @@ pub(crate) async fn write_snapshot_commit(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
     use uuid::Uuid;
 
-    use super::simple::{AppendIntent, SimpleSnapshotProducer};
     use super::*;
+    use crate::ErrorKind;
     use crate::spec::{
         DataContentType, DataFileBuilder, Literal, Manifest, NestedField, PartitionSpec,
-        PrimitiveType, Schema, SnapshotRef, Transform, Type,
+        PrimitiveType, Schema, SortOrder, TableMetadataBuilder, Transform, Type,
     };
+    use crate::test_utils::{append_to, data_file};
     use crate::transaction::tests::make_v2_minimal_table;
-    use crate::{ErrorKind, TableUpdate};
-
-    pub(super) fn data_file(table: &Table, path: &str, record_count: u64) -> DataFile {
-        DataFileBuilder::default()
-            .content(DataContentType::Data)
-            .file_path(path.to_string())
-            .file_format(DataFileFormat::Parquet)
-            .file_size_in_bytes(100)
-            .record_count(record_count)
-            .partition_spec_id(table.metadata().default_partition_spec_id())
-            .partition(Struct::from_iter([Some(Literal::long(300))]))
-            .build()
-            .unwrap()
-    }
 
     fn deleted_file(table: &Table) -> DataFile {
         data_file(table, "test/deleted.parquet", 2)
     }
 
-    /// Commits `data_files` to `table` through a fresh producer, returning the
-    /// table with that snapshot as current.
-    pub(super) async fn append_to(table: &Table, data_files: Vec<DataFile>) -> Table {
-        let mut producer = SimpleSnapshotProducer::new(AppendIntent {
-            commit_uuid: None,
-            snapshot_properties: HashMap::new(),
-            data_files,
-        });
-        let commit = producer.apply(table).await.unwrap();
-        with_snapshot(table, added_snapshot(commit))
-    }
-
-    /// Extracts the snapshot an `ActionCommit` adds.
-    pub(super) fn added_snapshot(mut commit: ActionCommit) -> SnapshotRef {
-        commit
-            .take_updates()
-            .into_iter()
-            .find_map(|u| match u {
-                TableUpdate::AddSnapshot { snapshot } => Some(SnapshotRef::new(snapshot)),
-                _ => None,
-            })
-            .expect("commit should add a snapshot")
-    }
-
-    /// Returns `table` with `snapshot` added and set as current, as a local
-    /// `TableCommit::apply` would.
-    pub(super) fn with_snapshot(table: &Table, snapshot: SnapshotRef) -> Table {
+    #[tokio::test]
+    async fn test_commit_keeps_main_branch_retention() {
+        let table = make_v2_minimal_table();
+        let table = append_to(&table, vec![data_file(&table, "test/1.parquet", 1)]).await;
+        let retention =
+            SnapshotRetention::branch(Some(9), Some(3_456_000_000), Some(2_592_000_000));
+        let main = SnapshotReference::new(
+            table.metadata().current_snapshot_id().unwrap(),
+            retention.clone(),
+        );
         let metadata = table
             .metadata()
             .clone()
             .into_builder(None)
-            .add_snapshot(snapshot.as_ref().clone())
-            .unwrap()
-            .set_ref(
-                MAIN_BRANCH,
-                SnapshotReference::new(
-                    snapshot.snapshot_id(),
-                    SnapshotRetention::branch(None, None, None),
-                ),
-            )
+            .set_ref(MAIN_BRANCH, main)
             .unwrap()
             .build()
             .unwrap()
             .metadata;
-        table.clone().with_metadata(Arc::new(metadata))
+        let table = table.with_metadata(Arc::new(metadata));
+
+        let table = append_to(&table, vec![data_file(&table, "test/2.parquet", 1)]).await;
+
+        assert_eq!(table.metadata().refs[MAIN_BRANCH].retention, retention);
     }
 
     #[tokio::test]
@@ -660,6 +721,142 @@ pub(crate) mod tests {
         assert_eq!(properties.get("deleted-data-files").unwrap(), "1");
         assert_eq!(properties.get("deleted-records").unwrap(), "2");
         assert_eq!(properties.get("removed-files-size").unwrap(), "100");
+    }
+
+    /// A partition value written before its source column was promoted keeps
+    /// the old literal type. The summary key renders it under the promoted
+    /// type: a `float` widened to `double` prints as Java does.
+    #[test]
+    fn test_summary_renders_partition_value_under_promoted_type() {
+        let f = |ty| Arc::new(NestedField::required(1, "f", Type::Primitive(ty)));
+        let schema = |fields: Vec<_>| Schema::builder().with_fields(fields).build().unwrap();
+        let base = schema(vec![f(PrimitiveType::Float)]);
+        let spec = PartitionSpec::builder(base.clone())
+            .add_partition_field("f", "f", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let table = make_v2_minimal_table();
+        let metadata = TableMetadataBuilder::new(
+            base,
+            spec,
+            SortOrder::unsorted_order(),
+            table.metadata().location().to_string(),
+            FormatVersion::V2,
+            HashMap::from([(
+                TableProperties::PROPERTY_WRITE_PARTITION_SUMMARY_LIMIT.to_string(),
+                "10".to_string(),
+            )]),
+        )
+        .unwrap()
+        .add_current_schema(schema(vec![f(PrimitiveType::Double)]))
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = table.with_metadata(Arc::new(metadata));
+        let deleted = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/deleted.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(2)
+            .partition_spec_id(0)
+            .partition(Struct::from_iter([Some(Literal::float(0.1_f32))]))
+            .build()
+            .unwrap();
+
+        let summary = build_summary(
+            &table,
+            Operation::Delete,
+            HashMap::new(),
+            &[],
+            &[deleted],
+            &[],
+            false,
+        )
+        .unwrap();
+
+        // Not exact in f32: the widened double is rendered, as Java does.
+        assert!(
+            summary
+                .additional_properties
+                .contains_key("partitions.f=0.10000000149011612"),
+            "{:?}",
+            summary.additional_properties
+        );
+    }
+
+    #[test]
+    fn test_summary_keeps_decimal_scale_of_dropped_partition_source() {
+        let decimal = PrimitiveType::Decimal {
+            precision: 9,
+            scale: 2,
+        };
+        let d = Arc::new(NestedField::required(1, "d", Type::Primitive(decimal)));
+        let x = |ty| Arc::new(NestedField::required(2, "x", Type::Primitive(ty)));
+        let schema = |fields: Vec<_>| Schema::builder().with_fields(fields).build().unwrap();
+        let base = schema(vec![d.clone(), x(PrimitiveType::Int)]);
+        let spec = PartitionSpec::builder(base.clone())
+            .add_partition_field("d", "d", Transform::Identity)
+            .unwrap()
+            .add_partition_field("x", "x", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let table = make_v2_minimal_table();
+        let metadata = TableMetadataBuilder::new(
+            base,
+            spec,
+            SortOrder::unsorted_order(),
+            table.metadata().location().to_string(),
+            FormatVersion::V2,
+            HashMap::from([(
+                TableProperties::PROPERTY_WRITE_PARTITION_SUMMARY_LIMIT.to_string(),
+                "10".to_string(),
+            )]),
+        )
+        .unwrap()
+        .add_current_schema(schema(vec![d, x(PrimitiveType::Long)]))
+        .unwrap()
+        .add_default_partition_spec(Default::default())
+        .unwrap()
+        .add_current_schema(schema(vec![x(PrimitiveType::Long)]))
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = table.with_metadata(Arc::new(metadata));
+        let deleted = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/deleted.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(2)
+            .partition_spec_id(0)
+            .partition(Struct::from_iter([
+                Some(Literal::decimal(123)),
+                Some(Literal::int(5)),
+            ]))
+            .build()
+            .unwrap();
+
+        let summary = build_summary(
+            &table,
+            Operation::Delete,
+            HashMap::new(),
+            &[],
+            &[deleted],
+            &[],
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            summary
+                .additional_properties
+                .contains_key("partitions.d=1.23/x=5")
+        );
     }
 
     #[cfg(debug_assertions)]
