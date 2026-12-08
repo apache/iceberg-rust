@@ -296,6 +296,8 @@ pub(crate) fn deserialize_unexpected_catalog_error(
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::catalog::RestCatalogTestFixture;
 
@@ -385,28 +387,25 @@ mod tests {
         assert!(!err.contains("leaked"), "{err}");
     }
 
-    #[test]
-    fn test_unexpected_error_redacts_json_body_and_keeps_text_body() {
-        for (body, expected) in [
-            (
-                r#"{"config": {"s3.secret-access-key": "vended-secret-key"}}"#,
-                r#"{"config":{"s3.secret-access-key":"[REDACTED]"}}"#,
-            ),
-            (
-                "<html>502 Bad Gateway</html>",
-                "<html>502 Bad Gateway</html>",
-            ),
-        ] {
-            let response = HttpResponse::new(
-                http::StatusCode::CREATED,
-                HeaderMap::new(),
-                body.as_bytes().to_vec(),
-            );
+    #[rstest]
+    #[case::json_body(
+        r#"{"config": {"s3.secret-access-key": "vended-secret-key"}}"#,
+        r#"{"config":{"s3.secret-access-key":"[REDACTED]"}}"#
+    )]
+    #[case::text_body("<html>502 Bad Gateway</html>", "<html>502 Bad Gateway</html>")]
+    fn test_unexpected_error_redacts_json_body_and_keeps_text_body(
+        #[case] body: &str,
+        #[case] expected: &str,
+    ) {
+        let response = HttpResponse::new(
+            http::StatusCode::CREATED,
+            HeaderMap::new(),
+            body.as_bytes().to_vec(),
+        );
 
-            let err = deserialize_unexpected_catalog_error(response, false).to_string();
+        let err = deserialize_unexpected_catalog_error(response, false).to_string();
 
-            assert!(err.contains(&format!("json: {expected}")), "{err}");
-        }
+        assert!(err.contains(&format!("json: {expected}")), "{err}");
     }
 
     #[test]
