@@ -31,7 +31,7 @@ use iceberg::io::{
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, Namespace, NamespaceIdent, Result, Runtime,
-    SessionCatalog, SessionContext, TableCommit, TableCreation, TableIdent,
+    SessionCatalog, SessionContext, TableCommit, TableCreation, TableIdent, UpdateTableResult,
 };
 use itertools::Itertools;
 use reqwest::{Client, Method, StatusCode, Url, header};
@@ -507,7 +507,7 @@ impl Catalog for RestCatalog {
             .await
     }
 
-    async fn update_table(&self, commit: TableCommit) -> Result<Table> {
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         self.inner.update_table(&self.session_context, commit).await
     }
 }
@@ -1254,7 +1254,7 @@ impl SessionCatalog for RestSessionCatalog {
         &self,
         context: &SessionContext,
         mut commit: TableCommit,
-    ) -> Result<Table> {
+    ) -> Result<UpdateTableResult> {
         let client = &self.client;
 
         let request = HttpRequest::build(
@@ -1312,20 +1312,10 @@ impl SessionCatalog for RestSessionCatalog {
             }
         };
 
-        let file_io = self
-            .load_file_io(Some(&response.metadata_location), None, None)
-            .await?;
-
-        let mut table_builder = Table::builder()
-            .identifier(commit.identifier().clone())
-            .file_io(file_io)
-            .metadata(response.metadata)
+        Ok(UpdateTableResult::builder()
             .metadata_location(response.metadata_location)
-            .runtime(self.runtime.clone());
-        if let Some(kms_client) = self.kms_client.clone() {
-            table_builder = table_builder.kms_client(kms_client);
-        }
-        table_builder.build()
+            .metadata(response.metadata)
+            .build())
     }
 }
 

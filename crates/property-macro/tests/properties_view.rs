@@ -198,3 +198,120 @@ fn property_view_reports_errors_when_the_corresponding_getter_is_called() {
     assert_eq!(location_error.message(), "value must not be empty");
     assert!(format!("{location_error}").contains("property: location"));
 }
+
+properties_view! {
+    #[derive(Debug)]
+    struct RequiredPropertiesView {
+        #[property(key = "uri", required, parse_with = parse_non_empty, getter)]
+        uri: String,
+
+        #[property(key = "port", required, getter)]
+        port: u16,
+
+        #[property(key = FORMAT, default = "parquet", getter)]
+        format: String,
+    }
+}
+
+#[test]
+fn property_view_required_fields_validate_lazily() {
+    let empty = HashMap::new();
+    let empty_view = RequiredPropertiesView::new(&empty);
+
+    assert_eq!(empty_view.format().unwrap(), "parquet");
+
+    let missing_uri = empty_view.uri().unwrap_err();
+    assert_eq!(
+        (missing_uri.kind(), missing_uri.message()),
+        (ErrorKind::DataInvalid, "Missing required property: uri")
+    );
+
+    let missing_port = empty_view.port().unwrap_err();
+    assert_eq!(
+        (missing_port.kind(), missing_port.message()),
+        (ErrorKind::DataInvalid, "Missing required property: port")
+    );
+
+    let configured = HashMap::from([
+        ("uri".to_string(), " 127.0.0.1:9083 ".to_string()),
+        ("port".to_string(), "9083".to_string()),
+    ]);
+    let view = RequiredPropertiesView::new(&configured);
+    assert_eq!(view.uri().unwrap(), "127.0.0.1:9083");
+    assert_eq!(view.port().unwrap(), 9083);
+
+    let invalid = HashMap::from([("uri".to_string(), "  ".to_string())]);
+    let invalid_view = RequiredPropertiesView::new(&invalid);
+    let empty_uri = invalid_view.uri().unwrap_err();
+    assert_eq!(
+        (empty_uri.kind(), empty_uri.message()),
+        (ErrorKind::DataInvalid, "value must not be empty")
+    );
+    assert!(format!("{empty_uri}").contains("property: uri"));
+}
+
+fn parse_required_alias(
+    properties: &HashMap<String, String>,
+    key: &str,
+    additional_keys: &[&str],
+) -> iceberg::Result<String> {
+    let value = properties
+        .get(key)
+        .or_else(|| additional_keys.iter().find_map(|alt| properties.get(*alt)))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::DataInvalid,
+                format!("Missing required property: {key}"),
+            )
+        })?;
+    parse_non_empty(value)
+}
+
+properties_view! {
+    #[derive(Debug)]
+    struct RequiredMultiKeyPropertiesView {
+        #[property(
+            key = "catalog.uri",
+            additional_keys = ["catalog_uri"],
+            required,
+            parse_properties_with = parse_required_alias,
+            getter
+        )]
+        uri: String,
+
+        #[property(key = FORMAT, default = "parquet", getter)]
+        format: String,
+    }
+}
+
+#[test]
+fn property_view_required_parse_properties_with_validates_lazily() {
+    let empty = HashMap::new();
+    let empty_view = RequiredMultiKeyPropertiesView::new(&empty);
+    assert_eq!(empty_view.format().unwrap(), "parquet");
+
+    let missing = empty_view.uri().unwrap_err();
+    assert_eq!(
+        (missing.kind(), missing.message()),
+        (
+            ErrorKind::DataInvalid,
+            "Missing required property: catalog.uri"
+        )
+    );
+
+    let legacy = HashMap::from([("catalog_uri".to_string(), " legacy ".to_string())]);
+    assert_eq!(
+        RequiredMultiKeyPropertiesView::new(&legacy).uri().unwrap(),
+        "legacy"
+    );
+
+    let invalid = HashMap::from([("catalog_uri".to_string(), "  ".to_string())]);
+    let error = RequiredMultiKeyPropertiesView::new(&invalid)
+        .uri()
+        .unwrap_err();
+    assert_eq!(
+        (error.kind(), error.message()),
+        (ErrorKind::DataInvalid, "value must not be empty")
+    );
+    assert!(format!("{error}").contains("property: catalog.uri"));
+}
