@@ -561,6 +561,8 @@ async fn test_missing_table_errors_are_table_not_found() -> Result<()> {
 
 #[tokio::test]
 async fn test_failed_create_removes_new_metadata() -> Result<()> {
+    use std::error::Error as _;
+
     let tempdir = tempfile::tempdir().unwrap();
     let catalog = get_local_catalog(tempdir.path()).await;
     let missing_namespace = NamespaceIdent::new(format!(
@@ -581,6 +583,12 @@ async fn test_failed_create_removes_new_metadata() -> Result<()> {
         .expect_err("creating a table in a missing namespace must fail");
 
     assert_eq!(error.kind(), ErrorKind::Unexpected);
+    let source = error
+        .source()
+        .and_then(|source| source.downcast_ref::<hive_metastore::Error>())
+        .expect("the definite HMS failure must remain the source");
+    assert!(!source.is_uncertain());
+    assert!(source.is_server());
     assert!(
         metadata_files(&table_location).is_empty(),
         "a definite create failure must delete the metadata written for that attempt"
