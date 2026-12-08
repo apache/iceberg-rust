@@ -21,7 +21,7 @@
 //! of transformed Arrow `RecordBatch`es.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -82,6 +82,7 @@ impl ArrowReader {
             row_group_filtering_enabled: self.options.row_group_filtering_enabled(),
             row_selection_enabled: self.options.row_selection_enabled(),
             bloom_filter_enabled: self.options.bloom_filter_enabled(),
+            row_filter_enabled: self.options.row_filter_enabled(),
             parquet_read_options: self.options.parquet_options().clone(),
             scan_metrics: scan_metrics.clone(),
             runtime: self.runtime,
@@ -138,6 +139,7 @@ struct FileScanTaskReader {
     row_group_filtering_enabled: bool,
     row_selection_enabled: bool,
     bloom_filter_enabled: bool,
+    row_filter_enabled: bool,
     parquet_read_options: ParquetReadOptions,
     scan_metrics: ScanMetrics,
     runtime: Runtime,
@@ -506,6 +508,13 @@ impl FileScanTaskReader {
 
         let delete_filter = delete_filter_rx.await.unwrap()?;
         let delete_predicate = delete_filter.build_equality_delete_predicate(&task).await?;
+        // Equality deletes are always applied by a row filter, even when the scan
+        // predicate is only used for pruning.
+        let delete_only_row_filter_predicate = if self.row_filter_enabled {
+            None
+        } else {
+            delete_predicate.clone()
+        };
 
         // In addition to the optional predicate supplied in the `FileScanTask`,
         // we also have an optional predicate resulting from equality delete files.
@@ -550,39 +559,43 @@ impl FileScanTaskReader {
         }
 
         if let Some(predicate) = final_predicate {
-            // Normalize NOT out of the predicate once for every consumer below. The
-            // conservative row-group and page-index evaluators cannot soundly negate
-            // a NOT node (negating a "might match" bound can prune matching rows, and
-            // the page-index evaluator rejects NOT outright). A FileScanTask built or
-            // deserialized outside TableScan carries an un-normalized predicate, so
-            // rewrite it here. Matches TableScan::with_filter.
-            let predicate = predicate.rewrite_not();
-
-            let (iceberg_field_ids, field_id_map) = ArrowReader::build_field_id_set_and_map(
-                record_batch_stream_builder.parquet_schema(),
-                record_batch_stream_builder.schema(),
-                &predicate,
+            let (predicate, iceberg_field_ids, field_id_map) = Self::resolve_predicate(
+                predicate,
+                &record_batch_stream_builder,
+                &task,
                 use_position_fallback,
             )?;
-            // Apply the residual before the row filter and every pruning layer below, so they all
-            // see the same predicate.
-            let predicate = residual_for_missing_fields(
-                predicate,
-                &iceberg_field_ids,
-                &field_id_map,
-                task.schema(),
-                task.partition_spec().map(Arc::as_ref),
-                task.partition(),
-            )?;
 
-            let row_filter = ArrowReader::get_row_filter(
-                &predicate,
-                record_batch_stream_builder.parquet_schema(),
-                &iceberg_field_ids,
-                &field_id_map,
-                task.schema(),
-            )?;
-            record_batch_stream_builder = record_batch_stream_builder.with_row_filter(row_filter);
+            let row_filter = if self.row_filter_enabled {
+                Some(ArrowReader::get_row_filter(
+                    &predicate,
+                    record_batch_stream_builder.parquet_schema(),
+                    &iceberg_field_ids,
+                    &field_id_map,
+                    task.schema(),
+                )?)
+            } else if let Some(delete_predicate) = delete_only_row_filter_predicate {
+                let (delete_predicate, delete_field_ids, delete_field_id_map) =
+                    Self::resolve_predicate(
+                        delete_predicate,
+                        &record_batch_stream_builder,
+                        &task,
+                        use_position_fallback,
+                    )?;
+                Some(ArrowReader::get_row_filter(
+                    &delete_predicate,
+                    record_batch_stream_builder.parquet_schema(),
+                    &delete_field_ids,
+                    &delete_field_id_map,
+                    task.schema(),
+                )?)
+            } else {
+                None
+            };
+            if let Some(row_filter) = row_filter {
+                record_batch_stream_builder =
+                    record_batch_stream_builder.with_row_filter(row_filter);
+            }
 
             if self.row_group_filtering_enabled {
                 let candidates = candidate_row_groups(
@@ -692,6 +705,41 @@ impl FileScanTaskReader {
         });
 
         Ok(Box::pin(record_batch_stream) as ArrowRecordBatchStream)
+    }
+
+    /// Prepares a predicate for this data file, returning it with the Iceberg field ids it
+    /// references and their Parquet leaf column indices.
+    fn resolve_predicate<T>(
+        predicate: BoundPredicate,
+        builder: &ParquetRecordBatchStreamBuilder<T>,
+        task: &FileScanTask,
+        use_position_fallback: bool,
+    ) -> Result<(BoundPredicate, HashSet<i32>, HashMap<i32, usize>)> {
+        // Normalize NOT out of the predicate once for every consumer. The
+        // conservative row-group and page-index evaluators cannot soundly negate
+        // a NOT node (negating a "might match" bound can prune matching rows, and
+        // the page-index evaluator rejects NOT outright). A FileScanTask built or
+        // deserialized outside TableScan carries an un-normalized predicate, so
+        // rewrite it here. Matches TableScan::with_filter.
+        let predicate = predicate.rewrite_not();
+
+        let (iceberg_field_ids, field_id_map) = ArrowReader::build_field_id_set_and_map(
+            builder.parquet_schema(),
+            builder.schema(),
+            &predicate,
+            use_position_fallback,
+        )?;
+        // Apply the residual before the row filter and every pruning layer, so they all
+        // see the same predicate.
+        let predicate = residual_for_missing_fields(
+            predicate,
+            &iceberg_field_ids,
+            &field_id_map,
+            task.schema(),
+            task.partition_spec().map(Arc::as_ref),
+            task.partition(),
+        )?;
+        Ok((predicate, iceberg_field_ids, field_id_map))
     }
 
     /// Applies all task-specific schema and virtual-column options, rebuilding the

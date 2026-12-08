@@ -79,6 +79,7 @@ pub fn iceberg::arrow::ArrowReaderOptions::batch_size(&self) -> core::option::Op
 pub fn iceberg::arrow::ArrowReaderOptions::bloom_filter_enabled(&self) -> bool
 pub fn iceberg::arrow::ArrowReaderOptions::data_file_concurrency_limit(&self) -> core::option::Option<usize>
 pub fn iceberg::arrow::ArrowReaderOptions::parquet_options(&self) -> &iceberg::arrow::ParquetReadOptions
+pub fn iceberg::arrow::ArrowReaderOptions::row_filter_enabled(&self) -> bool
 pub fn iceberg::arrow::ArrowReaderOptions::row_group_filtering_enabled(&self) -> bool
 pub fn iceberg::arrow::ArrowReaderOptions::row_selection_enabled(&self) -> bool
 impl core::clone::Clone for iceberg::arrow::ArrowReaderOptions

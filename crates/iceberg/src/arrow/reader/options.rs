@@ -61,6 +61,9 @@ pub struct ArrowReaderOptions {
     row_selection_enabled: bool,
     /// Whether to use bloom filters for row-group pruning.
     bloom_filter_enabled: bool,
+    /// Whether to apply the scan predicate as a Parquet row filter.
+    #[builder(default = true)]
+    row_filter_enabled: bool,
     /// I/O tuning applied when reading Parquet files.
     parquet_options: ParquetReadOptions,
 }
@@ -114,6 +117,21 @@ impl ArrowReaderOptions {
     /// column and row group. They can eliminate groups for equality and IN predicates.
     pub fn bloom_filter_enabled(&self) -> bool {
         self.bloom_filter_enabled
+    }
+
+    /// Returns whether the scan predicate is applied as a Parquet row filter.
+    ///
+    /// Enabled by default, so returned batches contain only matching rows. A row
+    /// filter fetches the predicate columns of each row group before the other
+    /// projected columns, which on object storage roughly doubles the range
+    /// requests per row group when most row groups contain matches.
+    ///
+    /// When disabled, the predicate still prunes row groups and, if enabled, pages,
+    /// but the remaining rows are returned unfiltered: the caller must apply the
+    /// predicate, for example in a query engine's own filter operator. Equality
+    /// deletes are applied either way.
+    pub fn row_filter_enabled(&self) -> bool {
+        self.row_filter_enabled
     }
 
     /// Returns the configured parquet options.
