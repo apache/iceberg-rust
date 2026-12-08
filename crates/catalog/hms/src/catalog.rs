@@ -215,6 +215,26 @@ fn map_table_not_found(table: &TableIdent) -> Error {
     )
 }
 
+/// Rejects a metadata path that already has an object before this create
+/// attempt writes anything.
+///
+/// This prevents overwriting an object observed at the generated path. It is
+/// not an atomic conditional create: FileIO has no put-if-absent operation, so
+/// an object appearing between this check and the write is not protected. The
+/// metadata path itself contains a fresh random UUID per attempt, which makes
+/// that window independent rather than a shared table path.
+async fn ensure_metadata_location_absent(file_io: &FileIO, metadata_location: &str) -> Result<()> {
+    if file_io.exists(metadata_location).await? {
+        return Err(Error::new(
+            ErrorKind::Unexpected,
+            format!(
+                "Metadata location {metadata_location} already exists; refusing to overwrite it"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// HMS catalog properties parsed from the `load` property map.
 #[derive(Debug, Properties)]
 pub(crate) struct HmsCatalogProperties {
@@ -335,12 +355,12 @@ impl HmsCatalog {
         self.file_io.clone()
     }
 
-    /// Deletes a metadata object that this catalog newly wrote, keeping the
+    /// Deletes a metadata object written by this create attempt, keeping the
     /// original create error as the caller's result.
-    async fn delete_metadata_if_new(&self, metadata_location: &str, existed: bool) {
-        if existed {
-            return;
-        }
+    ///
+    /// The caller must only use this for an object the current attempt wrote;
+    /// an object already observed before the write is rejected instead.
+    async fn delete_metadata_written_for_failed_create(&self, metadata_location: &str) {
         if let Err(error) = self.file_io.delete(metadata_location).await {
             warn!(
                 metadata_location,
@@ -604,21 +624,19 @@ impl Catalog for HmsCatalog {
             metadata.properties(),
         )?;
 
-        // The metadata path embeds a fresh random UUID per call, so concurrent
-        // creates of the same table never write the same object. Only a typed
-        // duplicate confirms HMS rejected the create without registering:
-        // any other application or server outcome may have applied the write,
-        // so its metadata must stay. A pre-existing object is never removed.
-        let metadata_existed = self.file_io.exists(&metadata_location_str).await?;
+        // Only a typed duplicate confirms HMS rejected the create without
+        // registering: any other application or server outcome may have
+        // applied the write, so its metadata must stay.
+        ensure_metadata_location_absent(&self.file_io, &metadata_location_str).await?;
         if let Err(error) = metadata.write_to(&self.file_io, &metadata_location).await {
-            self.delete_metadata_if_new(&metadata_location_str, metadata_existed)
+            self.delete_metadata_written_for_failed_create(&metadata_location_str)
                 .await;
             return Err(error);
         }
 
         if let Err(error) = self.client.create_table(&hive_table).await {
             if should_delete_metadata_after_create_error(&error) {
-                self.delete_metadata_if_new(&metadata_location_str, metadata_existed)
+                self.delete_metadata_written_for_failed_create(&metadata_location_str)
                     .await;
             }
             return Err(map_create_table_error(&table_ident, error));
@@ -796,7 +814,7 @@ mod tests {
 
     use hive_metastore::error::ServerError;
     use iceberg::TableCreation;
-    use iceberg::io::MemoryStorageFactory;
+    use iceberg::io::{LocalFsStorageFactory, MemoryStorageFactory};
     use iceberg::spec::{NestedField, PrimitiveType, Schema, TableMetadataBuilder, Type};
     use rstest::rstest;
 
@@ -982,6 +1000,31 @@ mod tests {
                 "a non-duplicate server rejection must keep the metadata: {error:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_observed_existing_metadata_path_is_not_overwritten() -> Result<()> {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata_path = tempdir.path().join("00000-known.metadata.json");
+        let original = b"original metadata";
+        std::fs::write(&metadata_path, original).unwrap();
+        let metadata_location = metadata_path.display().to_string();
+        let file_io = FileIOBuilder::new(Arc::new(LocalFsStorageFactory)).build();
+
+        let error = ensure_metadata_location_absent(&file_io, &metadata_location)
+            .await
+            .expect_err("an observed metadata object must be rejected");
+        assert_eq!(error.kind(), ErrorKind::Unexpected);
+        assert!(
+            error.message().contains(&metadata_location),
+            "the error must name the protected path: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&metadata_path).unwrap(),
+            original,
+            "the observed metadata object must not be modified"
+        );
+        Ok(())
     }
 
     #[test]
