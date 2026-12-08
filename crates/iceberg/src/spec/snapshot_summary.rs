@@ -348,6 +348,8 @@ fn is_deletion_vector(data_file: &DataFile) -> bool {
 
 /// The size of a file's content, as Java's `ScanTaskUtil.contentSizeInBytes`: for a
 /// deletion vector that is its blob, not the whole Puffin file it shares with others.
+/// A deletion vector without a valid `content_size_in_bytes` falls back to the file size
+/// instead of failing the commit. The read path rejects such a file.
 fn content_size_in_bytes(data_file: &DataFile) -> u64 {
     if is_deletion_vector(data_file)
         && let Some(size) = data_file
@@ -1008,6 +1010,14 @@ mod tests {
         let dv1 = position_delete(puffin, DataFileFormat::Puffin, 1000, Some(10), 1);
         let dv2 = position_delete(puffin, DataFileFormat::Puffin, 1000, Some(20), 2);
         let dv3 = position_delete(puffin, DataFileFormat::Puffin, 1000, Some(30), 3);
+        // A deletion vector without a content size counts its whole file.
+        let dv_without_size = position_delete(
+            "s3://bucket/data/other-deletes.puffin",
+            DataFileFormat::Puffin,
+            500,
+            None,
+            5,
+        );
         let pos_delete = position_delete(
             "s3://bucket/data/deletes.parquet",
             DataFileFormat::Parquet,
@@ -1017,7 +1027,7 @@ mod tests {
         );
 
         let mut collector = SnapshotSummaryCollector::default();
-        for file in [&dv1, &dv2, &pos_delete] {
+        for file in [&dv1, &dv2, &dv_without_size, &pos_delete] {
             collector.add_file(file, schema.clone(), partition_spec.clone());
         }
         collector.remove_file(&dv1, schema.clone(), partition_spec.clone());
@@ -1026,15 +1036,15 @@ mod tests {
         collector.merge(other);
 
         let props = collector.build();
-        assert_eq!(props.get(ADDED_FILE_SIZE).unwrap(), "160");
+        assert_eq!(props.get(ADDED_FILE_SIZE).unwrap(), "660");
         assert_eq!(props.get(REMOVED_FILE_SIZE).unwrap(), "10");
-        assert_eq!(props.get(ADDED_DVS).unwrap(), "3");
+        assert_eq!(props.get(ADDED_DVS).unwrap(), "4");
         assert_eq!(props.get(REMOVED_DVS).unwrap(), "1");
         assert_eq!(props.get(ADDED_POSITION_DELETE_FILES).unwrap(), "1");
         assert!(!props.contains_key(REMOVED_POSITION_DELETE_FILES));
-        assert_eq!(props.get(ADDED_DELETE_FILES).unwrap(), "4");
+        assert_eq!(props.get(ADDED_DELETE_FILES).unwrap(), "5");
         assert_eq!(props.get(REMOVED_DELETE_FILES).unwrap(), "1");
-        assert_eq!(props.get(ADDED_POSITION_DELETES).unwrap(), "10");
+        assert_eq!(props.get(ADDED_POSITION_DELETES).unwrap(), "15");
         assert_eq!(props.get(REMOVED_POSITION_DELETES).unwrap(), "1");
     }
 
