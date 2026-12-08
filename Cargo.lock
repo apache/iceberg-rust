@@ -2869,7 +2869,9 @@ dependencies = [
  "iceberg-property-macro",
  "iceberg-storage-opendal",
  "iceberg_test_utils",
+ "rstest",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]

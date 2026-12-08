@@ -16,7 +16,7 @@
 // under the License.
 
 use hive_metastore::Error as HmsError;
-use iceberg::Error;
+use iceberg::{Error, ErrorKind};
 
 /// Format an HMS client error into an iceberg error.
 ///

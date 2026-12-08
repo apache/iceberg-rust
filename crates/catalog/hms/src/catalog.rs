@@ -169,13 +169,17 @@ fn parse_timeout_secs(value: &str) -> Result<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
+fn namespace_already_exists_error(namespace: &NamespaceIdent, error: HmsError) -> Error {
+    Error::new(
+        ErrorKind::NamespaceAlreadyExists,
+        format!("Namespace {namespace:?} already exists"),
+    )
+    .with_source(error)
+}
+
 fn map_create_namespace_error(namespace: &NamespaceIdent, error: HmsError) -> Error {
     if error.is_already_exists() {
-        Error::new(
-            ErrorKind::NamespaceAlreadyExists,
-            format!("Namespace {namespace:?} already exists"),
-        )
-        .with_source(error)
+        namespace_already_exists_error(namespace, error)
     } else {
         from_hms_error(error)
     }
@@ -387,10 +391,19 @@ impl Catalog for HmsCatalog {
         }
         let database = convert_to_database(namespace, &properties)?;
 
-        self.client
-            .create_database(&database)
-            .await
-            .map_err(|error| map_create_namespace_error(namespace, error))?;
+        if let Err(error) = self.client.create_database(&database).await {
+            if error.is_already_exists() {
+                return Err(map_create_namespace_error(namespace, error));
+            }
+            // Hive backed by Derby can report the duplicate key constraint as
+            // a MetaException instead of AlreadyExistsException. Re-reading
+            // the namespace distinguishes that race from a genuine create
+            // failure without matching exception text.
+            if !error.is_uncertain() && self.namespace_exists(namespace).await.unwrap_or(false) {
+                return Err(namespace_already_exists_error(namespace, error));
+            }
+            return Err(from_hms_error(error));
+        }
 
         Ok(Namespace::with_properties(namespace.clone(), properties))
     }
@@ -887,10 +900,7 @@ mod tests {
     #[case::invalid(HMS_CATALOG_PROP_CONNECT_TIMEOUT, "ten")]
     #[case::zero(HMS_CATALOG_PROP_ATTEMPT_TIMEOUT, "0")]
     #[case::negative(HMS_CATALOG_PROP_REQUEST_TIMEOUT, "-1")]
-    fn test_catalog_rejects_invalid_timeout(
-        #[case] key: &str,
-        #[case] value: &str,
-    ) {
+    fn test_catalog_rejects_invalid_timeout(#[case] key: &str, #[case] value: &str) {
         let error = HmsCatalogProperties::from_properties(&HashMap::from([
             (
                 HMS_CATALOG_PROP_URI.to_string(),

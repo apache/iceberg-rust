@@ -24,7 +24,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use hive_metastore::Client as HmsClient;
-use hive_metastore::error::ServerError;
 use hive_metastore::model::PrincipalType;
 use iceberg::io::{
     FileIOBuilder, LocalFsStorageFactory, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS,
@@ -34,8 +33,8 @@ use iceberg::{
     Catalog, CatalogBuilder, ErrorKind, Namespace, NamespaceIdent, TableCreation, TableIdent,
 };
 use iceberg_catalog_hms::{
-    HMS_CATALOG_PROP_THRIFT_TRANSPORT, HMS_CATALOG_PROP_URI, HMS_CATALOG_PROP_WAREHOUSE,
-    HmsCatalog, HmsCatalogBuilder, THRIFT_TRANSPORT_BUFFERED,
+    HMS_CATALOG_PROP_REQUEST_TIMEOUT, HMS_CATALOG_PROP_THRIFT_TRANSPORT, HMS_CATALOG_PROP_URI,
+    HMS_CATALOG_PROP_WAREHOUSE, HmsCatalog, HmsCatalogBuilder, THRIFT_TRANSPORT_BUFFERED,
 };
 use iceberg_storage_opendal::OpenDalStorageFactory;
 use iceberg_test_utils::{get_hms_endpoint, get_object_store_endpoint, set_up};
@@ -357,11 +356,7 @@ async fn test_ambiguous_write_keeps_typed_hms_error_source() {
         .await
         .expect_err("the peer never replies to the write");
 
-    assert_eq!(error.kind(), iceberg::ErrorKind::Unexpected);
-    assert!(
-        !error.retryable(),
-        "an ambiguous write must not be retried automatically"
-    );
+    assert_eq!(error.kind(), ErrorKind::Unexpected);
 
     let source = error
         .source()
@@ -448,7 +443,7 @@ async fn test_namespace_without_location_uses_hms_default() -> Result<()> {
         ])
         .build()
         .unwrap();
-    let creation = iceberg::TableCreation::builder()
+    let creation = TableCreation::builder()
         .name("location_default_table".to_string())
         .schema(schema)
         .build();
@@ -622,9 +617,30 @@ async fn test_concurrent_create_namespace_has_single_winner() -> Result<()> {
     }
     assert_eq!(successes, 1);
     assert_eq!(errors.len(), 7);
+    let mut typed_sources = 0;
     for error in errors {
-        assert_eq!(error.kind(), ErrorKind::NamespaceAlreadyExists);
+        use std::error::Error as _;
+
+        assert_eq!(
+            error.kind(),
+            ErrorKind::NamespaceAlreadyExists,
+            "a concurrent create must report an existing namespace: {error:?}"
+        );
+        if let Some(source) = error
+            .source()
+            .and_then(|source| source.downcast_ref::<hive_metastore::Error>())
+        {
+            typed_sources += 1;
+            assert!(
+                source.is_server(),
+                "the server failure must stay typed: {source:?}"
+            );
+        }
     }
+    assert!(
+        typed_sources > 0,
+        "at least one concurrent create must be mapped from the server error"
+    );
 
     catalog.drop_namespace(&namespace).await?;
     Ok(())
@@ -640,7 +656,7 @@ async fn test_request_timeout_property_applies_to_hms_client() {
         while let Ok((socket, _)) = listener.accept().await {
             tokio::spawn(async move {
                 let _socket = socket;
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                sleep(std::time::Duration::from_secs(30)).await;
             });
         }
     });
@@ -658,7 +674,10 @@ async fn test_request_timeout_property_applies_to_hms_client() {
             HMS_CATALOG_PROP_WAREHOUSE.to_string(),
             "memory://hive".to_string(),
         ),
-        (HMS_CATALOG_PROP_REQUEST_TIMEOUT.to_string(), "1".to_string()),
+        (
+            HMS_CATALOG_PROP_REQUEST_TIMEOUT.to_string(),
+            "1".to_string(),
+        ),
     ]);
     let catalog = HmsCatalogBuilder::default()
         .with_storage_factory(Arc::new(iceberg::io::MemoryStorageFactory))

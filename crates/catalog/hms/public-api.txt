@@ -38,6 +38,9 @@ pub fn iceberg_catalog_hms::HmsCatalogBuilder::load(self, name: impl core::conve
 pub fn iceberg_catalog_hms::HmsCatalogBuilder::with_kms_client_factory(self, kms_client_factory: alloc::sync::Arc<dyn iceberg::encryption::kms::factory::KmsClientFactory>) -> Self
 pub fn iceberg_catalog_hms::HmsCatalogBuilder::with_runtime(self, runtime: iceberg::runtime::Runtime) -> Self
 pub fn iceberg_catalog_hms::HmsCatalogBuilder::with_storage_factory(self, storage_factory: alloc::sync::Arc<dyn iceberg::io::storage::StorageFactory>) -> Self
+pub const iceberg_catalog_hms::HMS_CATALOG_PROP_ATTEMPT_TIMEOUT: &str
+pub const iceberg_catalog_hms::HMS_CATALOG_PROP_CONNECT_TIMEOUT: &str
+pub const iceberg_catalog_hms::HMS_CATALOG_PROP_REQUEST_TIMEOUT: &str
 pub const iceberg_catalog_hms::HMS_CATALOG_PROP_THRIFT_TRANSPORT: &str
 pub const iceberg_catalog_hms::HMS_CATALOG_PROP_URI: &str
 pub const iceberg_catalog_hms::HMS_CATALOG_PROP_WAREHOUSE: &str

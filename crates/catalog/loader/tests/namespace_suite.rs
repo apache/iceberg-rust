@@ -23,7 +23,9 @@ mod common;
 
 use std::collections::HashMap;
 
-use common::{CatalogKind, assert_map_contains, cleanup_namespace_dyn, load_catalog, table_creation};
+use common::{
+    CatalogKind, assert_map_contains, cleanup_namespace_dyn, load_catalog, table_creation,
+};
 use iceberg::{ErrorKind, NamespaceIdent, Result};
 use iceberg_test_utils::normalize_test_name_with_parts;
 use rstest::rstest;

@@ -201,7 +201,7 @@ mod tests {
     use iceberg::encryption::kms::{KmsClientFactory, MemoryKmsClientFactory};
     use iceberg::io::{LocalFsStorageFactory, StorageFactory};
     use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalog, MemoryCatalogBuilder};
-    use iceberg::{CatalogBuilder, Result, Runtime};
+    use iceberg::{CatalogBuilder, ErrorKind, Result, Runtime};
     use sqlx::migrate::MigrateDatabase;
     use tempfile::TempDir;
 
