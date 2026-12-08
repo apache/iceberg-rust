@@ -197,6 +197,17 @@ fn map_create_table_error(table: &TableIdent, error: HmsError) -> Error {
     }
 }
 
+/// Whether an HMS create failure definitely means the table was not
+/// registered, so the metadata written for this attempt may be removed.
+///
+/// Only a typed duplicate is treated as a confirmed rejection. A generic
+/// server exception (for example `MetaException`), a timeout, or a transport
+/// failure does not prove the create did not apply, and its metadata must be
+/// preserved.
+fn should_delete_metadata_after_create_error(error: &HmsError) -> bool {
+    error.is_already_exists()
+}
+
 fn map_table_not_found(table: &TableIdent) -> Error {
     Error::new(
         ErrorKind::TableNotFound,
@@ -392,17 +403,7 @@ impl Catalog for HmsCatalog {
         let database = convert_to_database(namespace, &properties)?;
 
         if let Err(error) = self.client.create_database(&database).await {
-            if error.is_already_exists() {
-                return Err(map_create_namespace_error(namespace, error));
-            }
-            // Hive backed by Derby can report the duplicate key constraint as
-            // a MetaException instead of AlreadyExistsException. Re-reading
-            // the namespace distinguishes that race from a genuine create
-            // failure without matching exception text.
-            if !error.is_uncertain() && self.namespace_exists(namespace).await.unwrap_or(false) {
-                return Err(namespace_already_exists_error(namespace, error));
-            }
-            return Err(from_hms_error(error));
+            return Err(map_create_namespace_error(namespace, error));
         }
 
         Ok(Namespace::with_properties(namespace.clone(), properties))
@@ -603,9 +604,11 @@ impl Catalog for HmsCatalog {
             metadata.properties(),
         )?;
 
-        // Only a metadata object this operation created may be removed on a
-        // definite create failure. An object that already existed may belong
-        // to another table.
+        // The metadata path embeds a fresh random UUID per call, so concurrent
+        // creates of the same table never write the same object. Only a typed
+        // duplicate confirms HMS rejected the create without registering:
+        // any other application or server outcome may have applied the write,
+        // so its metadata must stay. A pre-existing object is never removed.
         let metadata_existed = self.file_io.exists(&metadata_location_str).await?;
         if let Err(error) = metadata.write_to(&self.file_io, &metadata_location).await {
             self.delete_metadata_if_new(&metadata_location_str, metadata_existed)
@@ -614,7 +617,7 @@ impl Catalog for HmsCatalog {
         }
 
         if let Err(error) = self.client.create_table(&hive_table).await {
-            if !error.is_uncertain() {
+            if should_delete_metadata_after_create_error(&error) {
                 self.delete_metadata_if_new(&metadata_location_str, metadata_existed)
                     .await;
             }
@@ -792,7 +795,9 @@ mod tests {
     use std::sync::Mutex;
 
     use hive_metastore::error::ServerError;
+    use iceberg::TableCreation;
     use iceberg::io::MemoryStorageFactory;
+    use iceberg::spec::{NestedField, PrimitiveType, Schema, TableMetadataBuilder, Type};
     use rstest::rstest;
 
     use super::*;
@@ -951,6 +956,59 @@ mod tests {
             .and_then(|source| source.downcast_ref::<HmsError>())
             .expect("the typed HMS error must remain the source");
         assert!(source.is_already_exists());
+    }
+
+    #[test]
+    fn test_metadata_deletion_disposition_is_confirmed_duplicate_only() {
+        let duplicate = HmsError::from(ServerError::AlreadyExistsException {
+            message: "Table db.tbl already exists".to_string(),
+        });
+        assert!(should_delete_metadata_after_create_error(&duplicate));
+
+        for error in [
+            ServerError::MetaException {
+                message: "generic application error".to_string(),
+            },
+            ServerError::NoSuchObjectException {
+                message: "db does not exist".to_string(),
+            },
+            ServerError::InvalidOperationException {
+                message: "cannot create".to_string(),
+            },
+        ] {
+            let error = HmsError::from(error);
+            assert!(
+                !should_delete_metadata_after_create_error(&error),
+                "a non-duplicate server rejection must keep the metadata: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_metadata_location_is_unique_per_create() -> Result<()> {
+        let schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::required(1, "foo", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()?;
+        let creation = TableCreation::builder()
+            .name("t".to_string())
+            .location("s3a://bucket/t".to_string())
+            .schema(schema)
+            .properties(HashMap::new())
+            .build();
+        let metadata = TableMetadataBuilder::from_table_creation(creation)?
+            .build()?
+            .metadata;
+
+        let first = MetadataLocation::try_new_with_metadata(&metadata)?.to_string();
+        let second = MetadataLocation::try_new_with_metadata(&metadata)?.to_string();
+        assert_ne!(
+            first, second,
+            "each create attempt must target a fresh metadata object"
+        );
+        Ok(())
     }
 
     #[rstest]

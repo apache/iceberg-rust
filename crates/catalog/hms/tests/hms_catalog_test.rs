@@ -560,7 +560,7 @@ async fn test_missing_table_errors_are_table_not_found() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_failed_create_removes_new_metadata() -> Result<()> {
+async fn test_unclear_create_failure_keeps_new_metadata() -> Result<()> {
     use std::error::Error as _;
 
     let tempdir = tempfile::tempdir().unwrap();
@@ -586,12 +586,17 @@ async fn test_failed_create_removes_new_metadata() -> Result<()> {
     let source = error
         .source()
         .and_then(|source| source.downcast_ref::<hive_metastore::Error>())
-        .expect("the definite HMS failure must remain the source");
+        .expect("the HMS rejection must remain the source");
     assert!(!source.is_uncertain());
     assert!(source.is_server());
     assert!(
-        metadata_files(&table_location).is_empty(),
-        "a definite create failure must delete the metadata written for that attempt"
+        !source.is_already_exists(),
+        "a missing namespace is not a duplicate rejection"
+    );
+    assert_eq!(
+        metadata_files(&table_location).len(),
+        1,
+        "a rejection that is not a confirmed duplicate must keep its metadata"
     );
     Ok(())
 }
@@ -625,30 +630,38 @@ async fn test_concurrent_create_namespace_has_single_winner() -> Result<()> {
     }
     assert_eq!(successes, 1);
     assert_eq!(errors.len(), 7);
-    let mut typed_sources = 0;
     for error in errors {
         use std::error::Error as _;
 
-        assert_eq!(
-            error.kind(),
-            ErrorKind::NamespaceAlreadyExists,
-            "a concurrent create must report an existing namespace: {error:?}"
-        );
-        if let Some(source) = error
-            .source()
-            .and_then(|source| source.downcast_ref::<hive_metastore::Error>())
-        {
-            typed_sources += 1;
-            assert!(
-                source.is_server(),
-                "the server failure must stay typed: {source:?}"
-            );
+        match error.kind() {
+            ErrorKind::NamespaceAlreadyExists => {
+                // The loser may have lost the pre-check, or reached HMS and
+                // gotten a typed AlreadyExistsException.
+                if let Some(source) = error
+                    .source()
+                    .and_then(|source| source.downcast_ref::<hive_metastore::Error>())
+                {
+                    assert!(
+                        source.is_already_exists(),
+                        "a duplicate mapped from HMS must stay typed: {source:?}"
+                    );
+                }
+            }
+            ErrorKind::Unexpected => {
+                // A Derby-backed Hive can report the race as a MetaException;
+                // the status is then unclear and the typed source must stay.
+                let source = error
+                    .source()
+                    .and_then(|source| source.downcast_ref::<hive_metastore::Error>())
+                    .expect("an Unexpected create failure must keep its HMS source");
+                assert!(
+                    source.is_server(),
+                    "the server failure must stay typed: {source:?}"
+                );
+            }
+            other => panic!("unexpected concurrent create error kind: {other:?}"),
         }
     }
-    assert!(
-        typed_sources > 0,
-        "at least one concurrent create must be mapped from the server error"
-    );
 
     catalog.drop_namespace(&namespace).await?;
     Ok(())
