@@ -559,7 +559,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let rebased = base.with_metadata(std::sync::Arc::new(metadata));
+        let rebased = base.with_metadata(std::sync::Arc::new(metadata)).unwrap();
         let err = producer
             .apply(&rebased)
             .await
@@ -649,7 +649,9 @@ mod tests {
                 .build()
                 .unwrap()
                 .metadata;
-            s1.clone().with_metadata(std::sync::Arc::new(metadata))
+            s1.clone()
+                .with_metadata(std::sync::Arc::new(metadata))
+                .unwrap()
         };
 
         let err = producer
@@ -814,7 +816,10 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let evolved = table.clone().with_metadata(std::sync::Arc::new(metadata));
+        let evolved = table
+            .clone()
+            .with_metadata(std::sync::Arc::new(metadata))
+            .unwrap();
         assert_ne!(
             evolved.metadata().current_schema_id(),
             table.metadata().current_schema_id()
@@ -937,7 +942,10 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let promoted = table.clone().with_metadata(std::sync::Arc::new(metadata));
+        let promoted = table
+            .clone()
+            .with_metadata(std::sync::Arc::new(metadata))
+            .unwrap();
 
         let mut i = intent(Operation::Delete);
         i.removed_data_files = vec![int_file("test/a.parquet")];
@@ -1330,7 +1338,10 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let upgraded = table.clone().with_metadata(std::sync::Arc::new(metadata));
+        let upgraded = table
+            .clone()
+            .with_metadata(std::sync::Arc::new(metadata))
+            .unwrap();
 
         let mut second = producer.apply(&upgraded).await.unwrap();
         let second = added_snapshot(&mut second);
