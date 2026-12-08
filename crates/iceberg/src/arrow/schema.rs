@@ -104,6 +104,78 @@ impl ExtensionType for VariantExtensionType {
     }
 }
 
+/// Whether `field` carries the [`VariantExtensionType`].
+pub(crate) fn is_variant_field(field: &Field) -> bool {
+    field.extension_type_name() == Some(VariantExtensionType::NAME)
+}
+
+/// Whether `data_type` can hold a variant's `metadata` or `value` bytes.
+fn is_variant_binary(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => true,
+        DataType::Dictionary(_, value_type) => is_variant_binary(value_type),
+        _ => false,
+    }
+}
+
+/// Makes sure that `field` stores a variant as a group with a required `metadata` and a
+/// `value`. A shredded group also has a `typed_value`, and can omit `value`. The function
+/// finds the fields by name.
+///
+/// # Errors
+///
+/// Returns `DataInvalid` if the group has a different layout. The function does not examine
+/// the contents of `typed_value`. The reader examines them when it unshreds the rows.
+pub(crate) fn validate_variant_storage(field: &Field, variant_field_id: i32) -> Result<()> {
+    let invalid = |problem: String| {
+        invalid_data!(
+            "Variant column `{}` (field id {variant_field_id}) {problem}",
+            field.name()
+        )
+    };
+    let DataType::Struct(subfields) = field.data_type() else {
+        return Err(invalid(format!(
+            "must be stored as a group, found {}",
+            field.data_type()
+        )));
+    };
+    let shredded = subfields.find("typed_value").is_some();
+    for name in ["metadata", "value"] {
+        match subfields.find(name) {
+            Some((_, subfield)) if !is_variant_binary(subfield.data_type()) => {
+                return Err(invalid(format!(
+                    "has a non-binary `{name}` field: {}",
+                    subfield.data_type()
+                )));
+            }
+            // The Parquet and Arrow variant specs require `metadata`, and the table type reads
+            // it as non-nullable.
+            Some((_, subfield)) if name == "metadata" && subfield.is_nullable() => {
+                return Err(invalid(
+                    "has an optional `metadata` field, which must be required".to_string(),
+                ));
+            }
+            Some(_) => {}
+            // The shredding spec lets a writer omit `value` if `typed_value` holds all values.
+            None if shredded && name == "value" => {}
+            None => return Err(invalid(format!("is missing the `{name}` field"))),
+        }
+    }
+    let known = ["metadata", "value", "typed_value"]
+        .into_iter()
+        .filter(|name| subfields.find(name).is_some())
+        .count();
+    if subfields.len() != known {
+        let names = if shredded {
+            "`metadata`, `value` and `typed_value`"
+        } else {
+            "`metadata` and `value`"
+        };
+        return Err(invalid(format!("has fields other than {names}")));
+    }
+    Ok(())
+}
+
 fn to_arrow_wkb_edges(algorithm: EdgeInterpolationAlgorithm) -> WkbEdges {
     match algorithm {
         EdgeInterpolationAlgorithm::Spherical => WkbEdges::Spherical,
@@ -155,6 +227,10 @@ fn iceberg_crs_from_wkb_metadata(metadata: &WkbMetadata) -> Result<String> {
             "Geospatial CRS metadata must be a string or PROJJSON object",
         )),
     }
+}
+
+fn arrow_crs_from_iceberg(crs: &str) -> Option<&str> {
+    (!crs.eq_ignore_ascii_case(UNSET_GEOSPATIAL_CRS)).then_some(crs)
 }
 
 /// A post order arrow schema visitor.
@@ -277,6 +353,9 @@ fn visit_type<V: ArrowSchemaVisitor>(r#type: &DataType, visitor: &mut V) -> Resu
         }
         DataType::List(element_field) => visit_list(r#type, element_field, visitor),
         DataType::LargeList(element_field) => visit_list(r#type, element_field, visitor),
+        DataType::ListView(element_field) | DataType::LargeListView(element_field) => {
+            visit_list(r#type, element_field, visitor)
+        }
         DataType::FixedSizeList(element_field, _) => visit_list(r#type, element_field, visitor),
         DataType::Map(field, _) => match field.data_type() {
             DataType::Struct(fields) => {
@@ -410,7 +489,7 @@ pub(super) fn try_get_field_id_from_metadata(field: &Field) -> Result<Option<i32
         .transpose()
 }
 
-pub(super) fn get_field_id_from_metadata(field: &FieldRef) -> Result<i32> {
+pub(super) fn get_field_id_from_metadata(field: &Field) -> Result<i32> {
     try_get_field_id_from_metadata(field)?
         .ok_or_else(|| invalid_data!("Field id not found in metadata"))
 }
@@ -552,8 +631,10 @@ impl ArrowSchemaVisitor for ArrowSchemaConverter {
 
     fn list(&mut self, list: &DataType, value: Self::T) -> Result<Self::T> {
         let element_field = match list {
-            DataType::List(element_field) => element_field,
-            DataType::LargeList(element_field) => element_field,
+            DataType::List(element_field)
+            | DataType::LargeList(element_field)
+            | DataType::ListView(element_field)
+            | DataType::LargeListView(element_field) => element_field,
             DataType::FixedSizeList(element_field, _) => element_field,
             _ => {
                 return Err(invalid_data!("List type must have list data type"));
@@ -759,12 +840,12 @@ impl SchemaVisitor for ToArrowSchemaConverter {
                 arrow_field.try_with_extension_type(UuidExtensionType)?;
             }
             Type::Primitive(PrimitiveType::Geometry(geometry)) => {
-                let metadata = WkbMetadata::new(Some(geometry.crs()), None);
+                let metadata = WkbMetadata::new(arrow_crs_from_iceberg(geometry.crs()), None);
                 arrow_field.try_with_extension_type(WkbType::new(Some(metadata)))?;
             }
             Type::Primitive(PrimitiveType::Geography(geography)) => {
                 let metadata = WkbMetadata::new(
-                    Some(geography.crs()),
+                    arrow_crs_from_iceberg(geography.crs()),
                     Some(to_arrow_wkb_edges(geography.algorithm())),
                 );
                 arrow_field.try_with_extension_type(WkbType::new(Some(metadata)))?;
@@ -890,7 +971,8 @@ impl SchemaVisitor for ToArrowSchemaConverter {
                     .map(DataType::FixedSizeBinary)
                     .unwrap_or(DataType::LargeBinary),
             )),
-            PrimitiveType::Binary | PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) => {
+            PrimitiveType::Binary => Ok(ArrowSchemaOrFieldOrType::Type(DataType::Binary)),
+            PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) => {
                 Ok(ArrowSchemaOrFieldOrType::Type(DataType::LargeBinary))
             }
         }
@@ -1458,6 +1540,8 @@ impl ArrowSchemaVisitor for MetadataStripVisitor {
         let list_type = match list {
             DataType::List(_) => DataType::List(Arc::new(value)),
             DataType::LargeList(_) => DataType::LargeList(Arc::new(value)),
+            DataType::ListView(_) => DataType::ListView(Arc::new(value)),
+            DataType::LargeListView(_) => DataType::LargeListView(Arc::new(value)),
             DataType::FixedSizeList(_, size) => DataType::FixedSizeList(Arc::new(value), *size),
             _ => {
                 return Err(Error::new(
@@ -1863,6 +1947,36 @@ mod tests {
     }
 
     #[test]
+    fn test_arrow_schema_to_schema_reads_list_views_as_lists() {
+        let element = |id: &str| Arc::new(simple_field("item", DataType::Int32, false, id));
+        let arrow_schema = ArrowSchema::new(vec![
+            simple_field("list_view", DataType::ListView(element("2")), true, "1"),
+            simple_field(
+                "large_list_view",
+                DataType::LargeListView(element("4")),
+                true,
+                "3",
+            ),
+        ]);
+
+        let int_list = |element_id| {
+            Type::List(ListType::new(
+                NestedField::list_element(element_id, Type::Primitive(PrimitiveType::Int), true)
+                    .into(),
+            ))
+        };
+        let expected = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "list_view", int_list(2)).into(),
+                NestedField::optional(3, "large_list_view", int_list(4)).into(),
+            ])
+            .build()
+            .unwrap();
+
+        pretty_assertions::assert_eq!(arrow_schema_to_schema(&arrow_schema).unwrap(), expected);
+    }
+
+    #[test]
     fn test_converting_uuid_from_arrow_to_iceberg_to_arrow_should_give_uuid() {
         let arrow_schema = ArrowSchema::new(vec![
             simple_field("uuid_field", DataType::FixedSizeBinary(16), false, "1")
@@ -2015,8 +2129,8 @@ mod tests {
                 false,
                 "12",
             ),
-            simple_field("l", DataType::LargeBinary, false, "13"),
-            simple_field("o", DataType::LargeBinary, false, "22"),
+            simple_field("l", DataType::Binary, false, "13"),
+            simple_field("o", DataType::Binary, false, "22"),
             simple_field("m", DataType::FixedSizeBinary(10), false, "11"),
             simple_field(
                 "list",
@@ -2044,7 +2158,7 @@ mod tests {
                 "fixed_list",
                 DataType::List(Arc::new(simple_field(
                     "element",
-                    DataType::LargeBinary,
+                    DataType::Binary,
                     false,
                     "26",
                 ))),
@@ -2607,6 +2721,47 @@ mod tests {
                 GeometryType::new(Some(UNSET_GEOSPATIAL_CRS.to_string())).unwrap()
             ))
         );
+    }
+
+    #[test]
+    fn test_geospatial_arrow_unset_crs_export() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(
+                    1,
+                    "geom",
+                    Type::Primitive(PrimitiveType::Geometry(
+                        GeometryType::new(Some(UNSET_GEOSPATIAL_CRS.to_string())).unwrap(),
+                    )),
+                )
+                .into(),
+                NestedField::optional(
+                    2,
+                    "geog",
+                    Type::Primitive(PrimitiveType::Geography(
+                        GeographyType::new(
+                            Some(UNSET_GEOSPATIAL_CRS.to_string()),
+                            IcebergEdgeInterpolationAlgorithm::Spherical,
+                        )
+                        .unwrap(),
+                    )),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+        let arrow_schema = schema_to_arrow_schema(&schema).unwrap();
+        for field in arrow_schema.fields() {
+            assert!(
+                field
+                    .try_extension_type::<WkbType>()
+                    .unwrap()
+                    .metadata()
+                    .crs
+                    .is_none()
+            );
+        }
+        assert_eq!(arrow_schema_to_schema(&arrow_schema).unwrap(), schema);
     }
 
     #[test]
@@ -3431,5 +3586,33 @@ mod tests {
             strip_metadata_from_schema(&schema(true)).unwrap(),
             schema(false)
         );
+    }
+
+    #[test]
+    fn test_strip_metadata_keeps_list_view_types() {
+        let element = |name: &str| {
+            Arc::new(
+                Field::new(name, DataType::Int32, false)
+                    .with_metadata(HashMap::from([("k".to_string(), name.to_string())])),
+            )
+        };
+        let input = ArrowSchema::new(vec![
+            Field::new("list_view", DataType::ListView(element("item")), true)
+                .with_metadata(HashMap::from([("k".to_string(), "list_view".to_string())])),
+            Field::new(
+                "large_list_view",
+                DataType::LargeListView(element("values")),
+                false,
+            ),
+        ])
+        .with_metadata(HashMap::from([("k".to_string(), "schema".to_string())]));
+
+        let element = Arc::new(Field::new(LIST_FIELD_NAME, DataType::Int32, false));
+        let expected = ArrowSchema::new(vec![
+            Field::new("list_view", DataType::ListView(Arc::clone(&element)), true),
+            Field::new("large_list_view", DataType::LargeListView(element), false),
+        ]);
+
+        pretty_assertions::assert_eq!(strip_metadata_from_schema(&input).unwrap(), expected);
     }
 }

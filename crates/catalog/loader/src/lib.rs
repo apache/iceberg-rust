@@ -28,11 +28,11 @@ use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_catalog_s3tables::S3TablesCatalogBuilder;
 use iceberg_catalog_sql::SqlCatalogBuilder;
 
-/// A CatalogBuilderFactory creating a new catalog builder.
-type CatalogBuilderFactory = fn() -> Box<dyn BoxedCatalogBuilder>;
+/// Creates a new catalog builder, boxed as a [`BoxedCatalogBuilder`].
+type BoxedCatalogBuilderFactory = fn() -> Box<dyn BoxedCatalogBuilder>;
 
-/// A registry of catalog builders.
-static CATALOG_REGISTRY: &[(&str, CatalogBuilderFactory)] = &[
+/// Maps each catalog type to the factory for its builder.
+static CATALOG_REGISTRY: &[(&str, BoxedCatalogBuilderFactory)] = &[
     ("rest", || Box::new(RestCatalogBuilder::default())),
     ("glue", || Box::new(GlueCatalogBuilder::default())),
     ("s3tables", || Box::new(S3TablesCatalogBuilder::default())),
@@ -217,41 +217,53 @@ mod tests {
     async fn test_catalog_loader_pattern() {
         use iceberg_catalog_rest::REST_CATALOG_PROP_URI;
 
+        let mut server = mockito::Server::new_async().await;
+        let config_mock = server
+            .mock("GET", "/v1/config")
+            .with_status(200)
+            .with_body(r#"{"defaults": {}, "overrides": {}}"#)
+            .create_async()
+            .await;
+
         let catalog = CatalogLoader::from("rest")
             .load(
                 "rest".to_string(),
                 HashMap::from([
-                    (
-                        REST_CATALOG_PROP_URI.to_string(),
-                        "http://localhost:8080".to_string(),
-                    ),
+                    (REST_CATALOG_PROP_URI.to_string(), server.url()),
                     ("key".to_string(), "value".to_string()),
                 ]),
             )
             .await;
 
         assert!(catalog.is_ok());
+        config_mock.assert_async().await;
     }
 
     #[tokio::test]
     async fn test_catalog_loader_pattern_rest_catalog() {
         use iceberg_catalog_rest::REST_CATALOG_PROP_URI;
 
+        let mut server = mockito::Server::new_async().await;
+        let config_mock = server
+            .mock("GET", "/v1/config")
+            .with_status(200)
+            .with_body(r#"{"defaults": {}, "overrides": {}}"#)
+            .create_async()
+            .await;
+
         let catalog_loader = load("rest").unwrap();
         let catalog = catalog_loader
             .load(
                 "rest".to_string(),
                 HashMap::from([
-                    (
-                        REST_CATALOG_PROP_URI.to_string(),
-                        "http://localhost:8080".to_string(),
-                    ),
+                    (REST_CATALOG_PROP_URI.to_string(), server.url()),
                     ("key".to_string(), "value".to_string()),
                 ]),
             )
             .await;
 
         assert!(catalog.is_ok());
+        config_mock.assert_async().await;
     }
 
     #[tokio::test]

@@ -105,7 +105,8 @@ impl ViewVersion {
         self.default_catalog.as_ref()
     }
 
-    /// Get the default namespace to use when a reference in the SELECT is a single identifier
+    /// Get the default namespace to use when a reference in the SELECT is a single identifier.
+    /// It is empty when the view was created without a current namespace.
     #[inline]
     pub fn default_namespace(&self) -> &NamespaceIdent {
         &self.default_namespace
@@ -331,6 +332,59 @@ mod tests {
         assert_eq!(result.default_namespace.inner(), vec![
             "default".to_string()
         ]);
+    }
+
+    /// Spark writes an empty default namespace when no namespace is current.
+    #[test]
+    fn view_version_written_by_spark_without_current_namespace() {
+        let record = serde_json::json!({
+            "version-id": 1,
+            "schema-id": 0,
+            "timestamp-ms": 1719994069884i64,
+            "summary": {
+                "app-id": "local-1719994018459",
+                "engine-name": "spark",
+                "iceberg-version": "Apache Iceberg 1.5.2 (commit cbb853073e681b4075d7c8707610dceecbee3a82)",
+                "engine-version": "3.5.1"
+            },
+            "representations": [{
+                "type": "sql",
+                "sql": "select * from spark_demo.my_table",
+                "dialect": "spark"
+            }],
+            "default-namespace": []
+        });
+
+        let result: ViewVersion = serde_json::from_value::<ViewVersionV1>(record.clone())
+            .unwrap()
+            .into();
+
+        let expected = ViewVersion::builder()
+            .with_version_id(1)
+            .with_schema_id(0)
+            .with_timestamp_ms(1719994069884)
+            .with_summary(std::collections::HashMap::from([
+                ("app-id".to_string(), "local-1719994018459".to_string()),
+                ("engine-name".to_string(), "spark".to_string()),
+                (
+                    "iceberg-version".to_string(),
+                    "Apache Iceberg 1.5.2 (commit cbb853073e681b4075d7c8707610dceecbee3a82)"
+                        .to_string(),
+                ),
+                ("engine-version".to_string(), "3.5.1".to_string()),
+            ]))
+            .with_representations(ViewRepresentations(vec![super::ViewRepresentation::Sql(
+                super::SqlViewRepresentation {
+                    sql: "select * from spark_demo.my_table".to_string(),
+                    dialect: "spark".to_string(),
+                },
+            )]))
+            .with_default_namespace(NamespaceIdent::empty())
+            .build();
+        assert_eq!(result, expected);
+
+        // Roundtrip
+        assert_eq!(serde_json::to_value(result).unwrap(), record);
     }
 
     #[test]

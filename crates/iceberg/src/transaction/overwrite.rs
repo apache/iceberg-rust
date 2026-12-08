@@ -140,17 +140,16 @@ impl TransactionAction for OverwriteAction {
             // Also a properties-only commit, the workaround from #1548.
             _ => Operation::Append,
         };
-        MergingSnapshotProducer::new(MergingIntent {
-            commit_uuid: self.commit_uuid,
-            operation,
-            snapshot_properties: self.snapshot_properties.clone(),
-            added_data_files: self.added_data_files.clone(),
-            added_delete_files: vec![],
-            removed_data_files: self.deleted_data_files.clone(),
-            removed_delete_files: vec![],
-            fail_missing_delete_paths: true,
-            truncate_full_table: false,
-        })
+        MergingSnapshotProducer::new(
+            MergingIntent::builder()
+                .commit_uuid(self.commit_uuid.unwrap_or_else(Uuid::now_v7))
+                .operation(operation)
+                .snapshot_properties(self.snapshot_properties.clone())
+                .added_data_files(self.added_data_files.clone())
+                .removed_data_files(self.deleted_data_files.clone())
+                .fail_missing_delete_paths(true)
+                .build(),
+        )
     }
 
     async fn commit(
