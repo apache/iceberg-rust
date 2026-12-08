@@ -18,10 +18,11 @@
 //! Snapshot production for transaction actions.
 //!
 //! Producers (see [`simple`]) own retry-persistent state: identity, reusable
-//! artifacts, and the action's intent. The functions in this module are the
-//! stateless building blocks they share: they translate explicit inputs into
-//! Iceberg metadata and files, never select operation policy, and never cache
-//! across calls.
+//! artifacts, and the action's intent. This module holds what they share: the
+//! stateless functions that translate explicit inputs into Iceberg metadata
+//! and files, never select operation policy and never cache across calls, and
+//! the state types every producer keeps the same way ([`AddedManifests`],
+//! [`OwnedArtifacts`]).
 
 // TODO(#1607): remove the allows once `RowDeltaAction` consumes the merging
 // producer.
@@ -29,7 +30,6 @@
 pub(crate) mod manifest_filter;
 #[allow(dead_code)]
 pub(crate) mod merging;
-pub(crate) mod owned_artifacts;
 pub(crate) mod simple;
 
 use std::collections::{HashMap, HashSet};
@@ -39,7 +39,6 @@ use futures::stream::FuturesUnordered;
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
-use self::owned_artifacts::OwnedArtifacts;
 use crate::error::{Result, invalid_data};
 use crate::spec::{
     DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
@@ -50,6 +49,7 @@ use crate::spec::{
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
+use crate::transaction::action::CommitStatus;
 use crate::{Error, ErrorKind, TableRequirement, TableUpdate};
 
 /// Generates a positive snapshot id not already present in `table`.
@@ -213,6 +213,114 @@ impl AttemptContext<'_> {
         *self.manifest_counter += 1;
         self.owned_artifacts.record_manifest(path.clone());
         Ok(path)
+    }
+}
+
+/// The metadata files one producer wrote across the attempts of one
+/// execution: its manifests and every attempt's manifest list.
+///
+/// Data and delete files the action was given are not recorded here; the
+/// producer does not own them.
+#[derive(Default)]
+pub(crate) struct OwnedArtifacts {
+    /// Every path the producer allocated. A path is recorded before its file
+    /// is written, so a file left by a failed write is covered too.
+    paths: HashSet<String>,
+    /// For each manifest list, the owned manifests it references. A manifest
+    /// list also references manifests the producer carried forward; those are
+    /// not owned and not recorded.
+    manifests_by_list: HashMap<String, Vec<String>>,
+}
+
+impl OwnedArtifacts {
+    /// Records a manifest the producer is about to write.
+    pub(crate) fn record_manifest(&mut self, path: String) {
+        self.paths.insert(path);
+    }
+
+    /// Records a manifest list the producer is about to write, together with
+    /// the owned manifests among `manifests`, the entries it will hold.
+    pub(crate) fn record_manifest_list(&mut self, path: String, manifests: &[ManifestFile]) {
+        let owned = manifests
+            .iter()
+            .filter(|manifest| self.paths.contains(&manifest.manifest_path))
+            .map(|manifest| manifest.manifest_path.clone())
+            .collect();
+        self.manifests_by_list.insert(path.clone(), owned);
+        self.paths.insert(path);
+    }
+
+    /// Deletes the recorded files that the terminal result does not need.
+    ///
+    /// - [`CommitStatus::Failed`]: nothing was committed, so every file goes.
+    /// - [`CommitStatus::Committed`]: `table` is the committed table. The
+    ///   manifest list of the snapshot `snapshot_id` and the manifests it
+    ///   references stay; files from other attempts go. If `table` does not
+    ///   have that snapshot, or its manifest list is not one recorded here,
+    ///   what the table references cannot be established and every file stays.
+    /// - [`CommitStatus::Unknown`]: the commit may have been applied, so every
+    ///   file stays.
+    ///
+    /// Best effort: files that cannot be deleted are logged and left for
+    /// orphan file cleanup.
+    pub(crate) async fn cleanup(
+        self,
+        table: &Table,
+        snapshot_id: Option<i64>,
+        status: CommitStatus,
+    ) {
+        let retained = match status {
+            CommitStatus::Failed => HashSet::new(),
+            CommitStatus::Committed => match self.committed_paths(table, snapshot_id) {
+                Some(retained) => retained,
+                None => return,
+            },
+            CommitStatus::Unknown => return,
+        };
+
+        let paths: Vec<String> = self
+            .paths
+            .iter()
+            .filter(|path| !retained.contains(path.as_str()))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        // One stream, so storage that deletes in batches (S3's DeleteObjects)
+        // makes one request per batch rather than one per file.
+        if let Err(error) = table
+            .file_io()
+            .delete_stream(futures::stream::iter(paths.clone()))
+            .await
+        {
+            tracing::warn!(
+                ?paths,
+                %error,
+                "Failed to delete metadata files that were not committed"
+            );
+        }
+    }
+
+    /// The recorded files that the snapshot `snapshot_id` of `table`
+    /// references, or `None` if that cannot be established.
+    fn committed_paths(&self, table: &Table, snapshot_id: Option<i64>) -> Option<HashSet<&str>> {
+        let snapshot = table.metadata().snapshot_by_id(snapshot_id?)?;
+        let (manifest_list, manifests) = self
+            .manifests_by_list
+            .get_key_value(snapshot.manifest_list())?;
+        Some(
+            std::iter::once(manifest_list)
+                .chain(manifests)
+                .map(String::as_str)
+                .collect(),
+        )
+    }
+
+    /// Every path recorded so far.
+    #[cfg(test)]
+    pub(crate) fn paths(&self) -> &HashSet<String> {
+        &self.paths
     }
 }
 

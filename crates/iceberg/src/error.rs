@@ -64,6 +64,14 @@ pub enum ErrorKind {
 
     /// Catalog commit failed due to outdated metadata
     CatalogCommitConflicts,
+
+    /// The catalog may or may not have applied a commit: the request was
+    /// sent, but its outcome could not be determined, for example because the
+    /// catalog failed with a server error or the response was lost.
+    ///
+    /// Retrying such a commit may apply it twice, and deleting the files it
+    /// wrote may corrupt the table. Check the table's state before acting.
+    CommitStateUnknown,
 }
 
 impl ErrorKind {
@@ -85,6 +93,7 @@ impl From<ErrorKind> for &'static str {
             ErrorKind::NamespaceNotFound => "NamespaceNotFound",
             ErrorKind::PreconditionFailed => "PreconditionFailed",
             ErrorKind::CatalogCommitConflicts => "CatalogCommitConflicts",
+            ErrorKind::CommitStateUnknown => "CommitStateUnknown",
         }
     }
 }
@@ -141,6 +150,7 @@ pub struct Error {
     backtrace: Backtrace,
 
     retryable: bool,
+    cleanable: bool,
 }
 
 impl Display for Error {
@@ -234,12 +244,25 @@ impl Error {
             backtrace: Backtrace::capture(),
 
             retryable: false,
+            cleanable: false,
         }
     }
 
     /// Set retryable of the error.
     pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.retryable = retryable;
+        self
+    }
+
+    /// Marks whether the operation that failed is known to have had no
+    /// effect.
+    ///
+    /// A catalog sets this on an error from a commit it definitely did not
+    /// apply, such as a conflict it rejected. A transaction then deletes the
+    /// metadata files it wrote for that commit. Leave it unset whenever the
+    /// commit may have been applied; that is the default.
+    pub fn with_cleanable(mut self, cleanable: bool) -> Self {
+        self.cleanable = cleanable;
         self
     }
 
@@ -324,6 +347,12 @@ impl Error {
     /// Return error's retryable status
     pub fn retryable(&self) -> bool {
         self.retryable
+    }
+
+    /// Whether the operation that failed is known to have had no effect.
+    /// See [`Error::with_cleanable`].
+    pub fn cleanable(&self) -> bool {
+        self.cleanable
     }
 
     /// Return error's message.

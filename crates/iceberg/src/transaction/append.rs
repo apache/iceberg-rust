@@ -1195,6 +1195,13 @@ mod tests {
         /// Fails without saying whether the commit was applied, like a REST
         /// catalog's 500 or 504.
         ServerError,
+        /// A retryable conflict that the catalog does not mark cleanable,
+        /// because it cannot tell whether an earlier try of the same request
+        /// was applied (Glue after an SDK retry).
+        UncertainConflict,
+        /// Applies the commit but fails as if the response were lost, with an
+        /// error the transaction retries.
+        LostResponse,
     }
 
     /// The files one fast append wrote across its attempts.
@@ -1231,17 +1238,20 @@ mod tests {
             .build()
             .unwrap();
 
+        // The catalog's current table: `update_table` replaces it when it
+        // applies a commit, and `load_table` returns it.
+        let current = Arc::new(std::sync::Mutex::new(s0.clone()));
         let mut catalog = MockCatalog::new();
-        let load = s0.clone();
+        let load = current.clone();
         catalog.expect_load_table().returning_st(move |_| {
-            let table = load.clone();
+            let table = load.lock().unwrap().clone();
             Box::pin(async move { Ok(table) })
         });
         let manifest_lists = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (submitted, base, calls) = (manifest_lists.clone(), s0.clone(), AtomicU32::new(0));
+        let (submitted, base, calls) = (manifest_lists.clone(), current.clone(), AtomicU32::new(0));
         catalog
             .expect_update_table()
-            .times(replies.len())
+            .times(1..=replies.len())
             .returning_st(move |mut commit| {
                 let updates = commit.take_updates();
                 submitted
@@ -1259,24 +1269,34 @@ mod tests {
                     .requirements(commit.take_requirements())
                     .build();
                 let reply = replies[calls.fetch_add(1, Ordering::SeqCst) as usize];
-                let base = base.clone();
-                Box::pin(async move {
-                    match reply {
-                        CatalogReply::Commit => commit.apply(base),
-                        CatalogReply::Conflict => Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
-                            "Commit conflict",
-                        )
-                        .with_retryable(true)),
-                        CatalogReply::TableNotFound => {
-                            Err(Error::new(ErrorKind::TableNotFound, "Table is gone"))
-                        }
-                        CatalogReply::ServerError => Err(Error::new(
-                            ErrorKind::Unexpected,
-                            "The commit state is unknown",
-                        )),
+                let conflict = |cleanable| {
+                    Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict")
+                        .with_retryable(true)
+                        .with_cleanable(cleanable)
+                };
+                let result = match reply {
+                    CatalogReply::Commit | CatalogReply::LostResponse => {
+                        let mut current = base.lock().unwrap();
+                        commit
+                            .apply(current.clone())
+                            .inspect(|applied| *current = applied.clone())
                     }
-                })
+                    CatalogReply::Conflict => Err(conflict(true)),
+                    CatalogReply::UncertainConflict => Err(conflict(false)),
+                    CatalogReply::TableNotFound => {
+                        Err(Error::new(ErrorKind::TableNotFound, "Table is gone")
+                            .with_cleanable(true))
+                    }
+                    CatalogReply::ServerError => Err(Error::new(
+                        ErrorKind::CommitStateUnknown,
+                        "The commit state is unknown",
+                    )),
+                };
+                let result = match (reply, result) {
+                    (CatalogReply::LostResponse, Ok(_)) => Err(conflict(false)),
+                    (_, result) => result,
+                };
+                Box::pin(async move { result })
             });
 
         let commit_uuid = Uuid::now_v7();
@@ -1342,12 +1362,54 @@ mod tests {
     async fn test_commit_with_unknown_outcome_deletes_nothing() {
         let (result, files) =
             commit_fast_append(vec![CatalogReply::Conflict, CatalogReply::ServerError]).await;
-        assert_eq!(result.unwrap_err().kind(), ErrorKind::Unexpected);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitStateUnknown);
 
         assert_eq!(files.manifest_lists.len(), 2);
         for path in files.manifest_lists.iter().chain([&files.manifest]) {
             assert!(files.exists(path).await, "{path} should be kept");
         }
+    }
+
+    /// An attempt the catalog may have applied makes the outcome unknown even
+    /// when a later attempt is rejected for certain: the earlier attempt's
+    /// files may be live, so nothing is deleted.
+    #[tokio::test]
+    async fn test_uncertain_earlier_attempt_keeps_files_after_a_later_rejection() {
+        let (result, files) = commit_fast_append(vec![
+            CatalogReply::UncertainConflict,
+            CatalogReply::Conflict,
+        ])
+        .await;
+        assert_eq!(
+            result.unwrap_err().kind(),
+            ErrorKind::CatalogCommitConflicts
+        );
+
+        assert_eq!(files.manifest_lists.len(), 2);
+        for path in files.manifest_lists.iter().chain([&files.manifest]) {
+            assert!(files.exists(path).await, "{path} should be kept");
+        }
+    }
+
+    /// The first attempt is applied but its response is lost. The retry finds
+    /// the attempt's snapshot in the refreshed table, so the transaction
+    /// returns that table instead of committing again, and deletes nothing the
+    /// committed snapshot references.
+    #[tokio::test]
+    async fn test_retry_returns_an_earlier_attempt_that_was_applied() {
+        // The second reply is never used: the retry stops before submitting.
+        let (result, files) =
+            commit_fast_append(vec![CatalogReply::LostResponse, CatalogReply::Commit]).await;
+        let committed = result.unwrap();
+
+        let [first] = files.manifest_lists.as_slice() else {
+            panic!("expected one submission, got {:?}", files.manifest_lists);
+        };
+        let current = committed.metadata().current_snapshot().unwrap();
+        assert_eq!(current.manifest_list(), first);
+        assert_eq!(committed.metadata().snapshots().len(), 1);
+        assert!(files.exists(first).await);
+        assert!(files.exists(&files.manifest).await);
     }
 
     /// Runs the concurrent-append rebase scenario on `s0` and returns the

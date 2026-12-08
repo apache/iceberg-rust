@@ -169,6 +169,40 @@ impl MemoryCatalog {
         }
         builder.build()
     }
+
+    /// Applies `commit` to the table and swaps it in, holding the lock.
+    async fn update_table_locked(&self, commit: TableCommit) -> Result<Table> {
+        let mut root_namespace_state = self.root_namespace_state.lock().await;
+
+        let current_table = self
+            .load_table_from_locked_state(commit.identifier(), &root_namespace_state)
+            .await?;
+        let base_metadata = current_table.metadata_ref();
+
+        // Apply TableCommit to get staged table
+        let staged_table = commit.apply(current_table)?;
+
+        // Write table metadata to the new location
+        let metadata_location =
+            MetadataLocation::from_str(staged_table.metadata_location_result()?)?;
+        staged_table
+            .metadata()
+            .write_to(staged_table.file_io(), &metadata_location)
+            .await?;
+
+        // Flip the pointer to reference the new metadata file.
+        let updated_table = root_namespace_state.commit_table_update(staged_table)?;
+        drop(root_namespace_state);
+
+        delete_removed_metadata_files(
+            updated_table.file_io(),
+            &base_metadata,
+            updated_table.metadata(),
+        )
+        .await;
+
+        Ok(updated_table)
+    }
 }
 
 #[async_trait]
@@ -401,36 +435,11 @@ impl Catalog for MemoryCatalog {
 
     /// Update a table in the catalog.
     async fn update_table(&self, commit: TableCommit) -> Result<Table> {
-        let mut root_namespace_state = self.root_namespace_state.lock().await;
-
-        let current_table = self
-            .load_table_from_locked_state(commit.identifier(), &root_namespace_state)
-            .await?;
-        let base_metadata = current_table.metadata_ref();
-
-        // Apply TableCommit to get staged table
-        let staged_table = commit.apply(current_table)?;
-
-        // Write table metadata to the new location
-        let metadata_location =
-            MetadataLocation::from_str(staged_table.metadata_location_result()?)?;
-        staged_table
-            .metadata()
-            .write_to(staged_table.file_io(), &metadata_location)
-            .await?;
-
-        // Flip the pointer to reference the new metadata file.
-        let updated_table = root_namespace_state.commit_table_update(staged_table)?;
-        drop(root_namespace_state);
-
-        delete_removed_metadata_files(
-            updated_table.file_io(),
-            &base_metadata,
-            updated_table.metadata(),
-        )
-        .await;
-
-        Ok(updated_table)
+        // The table is swapped in memory under the lock, so a failed update
+        // was not applied.
+        self.update_table_locked(commit)
+            .await
+            .map_err(|error| error.with_cleanable(true))
     }
 }
 
@@ -445,7 +454,6 @@ pub(crate) mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::ErrorKind;
     use crate::encryption::kms::MemoryKmsClientFactory;
     use crate::io::{FileIO, LocalFsStorageFactory};
     use crate::spec::{
@@ -453,6 +461,7 @@ pub(crate) mod tests {
     };
     use crate::test_utils::test_runtime;
     use crate::transaction::{ApplyTransactionAction, Transaction};
+    use crate::{ErrorKind, TableRequirement};
 
     fn temp_path() -> String {
         let temp_dir = TempDir::new().unwrap();
@@ -2186,6 +2195,27 @@ pub(crate) mod tests {
             existing_files(&file_io, &[v0.clone(), v1, v2.clone(), v3.clone()]).await,
             vec![v0, v2, v3]
         );
+    }
+
+    /// The memory catalog applies an update under its lock or not at all, so
+    /// every update it fails is marked cleanable.
+    #[tokio::test]
+    async fn test_update_table_failures_are_cleanable() {
+        let catalog = new_memory_catalog().await;
+        let table = create_table_with_namespace(&catalog).await;
+
+        let commit = TableCommit::builder()
+            .ident(table.identifier().clone())
+            .updates(vec![])
+            .requirements(vec![TableRequirement::UuidMatch {
+                uuid: uuid::Uuid::nil(),
+            }])
+            .build();
+        let err = catalog.update_table(commit).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert!(err.retryable());
+        assert!(err.cleanable());
     }
 
     #[tokio::test]

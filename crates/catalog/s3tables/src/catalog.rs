@@ -703,17 +703,25 @@ impl Catalog for S3TablesCatalog {
     async fn update_table(&self, commit: TableCommit) -> Result<Table> {
         let table_ident = commit.identifier().clone();
         let table_namespace = table_ident.namespace();
-        let (current_table, version_token) =
-            self.load_table_with_version_token(&table_ident).await?;
+        // Nothing changes in the catalog until the update below, so an error up
+        // to it means the commit was not applied.
+        let (version_token, staged_table, staged_metadata_location) = async {
+            let (current_table, version_token) =
+                self.load_table_with_version_token(&table_ident).await?;
 
-        let staged_table = commit.apply(current_table)?;
-        let staged_metadata_location_str = staged_table.metadata_location_result()?;
-        let staged_metadata_location = MetadataLocation::from_str(staged_metadata_location_str)?;
+            let staged_table = commit.apply(current_table)?;
+            let staged_metadata_location =
+                MetadataLocation::from_str(staged_table.metadata_location_result()?)?;
 
-        staged_table
-            .metadata()
-            .write_to(staged_table.file_io(), &staged_metadata_location)
-            .await?;
+            staged_table
+                .metadata()
+                .write_to(staged_table.file_io(), &staged_metadata_location)
+                .await?;
+            Ok::<_, Error>((version_token, staged_table, staged_metadata_location))
+        }
+        .await
+        .map_err(|error| error.with_cleanable(true))?;
+        let staged_metadata_location_str = staged_metadata_location.to_string();
 
         let builder = self
             .s3tables_client
@@ -724,6 +732,11 @@ impl Catalog for S3TablesCatalog {
             .version_token(version_token)
             .metadata_location(staged_metadata_location_str);
 
+        // The SDK retries timeouts and server errors, and a retry of an update
+        // that was applied fails with a conflict, so these rejections are not
+        // marked cleanable: the update may have been applied.
+        // TODO: detect SDK retries, as the Glue catalog does, to mark them
+        // cleanable when the SDK made one attempt.
         let _ = builder
             .send()
             .await

@@ -21,10 +21,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use uuid::Uuid;
 
-use super::owned_artifacts::OwnedArtifacts;
 use super::{
-    AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
-    manifest_list_path, validate_partition_value, write_added_manifest, write_snapshot_commit,
+    AddedManifests, AttemptContext, OwnedArtifacts, SnapshotCommitInput, current_manifests,
+    generate_snapshot_id, manifest_list_path, validate_partition_value, write_added_manifest,
+    write_snapshot_commit,
 };
 use crate::error::{Result, invalid_data};
 use crate::spec::{DataFile, ManifestContentType, ManifestFile, Operation, PartitionSpecRef};
