@@ -23,20 +23,28 @@
 //! Iceberg metadata and files, never select operation policy, and never cache
 //! across calls.
 
+// TODO(#1607): remove the allows once `RowDeltaAction` consumes the merging
+// producer.
+#[allow(dead_code)]
+pub(crate) mod manifest_filter;
+#[allow(dead_code)]
+pub(crate) mod merging;
 pub(crate) mod simple;
 
 use std::collections::{HashMap, HashSet};
 
 use futures::TryStreamExt;
 use futures::stream::FuturesUnordered;
+use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
 use crate::error::{Result, invalid_data};
 use crate::spec::{
-    DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestFile,
-    ManifestListWriter, ManifestWriter, ManifestWriterBuilder, Operation, PartitionSpecRef,
-    SchemaRef, Snapshot, SnapshotReference, SnapshotRetention, SnapshotSummaryCollector, Struct,
-    StructType, Summary, TableProperties, set_iceberg_version, update_snapshot_summaries,
+    DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
+    ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
+    Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
+    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, set_iceberg_version,
+    update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -173,6 +181,126 @@ pub(crate) async fn current_manifests(table: &Table) -> Result<Vec<ManifestFile>
         .collect())
 }
 
+/// What one attempt writes metadata files against: the table the attempt
+/// commits to, the identity every path carries, and the counters that keep
+/// paths unique across attempts.
+///
+/// Borrowed from the producer for one `apply`, so a helper cannot hold a stale
+/// table across attempts, and every file written is recorded as owned by the
+/// helper that allocates its path.
+pub(crate) struct AttemptContext<'a> {
+    pub(crate) table: &'a Table,
+    pub(crate) snapshot_id: i64,
+    pub(crate) commit_uuid: Uuid,
+    /// Numbers every manifest the producer writes. Never reset, so paths never
+    /// collide across attempts.
+    pub(crate) manifest_counter: &'a mut u64,
+    /// Metadata files the producer wrote; consumed by terminal cleanup.
+    pub(crate) owned_artifacts: &'a mut HashSet<String>,
+}
+
+impl AttemptContext<'_> {
+    pub(crate) fn format_version(&self) -> FormatVersion {
+        self.table.metadata().format_version()
+    }
+
+    /// Allocates the next manifest path and records it as owned before
+    /// anything is written, so a partial write is still cleaned up.
+    pub(crate) fn next_manifest_path(&mut self) -> Result<String> {
+        let path = manifest_path(self.table, self.commit_uuid, *self.manifest_counter)?;
+        *self.manifest_counter += 1;
+        self.owned_artifacts.insert(path.clone());
+        Ok(path)
+    }
+}
+
+/// The manifests a producer wrote for one execution's added files.
+///
+/// Reusable while the table's format version is unchanged. Per spec, sequence
+/// number inheritance does not apply to v1 manifests, so one written before a
+/// concurrent upgrade cannot carry the v2 sequence number a retry assigns and
+/// must be rewritten. The schema is not a guard: the manifest's embedded schema
+/// describes the files it was written for, which do not change. Nor is the
+/// default partition spec: the files name their own spec, which stays valid as
+/// long as the table still has it; see [`Self::check_partition_specs`].
+#[derive(TypedBuilder)]
+pub(crate) struct AddedManifests {
+    /// One per content type today. Several once added files are grouped by
+    /// partition spec (#3500) or rolled over at a target size (#3499).
+    manifests: Vec<ManifestFile>,
+    format_version: FormatVersion,
+}
+
+impl AddedManifests {
+    pub(crate) fn manifests(&self) -> &[ManifestFile] {
+        &self.manifests
+    }
+
+    pub(crate) fn format_version(&self) -> FormatVersion {
+        self.format_version
+    }
+
+    /// Fails if a partition spec these manifests were written under is no
+    /// longer in `table`: a concurrent commit removed it, so a retry rebased
+    /// onto that table cannot carry them.
+    pub(crate) fn check_partition_specs(&self, table: &Table) -> Result<()> {
+        for manifest in &self.manifests {
+            if table
+                .metadata()
+                .partition_spec_by_id(manifest.partition_spec_id)
+                .is_none()
+            {
+                return Err(invalid_data!(
+                    "Cannot find partition spec {} for cached manifest {}",
+                    manifest.partition_spec_id,
+                    manifest.manifest_path
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes one manifest at `path` holding `files` as `Added` entries, all of
+/// which must belong to `partition_spec_id`, and returns its manifest-list entry.
+pub(crate) async fn write_added_manifest<'a>(
+    table: &Table,
+    path: String,
+    snapshot_id: i64,
+    content: ManifestContentType,
+    partition_spec_id: i32,
+    files: impl IntoIterator<Item = &'a DataFile>,
+) -> Result<ManifestFile> {
+    let metadata = table.metadata();
+    let partition_spec = metadata
+        .partition_spec_by_id(partition_spec_id)
+        .ok_or_else(|| invalid_data!("Unknown partition spec id {partition_spec_id}"))?;
+
+    let mut writer = new_manifest_writer(
+        table,
+        path,
+        snapshot_id,
+        content,
+        metadata.current_schema().clone(),
+        partition_spec.clone(),
+    )?;
+    let format_version = metadata.format_version();
+    for file in files {
+        let builder = ManifestEntry::builder()
+            .status(ManifestStatus::Added)
+            .data_file(file.clone());
+        let entry = if format_version == FormatVersion::V1 {
+            builder.snapshot_id(snapshot_id).build()
+        } else {
+            // For format version > 1, the snapshot id is inherited from the
+            // manifest list, so a rebase does not require rewriting the manifest.
+            builder.build()
+        };
+        writer.add_entry(entry)?;
+    }
+    writer.write_manifest_file().await
+}
+
 /// Fails if any of `data_files` is already live in the table's current snapshot.
 ///
 /// Must run against each attempt's base, since a concurrent commit may have
@@ -238,6 +366,7 @@ fn build_summary(
     mut properties: HashMap<String, String>,
     added_files: &[DataFile],
     removed_files: &[DataFile],
+    removed_delete_files: &[DataFile],
     truncate_full_table: bool,
 ) -> Result<Summary> {
     let metadata = table.metadata();
@@ -265,7 +394,7 @@ fn build_summary(
     }
 
     let mut schemas_by_spec = HashMap::new();
-    for data_file in removed_files {
+    for data_file in removed_files.iter().chain(removed_delete_files) {
         let partition_spec = metadata
             .partition_spec_by_id(data_file.partition_spec_id)
             .ok_or_else(|| {
@@ -286,7 +415,16 @@ fn build_summary(
                     .unwrap_or(metadata.current_schema())
                     .clone()
             });
-        collector.remove_file(data_file, schema.clone(), partition_spec.clone());
+        // The partition value keeps the literal type it was written with; the
+        // summary key renders it under the type the schema declares now.
+        let partition = partition_spec.resolve(schema, data_file.partition().clone())?;
+        if &partition == data_file.partition() {
+            collector.remove_file(data_file, schema.clone(), partition_spec.clone());
+        } else {
+            let mut resolved = data_file.clone();
+            resolved.partition = partition;
+            collector.remove_file(&resolved, schema.clone(), partition_spec.clone());
+        }
     }
 
     properties.extend(collector.build());
@@ -314,9 +452,12 @@ pub(crate) struct SnapshotCommitInput<'a> {
     pub manifest_list_path: String,
     pub operation: Operation,
     pub properties: HashMap<String, String>,
+    /// Data and delete files added by this commit.
     pub added_files: &'a [DataFile],
     /// Must match the data files marked Deleted by this commit, including their metrics.
     pub removed_files: &'a [DataFile],
+    /// Must match the delete files marked Deleted by this commit, including their metrics.
+    pub removed_delete_files: &'a [DataFile],
     pub manifests: Vec<ManifestFile>,
     /// Whether the summary resets table totals (a full-table overwrite).
     pub truncate_full_table: bool,
@@ -335,19 +476,28 @@ pub(crate) async fn write_snapshot_commit(
         properties,
         added_files,
         removed_files,
+        removed_delete_files,
         manifests,
         truncate_full_table,
     } = input;
 
-    debug_assert_eq!(
+    let deleted_count = |content: ManifestContentType| {
         manifests
             .iter()
-            .filter(|m| m.added_snapshot_id == snapshot_id && m.content == ManifestContentType::Data)
+            .filter(|m| m.added_snapshot_id == snapshot_id && m.content == content)
             .filter_map(|m| m.deleted_files_count)
             .map(u64::from)
-            .sum::<u64>(),
+            .sum::<u64>()
+    };
+    debug_assert_eq!(
+        deleted_count(ManifestContentType::Data),
         removed_files.len() as u64,
         "deleted files must match this commit's manifest entries"
+    );
+    debug_assert_eq!(
+        deleted_count(ManifestContentType::Deletes),
+        removed_delete_files.len() as u64,
+        "deleted delete files must match this commit's manifest entries"
     );
 
     let metadata = table.metadata();
@@ -361,6 +511,7 @@ pub(crate) async fn write_snapshot_commit(
         properties,
         added_files,
         removed_files,
+        removed_delete_files,
         truncate_full_table,
     )
     .map_err(|err| {
@@ -472,43 +623,17 @@ mod tests {
 
     use uuid::Uuid;
 
-    use super::simple::{AppendIntent, SimpleSnapshotProducer};
     use super::*;
     use crate::ErrorKind;
     use crate::spec::{
         DataContentType, DataFileBuilder, Literal, Manifest, NestedField, PartitionSpec,
         PrimitiveType, Schema, SortOrder, TableMetadataBuilder, Transform, Type,
     };
-    use crate::transaction::Transaction;
+    use crate::test_utils::{append_to, data_file};
     use crate::transaction::tests::make_v2_minimal_table;
-
-    fn data_file(table: &Table, path: &str, record_count: u64) -> DataFile {
-        DataFileBuilder::default()
-            .content(DataContentType::Data)
-            .file_path(path.to_string())
-            .file_format(DataFileFormat::Parquet)
-            .file_size_in_bytes(100)
-            .record_count(record_count)
-            .partition_spec_id(table.metadata().default_partition_spec_id())
-            .partition(Struct::from_iter([Some(Literal::long(300))]))
-            .build()
-            .unwrap()
-    }
 
     fn deleted_file(table: &Table) -> DataFile {
         data_file(table, "test/deleted.parquet", 2)
-    }
-
-    /// Commits `data_files` to `table` through a fresh producer, returning the
-    /// table with that snapshot as current.
-    async fn append_to(table: &Table, data_files: Vec<DataFile>) -> Table {
-        let mut producer = SimpleSnapshotProducer::new(AppendIntent {
-            commit_uuid: None,
-            snapshot_properties: HashMap::new(),
-            data_files,
-        });
-        let updates = producer.apply(table).await.unwrap().take_updates();
-        Transaction::update_table_metadata(table.clone(), &updates).unwrap()
     }
 
     #[tokio::test]
@@ -587,6 +712,7 @@ mod tests {
             HashMap::new(),
             &[],
             &[deleted],
+            &[],
             false,
         )
         .unwrap();
@@ -595,6 +721,70 @@ mod tests {
         assert_eq!(properties.get("deleted-data-files").unwrap(), "1");
         assert_eq!(properties.get("deleted-records").unwrap(), "2");
         assert_eq!(properties.get("removed-files-size").unwrap(), "100");
+    }
+
+    /// A partition value written before its source column was promoted keeps
+    /// the old literal type. The summary key renders it under the promoted
+    /// type: a `float` widened to `double` prints as Java does.
+    #[test]
+    fn test_summary_renders_partition_value_under_promoted_type() {
+        let f = |ty| Arc::new(NestedField::required(1, "f", Type::Primitive(ty)));
+        let schema = |fields: Vec<_>| Schema::builder().with_fields(fields).build().unwrap();
+        let base = schema(vec![f(PrimitiveType::Float)]);
+        let spec = PartitionSpec::builder(base.clone())
+            .add_partition_field("f", "f", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let table = make_v2_minimal_table();
+        let metadata = TableMetadataBuilder::new(
+            base,
+            spec,
+            SortOrder::unsorted_order(),
+            table.metadata().location().to_string(),
+            FormatVersion::V2,
+            HashMap::from([(
+                TableProperties::PROPERTY_WRITE_PARTITION_SUMMARY_LIMIT.to_string(),
+                "10".to_string(),
+            )]),
+        )
+        .unwrap()
+        .add_current_schema(schema(vec![f(PrimitiveType::Double)]))
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = table.with_metadata(Arc::new(metadata)).unwrap();
+        let deleted = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/deleted.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(2)
+            .partition_spec_id(0)
+            .partition(Struct::from_iter([Some(Literal::float(0.1_f32))]))
+            .build()
+            .unwrap();
+
+        let summary = build_summary(
+            &table,
+            Operation::Delete,
+            HashMap::new(),
+            &[],
+            &[deleted],
+            &[],
+            false,
+        )
+        .unwrap();
+
+        // Not exact in f32: the widened double is rendered, as Java does.
+        assert!(
+            summary
+                .additional_properties
+                .contains_key("partitions.f=0.10000000149011612"),
+            "{:?}",
+            summary.additional_properties
+        );
     }
 
     #[test]
@@ -657,6 +847,7 @@ mod tests {
             HashMap::new(),
             &[],
             &[deleted],
+            &[],
             false,
         )
         .unwrap();
@@ -683,6 +874,7 @@ mod tests {
             properties: HashMap::new(),
             added_files: &[],
             removed_files: &[deleted],
+            removed_delete_files: &[],
             manifests: vec![],
             truncate_full_table: false,
         })
