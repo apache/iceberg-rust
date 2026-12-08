@@ -32,7 +32,7 @@
 <a href=#32 id=32 data-nosnippet>32</a><span class="kw">use </span>iceberg::table::Table;
 <a href=#33 id=33 data-nosnippet>33</a><span class="kw">use </span>iceberg::{
 <a href=#34 id=34 data-nosnippet>34</a>    Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, <span class="prelude-ty">Result</span>,
-<a href=#35 id=35 data-nosnippet>35</a>    Runtime, TableCommit, TableCreation, TableIdent,
+<a href=#35 id=35 data-nosnippet>35</a>    Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
 <a href=#36 id=36 data-nosnippet>36</a>};
 <a href=#37 id=37 data-nosnippet>37</a><span class="kw">use </span>iceberg_property_macro::Properties;
 <a href=#38 id=38 data-nosnippet>38</a><span class="kw">use </span>volo_thrift::MaybeException;
@@ -725,7 +725,7 @@
 <a href=#725 id=725 data-nosnippet>725</a>        ))
 <a href=#726 id=726 data-nosnippet>726</a>    }
 <a href=#727 id=727 data-nosnippet>727</a>
-<a href=#728 id=728 data-nosnippet>728</a>    <span class="kw">async fn </span>update_table(<span class="kw-2">&amp;</span><span class="self">self</span>, _commit: TableCommit) -&gt; <span class="prelude-ty">Result</span>&lt;Table&gt; {
+<a href=#728 id=728 data-nosnippet>728</a>    <span class="kw">async fn </span>update_table(<span class="kw-2">&amp;</span><span class="self">self</span>, _commit: TableCommit) -&gt; <span class="prelude-ty">Result</span>&lt;UpdateTableResult&gt; {
 <a href=#729 id=729 data-nosnippet>729</a>        <span class="prelude-val">Err</span>(Error::new(
 <a href=#730 id=730 data-nosnippet>730</a>            ErrorKind::FeatureUnsupported,
 <a href=#731 id=731 data-nosnippet>731</a>            <span class="string">"Updating a table is not supported yet"</span>,

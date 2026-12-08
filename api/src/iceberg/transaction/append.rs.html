@@ -152,7 +152,7 @@
 <a href=#152 id=152 data-nosnippet>152</a>    <span class="kw">use </span>tempfile::TempDir;
 <a href=#153 id=153 data-nosnippet>153</a>    <span class="kw">use </span>uuid::Uuid;
 <a href=#154 id=154 data-nosnippet>154</a>
-<a href=#155 id=155 data-nosnippet>155</a>    <span class="kw">use </span><span class="kw">crate</span>::catalog::MockCatalog;
+<a href=#155 id=155 data-nosnippet>155</a>    <span class="kw">use </span><span class="kw">crate</span>::catalog::{MockCatalog, UpdateTableResult};
 <a href=#156 id=156 data-nosnippet>156</a>    <span class="kw">use </span><span class="kw">crate</span>::encryption::kms::MemoryKeyManagementClient;
 <a href=#157 id=157 data-nosnippet>157</a>    <span class="kw">use </span><span class="kw">crate</span>::encryption::{SensitiveBytes, StandardKeyMetadata};
 <a href=#158 id=158 data-nosnippet>158</a>    <span class="kw">use </span><span class="kw">crate</span>::io::FileIO;
@@ -526,7 +526,7 @@
 <a href=#526 id=526 data-nosnippet>526</a>            .build()
 <a href=#527 id=527 data-nosnippet>527</a>            .unwrap()
 <a href=#528 id=528 data-nosnippet>528</a>            .metadata;
-<a href=#529 id=529 data-nosnippet>529</a>        <span class="kw">let </span>table = base.with_metadata(Arc::new(metadata));
+<a href=#529 id=529 data-nosnippet>529</a>        <span class="kw">let </span>table = base.with_metadata(Arc::new(metadata)).unwrap();
 <a href=#530 id=530 data-nosnippet>530</a>
 <a href=#531 id=531 data-nosnippet>531</a>        <span class="kw">let </span>data_file = DataFileBuilder::default()
 <a href=#532 id=532 data-nosnippet>532</a>            .content(DataContentType::Data)
@@ -1021,7 +1021,7 @@
 <a href=#1021 id=1021 data-nosnippet>1021</a>                .build()
 <a href=#1022 id=1022 data-nosnippet>1022</a>                .unwrap()
 <a href=#1023 id=1023 data-nosnippet>1023</a>                .metadata;
-<a href=#1024 id=1024 data-nosnippet>1024</a>            <span class="kw">let </span>table = table.with_metadata(Arc::new(metadata));
+<a href=#1024 id=1024 data-nosnippet>1024</a>            <span class="kw">let </span>table = table.with_metadata(Arc::new(metadata)).unwrap();
 <a href=#1025 id=1025 data-nosnippet>1025</a>            <span class="kw">let </span>table = with_bucket_partition_spec(table).with_metadata_location(
 <a href=#1026 id=1026 data-nosnippet>1026</a>                <span class="string">"s3://bucket/test/location/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"</span>.to_string(),
 <a href=#1027 id=1027 data-nosnippet>1027</a>            );
@@ -1244,7 +1244,7 @@
 <a href=#1244 id=1244 data-nosnippet>1244</a>            .times(<span class="number">2</span>)
 <a href=#1245 id=1245 data-nosnippet>1245</a>            .returning_st(<span class="kw">move </span>|commit| {
 <a href=#1246 id=1246 data-nosnippet>1246</a>                <span class="kw">let </span>s1 = apply_s1.clone();
-<a href=#1247 id=1247 data-nosnippet>1247</a>                Box::pin(<span class="kw">async move </span>{ commit.apply(s1) })
+<a href=#1247 id=1247 data-nosnippet>1247</a>                Box::pin(<span class="kw">async move </span>{ UpdateTableResult::from_table(<span class="kw-2">&amp;</span>commit.apply(s1)<span class="question-mark">?</span>) })
 <a href=#1248 id=1248 data-nosnippet>1248</a>            });
 <a href=#1249 id=1249 data-nosnippet>1249</a>
 <a href=#1250 id=1250 data-nosnippet>1250</a>        <span class="comment">// Writer A starts from S0.

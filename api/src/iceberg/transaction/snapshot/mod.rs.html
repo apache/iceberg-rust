@@ -655,7 +655,7 @@
 <a href=#655 id=655 data-nosnippet>655</a>            .build()
 <a href=#656 id=656 data-nosnippet>656</a>            .unwrap()
 <a href=#657 id=657 data-nosnippet>657</a>            .metadata;
-<a href=#658 id=658 data-nosnippet>658</a>        <span class="kw">let </span>table = table.with_metadata(Arc::new(metadata));
+<a href=#658 id=658 data-nosnippet>658</a>        <span class="kw">let </span>table = table.with_metadata(Arc::new(metadata)).unwrap();
 <a href=#659 id=659 data-nosnippet>659</a>
 <a href=#660 id=660 data-nosnippet>660</a>        <span class="kw">let </span>table = append_to(<span class="kw-2">&amp;</span>table, <span class="macro">vec!</span>[data_file(<span class="kw-2">&amp;</span>table, <span class="string">"test/2.parquet"</span>, <span class="number">1</span>)]).<span class="kw">await</span>;
 <a href=#661 id=661 data-nosnippet>661</a>
@@ -754,7 +754,7 @@
 <a href=#754 id=754 data-nosnippet>754</a>        .build()
 <a href=#755 id=755 data-nosnippet>755</a>        .unwrap()
 <a href=#756 id=756 data-nosnippet>756</a>        .metadata;
-<a href=#757 id=757 data-nosnippet>757</a>        <span class="kw">let </span>table = table.with_metadata(Arc::new(metadata));
+<a href=#757 id=757 data-nosnippet>757</a>        <span class="kw">let </span>table = table.with_metadata(Arc::new(metadata)).unwrap();
 <a href=#758 id=758 data-nosnippet>758</a>        <span class="kw">let </span>deleted = DataFileBuilder::default()
 <a href=#759 id=759 data-nosnippet>759</a>            .content(DataContentType::Data)
 <a href=#760 id=760 data-nosnippet>760</a>            .file_path(<span class="string">"test/deleted.parquet"</span>.to_string())
@@ -826,7 +826,7 @@
 <a href=#826 id=826 data-nosnippet>826</a>        .build()
 <a href=#827 id=827 data-nosnippet>827</a>        .unwrap()
 <a href=#828 id=828 data-nosnippet>828</a>        .metadata;
-<a href=#829 id=829 data-nosnippet>829</a>        <span class="kw">let </span>table = table.with_metadata(Arc::new(metadata));
+<a href=#829 id=829 data-nosnippet>829</a>        <span class="kw">let </span>table = table.with_metadata(Arc::new(metadata)).unwrap();
 <a href=#830 id=830 data-nosnippet>830</a>        <span class="kw">let </span>deleted = DataFileBuilder::default()
 <a href=#831 id=831 data-nosnippet>831</a>            .content(DataContentType::Data)
 <a href=#832 id=832 data-nosnippet>832</a>            .file_path(<span class="string">"test/deleted.parquet"</span>.to_string())
