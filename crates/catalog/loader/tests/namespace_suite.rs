@@ -23,7 +23,7 @@ mod common;
 
 use std::collections::HashMap;
 
-use common::{CatalogKind, assert_map_contains, cleanup_namespace_dyn, load_catalog};
+use common::{CatalogKind, assert_map_contains, cleanup_namespace_dyn, load_catalog, table_creation};
 use iceberg::{ErrorKind, NamespaceIdent, Result};
 use iceberg_test_utils::normalize_test_name_with_parts;
 use rstest::rstest;
@@ -351,5 +351,47 @@ async fn test_catalog_drop_namespace_missing_errors(#[case] kind: CatalogKind) -
 
     let err = catalog.drop_namespace(&namespace).await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NamespaceNotFound);
+    Ok(())
+}
+
+// HMS refuses to drop a namespace that still contains tables.
+#[rstest]
+#[case::hms_catalog(CatalogKind::Hms)]
+#[tokio::test]
+async fn test_catalog_drop_non_empty_namespace_errors(#[case] kind: CatalogKind) -> Result<()> {
+    let Some(harness) = load_catalog(kind).await else {
+        return Ok(());
+    };
+    let catalog = harness.catalog;
+    let namespace = NamespaceIdent::new(normalize_test_name_with_parts!(
+        "catalog_drop_non_empty_namespace_errors",
+        harness.label
+    ));
+
+    cleanup_namespace_dyn(catalog.as_ref(), &namespace).await;
+    catalog.create_namespace(&namespace, HashMap::new()).await?;
+
+    let table_name = normalize_test_name_with_parts!(
+        "catalog_drop_non_empty_namespace_errors",
+        harness.label,
+        "table"
+    );
+    let table = catalog
+        .create_table(&namespace, table_creation(table_name))
+        .await?;
+
+    let error = catalog.drop_namespace(&namespace).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unexpected);
+    assert!(
+        catalog.namespace_exists(&namespace).await?,
+        "a rejected drop must leave the namespace in place"
+    );
+    assert!(
+        catalog.table_exists(table.identifier()).await?,
+        "a rejected drop must leave the table in place"
+    );
+
+    catalog.drop_table(table.identifier()).await?;
+    catalog.drop_namespace(&namespace).await?;
     Ok(())
 }

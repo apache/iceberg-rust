@@ -24,12 +24,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use hive_metastore::Client as HmsClient;
+use hive_metastore::error::ServerError;
 use hive_metastore::model::PrincipalType;
 use iceberg::io::{
-    FileIOBuilder, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION,
-    S3_SECRET_ACCESS_KEY,
+    FileIOBuilder, LocalFsStorageFactory, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS,
+    S3_REGION, S3_SECRET_ACCESS_KEY,
 };
-use iceberg::{Catalog, CatalogBuilder, Namespace, NamespaceIdent, TableIdent};
+use iceberg::{
+    Catalog, CatalogBuilder, ErrorKind, Namespace, NamespaceIdent, TableCreation, TableIdent,
+};
 use iceberg_catalog_hms::{
     HMS_CATALOG_PROP_THRIFT_TRANSPORT, HMS_CATALOG_PROP_URI, HMS_CATALOG_PROP_WAREHOUSE,
     HmsCatalog, HmsCatalogBuilder, THRIFT_TRANSPORT_BUFFERED,
@@ -93,6 +96,57 @@ async fn get_catalog_with_warehouse(warehouse: &str) -> HmsCatalog {
         .load("hms", props)
         .await
         .unwrap()
+}
+
+async fn get_local_catalog(warehouse: &std::path::Path) -> HmsCatalog {
+    let hms_endpoint = get_hms_endpoint();
+    let props = HashMap::from([
+        (HMS_CATALOG_PROP_URI.to_string(), hms_endpoint),
+        (
+            HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
+            THRIFT_TRANSPORT_BUFFERED.to_string(),
+        ),
+        (
+            HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+            warehouse.display().to_string(),
+        ),
+    ]);
+
+    HmsCatalogBuilder::default()
+        .with_storage_factory(Arc::new(LocalFsStorageFactory))
+        .load("hms", props)
+        .await
+        .unwrap()
+}
+
+fn table_creation(name: &str, location: String) -> TableCreation {
+    let schema = iceberg::spec::Schema::builder()
+        .with_fields(vec![
+            iceberg::spec::NestedField::required(
+                1,
+                "id",
+                iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Long),
+            )
+            .into(),
+        ])
+        .build()
+        .unwrap();
+    TableCreation::builder()
+        .name(name.to_string())
+        .schema(schema)
+        .location(location)
+        .build()
+}
+
+fn metadata_files(location: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let metadata_dir = location.join("metadata");
+    std::fs::read_dir(metadata_dir)
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
 }
 
 #[tokio::test]
@@ -268,6 +322,8 @@ async fn test_ambiguous_write_keeps_typed_hms_error_source() {
         }
     });
 
+    let tempdir = tempfile::tempdir().unwrap();
+    let table_location = tempdir.path().join("ambiguous_write_table");
     let props = HashMap::from([
         (
             HMS_CATALOG_PROP_URI.to_string(),
@@ -279,34 +335,22 @@ async fn test_ambiguous_write_keeps_typed_hms_error_source() {
         ),
         (
             HMS_CATALOG_PROP_WAREHOUSE.to_string(),
-            "memory://hive".to_string(),
+            tempdir.path().display().to_string(),
         ),
     ]);
     let catalog = HmsCatalogBuilder::default()
-        .with_storage_factory(Arc::new(iceberg::io::MemoryStorageFactory))
+        .with_storage_factory(Arc::new(LocalFsStorageFactory))
         .load("hms", props)
         .await
         .unwrap();
 
     // `create_table` with an explicit location writes the metadata file and
-    // then sends `create_table`, the first HMS RPC it makes. The in-memory
-    // storage keeps this test on the catalog and error boundary.
-    let schema = iceberg::spec::Schema::builder()
-        .with_fields(vec![
-            iceberg::spec::NestedField::required(
-                1,
-                "id",
-                iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Long),
-            )
-            .into(),
-        ])
-        .build()
-        .unwrap();
-    let creation = iceberg::TableCreation::builder()
-        .name("ambiguous_write_table".to_string())
-        .schema(schema)
-        .location("memory://ambiguous_write_table".to_string())
-        .build();
+    // then sends `create_table`, the first HMS RPC it makes. Local storage
+    // lets the test inspect whether the uncertain create kept that file.
+    let creation = table_creation(
+        "ambiguous_write_table",
+        table_location.display().to_string(),
+    );
 
     let error = catalog
         .create_table(&NamespaceIdent::new("default".into()), creation)
@@ -350,6 +394,12 @@ async fn test_ambiguous_write_keeps_typed_hms_error_source() {
             .source()
             .expect("the underlying transport failure must stay reachable");
     }
+
+    assert_eq!(
+        metadata_files(&table_location).len(),
+        1,
+        "an uncertain registration must keep the metadata file HMS may reference"
+    );
 }
 
 #[tokio::test]
@@ -423,4 +473,204 @@ async fn test_namespace_without_location_uses_hms_default() -> Result<()> {
     catalog.drop_namespace(&namespace).await?;
 
     Ok(())
+}
+
+#[tokio::test]
+async fn test_create_table_duplicate_returns_table_already_exists_and_cleans_new_metadata()
+-> Result<()> {
+    use std::error::Error as _;
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let catalog = get_local_catalog(tempdir.path()).await;
+    let namespace = NamespaceIdent::new("catalog_duplicate_table_error_hms".into());
+    let _ = catalog.drop_namespace(&namespace).await;
+
+    let namespace_location = tempdir.path().join("duplicate_table_ns");
+    catalog
+        .create_namespace(
+            &namespace,
+            HashMap::from([(
+                "location".to_string(),
+                namespace_location.display().to_string(),
+            )]),
+        )
+        .await?;
+
+    let table_name = "duplicate_table";
+    let table_location = namespace_location.join(table_name);
+    let creation = || table_creation(table_name, table_location.display().to_string());
+    let first = catalog.create_table(&namespace, creation()).await?;
+    let first_metadata = first.metadata_location().unwrap().to_string();
+
+    let error = catalog
+        .create_table(&namespace, creation())
+        .await
+        .expect_err("creating the same table twice must fail");
+
+    assert_eq!(error.kind(), ErrorKind::TableAlreadyExists);
+    let source = error
+        .source()
+        .and_then(|source| source.downcast_ref::<hive_metastore::Error>())
+        .expect("the typed HMS error must remain the source");
+    assert!(source.is_already_exists());
+    assert!(
+        std::path::Path::new(&first_metadata).exists(),
+        "the failed duplicate create must not delete the existing table metadata"
+    );
+    assert_eq!(
+        metadata_files(&table_location).len(),
+        1,
+        "the failed duplicate create must delete the metadata it wrote"
+    );
+
+    catalog.drop_table(first.identifier()).await?;
+    catalog.drop_namespace(&namespace).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_missing_table_errors_are_table_not_found() -> Result<()> {
+    let tempdir = tempfile::tempdir().unwrap();
+    let catalog = get_local_catalog(tempdir.path()).await;
+    let namespace = NamespaceIdent::new("catalog_missing_table_error_hms".into());
+    let _ = catalog.drop_namespace(&namespace).await;
+
+    let namespace_location = tempdir.path().join("missing_table_ns");
+    catalog
+        .create_namespace(
+            &namespace,
+            HashMap::from([(
+                "location".to_string(),
+                namespace_location.display().to_string(),
+            )]),
+        )
+        .await?;
+
+    let missing = TableIdent::new(namespace.clone(), "missing".to_string());
+    let load_error = catalog.load_table(&missing).await.unwrap_err();
+    assert_eq!(load_error.kind(), ErrorKind::TableNotFound);
+
+    let purge_error = catalog.purge_table(&missing).await.unwrap_err();
+    assert_eq!(purge_error.kind(), ErrorKind::TableNotFound);
+
+    let destination = TableIdent::new(namespace.clone(), "renamed_missing".to_string());
+    let rename_error = catalog
+        .rename_table(&missing, &destination)
+        .await
+        .unwrap_err();
+    assert_eq!(rename_error.kind(), ErrorKind::TableNotFound);
+
+    catalog.drop_namespace(&namespace).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_failed_create_removes_new_metadata() -> Result<()> {
+    let tempdir = tempfile::tempdir().unwrap();
+    let catalog = get_local_catalog(tempdir.path()).await;
+    let missing_namespace = NamespaceIdent::new(format!(
+        "missing_create_namespace_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let table_location = tempdir.path().join("failed_create_table");
+
+    let error = catalog
+        .create_table(
+            &missing_namespace,
+            table_creation("failed_create_table", table_location.display().to_string()),
+        )
+        .await
+        .expect_err("creating a table in a missing namespace must fail");
+
+    assert_eq!(error.kind(), ErrorKind::Unexpected);
+    assert!(
+        metadata_files(&table_location).is_empty(),
+        "a definite create failure must delete the metadata written for that attempt"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_concurrent_create_namespace_has_single_winner() -> Result<()> {
+    let tempdir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(get_local_catalog(tempdir.path()).await);
+    let namespace = NamespaceIdent::new("catalog_concurrent_create_namespace_hms".into());
+    let _ = catalog.drop_namespace(&namespace).await;
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let catalog = Arc::clone(&catalog);
+        let namespace = namespace.clone();
+        let barrier = Arc::clone(&barrier);
+        tasks.spawn(async move {
+            barrier.wait().await;
+            catalog.create_namespace(&namespace, HashMap::new()).await
+        });
+    }
+
+    let mut successes = 0;
+    let mut errors = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        match result.unwrap() {
+            Ok(_) => successes += 1,
+            Err(error) => errors.push(error),
+        }
+    }
+    assert_eq!(successes, 1);
+    assert_eq!(errors.len(), 7);
+    for error in errors {
+        assert_eq!(error.kind(), ErrorKind::NamespaceAlreadyExists);
+    }
+
+    catalog.drop_namespace(&namespace).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_request_timeout_property_applies_to_hms_client() {
+    use std::error::Error as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _socket = socket;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+        }
+    });
+
+    let props = HashMap::from([
+        (
+            HMS_CATALOG_PROP_URI.to_string(),
+            format!("thrift://{address}"),
+        ),
+        (
+            HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
+            THRIFT_TRANSPORT_BUFFERED.to_string(),
+        ),
+        (
+            HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+            "memory://hive".to_string(),
+        ),
+        (HMS_CATALOG_PROP_REQUEST_TIMEOUT.to_string(), "1".to_string()),
+    ]);
+    let catalog = HmsCatalogBuilder::default()
+        .with_storage_factory(Arc::new(iceberg::io::MemoryStorageFactory))
+        .load("hms", props)
+        .await
+        .unwrap();
+
+    let error = catalog.list_namespaces(None).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unexpected);
+    let source = error
+        .source()
+        .and_then(|source| source.downcast_ref::<hive_metastore::Error>())
+        .expect("the typed HMS timeout must remain the source");
+    assert!(source.is_timeout());
 }

@@ -16,8 +16,7 @@
 // under the License.
 
 use hive_metastore::Error as HmsError;
-use hive_metastore::error::ServerError;
-use iceberg::{Error, ErrorKind};
+use iceberg::Error;
 
 /// Format an HMS client error into an iceberg error.
 ///
@@ -31,16 +30,4 @@ pub fn from_hms_error(error: HmsError) -> Error {
         "Operation failed for hitting thrift error".to_string(),
     )
     .with_source(error)
-}
-
-/// Returns `true` when HMS reported that the requested object does not exist.
-pub(crate) fn is_not_found(error: &HmsError) -> bool {
-    matches!(
-        error.server_error(),
-        Some(
-            ServerError::NoSuchObjectException { .. }
-                | ServerError::UnknownDbException { .. }
-                | ServerError::UnknownTableException { .. }
-        )
-    )
 }

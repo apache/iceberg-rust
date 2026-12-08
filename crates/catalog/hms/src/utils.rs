@@ -105,43 +105,9 @@ pub(crate) fn convert_to_database(
     properties: &HashMap<String, String>,
 ) -> Result<Database> {
     let name = validate_namespace(namespace)?;
-    validate_owner_settings(properties)?;
-
-    let mut db = Database::builder(name).build();
-
-    for (key, value) in properties {
-        match key.as_str() {
-            COMMENT => db.description = Some(value.clone()),
-            LOCATION => db.location_uri = Some(format_location_uri(value.clone())),
-            HMS_DB_OWNER => db.owner_name = Some(value.clone()),
-            HMS_DB_OWNER_TYPE => {
-                let owner_type = match value.to_lowercase().as_str() {
-                    "user" => PrincipalType::USER,
-                    "group" => PrincipalType::GROUP,
-                    "role" => PrincipalType::ROLE,
-                    _ => {
-                        return Err(Error::new(
-                            ErrorKind::DataInvalid,
-                            format!("Invalid value for setting 'owner_type': {value}"),
-                        ));
-                    }
-                };
-                db.owner_type = Some(owner_type);
-            }
-            _ => {
-                db.parameters.insert(key.clone(), value.clone());
-            }
-        }
-    }
-
-    // Set default owner, if none provided
-    // https://github.com/apache/iceberg/blob/main/hive-metastore/src/main/java/org/apache/iceberg/hive/HiveHadoopUtil.java#L44
-    if db.owner_name.is_none() {
-        db.owner_name = Some(HMS_DEFAULT_DB_OWNER.to_string());
-        db.owner_type = Some(PrincipalType::USER);
-    }
-
-    Ok(db)
+    let mut database = Database::builder(name).build();
+    apply_database_properties(&mut database, properties)?;
+    Ok(database)
 }
 
 /// Applies a full namespace property set to a database read from HMS.
@@ -189,7 +155,8 @@ pub(crate) fn apply_database_properties(
         }
     }
 
-    // Set default owner, if none provided, matching namespace creation.
+    // Set default owner, if none provided.
+    // https://github.com/apache/iceberg/blob/main/hive-metastore/src/main/java/org/apache/iceberg/hive/HiveHadoopUtil.java#L44
     if !properties.contains_key(HMS_DB_OWNER) {
         database.owner_name = Some(HMS_DEFAULT_DB_OWNER.to_string());
         database.owner_type = Some(PrincipalType::USER);

@@ -18,10 +18,11 @@
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use hive_metastore::transport::Framing;
-use hive_metastore::{Client, DropDatabaseOptions};
+use hive_metastore::{Client, DropDatabaseOptions, Error as HmsError};
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
 use iceberg::io::{FileIO, FileIOBuilder, StorageFactory};
 use iceberg::spec::{TableMetadata, TableMetadataBuilder};
@@ -30,9 +31,11 @@ use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, Result,
     Runtime, TableCommit, TableCreation, TableIdent,
 };
+use iceberg_property_macro::Properties;
+use tracing::warn;
 
 use super::utils::*;
-use crate::error::{from_hms_error, is_not_found};
+use crate::error::from_hms_error;
 
 /// HMS catalog address
 pub const HMS_CATALOG_PROP_URI: &str = "uri";
@@ -47,30 +50,29 @@ pub const THRIFT_TRANSPORT_BUFFERED: &str = "buffered";
 /// HMS Catalog warehouse location
 pub const HMS_CATALOG_PROP_WAREHOUSE: &str = "warehouse";
 
+/// Timeout in seconds for establishing a connection to HMS.
+///
+/// When unset, the HMS client keeps its native default.
+pub const HMS_CATALOG_PROP_CONNECT_TIMEOUT: &str = "connect_timeout";
+
+/// Timeout in seconds for one HMS request attempt, covering the request write
+/// and the reply read.
+///
+/// When unset, the HMS client keeps its native default.
+pub const HMS_CATALOG_PROP_ATTEMPT_TIMEOUT: &str = "attempt_timeout";
+
+/// Overall timeout in seconds for one logical HMS call, including failover
+/// attempts.
+///
+/// When unset, the HMS client keeps its native default.
+pub const HMS_CATALOG_PROP_REQUEST_TIMEOUT: &str = "request_timeout";
+
 /// Builder for [`HmsCatalog`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct HmsCatalogBuilder {
-    config: HmsCatalogConfig,
     storage_factory: Option<Arc<dyn StorageFactory>>,
     kms_client_factory: Option<Arc<dyn KmsClientFactory>>,
     runtime: Option<Runtime>,
-}
-
-impl Default for HmsCatalogBuilder {
-    fn default() -> Self {
-        Self {
-            config: HmsCatalogConfig {
-                name: None,
-                address: "".to_string(),
-                thrift_transport: HmsThriftTransport::default(),
-                warehouse: "".to_string(),
-                props: HashMap::new(),
-            },
-            storage_factory: None,
-            kms_client_factory: None,
-            runtime: None,
-        }
-    }
 }
 
 impl CatalogBuilder for HmsCatalogBuilder {
@@ -92,71 +94,143 @@ impl CatalogBuilder for HmsCatalogBuilder {
     }
 
     fn load(
-        mut self,
+        self,
         name: impl Into<String>,
         props: HashMap<String, String>,
     ) -> impl Future<Output = Result<Self::C>> + Send {
-        self.config.name = Some(name.into());
-
-        if props.contains_key(HMS_CATALOG_PROP_URI) {
-            self.config.address = props.get(HMS_CATALOG_PROP_URI).cloned().unwrap_or_default();
-        }
-
-        if let Some(tt) = props.get(HMS_CATALOG_PROP_THRIFT_TRANSPORT) {
-            self.config.thrift_transport = match tt.to_lowercase().as_str() {
-                THRIFT_TRANSPORT_FRAMED => HmsThriftTransport::Framed,
-                THRIFT_TRANSPORT_BUFFERED => HmsThriftTransport::Buffered,
-                _ => HmsThriftTransport::default(),
-            };
-        }
-
-        if props.contains_key(HMS_CATALOG_PROP_WAREHOUSE) {
-            self.config.warehouse = props
-                .get(HMS_CATALOG_PROP_WAREHOUSE)
-                .cloned()
-                .unwrap_or_default();
-        }
-
-        self.config.props = props
-            .into_iter()
-            .filter(|(k, _)| {
-                k != HMS_CATALOG_PROP_URI
-                    && k != HMS_CATALOG_PROP_THRIFT_TRANSPORT
-                    && k != HMS_CATALOG_PROP_WAREHOUSE
-            })
-            .collect();
+        let name = name.into();
 
         async move {
-            let kms_client = match self.kms_client_factory {
-                Some(factory) => Some(factory.create_kms_client(&self.config.props).await?),
-                None => None,
-            };
-
-            if self.config.name.is_none() {
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    "Catalog name is required",
-                ));
-            }
-            if self.config.address.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    "Catalog address is required",
-                ));
-            }
-            if self.config.warehouse.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    "Catalog warehouse is required",
-                ));
-            }
+            let catalog_properties = HmsCatalogProperties::from_properties(&props)?;
             let runtime = match self.runtime {
                 Some(rt) => rt,
                 None => Runtime::try_current()?,
             };
-            HmsCatalog::new(self.config, self.storage_factory, runtime, kms_client)
+            let kms_client = match self.kms_client_factory {
+                Some(factory) => Some(factory.create_kms_client(&props).await?),
+                None => None,
+            };
+            HmsCatalog::new(
+                name,
+                catalog_properties,
+                props,
+                self.storage_factory,
+                runtime,
+                kms_client,
+            )
         }
     }
+}
+
+fn parse_address(value: &str) -> Result<String> {
+    if value.is_empty() {
+        return Err(Error::new(
+            ErrorKind::DataInvalid,
+            "Catalog address is required",
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn parse_warehouse(value: &str) -> Result<String> {
+    if value.is_empty() {
+        return Err(Error::new(
+            ErrorKind::DataInvalid,
+            "Catalog warehouse is required",
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn parse_thrift_transport(value: &str) -> Result<HmsThriftTransport> {
+    Ok(if value.eq_ignore_ascii_case(THRIFT_TRANSPORT_FRAMED) {
+        HmsThriftTransport::Framed
+    } else if value.eq_ignore_ascii_case(THRIFT_TRANSPORT_BUFFERED) {
+        HmsThriftTransport::Buffered
+    } else {
+        HmsThriftTransport::default()
+    })
+}
+
+fn parse_timeout_secs(value: &str) -> Result<Duration> {
+    let seconds = value.parse::<u64>().map_err(|error| {
+        Error::new(
+            ErrorKind::DataInvalid,
+            format!("Invalid timeout in seconds: {value}"),
+        )
+        .with_source(error)
+    })?;
+    if seconds == 0 {
+        return Err(Error::new(
+            ErrorKind::DataInvalid,
+            "Timeout must be greater than zero seconds",
+        ));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+fn map_create_namespace_error(namespace: &NamespaceIdent, error: HmsError) -> Error {
+    if error.is_already_exists() {
+        Error::new(
+            ErrorKind::NamespaceAlreadyExists,
+            format!("Namespace {namespace:?} already exists"),
+        )
+        .with_source(error)
+    } else {
+        from_hms_error(error)
+    }
+}
+
+fn map_create_table_error(table: &TableIdent, error: HmsError) -> Error {
+    if error.is_already_exists() {
+        Error::new(
+            ErrorKind::TableAlreadyExists,
+            format!("Table {table:?} already exists"),
+        )
+        .with_source(error)
+    } else {
+        from_hms_error(error)
+    }
+}
+
+fn map_table_not_found(table: &TableIdent) -> Error {
+    Error::new(
+        ErrorKind::TableNotFound,
+        format!("Table {table:?} does not exist"),
+    )
+}
+
+/// HMS catalog properties parsed from the `load` property map.
+#[derive(Debug, Properties)]
+pub(crate) struct HmsCatalogProperties {
+    #[property(key = HMS_CATALOG_PROP_URI, required, parse_with = parse_address)]
+    address: String,
+    #[property(
+        key = HMS_CATALOG_PROP_THRIFT_TRANSPORT,
+        default = HmsThriftTransport::default(),
+        parse_with = parse_thrift_transport
+    )]
+    thrift_transport: HmsThriftTransport,
+    #[property(key = HMS_CATALOG_PROP_WAREHOUSE, required, parse_with = parse_warehouse)]
+    warehouse: String,
+    #[property(
+        key = HMS_CATALOG_PROP_CONNECT_TIMEOUT,
+        default = None,
+        parse_with = parse_timeout_secs
+    )]
+    connect_timeout: Option<Duration>,
+    #[property(
+        key = HMS_CATALOG_PROP_ATTEMPT_TIMEOUT,
+        default = None,
+        parse_with = parse_timeout_secs
+    )]
+    attempt_timeout: Option<Duration>,
+    #[property(
+        key = HMS_CATALOG_PROP_REQUEST_TIMEOUT,
+        default = None,
+        parse_with = parse_timeout_secs
+    )]
+    request_timeout: Option<Duration>,
 }
 
 /// Which variant of the thrift transport to communicate with HMS
@@ -170,19 +244,10 @@ pub enum HmsThriftTransport {
     Buffered,
 }
 
-/// Hive metastore Catalog configuration.
-#[derive(Debug)]
-pub(crate) struct HmsCatalogConfig {
-    name: Option<String>,
-    address: String,
-    thrift_transport: HmsThriftTransport,
-    warehouse: String,
-    props: HashMap<String, String>,
-}
-
 /// Hive metastore Catalog.
 pub struct HmsCatalog {
-    config: HmsCatalogConfig,
+    name: String,
+    properties: HmsCatalogProperties,
     client: Client,
     file_io: FileIO,
     runtime: Runtime,
@@ -192,7 +257,8 @@ pub struct HmsCatalog {
 impl Debug for HmsCatalog {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HmsCatalog")
-            .field("config", &self.config)
+            .field("name", &self.name)
+            .field("properties", &self.properties)
             .finish_non_exhaustive()
     }
 }
@@ -200,27 +266,37 @@ impl Debug for HmsCatalog {
 impl HmsCatalog {
     /// Create a new hms catalog.
     fn new(
-        config: HmsCatalogConfig,
+        name: String,
+        properties: HmsCatalogProperties,
+        props: HashMap<String, String>,
         storage_factory: Option<Arc<dyn StorageFactory>>,
         runtime: Runtime,
         kms_client: Option<Arc<dyn KeyManagementClient>>,
     ) -> Result<Self> {
         // `uri` accepts both the historical `host:port` form and an explicit
         // `thrift://host:port` URI.
-        let uri = if config.address.contains("://") {
-            config.address.clone()
+        let uri = if properties.address.contains("://") {
+            properties.address.clone()
         } else {
-            format!("thrift://{}", config.address)
+            format!("thrift://{}", properties.address)
         };
-        let framing = match config.thrift_transport {
+        let framing = match properties.thrift_transport {
             HmsThriftTransport::Framed => Framing::Framed,
             HmsThriftTransport::Buffered => Framing::Buffered,
         };
-        let client = Client::builder()
-            .uri(uri)
-            .framing(framing)
-            .build()
-            .map_err(from_hms_error)?;
+        let mut builder = Client::builder().uri(uri).framing(framing);
+        // Only override deadlines the caller configured, so the HMS client's
+        // own defaults stay in effect otherwise.
+        if let Some(connect_timeout) = properties.connect_timeout {
+            builder = builder.connect_timeout(connect_timeout);
+        }
+        if let Some(attempt_timeout) = properties.attempt_timeout {
+            builder = builder.attempt_timeout(attempt_timeout);
+        }
+        if let Some(request_timeout) = properties.request_timeout {
+            builder = builder.request_timeout(request_timeout);
+        }
+        let client = builder.build().map_err(from_hms_error)?;
 
         let factory = storage_factory.ok_or_else(|| {
             Error::new(
@@ -228,12 +304,11 @@ impl HmsCatalog {
                 "StorageFactory must be provided for HmsCatalog. Use `with_storage_factory` to configure it.",
             )
         })?;
-        let file_io = FileIOBuilder::new(factory)
-            .with_props(&config.props)
-            .build();
+        let file_io = FileIOBuilder::new(factory).with_props(props).build();
 
         Ok(Self {
-            config,
+            name,
+            properties,
             client,
             file_io,
             runtime,
@@ -243,6 +318,21 @@ impl HmsCatalog {
     /// Get the catalogs `FileIO`
     pub fn file_io(&self) -> FileIO {
         self.file_io.clone()
+    }
+
+    /// Deletes a metadata object that this catalog newly wrote, keeping the
+    /// original create error as the caller's result.
+    async fn delete_metadata_if_new(&self, metadata_location: &str, existed: bool) {
+        if existed {
+            return;
+        }
+        if let Err(error) = self.file_io.delete(metadata_location).await {
+            warn!(
+                metadata_location,
+                error = %error,
+                "failed to delete metadata written for a failed table creation"
+            );
+        }
     }
 }
 
@@ -300,7 +390,7 @@ impl Catalog for HmsCatalog {
         self.client
             .create_database(&database)
             .await
-            .map_err(from_hms_error)?;
+            .map_err(|error| map_create_namespace_error(namespace, error))?;
 
         Ok(Namespace::with_properties(namespace.clone(), properties))
     }
@@ -320,7 +410,7 @@ impl Catalog for HmsCatalog {
 
         let db = match self.client.get_database(&name).await {
             Ok(db) => db,
-            Err(error) if is_not_found(&error) => {
+            Err(error) if error.is_not_found() => {
                 return Err(Error::new(
                     ErrorKind::NamespaceNotFound,
                     format!("Namespace {namespace:?} not found"),
@@ -351,7 +441,7 @@ impl Catalog for HmsCatalog {
 
         match self.client.get_database(&name).await {
             Ok(_) => Ok(true),
-            Err(error) if is_not_found(&error) => Ok(false),
+            Err(error) if error.is_not_found() => Ok(false),
             Err(error) => Err(from_hms_error(error)),
         }
     }
@@ -378,7 +468,7 @@ impl Catalog for HmsCatalog {
         // including real HMS metadata and fields this client does not model.
         let mut db = match self.client.get_database(&name).await {
             Ok(db) => db,
-            Err(error) if is_not_found(&error) => {
+            Err(error) if error.is_not_found() => {
                 return Err(Error::new(
                     ErrorKind::NamespaceNotFound,
                     format!("Namespace {namespace:?} does not exist"),
@@ -478,7 +568,8 @@ impl Catalog for HmsCatalog {
             Some(location) => location.clone(),
             None => {
                 let ns = self.get_namespace(namespace).await?;
-                let location = get_default_table_location(&ns, &table_name, &self.config.warehouse);
+                let location =
+                    get_default_table_location(&ns, &table_name, &self.properties.warehouse);
                 creation.location = Some(location.clone());
                 location
             }
@@ -488,29 +579,40 @@ impl Catalog for HmsCatalog {
             .metadata;
 
         let metadata_location = MetadataLocation::try_new_with_metadata(&metadata)?;
-
-        metadata.write_to(&self.file_io, &metadata_location).await?;
-
         let metadata_location_str = metadata_location.to_string();
+        let table_ident = TableIdent::new(NamespaceIdent::new(db_name.clone()), table_name.clone());
         let hive_table = convert_to_hive_table(
-            db_name.clone(),
+            db_name,
             metadata.current_schema(),
-            table_name.clone(),
+            table_name,
             location,
             metadata_location_str.clone(),
             metadata.properties(),
         )?;
 
-        self.client
-            .create_table(&hive_table)
-            .await
-            .map_err(from_hms_error)?;
+        // Only a metadata object this operation created may be removed on a
+        // definite create failure. An object that already existed may belong
+        // to another table.
+        let metadata_existed = self.file_io.exists(&metadata_location_str).await?;
+        if let Err(error) = metadata.write_to(&self.file_io, &metadata_location).await {
+            self.delete_metadata_if_new(&metadata_location_str, metadata_existed)
+                .await;
+            return Err(error);
+        }
+
+        if let Err(error) = self.client.create_table(&hive_table).await {
+            if !error.is_uncertain() {
+                self.delete_metadata_if_new(&metadata_location_str, metadata_existed)
+                    .await;
+            }
+            return Err(map_create_table_error(&table_ident, error));
+        }
 
         let mut builder = Table::builder()
             .file_io(self.file_io())
             .metadata_location(metadata_location_str)
             .metadata(metadata)
-            .identifier(TableIdent::new(NamespaceIdent::new(db_name), table_name))
+            .identifier(table_ident)
             .runtime(self.runtime.clone());
         if let Some(kms_client) = self.kms_client.clone() {
             builder = builder.kms_client(kms_client);
@@ -533,11 +635,11 @@ impl Catalog for HmsCatalog {
     async fn load_table(&self, table: &TableIdent) -> Result<Table> {
         let db_name = validate_namespace(table.namespace())?;
 
-        let hive_table = self
-            .client
-            .get_table(&db_name, &table.name)
-            .await
-            .map_err(from_hms_error)?;
+        let hive_table = match self.client.get_table(&db_name, &table.name).await {
+            Ok(hive_table) => hive_table,
+            Err(error) if error.is_not_found() => return Err(map_table_not_found(table)),
+            Err(error) => return Err(from_hms_error(error)),
+        };
 
         let metadata_location = get_metadata_location(&hive_table.parameters)?;
 
@@ -610,7 +712,7 @@ impl Catalog for HmsCatalog {
 
         match self.client.get_table(&db_name, &table_name).await {
             Ok(_) => Ok(true),
-            Err(error) if is_not_found(&error) => Ok(false),
+            Err(error) if error.is_not_found() => Ok(false),
             Err(error) => Err(from_hms_error(error)),
         }
     }
@@ -634,11 +736,11 @@ impl Catalog for HmsCatalog {
         let src_tbl_name = src.name.clone();
         let dest_tbl_name = dest.name.clone();
 
-        let mut tbl = self
-            .client
-            .get_table(&src_dbname, &src_tbl_name)
-            .await
-            .map_err(from_hms_error)?;
+        let mut tbl = match self.client.get_table(&src_dbname, &src_tbl_name).await {
+            Ok(tbl) => tbl,
+            Err(error) if error.is_not_found() => return Err(map_table_not_found(src)),
+            Err(error) => return Err(from_hms_error(error)),
+        };
 
         tbl.db_name = dest_dbname;
         tbl.table_name = dest_tbl_name;
@@ -667,5 +769,319 @@ impl Catalog for HmsCatalog {
             ErrorKind::FeatureUnsupported,
             "Updating a table is not supported yet",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+    use std::mem::discriminant;
+    use std::sync::Mutex;
+
+    use hive_metastore::error::ServerError;
+    use iceberg::io::MemoryStorageFactory;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct RecordingKmsClientFactory(Mutex<Option<HashMap<String, String>>>);
+
+    #[async_trait]
+    impl KmsClientFactory for RecordingKmsClientFactory {
+        async fn create_kms_client(
+            &self,
+            properties: &HashMap<String, String>,
+        ) -> Result<Arc<dyn KeyManagementClient>> {
+            *self.0.lock().unwrap() = Some(properties.clone());
+            Err(Error::new(
+                ErrorKind::Unexpected,
+                "KMS initialization failed",
+            ))
+        }
+    }
+
+    #[test]
+    fn test_catalog_properties() {
+        let properties = HmsCatalogProperties::from_properties(&HashMap::from([
+            (
+                HMS_CATALOG_PROP_URI.to_string(),
+                "127.0.0.1:9083".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
+                "FRAMED".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                "s3://warehouse".to_string(),
+            ),
+        ]))
+        .unwrap();
+
+        assert_eq!(properties.address, "127.0.0.1:9083");
+        assert_eq!(
+            discriminant(&properties.thrift_transport),
+            discriminant(&HmsThriftTransport::Framed)
+        );
+        assert_eq!(properties.warehouse, "s3://warehouse");
+    }
+
+    #[test]
+    fn test_catalog_properties_defaults() {
+        let properties = HmsCatalogProperties::from_properties(&HashMap::from([
+            (
+                HMS_CATALOG_PROP_URI.to_string(),
+                "127.0.0.1:9083".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                "s3://warehouse".to_string(),
+            ),
+        ]))
+        .unwrap();
+
+        assert_eq!(properties.address, "127.0.0.1:9083");
+        assert_eq!(
+            discriminant(&properties.thrift_transport),
+            discriminant(&HmsThriftTransport::Buffered)
+        );
+        assert_eq!(properties.warehouse, "s3://warehouse");
+        assert_eq!(properties.connect_timeout, None);
+        assert_eq!(properties.attempt_timeout, None);
+        assert_eq!(properties.request_timeout, None);
+    }
+
+    #[test]
+    fn test_catalog_timeout_properties() {
+        let properties = HmsCatalogProperties::from_properties(&HashMap::from([
+            (
+                HMS_CATALOG_PROP_URI.to_string(),
+                "127.0.0.1:9083".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                "s3://warehouse".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_CONNECT_TIMEOUT.to_string(),
+                "5".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_ATTEMPT_TIMEOUT.to_string(),
+                "20".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_REQUEST_TIMEOUT.to_string(),
+                "45".to_string(),
+            ),
+        ]))
+        .unwrap();
+
+        assert_eq!(properties.connect_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(properties.attempt_timeout, Some(Duration::from_secs(20)));
+        assert_eq!(properties.request_timeout, Some(Duration::from_secs(45)));
+    }
+
+    #[rstest]
+    #[case::invalid(HMS_CATALOG_PROP_CONNECT_TIMEOUT, "ten")]
+    #[case::zero(HMS_CATALOG_PROP_ATTEMPT_TIMEOUT, "0")]
+    #[case::negative(HMS_CATALOG_PROP_REQUEST_TIMEOUT, "-1")]
+    fn test_catalog_rejects_invalid_timeout(
+        #[case] key: &str,
+        #[case] value: &str,
+    ) {
+        let error = HmsCatalogProperties::from_properties(&HashMap::from([
+            (
+                HMS_CATALOG_PROP_URI.to_string(),
+                "127.0.0.1:9083".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                "s3://warehouse".to_string(),
+            ),
+            (key.to_string(), value.to_string()),
+        ]))
+        .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert!(
+            error.to_string().contains(key),
+            "the error must name the invalid property: {error}"
+        );
+    }
+
+    #[test]
+    fn test_create_namespace_already_exists_keeps_typed_source() {
+        let namespace = NamespaceIdent::new("existing".to_string());
+        let hms_error = HmsError::from(ServerError::AlreadyExistsException {
+            message: "Database existing already exists".to_string(),
+        });
+        let error = map_create_namespace_error(&namespace, hms_error);
+
+        assert_eq!(error.kind(), ErrorKind::NamespaceAlreadyExists);
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<HmsError>())
+            .expect("the typed HMS error must remain the source");
+        assert!(source.is_already_exists());
+    }
+
+    #[test]
+    fn test_create_table_already_exists_keeps_typed_source() {
+        let table = TableIdent::new(NamespaceIdent::new("db".to_string()), "tbl".to_string());
+        let hms_error = HmsError::from(ServerError::AlreadyExistsException {
+            message: "Table db.tbl already exists".to_string(),
+        });
+        let error = map_create_table_error(&table, hms_error);
+
+        assert_eq!(error.kind(), ErrorKind::TableAlreadyExists);
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<HmsError>())
+            .expect("the typed HMS error must remain the source");
+        assert!(source.is_already_exists());
+    }
+
+    #[rstest]
+    #[case::framed_lower("framed", HmsThriftTransport::Framed)]
+    #[case::framed_upper("FRAMED", HmsThriftTransport::Framed)]
+    #[case::buffered_lower("buffered", HmsThriftTransport::Buffered)]
+    #[case::buffered_mixed("Buffered", HmsThriftTransport::Buffered)]
+    #[case::unknown_fallback("unknown", HmsThriftTransport::Buffered)]
+    #[case::empty_fallback("", HmsThriftTransport::Buffered)]
+    fn test_thrift_transport_parsing(#[case] raw: &str, #[case] expected: HmsThriftTransport) {
+        let properties = HmsCatalogProperties::from_properties(&HashMap::from([
+            (
+                HMS_CATALOG_PROP_URI.to_string(),
+                "127.0.0.1:9083".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
+                raw.to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                "s3://warehouse".to_string(),
+            ),
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            discriminant(&properties.thrift_transport),
+            discriminant(&expected)
+        );
+    }
+
+    #[rstest]
+    #[case::missing_address(
+        &[(HMS_CATALOG_PROP_WAREHOUSE, "memory:///warehouse")],
+        "Missing required property: uri"
+    )]
+    #[case::empty_address(
+        &[
+            (HMS_CATALOG_PROP_URI, ""),
+            (HMS_CATALOG_PROP_WAREHOUSE, "memory:///warehouse"),
+        ],
+        "Catalog address is required"
+    )]
+    #[case::missing_warehouse(
+        &[(HMS_CATALOG_PROP_URI, "127.0.0.1:9083")],
+        "Missing required property: warehouse"
+    )]
+    #[case::empty_warehouse(
+        &[
+            (HMS_CATALOG_PROP_URI, "127.0.0.1:9083"),
+            (HMS_CATALOG_PROP_WAREHOUSE, ""),
+        ],
+        "Catalog warehouse is required"
+    )]
+    #[tokio::test]
+    async fn test_load_rejects_missing_or_empty_required_properties(
+        #[case] props: &[(&str, &str)],
+        #[case] expected_message: &str,
+    ) {
+        let kms_factory = Arc::new(RecordingKmsClientFactory::default());
+        let props = props
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let error = HmsCatalogBuilder::default()
+            .with_kms_client_factory(kms_factory.clone())
+            .load("hms", props)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            (error.kind(), error.message()),
+            (ErrorKind::DataInvalid, expected_message)
+        );
+        assert_eq!(*kms_factory.0.lock().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_catalog_forwards_all_properties_to_file_io_and_hides_raw_props_in_debug() {
+        let props = HashMap::from([
+            (
+                HMS_CATALOG_PROP_URI.to_string(),
+                "127.0.0.1:9083".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
+                THRIFT_TRANSPORT_FRAMED.to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                "memory:///warehouse".to_string(),
+            ),
+            (
+                "s3.secret-access-key".to_string(),
+                "super-secret".to_string(),
+            ),
+            ("custom.property".to_string(), "value".to_string()),
+        ]);
+        let catalog = HmsCatalogBuilder::default()
+            .with_storage_factory(Arc::new(MemoryStorageFactory))
+            .load("hms", props.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(catalog.file_io().config().props(), &props);
+        let debug = format!("{catalog:?}");
+        assert!(debug.contains("hms"));
+        assert!(debug.contains("127.0.0.1:9083"));
+        assert!(debug.contains("memory:///warehouse"));
+        assert!(!debug.contains("super-secret"));
+    }
+
+    #[tokio::test]
+    async fn test_load_forwards_all_properties_to_kms_factory() {
+        let props = HashMap::from([
+            (
+                HMS_CATALOG_PROP_URI.to_string(),
+                "127.0.0.1:9083".to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_THRIFT_TRANSPORT.to_string(),
+                THRIFT_TRANSPORT_FRAMED.to_string(),
+            ),
+            (
+                HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                "memory:///warehouse".to_string(),
+            ),
+            ("custom.property".to_string(), "value".to_string()),
+        ]);
+        let kms_factory = Arc::new(RecordingKmsClientFactory::default());
+        let error = HmsCatalogBuilder::default()
+            .with_kms_client_factory(kms_factory.clone())
+            .load("hms", props.clone())
+            .await
+            .unwrap_err();
+
+        assert_eq!(*kms_factory.0.lock().unwrap(), Some(props));
+        assert_eq!(
+            (error.kind(), error.message()),
+            (ErrorKind::Unexpected, "KMS initialization failed")
+        );
     }
 }
