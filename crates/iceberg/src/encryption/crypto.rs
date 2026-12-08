@@ -19,15 +19,17 @@
 
 use std::str::FromStr;
 
-use aes_gcm::aead::generic_array::typenum::U12;
-use aes_gcm::aead::rand_core::RngCore;
-use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm, Nonce};
+use aes_gcm::aead::consts::U12;
+use aes_gcm::aead::{Aead, AeadCore, Generate, KeyInit, Nonce, Payload};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
+use rand::rngs::OsRng;
+use rand::{RngCore, TryRngCore};
 
 /// AES-192-GCM with 96-bit nonce. Not provided by `aes-gcm` but constructible
 /// from the underlying primitives, same as `Aes128Gcm` and `Aes256Gcm`.
 type Aes192Gcm = AesGcm<aes_gcm::aes::Aes192, U12>;
 
+use crate::error::invalid_data;
 use crate::sensitive::SensitiveBytes;
 use crate::{Error, ErrorKind, Result};
 
@@ -65,9 +67,8 @@ impl AesKeySize {
             16 => Ok(Self::Bits128),
             24 => Ok(Self::Bits192),
             32 => Ok(Self::Bits256),
-            _ => Err(Error::new(
-                ErrorKind::FeatureUnsupported,
-                format!("Unsupported data key length: {len} (must be 16, 24, or 32)"),
+            _ => Err(invalid_data!(
+                "Invalid data key length: {len} (must be 16, 24, or 32)"
             )),
         }
     }
@@ -81,10 +82,7 @@ impl FromStr for AesKeySize {
             "128" | "AES_GCM_128" | "AES128_GCM" => Ok(Self::Bits128),
             "192" | "AES_GCM_192" | "AES192_GCM" => Ok(Self::Bits192),
             "256" | "AES_GCM_256" | "AES256_GCM" => Ok(Self::Bits256),
-            _ => Err(Error::new(
-                ErrorKind::FeatureUnsupported,
-                format!("Unsupported AES key size: {s}"),
-            )),
+            _ => Err(invalid_data!("Invalid AES key size: {s}")),
         }
     }
 }
@@ -115,7 +113,7 @@ impl SecureKey {
     /// Generates a new random key for the specified key size.
     pub fn generate(key_size: AesKeySize) -> Self {
         let mut key = vec![0u8; key_size.key_length()];
-        OsRng.fill_bytes(&mut key);
+        OsRng.unwrap_err().fill_bytes(&mut key);
         Self {
             key: SensitiveBytes::new(key),
             key_size,
@@ -195,13 +193,10 @@ impl AesGcmCipher {
     /// The decrypted plaintext.
     pub fn decrypt(&self, ciphertext: &[u8], aad: Option<&[u8]>) -> Result<Vec<u8>> {
         if ciphertext.len() < Self::NONCE_LEN + Self::TAG_LEN {
-            return Err(Error::new(
-                ErrorKind::DataInvalid,
-                format!(
-                    "Ciphertext too short: expected at least {} bytes, got {}",
-                    Self::NONCE_LEN + Self::TAG_LEN,
-                    ciphertext.len()
-                ),
+            return Err(invalid_data!(
+                "Ciphertext too short: expected at least {} bytes, got {}",
+                Self::NONCE_LEN + Self::TAG_LEN,
+                ciphertext.len()
             ));
         }
 
@@ -221,10 +216,9 @@ impl AesGcmCipher {
 
 fn encrypt_aes_gcm<C>(key_bytes: &[u8], plaintext: &[u8], aad: Option<&[u8]>) -> Result<Vec<u8>>
 where C: Aead + AeadCore + KeyInit {
-    let cipher = C::new_from_slice(key_bytes).map_err(|e| {
-        Error::new(ErrorKind::DataInvalid, "Invalid AES key").with_source(anyhow::anyhow!(e))
-    })?;
-    let nonce = C::generate_nonce(&mut OsRng);
+    let cipher = C::new_from_slice(key_bytes)
+        .map_err(|e| invalid_data!("Invalid AES key").with_source(anyhow::anyhow!(e)))?;
+    let nonce = Nonce::<C>::generate();
 
     let ciphertext = if let Some(aad) = aad {
         cipher.encrypt(&nonce, Payload {
@@ -248,20 +242,20 @@ where C: Aead + AeadCore + KeyInit {
 
 fn decrypt_aes_gcm<C>(key_bytes: &[u8], ciphertext: &[u8], aad: Option<&[u8]>) -> Result<Vec<u8>>
 where C: Aead + AeadCore + KeyInit {
-    let cipher = C::new_from_slice(key_bytes).map_err(|e| {
-        Error::new(ErrorKind::DataInvalid, "Invalid AES key").with_source(anyhow::anyhow!(e))
-    })?;
+    let cipher = C::new_from_slice(key_bytes)
+        .map_err(|e| invalid_data!("Invalid AES key").with_source(anyhow::anyhow!(e)))?;
 
-    let nonce = Nonce::from_slice(&ciphertext[..AesGcmCipher::NONCE_LEN]);
-    let encrypted_data = &ciphertext[AesGcmCipher::NONCE_LEN..];
+    let (nonce, encrypted_data) = ciphertext.split_at(AesGcmCipher::NONCE_LEN);
+    let nonce = Nonce::<C>::try_from(nonce)
+        .map_err(|e| invalid_data!("Invalid AES-GCM nonce").with_source(anyhow::anyhow!(e)))?;
 
     let plaintext = if let Some(aad) = aad {
-        cipher.decrypt(nonce, Payload {
+        cipher.decrypt(&nonce, Payload {
             msg: encrypted_data,
             aad,
         })
     } else {
-        cipher.decrypt(nonce, encrypted_data)
+        cipher.decrypt(&nonce, encrypted_data)
     }
     .map_err(|e| {
         Error::new(ErrorKind::Unexpected, "AES-GCM decryption failed")
@@ -295,6 +289,15 @@ mod tests {
         );
         assert!(AesKeySize::from_key_length(8).is_err());
 
+        for len in [0, 8, 15, 20, 33] {
+            let err = AesKeySize::from_key_length(len).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid, "for length {len}");
+            assert_eq!(
+                err.message(),
+                format!("Invalid data key length: {len} (must be 16, 24, or 32)")
+            );
+        }
+
         assert_eq!(AesKeySize::from_str("128").unwrap(), AesKeySize::Bits128);
         assert_eq!(
             AesKeySize::from_str("AES_GCM_128").unwrap(),
@@ -304,7 +307,11 @@ mod tests {
             AesKeySize::from_str("AES_GCM_256").unwrap(),
             AesKeySize::Bits256
         );
-        assert!(AesKeySize::from_str("INVALID").is_err());
+        for size in ["", "127", "AES_GCM_512", "INVALID"] {
+            let err = AesKeySize::from_str(size).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid, "for size {size}");
+            assert_eq!(err.message(), format!("Invalid AES key size: {size}"));
+        }
     }
 
     #[test]

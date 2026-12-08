@@ -19,6 +19,11 @@
 
 # Iceberg property macros
 
+This crate contains the property macros used internally by
+[`iceberg`](https://crates.io/crates/iceberg). It is published only because
+`iceberg` depends on it and has no API stability guarantees, so depend on
+`iceberg` rather than on this crate.
+
 ## `Properties` derive macro
 
 `#[derive(Properties)]` parses an owned typed struct from a flat
@@ -40,9 +45,10 @@ impl MyProperties {
 ```
 
 `from_properties` borrows the source map, parses every modeled property, and
-uses its annotated default when a property is absent. Unknown keys are ignored.
-An invalid value returns an `iceberg::Error` with `ErrorKind::DataInvalid` and a
-message containing its primary property key.
+uses its annotated default when an optional property is absent. Unknown keys
+are ignored. A missing required property or an invalid value returns an
+`iceberg::Error` with `ErrorKind::DataInvalid` and a message containing its
+primary property key.
 
 Adding `getter` to a field generates a public immutable accessor with the field
 name. Primitive `Copy` types, references, pointers, and compositions of those
@@ -256,17 +262,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Property declarations
 
 All field settings must be grouped under `#[property(...)]`. This keeps `key`,
-`default`, `prefix`, `nested`, parser hooks, additional keys, and getter
-generation in one attribute and avoids collisions with ordinary Rust derives.
+`default`, `required`, `prefix`, `nested`, parser hooks, additional keys, and
+getter generation in one attribute and avoids collisions with ordinary Rust
+derives.
 
-Exact-key fields require a `default`. The `prefix` setting requires
-`HashMap<String, T>` and returns the entries matched by the prefix, or an empty
-map when none match. `nested` embeds another `Properties` struct while reading
-the same flat map. Neither prefix nor nested fields accept a `default`.
-`parse_with` customizes parsing for one exact-key field; on an `Option<T>` field,
-the parser produces `T` and the macro wraps a present value in `Some`.
-`parse_properties_with` receives the complete property map, and its required
-`additional_keys` setting supplies the list of secondary keys.
+Exact-key fields must declare either `default` or `required` (mutually
+exclusive). Required fields cannot have type `Option<T>`; when the key (and any
+`additional_keys`) is absent, parsing fails with `ErrorKind::DataInvalid`. The
+`prefix` setting requires `HashMap<String, T>` and returns the entries matched
+by the prefix, or an empty map when none match. `nested` embeds another
+`Properties` struct while reading the same flat map. Neither prefix nor nested
+fields accept `default` or `required`. `parse_with` customizes parsing for one
+exact-key field; on an `Option<T>` field, the parser produces `T` and the macro
+wraps a present value in `Some`. `parse_properties_with` receives the complete
+property map, and its required `additional_keys` setting supplies the list of
+secondary keys (taking `(properties, key, additional_keys, default)` with
+`default`, or `(properties, key, additional_keys)` with `required`).
 
 Boolean values are parsed case-insensitively. Other values require `FromStr`
 unless a custom parser is supplied. String-literal and path defaults are
@@ -282,8 +293,9 @@ custom parsers and adds the primary property key as error context.
 flat property map. Its struct-shaped fields are declarations used to generate
 getters rather than stored fields. Constructing the view does not parse
 anything; each generated getter parses and returns only its declared property.
-Missing properties use their annotated defaults, while invalid configured
-values return an error from the corresponding getter.
+Missing optional properties use their annotated defaults, while missing
+required properties and invalid configured values return an error from the
+corresponding getter.
 
 ```rust
 use std::collections::HashMap;
@@ -341,9 +353,9 @@ application-specific behavior, as shown by `write_metadata_path` above.
 Non-`Copy` values are returned by value because the view does not retain parsed
 results, so calling the same getter repeatedly reparses that field.
 
-The view supports exact keys, optional values, case-insensitive booleans,
-prefixed maps, nested views, `parse_with`, and `parse_properties_with` using the
-same property declaration syntax as `Properties`. A nested field's type must be
-another view type, such as `CommitProperties<'_>`. The nested getter returns a
-view tied directly to the source map's lifetime, so it remains usable after the
-parent view is dropped.
+The view supports exact keys, required fields, optional values,
+case-insensitive booleans, prefixed maps, nested views, `parse_with`, and
+`parse_properties_with` using the same property declaration syntax as
+`Properties`. A nested field's type must be another view type, such as
+`CommitProperties<'_>`. The nested getter returns a view tied directly to the
+source map's lifetime, so it remains usable after the parent view is dropped.

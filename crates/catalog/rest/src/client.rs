@@ -17,15 +17,14 @@
 
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
-use std::sync::Arc;
 
 use iceberg::{Error, ErrorKind, Result};
 use reqwest::header::HeaderMap;
 use reqwest::{Client, IntoUrl, Method, RequestBuilder};
 use serde::de::DeserializeOwned;
 
-use crate::RestCatalogConfig;
-use crate::auth::{AuthSession, NoopSession};
+use crate::auth::AuthSession;
+use crate::properties::RestCatalogProperties;
 use crate::request::HttpRequest;
 use crate::response::HttpResponse;
 
@@ -41,12 +40,6 @@ pub struct HttpClient {
     extra_headers: HeaderMap,
     /// Whether to disable header redaction in error logs (defaults to false for security).
     disable_header_redaction: bool,
-    /// Authenticates everything this client sends. A client handed to an
-    /// [`AuthManager`] carries no authentication, since that is what the
-    /// manager is about to create.
-    ///
-    /// [`AuthManager`]: crate::auth::AuthManager
-    auth_session: Arc<dyn AuthSession>,
 }
 
 impl Debug for HttpClient {
@@ -64,30 +57,13 @@ impl Debug for HttpClient {
 }
 
 impl HttpClient {
-    /// The same client authenticating with `auth_session` instead: a derived
-    /// auth session reuses the connection pool and headers of the client it
-    /// came from, carrying its own authentication.
-    pub fn with_auth_session(&self, auth_session: Arc<dyn AuthSession>) -> Self {
-        Self {
-            auth_session,
-            ..self.clone()
-        }
-    }
-
-    /// The same client with no authentication, for the requests that must not
-    /// carry it — a session refreshing its own token over the client it
-    /// authenticates would otherwise recurse.
-    pub fn without_auth_session(&self) -> Self {
-        self.with_auth_session(Arc::new(NoopSession))
-    }
-
-    /// Sends a form-encoded POST and returns the response status and body,
+    /// Sends an unauthenticated form-encoded POST and returns the response,
     /// which is what an [`AuthManager`] needs to exchange a credential for a
-    /// token. Only `headers` are sent; the catalog's own extra headers are
-    /// not merged in.
+    /// token.
     ///
-    /// Like every request, it carries this client's session; call
-    /// [`Self::without_auth_session`] first to send it unauthenticated.
+    /// Only `headers` are sent: neither the catalog's extra headers nor
+    /// any session's authentication is applied, so a token request carries
+    /// exactly the credentials its caller puts into `headers` or `form`.
     ///
     /// [`AuthManager`]: crate::auth::AuthManager
     pub async fn post_form(
@@ -108,43 +84,27 @@ impl HttpClient {
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
-        self.auth_session.authenticate(&mut request).await?;
+
         let response = self.client.execute(request.into_inner()).await?;
         HttpResponse::read(response).await
     }
 
-    /// Create a new http client.
-    pub(crate) fn new(cfg: &RestCatalogConfig) -> Result<Self> {
-        Ok(HttpClient {
-            client: cfg.client(),
-            extra_headers: cfg.extra_headers()?,
+    /// Creates an HTTP client with typed catalog settings.
+    pub(crate) fn new(client: Client, cfg: &RestCatalogProperties) -> Self {
+        HttpClient {
+            client,
+            extra_headers: cfg.extra_headers().clone(),
             disable_header_redaction: cfg.disable_header_redaction(),
-            auth_session: Arc::new(NoopSession),
-        })
+        }
     }
 
-    /// Update the http client with new configuration.
-    ///
-    /// If cfg carries new value, we will use cfg instead.
-    /// Otherwise, we will keep the old value.
-    pub(crate) fn update_with(self, cfg: &RestCatalogConfig) -> Result<Self> {
-        let extra_headers = (!cfg.extra_headers()?.is_empty())
-            .then(|| cfg.extra_headers())
-            .transpose()?
-            .unwrap_or(self.extra_headers);
-        Ok(HttpClient {
-            // `cfg.client()` returns the same shared client.
-            client: cfg.client(),
-            extra_headers,
+    /// Applies resolved catalog settings to the shared HTTP transport.
+    pub(crate) fn update_with(self, cfg: &RestCatalogProperties) -> Self {
+        HttpClient {
+            client: self.client,
+            extra_headers: cfg.extra_headers().clone(),
             disable_header_redaction: cfg.disable_header_redaction(),
-            auth_session: self.auth_session,
-        })
-    }
-
-    /// Testing only: the session authenticating this client's requests.
-    #[cfg(test)]
-    pub(crate) fn auth_session(&self) -> &Arc<dyn AuthSession> {
-        &self.auth_session
+        }
     }
 
     /// Testing only: the bearer token `session` would attach.
@@ -152,13 +112,13 @@ impl HttpClient {
     /// Authenticates a throwaway request (never sent) and reads the header
     /// back, so it works for any [`AuthSession`].
     #[cfg(test)]
-    pub(crate) async fn token(&self) -> Option<String> {
+    pub(crate) async fn token(&self, auth_session: &dyn AuthSession) -> Option<String> {
         let mut request = HttpRequest::build(
             self.client
                 .request(Method::GET, "http://localhost/token-probe"),
         )
         .ok()?;
-        self.auth_session.authenticate(&mut request).await.ok()?;
+        auth_session.authenticate(&mut request).await.ok()?;
         let request = request.into_inner();
         request
             .headers()
@@ -178,10 +138,15 @@ impl HttpClient {
 
     /// Sends `request` to the Iceberg REST catalog, authenticated by this
     /// client's session.
-    pub(crate) async fn query_catalog(&self, mut request: HttpRequest) -> Result<HttpResponse> {
+    pub(crate) async fn query_catalog(
+        &self,
+        auth_session: &dyn AuthSession,
+        mut request: HttpRequest,
+    ) -> Result<HttpResponse> {
         // Authenticate first, then apply extra headers, so a configured
         // `header.authorization` keeps overriding a token (unchanged behavior).
-        self.auth_session.authenticate(&mut request).await?;
+        auth_session.authenticate(&mut request).await?;
+
         let mut request = request.into_inner();
         request.headers_mut().extend(self.extra_headers.clone());
         HttpResponse::read(self.client.execute(request).await?).await
@@ -281,19 +246,7 @@ pub(crate) fn deserialize_unexpected_catalog_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[derive(Debug)]
-    struct StaticSession;
-
-    #[async_trait::async_trait]
-    impl AuthSession for StaticSession {
-        async fn authenticate(&self, request: &mut HttpRequest) -> Result<()> {
-            request
-                .headers_mut()
-                .insert("authorization", "Bearer tok".parse().unwrap());
-            Ok(())
-        }
-    }
+    use crate::catalog::RestCatalogTestFixture;
 
     #[tokio::test]
     async fn test_a_truncated_body_error_names_the_url() {
@@ -314,7 +267,10 @@ mod tests {
         });
 
         let url = format!("http://{addr}/token");
-        let err = HttpClient::new(&RestCatalogConfig::builder().uri(url.clone()).build())
+        let err = RestCatalogTestFixture::builder()
+            .uri(url.clone())
+            .build()
+            .http_client()
             .unwrap()
             .post_form(&url, &HeaderMap::new(), &HashMap::new())
             .await
@@ -334,7 +290,10 @@ mod tests {
             .create_async()
             .await;
 
-        let response = HttpClient::new(&RestCatalogConfig::builder().uri(server.url()).build())
+        let response = RestCatalogTestFixture::builder()
+            .uri(server.url())
+            .build()
+            .http_client()
             .unwrap()
             .post_form(
                 &format!("{}/token", server.url()),
@@ -376,40 +335,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_post_form_carries_the_session_until_it_is_removed() {
-        // Every request a client sends carries its session; a caller that
-        // needs an unauthenticated one removes the session first.
+    async fn test_post_form_is_never_authenticated() {
+        // A token request carries no authentication, not even a
+        // user-configured `header.authorization` meant for the catalog.
         let mut server = mockito::Server::new_async().await;
-        let signed = server
-            .mock("POST", "/token")
-            .match_header("authorization", "Bearer tok")
-            .with_status(200)
-            .create_async()
-            .await;
-        let unsigned = server
+        let mock = server
             .mock("POST", "/token")
             .match_header("authorization", mockito::Matcher::Missing)
             .with_status(200)
             .create_async()
             .await;
 
-        let client = HttpClient::new(&RestCatalogConfig::builder().uri(server.url()).build())
+        RestCatalogTestFixture::builder()
+            .uri(server.url())
+            .props(HashMap::from([(
+                "header.authorization".to_string(),
+                "Basic xyz".to_string(),
+            )]))
+            .build()
+            .http_client()
             .unwrap()
-            .with_auth_session(Arc::new(StaticSession));
-        let url = format!("{}/token", server.url());
-
-        client
-            .post_form(&url, &HeaderMap::new(), &HashMap::new())
+            .post_form(
+                &format!("{}/token", server.url()),
+                &HeaderMap::new(),
+                &HashMap::new(),
+            )
             .await
             .unwrap();
-        signed.assert_async().await;
 
-        client
-            .without_auth_session()
-            .post_form(&url, &HeaderMap::new(), &HashMap::new())
-            .await
-            .unwrap();
-        unsigned.assert_async().await;
+        mock.assert_async().await;
     }
 
     #[test]
@@ -435,7 +389,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_http_client_debug_redacts_headers() {
-        let config = RestCatalogConfig::builder()
+        let config = RestCatalogTestFixture::builder()
             .uri("http://localhost".to_string())
             .props(HashMap::from([
                 ("header.authorization".to_string(), "Basic xyz".to_string()),
@@ -449,7 +403,7 @@ mod tests {
                 ),
             ]))
             .build();
-        let client = HttpClient::new(&config).unwrap();
+        let client = config.http_client().unwrap();
 
         let out = format!("{client:?}");
         assert!(!out.contains("Basic xyz"));
