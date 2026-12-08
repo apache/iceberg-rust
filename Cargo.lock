@@ -2911,6 +2911,7 @@ dependencies = [
  "iceberg_test_utils",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

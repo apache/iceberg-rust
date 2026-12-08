@@ -63,6 +63,7 @@ mod update_schema;
 mod update_statistics;
 mod upgrade_format_version;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -87,6 +88,47 @@ use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdat
 pub struct Transaction {
     table: Table,
     actions: Vec<TransactionActionEntry>,
+    submitted: SubmittedAttempts,
+}
+
+/// What the commit attempts sent to the catalog so far tell about the outcome.
+#[derive(Default)]
+struct SubmittedAttempts {
+    /// The snapshots the attempts added, as (snapshot id, manifest list).
+    /// A snapshot producer keeps its snapshot id across attempts and writes a
+    /// new manifest list for each, so finding one of these pairs in the table
+    /// shows that the attempt that submitted it was applied.
+    snapshots: HashSet<(i64, String)>,
+    /// Whether an attempt failed without the catalog marking the error
+    /// [cleanable](Error::cleanable), so that it may have been applied.
+    may_have_committed: bool,
+}
+
+impl SubmittedAttempts {
+    /// The snapshot id of an earlier attempt that `table` shows was applied.
+    fn landed_in(&self, table: &Table) -> Option<i64> {
+        table
+            .metadata()
+            .snapshots()
+            .find(|snapshot| {
+                self.snapshots
+                    .contains(&(snapshot.snapshot_id(), snapshot.manifest_list().to_string()))
+            })
+            .map(|snapshot| snapshot.snapshot_id())
+    }
+
+    /// Records that an `update_table` call failed with `error`.
+    ///
+    /// This only decides cleanup: an error the catalog does not mark
+    /// [cleanable](Error::cleanable) may follow a commit that was applied, so
+    /// the transaction then deletes nothing if it fails. Whether to retry is
+    /// decided by [`Error::retryable`] alone. An unknown commit state is never
+    /// cleanable, whatever the flag says.
+    fn record_update_failure(&mut self, error: &Error) {
+        if !error.cleanable() || error.kind() == ErrorKind::CommitStateUnknown {
+            self.may_have_committed = true;
+        }
+    }
 }
 
 impl Transaction {
@@ -95,6 +137,7 @@ impl Transaction {
         Self {
             table: table.clone(),
             actions: vec![],
+            submitted: SubmittedAttempts::default(),
         }
     }
 
@@ -199,6 +242,21 @@ impl Transaction {
     ///
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
+    ///
+    /// Once the commit has succeeded, or has failed and will not be retried,
+    /// the metadata files the actions wrote that the result does not need are
+    /// deleted on a best-effort basis. Files are deleted after a failure only
+    /// if the catalog marked every failed submission
+    /// [cleanable](Error::cleanable); otherwise nothing is deleted.
+    ///
+    /// A failed attempt is retried when its error is
+    /// [retryable](Error::retryable). Before a retry, a transaction that adds
+    /// a snapshot checks whether an earlier attempt was applied after all, for
+    /// example because the catalog's response to it was lost: if the
+    /// refreshed table has a snapshot an earlier attempt submitted, the
+    /// transaction stops and returns that table instead of applying the
+    /// commit a second time. A transaction that adds no snapshot cannot tell:
+    /// its retry replays the changes on a table that may already have them.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -218,7 +276,7 @@ impl Transaction {
         let backoff = Self::build_backoff(table_props)?;
         let tx = self;
 
-        (|mut tx: Transaction| async {
+        let (tx, result) = (|mut tx: Transaction| async {
             let result = tx.do_commit(catalog).await;
             (tx, result)
         })
@@ -226,8 +284,25 @@ impl Transaction {
         .sleep(tokio::time::sleep)
         .context(tx)
         .when(|e| e.retryable())
-        .await
-        .1
+        .await;
+
+        // The retry loop has ended, so the result is terminal: tell every
+        // action, including those that ran before a later one failed.
+        let Transaction {
+            table: base,
+            actions,
+            submitted,
+        } = tx;
+        let (status, table) = match &result {
+            Ok(committed) => (CommitStatus::Committed, committed),
+            Err(_) if submitted.may_have_committed => (CommitStatus::Unknown, &base),
+            Err(_) => (CommitStatus::Failed, &base),
+        };
+        for entry in actions {
+            entry.cleanup(table, status).await;
+        }
+
+        result
     }
 
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
@@ -243,14 +318,38 @@ impl Transaction {
             .build())
     }
 
+    /// One attempt: replays the actions on the catalog's current table and
+    /// submits the result.
     async fn do_commit(&mut self, catalog: &dyn Catalog) -> Result<Table> {
         let refreshed = catalog.load_table(self.table.identifier()).await?;
 
+        // An earlier attempt may have been applied although it reported a
+        // failure. Its snapshot then is in the table: stop rather than apply
+        // the commit a second time.
+        if let Some(snapshot_id) = self.submitted.landed_in(&refreshed) {
+            tracing::info!(
+                table = %refreshed.identifier(),
+                snapshot_id,
+                "A commit attempt that reported a failure was applied; not retrying"
+            );
+            return Ok(refreshed);
+        }
+
+        let table_commit = self.replay_actions(refreshed).await?;
+        catalog
+            .update_table(table_commit)
+            .await
+            .inspect_err(|error| self.submitted.record_update_failure(error))
+    }
+
+    /// Replays every action on `refreshed`, the catalog's current table,
+    /// returning the commit to submit and recording the snapshots it adds.
+    async fn replay_actions(&mut self, refreshed: Table) -> Result<TableCommit> {
         if self.table.metadata() != refreshed.metadata()
             || self.table.metadata_location() != refreshed.metadata_location()
         {
             // current base is stale, use refreshed as base and re-apply transaction actions
-            self.table = refreshed.clone();
+            self.table = refreshed;
         }
 
         let mut current_table = self.table.clone();
@@ -268,13 +367,20 @@ impl Transaction {
             )?;
         }
 
-        let table_commit = TableCommit::builder()
+        self.submitted
+            .snapshots
+            .extend(existing_updates.iter().filter_map(|update| match update {
+                TableUpdate::AddSnapshot { snapshot } => {
+                    Some((snapshot.snapshot_id(), snapshot.manifest_list().to_string()))
+                }
+                _ => None,
+            }));
+
+        Ok(TableCommit::builder()
             .ident(self.table.identifier().to_owned())
             .updates(existing_updates)
             .requirements(existing_requirements)
-            .build();
-
-        catalog.update_table(table_commit).await
+            .build())
     }
 }
 
@@ -296,7 +402,7 @@ mod tests {
     };
     use crate::table::{StaticTable, Table};
     use crate::test_utils::{make_encrypted_table, test_runtime};
-    use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
+    use crate::transaction::{AddColumn, ApplyTransactionAction, SubmittedAttempts, Transaction};
     use crate::{Catalog, Error, ErrorKind, TableCreation, TableIdent, TableRequirement};
 
     pub fn make_v1_table() -> Table {
@@ -590,6 +696,79 @@ mod tests {
             assert_eq!(err.message(), "Non-retryable error");
             assert!(!err.retryable(), "Error should not be retryable");
         }
+    }
+
+    /// Whether to retry is decided by `retryable` alone: a failure the
+    /// catalog does not mark cleanable is still retried, and only makes the
+    /// transaction keep its files if it fails.
+    #[tokio::test]
+    async fn test_uncertain_failure_is_retried_when_retryable() {
+        let table = setup_test_table("3");
+        let tx = create_test_transaction(&table);
+
+        let mut mock_catalog = MockCatalog::new();
+        mock_catalog
+            .expect_load_table()
+            .returning_st(|_| Box::pin(async move { Ok(make_v2_table()) }));
+        let attempts = AtomicU32::new(0);
+        mock_catalog
+            .expect_update_table()
+            .times(2)
+            .returning_st(move |_| {
+                let first = attempts.fetch_add(1, Ordering::SeqCst) == 0;
+                Box::pin(async move {
+                    if first {
+                        Err(
+                            Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict")
+                                .with_retryable(true),
+                        )
+                    } else {
+                        Ok(make_v2_table())
+                    }
+                })
+            });
+
+        assert!(tx.commit(&mock_catalog).await.is_ok());
+    }
+
+    #[test]
+    fn test_submitted_attempts_record_whether_a_failure_may_have_committed() {
+        let conflict = || {
+            Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict").with_retryable(true)
+        };
+        let may_have_committed = |error: Error| {
+            let mut submitted = SubmittedAttempts::default();
+            submitted.record_update_failure(&error);
+            submitted.may_have_committed
+        };
+
+        assert!(!may_have_committed(conflict().with_cleanable(true)));
+        assert!(may_have_committed(conflict()));
+        // An unknown commit state is never cleanable.
+        assert!(may_have_committed(
+            Error::new(ErrorKind::CommitStateUnknown, "unknown").with_cleanable(true)
+        ));
+    }
+
+    #[test]
+    fn test_submitted_attempts_find_a_landed_attempt_by_id_and_manifest_list() {
+        let table = make_v2_table();
+        let snapshot = table.metadata().current_snapshot().unwrap();
+
+        let mut submitted = SubmittedAttempts::default();
+        submitted
+            .snapshots
+            .insert((snapshot.snapshot_id(), "snap-other.avro".to_string()));
+        assert_eq!(
+            submitted.landed_in(&table),
+            None,
+            "same id, other manifest list"
+        );
+
+        submitted
+            .snapshots
+            .insert((snapshot.snapshot_id(), snapshot.manifest_list().to_string()));
+        assert_eq!(submitted.landed_in(&table), Some(snapshot.snapshot_id()));
     }
 
     #[tokio::test]

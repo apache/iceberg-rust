@@ -1273,42 +1273,21 @@ impl SessionCatalog for RestSessionCatalog {
 
         let response: CommitTableResponse = match http_response.status() {
             StatusCode::OK => deserialize_catalog_response(http_response)?,
-            StatusCode::NOT_FOUND => {
-                return Err(Error::new(
-                    ErrorKind::TableNotFound,
-                    "Tried to update a table that does not exist",
-                ));
-            }
-            StatusCode::CONFLICT => {
-                return Err(Error::new(
-                    ErrorKind::CatalogCommitConflicts,
-                    "CatalogCommitConflicts, one or more requirements failed. The client may retry.",
-                )
-                .with_retryable(true));
-            }
-            StatusCode::INTERNAL_SERVER_ERROR => {
-                return Err(Error::new(
-                    ErrorKind::Unexpected,
-                    "An unknown server-side problem occurred; the commit state is unknown.",
-                ));
-            }
-            StatusCode::BAD_GATEWAY => {
-                return Err(Error::new(
-                    ErrorKind::Unexpected,
-                    "A gateway or proxy received an invalid response from the upstream server; the commit state is unknown.",
-                ));
-            }
-            StatusCode::GATEWAY_TIMEOUT => {
-                return Err(Error::new(
-                    ErrorKind::Unexpected,
-                    "A server-side gateway timeout occurred; the commit state is unknown.",
-                ));
-            }
-            _ => {
-                return Err(deserialize_unexpected_catalog_error(
-                    http_response,
-                    client.http_client.disable_header_redaction(),
-                ));
+            status => {
+                let Some(error) = commit_error(status) else {
+                    return Err(deserialize_unexpected_catalog_error(
+                        http_response,
+                        client.http_client.disable_header_redaction(),
+                    )
+                    .with_cleanable(commit_rejected(status)));
+                };
+                // Keep what the server said, as Iceberg Java does.
+                let body = http_response.body();
+                return Err(if body.is_empty() {
+                    error
+                } else {
+                    error.with_context("json", String::from_utf8_lossy(body))
+                });
             }
         };
 
@@ -1479,6 +1458,56 @@ impl RestSessionCatalogBuilder {
 
 #[cfg(test)]
 pub(crate) use tests::RestCatalogTestFixture;
+
+/// The error for a commit response with a status the catalog spec gives a
+/// meaning to, or `None` for any other status.
+///
+/// As Iceberg Java's `ErrorHandlers.CommitErrorHandler` reads them, a 404 or
+/// 409 rejects the commit, so the error is cleanable, and a server error
+/// leaves the commit state unknown.
+fn commit_error(status: StatusCode) -> Option<Error> {
+    let error = match status {
+        StatusCode::NOT_FOUND => Error::new(
+            ErrorKind::TableNotFound,
+            "Tried to update a table that does not exist",
+        )
+        .with_cleanable(true),
+        StatusCode::CONFLICT => Error::new(
+            ErrorKind::CatalogCommitConflicts,
+            "CatalogCommitConflicts, one or more requirements failed. The client may retry.",
+        )
+        .with_retryable(true)
+        .with_cleanable(true),
+        StatusCode::INTERNAL_SERVER_ERROR => Error::new(
+            ErrorKind::CommitStateUnknown,
+            "An unknown server-side problem occurred; the commit state is unknown.",
+        ),
+        StatusCode::BAD_GATEWAY => Error::new(
+            ErrorKind::CommitStateUnknown,
+            "A gateway or proxy received an invalid response from the upstream server; the commit state is unknown.",
+        ),
+        StatusCode::SERVICE_UNAVAILABLE => Error::new(
+            ErrorKind::CommitStateUnknown,
+            "The service was unavailable; the commit state is unknown.",
+        ),
+        StatusCode::GATEWAY_TIMEOUT => Error::new(
+            ErrorKind::CommitStateUnknown,
+            "A server-side gateway timeout occurred; the commit state is unknown.",
+        ),
+        _ => return None,
+    };
+    Some(error)
+}
+
+/// Whether a commit response with a status [`commit_error`] does not handle
+/// rejects the commit: a malformed or unauthorized request, which Iceberg
+/// Java reports with a `CleanableFailure`.
+fn commit_rejected(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -5218,6 +5247,40 @@ mod tests {
         config_mock.assert_async().await;
         update_table_mock.assert_async().await;
         load_table_mock.assert_async().await;
+    }
+
+    /// How each commit response is classified: a rejection is cleanable, a
+    /// server error leaves the commit state unknown.
+    #[test]
+    fn test_commit_error_classification() {
+        for (status, kind, retryable) in [
+            (404, ErrorKind::TableNotFound, false),
+            (409, ErrorKind::CatalogCommitConflicts, true),
+            (500, ErrorKind::CommitStateUnknown, false),
+            (502, ErrorKind::CommitStateUnknown, false),
+            (503, ErrorKind::CommitStateUnknown, false),
+            (504, ErrorKind::CommitStateUnknown, false),
+        ] {
+            let error = commit_error(StatusCode::from_u16(status).unwrap()).unwrap();
+            let cleanable = status < 500;
+            assert_eq!(
+                (error.kind(), error.retryable(), error.cleanable()),
+                (kind, retryable, cleanable),
+                "status {status}"
+            );
+        }
+
+        for (status, rejected) in [
+            (400, true),
+            (401, true),
+            (403, true),
+            (405, false),
+            (422, false),
+        ] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert!(commit_error(status).is_none(), "{status}");
+            assert_eq!(commit_rejected(status), rejected, "{status}");
+        }
     }
 
     #[tokio::test]

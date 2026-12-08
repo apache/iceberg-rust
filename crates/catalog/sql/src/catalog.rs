@@ -1171,18 +1171,32 @@ impl Catalog for SqlCatalog {
     /// Updates an existing table within the SQL catalog.
     async fn update_table(&self, commit: TableCommit) -> Result<Table> {
         let table_ident = commit.identifier().clone();
-        let current_table = self.load_table(&table_ident).await?;
-        let current_metadata_location = current_table.metadata_location_result()?.to_string();
-        let base_metadata = current_table.metadata_ref();
+        // Nothing changes in the catalog until the UPDATE below, so an error up
+        // to it means the commit was not applied.
+        let (current_metadata_location, base_metadata, staged_table, staged_metadata_location) =
+            async {
+                let current_table = self.load_table(&table_ident).await?;
+                let current_metadata_location =
+                    current_table.metadata_location_result()?.to_string();
+                let base_metadata = current_table.metadata_ref();
 
-        let staged_table = commit.apply(current_table)?;
-        let staged_metadata_location_str = staged_table.metadata_location_result()?;
-        let staged_metadata_location = MetadataLocation::from_str(staged_metadata_location_str)?;
+                let staged_table = commit.apply(current_table)?;
+                let staged_metadata_location =
+                    MetadataLocation::from_str(staged_table.metadata_location_result()?)?;
 
-        staged_table
-            .metadata()
-            .write_to(staged_table.file_io(), &staged_metadata_location)
-            .await?;
+                staged_table
+                    .metadata()
+                    .write_to(staged_table.file_io(), &staged_metadata_location)
+                    .await?;
+                Ok::<_, Error>((
+                    current_metadata_location,
+                    base_metadata,
+                    staged_table,
+                    staged_metadata_location,
+                ))
+            }
+            .await
+            .map_err(|error| error.with_cleanable(true))?;
 
         let staged_metadata_location_str = staged_metadata_location.to_string();
         let update_result = self
@@ -1214,7 +1228,8 @@ impl Catalog for SqlCatalog {
                 ErrorKind::CatalogCommitConflicts,
                 format!("Commit conflicted for table: {table_ident}"),
             )
-            .with_retryable(true));
+            .with_retryable(true)
+            .with_cleanable(true));
         }
 
         delete_removed_metadata_files(

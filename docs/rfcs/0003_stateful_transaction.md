@@ -366,10 +366,25 @@ When it is reported, the transaction fails with an error and must not be
 retried: retrying could commit a second time if the original request landed,
 and cleaning up could delete metadata that is now live.
 
+Whether an error allows cleanup and whether it allows a retry are separate
+questions, and the catalog answers both: cleanup follows from whether the
+failure is known to have had no effect, retry from whether the error is
+retryable. A catalog may report a failure that is retryable but not known to
+have had no effect, for example a conflict answering its client's own retry of
+a request that may have landed. Before retrying, the transaction looks for its
+own earlier attempts in the refreshed table: an attempt that adds a snapshot
+keeps the snapshot id across attempts and writes a new manifest list for each,
+so finding that snapshot id with one of its manifest lists in the table proves
+the attempt landed, and the transaction returns that table as `Committed`. A
+transaction that adds no snapshot cannot recognise its earlier attempts: its
+retry replays the changes on a table that may already have them, which a
+catalog weighs when it reports such an error as retryable.
+
 Cleanup is best-effort and must not change the already-determined transaction
 result. Failures are reported without turning a successful commit into a failed
 one. Process crashes and abandoned transactions may still leave orphans; orphan
-cleanup remains the safety net. Resolving unknown catalog outcomes is deferred.
+cleanup remains the safety net. Resolving unknown catalog outcomes beyond
+the snapshot check above is deferred.
 
 ## 7. Alternatives Considered
 

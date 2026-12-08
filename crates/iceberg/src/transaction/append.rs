@@ -74,6 +74,11 @@ impl FastAppendAction {
     }
 
     /// Set commit UUID for the snapshot.
+    ///
+    /// The UUID names the metadata files this action writes, so it must be
+    /// unique to one execution of one action. Two actions or transactions
+    /// that reuse a UUID write to the same paths, and when one of them fails
+    /// the cleanup of its files deletes the other's.
     pub fn set_commit_uuid(mut self, commit_uuid: Uuid) -> Self {
         self.commit_uuid = Some(commit_uuid);
         self
@@ -135,9 +140,8 @@ impl TransactionAction for FastAppendAction {
         state.apply(table).await
     }
 
-    async fn cleanup(self, _state: SimpleSnapshotProducer, _table: &Table, _status: CommitStatus) {
-        // TODO(#3417): remove the producer's uncommitted artifacts once terminal
-        // cleanup is wired up.
+    async fn cleanup(self, state: SimpleSnapshotProducer, table: &Table, status: CommitStatus) {
+        state.cleanup(table, status).await
     }
 }
 
@@ -158,17 +162,18 @@ mod tests {
     use crate::io::FileIO;
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, MAIN_BRANCH,
-        ManifestEntry, ManifestListWriter, ManifestStatus, ManifestWriterBuilder, SnapshotRef,
-        Struct, TableMetadata, TableProperties,
+        ManifestEntry, ManifestListWriter, ManifestStatus, ManifestWriterBuilder, Snapshot,
+        SnapshotRef, Struct, TableMetadata, TableProperties,
     };
     use crate::table::Table;
     use crate::test_utils::{commit_with_fresh_state, make_encrypted_table, test_runtime};
+    use crate::transaction::snapshot::manifest_path;
     use crate::transaction::tests::{
         make_v1_table, make_v2_minimal_table, make_v3_minimal_table, with_bucket_partition_spec,
         with_retry_properties,
     };
     use crate::transaction::{ApplyTransactionAction, FastAppendAction, Transaction};
-    use crate::{ErrorKind, TableCommit, TableIdent, TableRequirement, TableUpdate};
+    use crate::{Error, ErrorKind, TableCommit, TableIdent, TableRequirement, TableUpdate};
 
     fn render_template(template: &str, ctx: Value) -> String {
         let mut env = Environment::new();
@@ -1181,6 +1186,324 @@ mod tests {
         // B's single-row file takes row 0 in S1, so A's file starts at row 1.
         assert_eq!(s1.row_range(), Some((0, 1)));
         assert_eq!(s2.row_range(), Some((1, 1)));
+    }
+
+    /// What the mock catalog does with one `update_table` call.
+    #[derive(Clone, Copy)]
+    enum CatalogReply {
+        /// Applies the commit.
+        Commit,
+        /// Rejects it as a conflict the transaction may retry.
+        Conflict,
+        /// Rejects it because the table is gone.
+        TableNotFound,
+        /// Fails without saying whether the commit was applied, like a REST
+        /// catalog's 500 or 504.
+        ServerError,
+        /// A retryable conflict that the catalog does not mark cleanable,
+        /// because it cannot tell whether an earlier try of the same request
+        /// was applied (Glue after an SDK retry).
+        UncertainConflict,
+        /// Applies the commit but fails as if the response were lost, with an
+        /// error the transaction retries.
+        LostResponse,
+        /// Like `UncertainConflict`, and the next `load_table` fails with an
+        /// error that is not retryable.
+        UncertainConflictThenLoadFails,
+        /// Like `UncertainConflict`, and a concurrent writer meanwhile commits
+        /// a snapshot that has this commit's snapshot id but its own manifest
+        /// list.
+        UncertainConflictWithForeignSnapshot,
+    }
+
+    /// The files one fast append wrote across its attempts.
+    struct AppendFiles {
+        table: Table,
+        manifest: String,
+        /// The manifest list submitted by each attempt, in order.
+        manifest_lists: Vec<String>,
+    }
+
+    impl AppendFiles {
+        async fn exists(&self, path: &str) -> bool {
+            self.table.file_io().exists(path).await.unwrap()
+        }
+    }
+
+    /// Commits one fast append through a catalog that answers its attempts
+    /// with `replies`, in order, and returns the commit's result and the files
+    /// the append wrote.
+    async fn commit_fast_append(replies: Vec<CatalogReply>) -> (crate::Result<Table>, AppendFiles) {
+        let retries = (replies.len() - 1).to_string();
+        let s0 = with_retry_properties(make_v2_minimal_table(), &retries).with_metadata_location(
+            "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
+                .to_string(),
+        );
+        let file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/a.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition_spec_id(s0.metadata().default_partition_spec_id())
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .build()
+            .unwrap();
+
+        // The catalog's current table: `update_table` replaces it when it
+        // applies a commit, and `load_table` returns it.
+        let current = Arc::new(std::sync::Mutex::new(s0.clone()));
+        let load_fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut catalog = MockCatalog::new();
+        let (load, fail_load) = (current.clone(), load_fails.clone());
+        catalog.expect_load_table().returning_st(move |_| {
+            let table = load.lock().unwrap().clone();
+            let fail = fail_load.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err(Error::new(ErrorKind::Unexpected, "Catalog is unreachable"))
+                } else {
+                    Ok(table)
+                }
+            })
+        });
+        let manifest_lists = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (submitted, base, calls) = (manifest_lists.clone(), current.clone(), AtomicU32::new(0));
+        let fail_next_load = load_fails.clone();
+        catalog
+            .expect_update_table()
+            .times(1..=replies.len())
+            .returning_st(move |mut commit| {
+                let updates = commit.take_updates();
+                submitted
+                    .lock()
+                    .unwrap()
+                    .extend(updates.iter().filter_map(|u| match u {
+                        TableUpdate::AddSnapshot { snapshot } => {
+                            Some(snapshot.manifest_list().to_string())
+                        }
+                        _ => None,
+                    }));
+                let added = updates.iter().find_map(|update| match update {
+                    TableUpdate::AddSnapshot { snapshot } => Some(snapshot.clone()),
+                    _ => None,
+                });
+                let commit = TableCommit::builder()
+                    .ident(commit.identifier().clone())
+                    .updates(updates)
+                    .requirements(commit.take_requirements())
+                    .build();
+                let reply = replies[calls.fetch_add(1, Ordering::SeqCst) as usize];
+                let conflict = |cleanable| {
+                    Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict")
+                        .with_retryable(true)
+                        .with_cleanable(cleanable)
+                };
+                let result = match reply {
+                    CatalogReply::Commit | CatalogReply::LostResponse => {
+                        let mut current = base.lock().unwrap();
+                        commit
+                            .apply(current.clone())
+                            .inspect(|applied| *current = applied.clone())
+                    }
+                    CatalogReply::Conflict => Err(conflict(true)),
+                    CatalogReply::UncertainConflict => Err(conflict(false)),
+                    CatalogReply::UncertainConflictThenLoadFails => {
+                        fail_next_load.store(true, Ordering::SeqCst);
+                        Err(conflict(false))
+                    }
+                    CatalogReply::UncertainConflictWithForeignSnapshot => {
+                        let ours = added.expect("a fast append adds a snapshot");
+                        let foreign = Snapshot::builder()
+                            .with_snapshot_id(ours.snapshot_id())
+                            .with_sequence_number(ours.sequence_number())
+                            .with_timestamp_ms(ours.timestamp_ms())
+                            .with_manifest_list("memory:///table/metadata/snap-foreign.avro")
+                            .with_summary(ours.summary().clone())
+                            .build();
+                        // Added without moving `main`, so it is not current.
+                        let mut current = base.lock().unwrap();
+                        let metadata = current
+                            .metadata()
+                            .clone()
+                            .into_builder(None)
+                            .add_snapshot(foreign)
+                            .unwrap()
+                            .build()
+                            .unwrap()
+                            .metadata;
+                        *current = current.clone().with_metadata(Arc::new(metadata));
+                        Err(conflict(false))
+                    }
+                    CatalogReply::TableNotFound => {
+                        Err(Error::new(ErrorKind::TableNotFound, "Table is gone")
+                            .with_cleanable(true))
+                    }
+                    CatalogReply::ServerError => Err(Error::new(
+                        ErrorKind::CommitStateUnknown,
+                        "The commit state is unknown",
+                    )),
+                };
+                let result = match (reply, result) {
+                    (CatalogReply::LostResponse, Ok(_)) => Err(conflict(false)),
+                    (_, result) => result,
+                };
+                Box::pin(async move { result })
+            });
+
+        let commit_uuid = Uuid::now_v7();
+        let tx = Transaction::new(&s0);
+        let tx = tx
+            .fast_append()
+            .set_commit_uuid(commit_uuid)
+            .add_data_files(vec![file])
+            .apply(tx)
+            .unwrap();
+        let result = tx.commit(&catalog).await;
+
+        let manifest_lists = manifest_lists.lock().unwrap().clone();
+        let files = AppendFiles {
+            manifest: manifest_path(&s0, commit_uuid, 0).unwrap(),
+            table: s0,
+            manifest_lists,
+        };
+        (result, files)
+    }
+
+    /// The retry commits; the first attempt's manifest list is unreferenced
+    /// and deleted, the committed one and the shared manifest stay.
+    #[tokio::test]
+    async fn test_commit_deletes_metadata_files_of_attempts_that_did_not_commit() {
+        let (result, files) =
+            commit_fast_append(vec![CatalogReply::Conflict, CatalogReply::Commit]).await;
+        let committed = result.unwrap();
+
+        let [first, second] = files.manifest_lists.as_slice() else {
+            panic!("expected two attempts, got {:?}", files.manifest_lists);
+        };
+        let current = committed.metadata().current_snapshot().unwrap();
+        assert_eq!(current.manifest_list(), second);
+        assert!(files.exists(second).await);
+        assert!(files.exists(&files.manifest).await);
+        assert!(!files.exists(first).await);
+    }
+
+    /// A transaction that definitively did not commit deletes every metadata
+    /// file it wrote: after exhausting its retries, or after the catalog
+    /// rejects it for good.
+    #[tokio::test]
+    async fn test_failed_commit_deletes_every_metadata_file_it_wrote() {
+        for replies in [vec![CatalogReply::Conflict, CatalogReply::Conflict], vec![
+            CatalogReply::Conflict,
+            CatalogReply::TableNotFound,
+        ]] {
+            let (result, files) = commit_fast_append(replies).await;
+            assert!(result.is_err());
+
+            assert_eq!(files.manifest_lists.len(), 2);
+            for path in files.manifest_lists.iter().chain([&files.manifest]) {
+                assert!(!files.exists(path).await, "{path} should be deleted");
+            }
+        }
+    }
+
+    /// If the catalog fails without saying whether the commit was applied,
+    /// any attempt's files may be live, so none is deleted, including those
+    /// of earlier attempts.
+    #[tokio::test]
+    async fn test_commit_with_unknown_outcome_deletes_nothing() {
+        let (result, files) =
+            commit_fast_append(vec![CatalogReply::Conflict, CatalogReply::ServerError]).await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitStateUnknown);
+
+        assert_eq!(files.manifest_lists.len(), 2);
+        for path in files.manifest_lists.iter().chain([&files.manifest]) {
+            assert!(files.exists(path).await, "{path} should be kept");
+        }
+    }
+
+    /// An attempt the catalog may have applied makes the outcome unknown even
+    /// when a later attempt is rejected for certain: the earlier attempt's
+    /// files may be live, so nothing is deleted.
+    #[tokio::test]
+    async fn test_uncertain_earlier_attempt_keeps_files_after_a_later_rejection() {
+        let (result, files) = commit_fast_append(vec![
+            CatalogReply::UncertainConflict,
+            CatalogReply::Conflict,
+        ])
+        .await;
+        assert_eq!(
+            result.unwrap_err().kind(),
+            ErrorKind::CatalogCommitConflicts
+        );
+
+        assert_eq!(files.manifest_lists.len(), 2);
+        for path in files.manifest_lists.iter().chain([&files.manifest]) {
+            assert!(files.exists(path).await, "{path} should be kept");
+        }
+    }
+
+    /// A failure before the next submission does not make an uncertain
+    /// earlier attempt certain: the outcome stays unknown and nothing is
+    /// deleted.
+    #[tokio::test]
+    async fn test_load_failure_after_an_uncertain_attempt_keeps_files() {
+        let (result, files) = commit_fast_append(vec![
+            CatalogReply::UncertainConflictThenLoadFails,
+            CatalogReply::Commit,
+        ])
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Unexpected);
+
+        assert_eq!(files.manifest_lists.len(), 1);
+        for path in files.manifest_lists.iter().chain([&files.manifest]) {
+            assert!(files.exists(path).await, "{path} should be kept");
+        }
+    }
+
+    /// A snapshot that only shares this commit's snapshot id does not count
+    /// as an earlier attempt, because its manifest list is not one the attempt
+    /// wrote: the commit is not reported as applied.
+    #[tokio::test]
+    async fn test_foreign_snapshot_with_the_same_id_is_not_an_earlier_attempt() {
+        let (result, files) = commit_fast_append(vec![
+            CatalogReply::UncertainConflictWithForeignSnapshot,
+            CatalogReply::Commit,
+        ])
+        .await;
+        // The replay cannot add a second snapshot with the same id.
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert!(
+            error.message().contains("Snapshot already exists"),
+            "{error}"
+        );
+
+        assert_eq!(files.manifest_lists.len(), 1);
+        for path in files.manifest_lists.iter().chain([&files.manifest]) {
+            assert!(files.exists(path).await, "{path} should be kept");
+        }
+    }
+
+    /// The first attempt is applied but its response is lost. The retry finds
+    /// the attempt's snapshot in the refreshed table, so the transaction
+    /// returns that table instead of committing again, and deletes nothing the
+    /// committed snapshot references.
+    #[tokio::test]
+    async fn test_retry_returns_an_earlier_attempt_that_was_applied() {
+        // The second reply is never used: the retry stops before submitting.
+        let (result, files) =
+            commit_fast_append(vec![CatalogReply::LostResponse, CatalogReply::Commit]).await;
+        let committed = result.unwrap();
+
+        let [first] = files.manifest_lists.as_slice() else {
+            panic!("expected one submission, got {:?}", files.manifest_lists);
+        };
+        let current = committed.metadata().current_snapshot().unwrap();
+        assert_eq!(current.manifest_list(), first);
+        assert_eq!(committed.metadata().snapshots().len(), 1);
+        assert!(files.exists(first).await);
+        assert!(files.exists(&files.manifest).await);
     }
 
     /// Runs the concurrent-append rebase scenario on `s0` and returns the

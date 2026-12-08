@@ -729,7 +729,8 @@ impl Catalog for HmsCatalog {
         Err(Error::new(
             ErrorKind::FeatureUnsupported,
             "Updating a table is not supported yet",
-        ))
+        )
+        .with_cleanable(true))
     }
 }
 

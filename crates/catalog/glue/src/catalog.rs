@@ -19,9 +19,13 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
+use aws_sdk_glue::config::interceptors::BeforeTransmitInterceptorContextRef;
+use aws_sdk_glue::config::{ConfigBag, Intercept, RuntimeComponents};
+use aws_sdk_glue::error::SdkError;
 use aws_sdk_glue::operation::create_table::CreateTableError;
 use aws_sdk_glue::operation::update_table::UpdateTableError;
 use aws_sdk_glue::types::TableInput;
@@ -275,6 +279,160 @@ impl GlueCatalog {
         let table = builder.build()?;
 
         Ok((table, version_id))
+    }
+
+    /// Whether Glue applied the update that set the metadata location to
+    /// `metadata_location`: the table's current metadata file is that one, or
+    /// an earlier one recorded in the metadata log of a later commit.
+    ///
+    /// This is Iceberg Java's `checkCommitStatus` with a single check; the
+    /// load itself uses the SDK's retries.
+    async fn commit_status(&self, table: &TableIdent, metadata_location: &str) -> Result<bool> {
+        let (table, _) = self.load_table_with_version_id(table).await?;
+        Ok(table.metadata_location() == Some(metadata_location)
+            || table
+                .metadata()
+                .metadata_log()
+                .iter()
+                .any(|entry| entry.metadata_file == metadata_location))
+    }
+}
+
+/// Counts the attempts the SDK makes for one request, including its retries.
+#[derive(Clone, Debug, Default)]
+struct AttemptCounter(Arc<AtomicU32>);
+
+impl AttemptCounter {
+    fn get(&self) -> u32 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl Intercept for AttemptCounter {
+    fn name(&self) -> &'static str {
+        "IcebergGlueAttemptCounter"
+    }
+
+    fn read_before_attempt(
+        &self,
+        _context: &BeforeTransmitInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// How a Glue `UpdateTable` request failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateFailure {
+    /// Glue rejected the request because the table changed since it was read.
+    ConcurrentModification,
+    /// Glue rejected the request because the table does not exist.
+    EntityNotFound,
+    /// Glue answered with another error.
+    OtherServiceError,
+    /// The SDK failed to build the request, so nothing was sent.
+    NotSent,
+    /// The request failed without an answer from Glue: it timed out, the
+    /// connection failed, or the response could not be read.
+    NoAnswer,
+}
+
+/// What a failure says about whether the update was applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Classified {
+    /// Glue answered after a single attempt, so its answer is final: no
+    /// check of the table follows. Whether the error is cleanable depends on
+    /// the answer; see [`UpdateFailure::error`].
+    Rejected,
+    /// The update may have been applied; check the table to find out.
+    CheckCommitStatus,
+}
+
+impl UpdateFailure {
+    fn from_sdk_error(error: &SdkError<UpdateTableError>) -> Self {
+        match error {
+            SdkError::ConstructionFailure(_) => Self::NotSent,
+            SdkError::ServiceError(service_error) => match service_error.err() {
+                UpdateTableError::ConcurrentModificationException(_) => {
+                    Self::ConcurrentModification
+                }
+                UpdateTableError::EntityNotFoundException(_) => Self::EntityNotFound,
+                _ => Self::OtherServiceError,
+            },
+            _ => Self::NoAnswer,
+        }
+    }
+
+    /// Classifies the failure of a request the SDK sent `attempts` times.
+    ///
+    /// The SDK retries timeouts and server errors. A retry of an update that
+    /// was applied fails with a concurrent modification, because the table's
+    /// version moved, so a rejection proves that nothing was applied only
+    /// when the SDK made a single attempt. This is Iceberg Java's
+    /// `GlueTableOperations` behavior, which uses a `RetryDetector`.
+    fn classify(self, attempts: u32) -> Classified {
+        match self {
+            Self::NotSent => Classified::Rejected,
+            Self::ConcurrentModification | Self::EntityNotFound if attempts <= 1 => {
+                Classified::Rejected
+            }
+            // Another service error after one attempt is not checked: the
+            // update is treated as possibly applied (see `error`), so its
+            // files are kept. Iceberg Java deletes them for some of these
+            // (AccessDenied, ValidationException, a 5xx it retries).
+            Self::OtherServiceError if attempts <= 1 => Classified::Rejected,
+            _ => Classified::CheckCommitStatus,
+        }
+    }
+
+    /// The error for a failure classified as [`Classified::Rejected`], or one
+    /// whose check found that the update was not applied.
+    fn error(self, table: &TableIdent, cleanable: bool) -> Error {
+        match self {
+            Self::ConcurrentModification => Error::new(
+                ErrorKind::CatalogCommitConflicts,
+                format!("Commit failed for table: {table}"),
+            )
+            .with_retryable(true)
+            .with_cleanable(cleanable),
+            Self::EntityNotFound => Error::new(
+                ErrorKind::TableNotFound,
+                format!("Table {table} is not found"),
+            )
+            .with_cleanable(cleanable),
+            Self::NotSent => Error::new(
+                ErrorKind::Unexpected,
+                format!("Operation failed for table: {table} for hitting aws sdk error"),
+            )
+            .with_cleanable(true),
+            Self::OtherServiceError | Self::NoAnswer => Error::new(
+                ErrorKind::Unexpected,
+                format!("Operation failed for table: {table} for hitting aws sdk error"),
+            ),
+        }
+    }
+
+    /// The error after a check found that the table does not have the update.
+    ///
+    /// A retry of the request may still be in flight, so the update is not
+    /// known to have failed and the error is not cleanable. A conflict stays
+    /// retryable: every try of the request carries the same `VersionId`, which
+    /// a conflict shows is stale, so none of them can be applied later, and a
+    /// new commit is safe.
+    fn error_after_status_check(self, table: &TableIdent) -> Error {
+        match self {
+            Self::ConcurrentModification | Self::EntityNotFound => self.error(table, false),
+            _ => Error::new(
+                ErrorKind::CommitStateUnknown,
+                format!(
+                    "Commit to table {table} failed without an answer from Glue, and the table \
+                     does not have it yet; the commit state is unknown"
+                ),
+            ),
+        }
     }
 }
 
@@ -866,63 +1024,99 @@ impl Catalog for GlueCatalog {
 
     async fn update_table(&self, commit: TableCommit) -> Result<Table> {
         let table_ident = commit.identifier().clone();
-        let table_namespace = validate_namespace(table_ident.namespace())?;
+        // Nothing changes in Glue until the update below, so an error up to it
+        // means the commit was not applied.
+        let (builder, base_metadata, staged_table, staged_metadata_location) = async {
+            let table_namespace = validate_namespace(table_ident.namespace())?;
 
-        let (current_table, current_version_id) =
-            self.load_table_with_version_id(&table_ident).await?;
-        let current_metadata_location = current_table.metadata_location_result()?.to_string();
-        let base_metadata = current_table.metadata_ref();
+            let (current_table, current_version_id) =
+                self.load_table_with_version_id(&table_ident).await?;
+            let current_metadata_location = current_table.metadata_location_result()?.to_string();
+            let base_metadata = current_table.metadata_ref();
 
-        let staged_table = commit.apply(current_table)?;
-        let staged_metadata_location_str = staged_table.metadata_location_result()?;
-        let staged_metadata_location = MetadataLocation::from_str(staged_metadata_location_str)?;
+            let staged_table = commit.apply(current_table)?;
+            let staged_metadata_location =
+                MetadataLocation::from_str(staged_table.metadata_location_result()?)?;
 
-        // Write new metadata
-        staged_table
-            .metadata()
-            .write_to(staged_table.file_io(), &staged_metadata_location)
-            .await?;
+            // Write new metadata
+            staged_table
+                .metadata()
+                .write_to(staged_table.file_io(), &staged_metadata_location)
+                .await?;
 
-        // Persist staged table to Glue with optimistic locking
-        let mut builder = self
-            .client
-            .0
-            .update_table()
-            .database_name(table_namespace)
-            .set_skip_archive(Some(true)) // todo make this configurable
-            .table_input(convert_to_glue_table(
-                table_ident.name(),
-                staged_metadata_location.to_string(),
-                staged_table.metadata(),
-                staged_table.metadata().properties(),
-                Some(current_metadata_location),
-            )?);
+            // Persist staged table to Glue with optimistic locking
+            let mut builder = self
+                .client
+                .0
+                .update_table()
+                .database_name(table_namespace)
+                .set_skip_archive(Some(true)) // todo make this configurable
+                .table_input(convert_to_glue_table(
+                    table_ident.name(),
+                    staged_metadata_location.to_string(),
+                    staged_table.metadata(),
+                    staged_table.metadata().properties(),
+                    Some(current_metadata_location),
+                )?);
 
-        // Add VersionId for optimistic locking
-        if let Some(version_id) = current_version_id {
-            builder = builder.version_id(version_id);
-        }
-
-        let builder = with_catalog_id!(builder, self.properties);
-        let _ = builder.send().await.map_err(|e| {
-            let error = e.into_service_error();
-            match error {
-                UpdateTableError::EntityNotFoundException(_) => Error::new(
-                    ErrorKind::TableNotFound,
-                    format!("Table {table_ident} is not found"),
-                ),
-                UpdateTableError::ConcurrentModificationException(_) => Error::new(
-                    ErrorKind::CatalogCommitConflicts,
-                    format!("Commit failed for table: {table_ident}"),
-                )
-                .with_retryable(true),
-                _ => Error::new(
-                    ErrorKind::Unexpected,
-                    format!("Operation failed for table: {table_ident} for hitting aws sdk error"),
-                ),
+            // Add VersionId for optimistic locking
+            if let Some(version_id) = current_version_id {
+                builder = builder.version_id(version_id);
             }
-            .with_source(anyhow!("aws sdk error: {error:?}"))
-        })?;
+
+            let builder = with_catalog_id!(builder, self.properties);
+            Ok::<_, Error>((
+                builder,
+                base_metadata,
+                staged_table,
+                staged_metadata_location.to_string(),
+            ))
+        }
+        .await
+        .map_err(|error| error.with_cleanable(true))?;
+
+        let attempts = AttemptCounter::default();
+        if let Err(error) = builder
+            .customize()
+            .interceptor(attempts.clone())
+            .send()
+            .await
+        {
+            let failure = UpdateFailure::from_sdk_error(&error);
+            let source = anyhow!("aws sdk error: {:?}", error.into_service_error());
+            let error = match failure.classify(attempts.get()) {
+                Classified::Rejected => failure.error(&table_ident, true),
+                Classified::CheckCommitStatus => {
+                    match self
+                        .commit_status(&table_ident, &staged_metadata_location)
+                        .await
+                    {
+                        Ok(true) => {
+                            tracing::warn!(
+                                table = %table_ident,
+                                "Glue update failed after the SDK retried it, but it was applied"
+                            );
+                            delete_removed_metadata_files(
+                                staged_table.file_io(),
+                                &base_metadata,
+                                staged_table.metadata(),
+                            )
+                            .await;
+                            return Ok(staged_table);
+                        }
+                        Ok(false) => failure.error_after_status_check(&table_ident),
+                        Err(check_error) => Error::new(
+                            ErrorKind::CommitStateUnknown,
+                            format!(
+                                "Commit to table {table_ident} failed, and checking whether it \
+                                 was applied failed too: {check_error}"
+                            ),
+                        ),
+                    }
+                }
+            };
+            return Err(error.with_source(source));
+        }
 
         delete_removed_metadata_files(
             staged_table.file_io(),
@@ -940,6 +1134,119 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn test_update_failure_classification() {
+        use Classified::{CheckCommitStatus, Rejected};
+        use UpdateFailure::*;
+
+        for (failure, attempts, expected) in [
+            (NotSent, 0, Rejected),
+            (ConcurrentModification, 1, Rejected),
+            (EntityNotFound, 1, Rejected),
+            (OtherServiceError, 1, Rejected),
+            (NoAnswer, 1, CheckCommitStatus),
+            // After an SDK retry, a rejection may answer a retry of an update
+            // that the first attempt applied.
+            (ConcurrentModification, 2, CheckCommitStatus),
+            (EntityNotFound, 3, CheckCommitStatus),
+            (OtherServiceError, 2, CheckCommitStatus),
+            (NoAnswer, 3, CheckCommitStatus),
+        ] {
+            assert_eq!(
+                failure.classify(attempts),
+                expected,
+                "{failure:?} after {attempts} attempts"
+            );
+        }
+    }
+
+    #[test]
+    fn test_update_failure_errors() {
+        use UpdateFailure::*;
+        let table = TableIdent::from_strs(["db", "t"]).unwrap();
+        let flags = |error: Error| (error.kind(), error.retryable(), error.cleanable());
+
+        // Rejected after one attempt.
+        assert_eq!(
+            flags(ConcurrentModification.error(&table, true)),
+            (ErrorKind::CatalogCommitConflicts, true, true)
+        );
+        assert_eq!(
+            flags(EntityNotFound.error(&table, true)),
+            (ErrorKind::TableNotFound, false, true)
+        );
+        assert_eq!(
+            flags(NotSent.error(&table, true)),
+            (ErrorKind::Unexpected, false, true)
+        );
+        assert_eq!(
+            flags(OtherServiceError.error(&table, true)),
+            (ErrorKind::Unexpected, false, false)
+        );
+
+        // The table does not have the update after a retried or unanswered
+        // request: nothing is cleanable, and a conflict is still retryable.
+        assert_eq!(
+            flags(ConcurrentModification.error_after_status_check(&table)),
+            (ErrorKind::CatalogCommitConflicts, true, false)
+        );
+        assert_eq!(
+            flags(EntityNotFound.error_after_status_check(&table)),
+            (ErrorKind::TableNotFound, false, false)
+        );
+        for failure in [OtherServiceError, NoAnswer] {
+            assert_eq!(
+                flags(failure.error_after_status_check(&table)),
+                (ErrorKind::CommitStateUnknown, false, false)
+            );
+        }
+    }
+
+    /// The counter sees the SDK's own retries: a request to an endpoint that
+    /// does not answer is attempted as many times as the retry config allows.
+    #[tokio::test]
+    async fn test_attempt_counter_counts_sdk_retries() {
+        use aws_sdk_glue::config::retry::RetryConfig;
+        use aws_sdk_glue::config::timeout::TimeoutConfig;
+        use aws_sdk_glue::config::{BehaviorVersion, Credentials, Region};
+
+        let config = aws_sdk_glue::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
+            // Nothing listens on this port, so every attempt fails to connect.
+            .endpoint_url("http://127.0.0.1:1")
+            .retry_config(
+                RetryConfig::standard()
+                    .with_max_attempts(3)
+                    .with_initial_backoff(std::time::Duration::from_millis(1)),
+            )
+            .timeout_config(
+                TimeoutConfig::builder()
+                    .connect_timeout(std::time::Duration::from_millis(200))
+                    .build(),
+            )
+            .build();
+        let client = aws_sdk_glue::Client::from_conf(config);
+
+        let attempts = AttemptCounter::default();
+        let error = client
+            .update_table()
+            .database_name("db")
+            .table_input(TableInput::builder().name("t").build().unwrap())
+            .customize()
+            .interceptor(attempts.clone())
+            .send()
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            UpdateFailure::from_sdk_error(&error),
+            UpdateFailure::NoAnswer
+        );
+        assert_eq!(attempts.get(), 3);
+    }
 
     #[test]
     fn test_catalog_properties() {
