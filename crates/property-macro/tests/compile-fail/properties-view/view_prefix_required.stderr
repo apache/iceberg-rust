@@ -1,0 +1,14 @@
+error: prefix fields collect matching properties and cannot declare required in #[property(...)]
+  --> tests/compile-fail/properties-view/view_prefix_required.rs:24:9
+   |
+24 | /         #[property(prefix = "header.", required)]
+25 | |         headers: HashMap<String, String>,
+   | |________________________________________^
+
+warning: unused import: `std::collections::HashMap`
+  --> tests/compile-fail/properties-view/view_prefix_required.rs:18:5
+   |
+18 | use std::collections::HashMap;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

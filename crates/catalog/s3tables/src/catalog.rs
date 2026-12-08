@@ -33,7 +33,7 @@ use iceberg::spec::{TableMetadata, TableMetadataBuilder};
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, Result,
-    Runtime, TableCommit, TableCreation, TableIdent,
+    Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
 };
 use iceberg_storage_opendal::OpenDalStorageFactory;
 
@@ -700,7 +700,7 @@ impl Catalog for S3TablesCatalog {
     }
 
     /// Updates an existing table within the s3tables catalog.
-    async fn update_table(&self, commit: TableCommit) -> Result<Table> {
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         let table_ident = commit.identifier().clone();
         let table_namespace = table_ident.namespace();
         let (current_table, version_token) =
@@ -742,7 +742,10 @@ impl Catalog for S3TablesCatalog {
                 _ => from_aws_sdk_error(e),
             })?;
 
-        Ok(staged_table)
+        Ok(UpdateTableResult::builder()
+            .metadata_location(staged_metadata_location_str)
+            .metadata(staged_table.metadata_ref())
+            .build())
     }
 }
 
@@ -1345,7 +1348,7 @@ mod tests {
             .select_all()
             .build()
             .expect("scan to be valid (snapshot exists, schema is OK)")
-            .to_arrow()
+            .to_arrow(Default::default())
             .await
             .expect("scan tasks should be OK")
             .try_collect()

@@ -27,7 +27,8 @@ use iceberg::spec::{TableMetadata, TableMetadataBuilder};
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, Result,
-    Runtime, TableCommit, TableCreation, TableIdent, delete_removed_metadata_files,
+    Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
+    delete_removed_metadata_files,
 };
 use iceberg_property_macro::Properties;
 use sqlx::any::{AnyPoolOptions, AnyQueryResult, AnyRow, install_default_drivers};
@@ -1169,7 +1170,7 @@ impl Catalog for SqlCatalog {
     }
 
     /// Updates an existing table within the SQL catalog.
-    async fn update_table(&self, commit: TableCommit) -> Result<Table> {
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         let table_ident = commit.identifier().clone();
         let current_table = self.load_table(&table_ident).await?;
         let current_metadata_location = current_table.metadata_location_result()?.to_string();
@@ -1224,7 +1225,10 @@ impl Catalog for SqlCatalog {
         )
         .await;
 
-        Ok(staged_table)
+        Ok(UpdateTableResult::builder()
+            .metadata_location(staged_metadata_location_str)
+            .metadata(staged_table.metadata_ref())
+            .build())
     }
 }
 
