@@ -229,7 +229,9 @@ impl ManifestEntryContext {
             .with_column_stats(self.column_stats_columns.as_deref().map(|columns| {
                 FileScanTaskColumnStats::from_data_file(self.manifest_entry.data_file(), columns)
             }))
-            .with_split_offsets(well_defined_split_offsets(self.manifest_entry.data_file()))
+            .with_split_offsets(split_offsets_if_well_defined(
+                self.manifest_entry.data_file(),
+            ))
             .build()
     }
 
@@ -256,7 +258,7 @@ impl ManifestEntryContext {
 /// order, or past the end of the file. Such a list is dropped rather than failing the scan, as
 /// Java's `BaseContentScanTask.split` does for offsets that are not strictly ascending and
 /// `BaseFile.splitOffsets` does for offsets past the end of the file.
-fn well_defined_split_offsets(data_file: &DataFile) -> Option<Vec<u64>> {
+fn split_offsets_if_well_defined(data_file: &DataFile) -> Option<Vec<u64>> {
     let offsets: Vec<u64> = data_file
         .split_offsets()?
         .iter()

@@ -304,7 +304,8 @@ impl FileScanTask {
             && !split_offsets_are_well_defined(offsets, self.file_size_in_bytes)
         {
             return Err(invalid_data!(
-                "FileScanTask split offsets must be non-empty, strictly ascending, and below the file size {}, got {:?}",
+                "FileScanTask split offsets for {} must be non-empty, strictly ascending, and below the file size {}, got {:?}",
+                self.data_file_path,
                 self.file_size_in_bytes,
                 offsets
             ));
@@ -1189,7 +1190,7 @@ mod tests {
                 (
                     ErrorKind::DataInvalid,
                     format!(
-                        "FileScanTask split offsets must be non-empty, strictly ascending, and below the file size 100, got {rendered}"
+                        "FileScanTask split offsets for data_file_path must be non-empty, strictly ascending, and below the file size 100, got {rendered}"
                     ),
                 )
             })

@@ -3094,7 +3094,7 @@ mod tests {
 
         assert!(
             err.to_string().contains(
-                "FileScanTask split offsets must be non-empty, strictly ascending, and below the file size 123, got [4, 1048580]"
+                "FileScanTask split offsets for data_file_path must be non-empty, strictly ascending, and below the file size 123, got [4, 1048580]"
             ),
             "{err}"
         );
