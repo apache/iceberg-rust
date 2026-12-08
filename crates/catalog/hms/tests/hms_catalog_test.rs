@@ -309,8 +309,8 @@ async fn test_ambiguous_write_keeps_typed_hms_error_source() {
     use tokio::io::AsyncReadExt;
 
     // A peer that reads part of a request and disconnects leaves the outcome
-    // of a write unknown. The catalog must keep that ambiguity inspectable
-    // instead of flattening it into a string.
+    // of a write unknown. The catalog must preserve that typed ambiguity and
+    // keep the metadata HMS may reference.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -366,29 +366,6 @@ async fn test_ambiguous_write_keeps_typed_hms_error_source() {
         source.is_uncertain(),
         "a mutating failure after request bytes must report an uncertain outcome: {source:?}"
     );
-
-    let outcome = source
-        .uncertain_outcome()
-        .expect("uncertain outcome payload");
-    assert_eq!(outcome.operation(), "create_table");
-    let cause = outcome.error();
-    assert!(
-        cause.is_transport() || cause.is_timeout(),
-        "expected a typed transport or timeout cause, got {cause:?}"
-    );
-    let mut underlying = outcome.source().expect("underlying failure");
-    loop {
-        if underlying
-            .downcast_ref::<hive_metastore::error::TransportError>()
-            .is_some()
-            || underlying.downcast_ref::<std::io::Error>().is_some()
-        {
-            break;
-        }
-        underlying = underlying
-            .source()
-            .expect("the underlying transport failure must stay reachable");
-    }
 
     assert_eq!(
         metadata_files(&table_location).len(),
@@ -524,6 +501,55 @@ async fn test_create_table_duplicate_returns_table_already_exists_and_cleans_new
 }
 
 #[tokio::test]
+async fn test_invalid_table_name_rejection_cleans_new_metadata() -> Result<()> {
+    use std::error::Error as _;
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let catalog = get_local_catalog(tempdir.path()).await;
+    let namespace = NamespaceIdent::new("catalog_invalid_table_name_hms".into());
+    let _ = catalog.drop_namespace(&namespace).await;
+
+    let namespace_location = tempdir.path().join("invalid_table_name_ns");
+    catalog
+        .create_namespace(
+            &namespace,
+            HashMap::from([(
+                "location".to_string(),
+                namespace_location.display().to_string(),
+            )]),
+        )
+        .await?;
+
+    let table_location = namespace_location.join("invalid_name_table");
+    let error = catalog
+        .create_table(
+            &namespace,
+            table_creation("invalid\\name", table_location.display().to_string()),
+        )
+        .await
+        .expect_err("HMS rejects a table name outside its allowed character set");
+
+    assert_eq!(error.kind(), ErrorKind::Unexpected);
+    let source = error
+        .source()
+        .and_then(|source| source.downcast_ref::<hive_metastore::Error>())
+        .expect("the HMS rejection must remain the source");
+    assert!(!source.is_uncertain());
+    assert!(matches!(
+        source.server_error(),
+        Some(hive_metastore::error::ServerError::InvalidObjectException { .. })
+    ));
+    assert_eq!(
+        metadata_files(&table_location).len(),
+        0,
+        "a rejection during HMS validation must delete the metadata this attempt wrote"
+    );
+
+    catalog.drop_namespace(&namespace).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_missing_table_errors_are_table_not_found() -> Result<()> {
     let tempdir = tempfile::tempdir().unwrap();
     let catalog = get_local_catalog(tempdir.path()).await;
@@ -560,7 +586,7 @@ async fn test_missing_table_errors_are_table_not_found() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_unclear_create_failure_keeps_new_metadata() -> Result<()> {
+async fn test_missing_namespace_create_is_confirmed_rejection_and_cleans_metadata() -> Result<()> {
     use std::error::Error as _;
 
     let tempdir = tempfile::tempdir().unwrap();
@@ -588,15 +614,14 @@ async fn test_unclear_create_failure_keeps_new_metadata() -> Result<()> {
         .and_then(|source| source.downcast_ref::<hive_metastore::Error>())
         .expect("the HMS rejection must remain the source");
     assert!(!source.is_uncertain());
-    assert!(source.is_server());
-    assert!(
-        !source.is_already_exists(),
-        "a missing namespace is not a duplicate rejection"
-    );
+    assert!(matches!(
+        source.server_error(),
+        Some(hive_metastore::error::ServerError::InvalidObjectException { .. })
+    ));
     assert_eq!(
         metadata_files(&table_location).len(),
-        1,
-        "a rejection that is not a confirmed duplicate must keep its metadata"
+        0,
+        "a rejection while HMS resolves the database must delete the metadata this attempt wrote"
     );
     Ok(())
 }

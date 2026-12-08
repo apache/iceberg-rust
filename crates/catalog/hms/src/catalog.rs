@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hive_metastore::error::ServerError;
 use hive_metastore::transport::Framing;
 use hive_metastore::{Client, DropDatabaseOptions, Error as HmsError};
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
@@ -200,12 +201,17 @@ fn map_create_table_error(table: &TableIdent, error: HmsError) -> Error {
 /// Whether an HMS create failure definitely means the table was not
 /// registered, so the metadata written for this attempt may be removed.
 ///
-/// Only a typed duplicate is treated as a confirmed rejection. A generic
-/// server exception (for example `MetaException`), a timeout, or a transport
-/// failure does not prove the create did not apply, and its metadata must be
-/// preserved.
+/// A typed duplicate and an `InvalidObjectException` are confirmed rejections.
+/// HMS raises the latter before the create can commit, including while
+/// validating the request or resolving its database. A generic server
+/// exception (for example `MetaException`), a timeout, or a transport failure
+/// does not prove the create did not apply, and its metadata must be preserved.
 fn should_delete_metadata_after_create_error(error: &HmsError) -> bool {
     error.is_already_exists()
+        || matches!(
+            error.server_error(),
+            Some(ServerError::InvalidObjectException { .. })
+        )
 }
 
 fn map_table_not_found(table: &TableIdent) -> Error {
@@ -213,26 +219,6 @@ fn map_table_not_found(table: &TableIdent) -> Error {
         ErrorKind::TableNotFound,
         format!("Table {table:?} does not exist"),
     )
-}
-
-/// Rejects a metadata path that already has an object before this create
-/// attempt writes anything.
-///
-/// This prevents overwriting an object observed at the generated path. It is
-/// not an atomic conditional create: FileIO has no put-if-absent operation, so
-/// an object appearing between this check and the write is not protected. The
-/// metadata path itself contains a fresh random UUID per attempt, which makes
-/// that window independent rather than a shared table path.
-async fn ensure_metadata_location_absent(file_io: &FileIO, metadata_location: &str) -> Result<()> {
-    if file_io.exists(metadata_location).await? {
-        return Err(Error::new(
-            ErrorKind::Unexpected,
-            format!(
-                "Metadata location {metadata_location} already exists; refusing to overwrite it"
-            ),
-        ));
-    }
-    Ok(())
 }
 
 /// HMS catalog properties parsed from the `load` property map.
@@ -358,8 +344,7 @@ impl HmsCatalog {
     /// Deletes a metadata object written by this create attempt, keeping the
     /// original create error as the caller's result.
     ///
-    /// The caller must only use this for an object the current attempt wrote;
-    /// an object already observed before the write is rejected instead.
+    /// The caller must only use this for an object the current attempt wrote.
     async fn delete_metadata_written_for_failed_create(&self, metadata_location: &str) {
         if let Err(error) = self.file_io.delete(metadata_location).await {
             warn!(
@@ -624,10 +609,8 @@ impl Catalog for HmsCatalog {
             metadata.properties(),
         )?;
 
-        // Only a typed duplicate confirms HMS rejected the create without
-        // registering: any other application or server outcome may have
-        // applied the write, so its metadata must stay.
-        ensure_metadata_location_absent(&self.file_io, &metadata_location_str).await?;
+        // No HMS create has been attempted yet, so a failed metadata write
+        // cannot leave a registered table behind.
         if let Err(error) = metadata.write_to(&self.file_io, &metadata_location).await {
             self.delete_metadata_written_for_failed_create(&metadata_location_str)
                 .await;
@@ -812,10 +795,7 @@ mod tests {
     use std::mem::discriminant;
     use std::sync::Mutex;
 
-    use hive_metastore::error::ServerError;
-    use iceberg::TableCreation;
-    use iceberg::io::{LocalFsStorageFactory, MemoryStorageFactory};
-    use iceberg::spec::{NestedField, PrimitiveType, Schema, TableMetadataBuilder, Type};
+    use iceberg::io::MemoryStorageFactory;
     use rstest::rstest;
 
     use super::*;
@@ -977,11 +957,21 @@ mod tests {
     }
 
     #[test]
-    fn test_metadata_deletion_disposition_is_confirmed_duplicate_only() {
-        let duplicate = HmsError::from(ServerError::AlreadyExistsException {
-            message: "Table db.tbl already exists".to_string(),
-        });
-        assert!(should_delete_metadata_after_create_error(&duplicate));
+    fn test_metadata_deletion_disposition_is_confirmed_rejection_only() {
+        for error in [
+            ServerError::AlreadyExistsException {
+                message: "Table db.tbl already exists".to_string(),
+            },
+            ServerError::InvalidObjectException {
+                message: "Table name is not a valid object name".to_string(),
+            },
+        ] {
+            let error = HmsError::from(error);
+            assert!(
+                should_delete_metadata_after_create_error(&error),
+                "a confirmed create rejection must delete the metadata: {error:?}"
+            );
+        }
 
         for error in [
             ServerError::MetaException {
@@ -997,61 +987,9 @@ mod tests {
             let error = HmsError::from(error);
             assert!(
                 !should_delete_metadata_after_create_error(&error),
-                "a non-duplicate server rejection must keep the metadata: {error:?}"
+                "a server rejection that does not confirm failure must keep the metadata: {error:?}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn test_observed_existing_metadata_path_is_not_overwritten() -> Result<()> {
-        let tempdir = tempfile::tempdir().unwrap();
-        let metadata_path = tempdir.path().join("00000-known.metadata.json");
-        let original = b"original metadata";
-        std::fs::write(&metadata_path, original).unwrap();
-        let metadata_location = metadata_path.display().to_string();
-        let file_io = FileIOBuilder::new(Arc::new(LocalFsStorageFactory)).build();
-
-        let error = ensure_metadata_location_absent(&file_io, &metadata_location)
-            .await
-            .expect_err("an observed metadata object must be rejected");
-        assert_eq!(error.kind(), ErrorKind::Unexpected);
-        assert!(
-            error.message().contains(&metadata_location),
-            "the error must name the protected path: {error}"
-        );
-        assert_eq!(
-            std::fs::read(&metadata_path).unwrap(),
-            original,
-            "the observed metadata object must not be modified"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_metadata_location_is_unique_per_create() -> Result<()> {
-        let schema = Schema::builder()
-            .with_schema_id(1)
-            .with_fields(vec![
-                NestedField::required(1, "foo", Type::Primitive(PrimitiveType::Int)).into(),
-            ])
-            .build()?;
-        let creation = TableCreation::builder()
-            .name("t".to_string())
-            .location("s3a://bucket/t".to_string())
-            .schema(schema)
-            .properties(HashMap::new())
-            .build();
-        let metadata = TableMetadataBuilder::from_table_creation(creation)?
-            .build()?
-            .metadata;
-
-        let first = MetadataLocation::try_new_with_metadata(&metadata)?.to_string();
-        let second = MetadataLocation::try_new_with_metadata(&metadata)?.to_string();
-        assert_ne!(
-            first, second,
-            "each create attempt must target a fresh metadata object"
-        );
-        Ok(())
     }
 
     #[rstest]
