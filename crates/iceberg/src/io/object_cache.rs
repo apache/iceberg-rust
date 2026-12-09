@@ -195,219 +195,30 @@ impl ObjectCache {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::fs;
 
-    use minijinja::value::Value;
-    use minijinja::{AutoEscape, Environment, context};
-    use tempfile::TempDir;
-    use uuid::Uuid;
-
     use super::*;
-    use crate::TableIdent;
-    use crate::io::{FileIO, OutputFile};
-    use crate::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
-        ManifestContentType, ManifestEntry, ManifestListReader, ManifestListWriter, ManifestReader,
-        ManifestStatus, ManifestWriterBuilder, Operation, Snapshot, SnapshotRef, Struct, Summary,
-        TableMetadata, TableMetadataRef,
-    };
-    use crate::table::Table;
-    use crate::test_utils::test_runtime;
+    use crate::spec::FormatVersion;
 
-    fn manifest_list_reader(
-        object_cache: &ObjectCache,
-        file_io: &FileIO,
-        snapshot: &SnapshotRef,
-        table_metadata: &TableMetadataRef,
-    ) -> ManifestListReader {
-        ManifestListReader::new(
-            snapshot.clone(),
-            file_io.clone(),
-            table_metadata.clone(),
-            None,
-            Arc::new(object_cache.clone()),
+    fn testdata(path: &str) -> Vec<u8> {
+        fs::read(format!("{}/testdata/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    fn test_manifest_list() -> ManifestList {
+        ManifestList::parse_with_version(
+            &testdata("manifests_lists/manifest-list-v2-1.avro"),
+            FormatVersion::V2,
         )
+        .unwrap()
     }
 
-    fn manifest_reader(object_cache: &ObjectCache, file_io: &FileIO) -> ManifestReader {
-        ManifestReader::new(
-            file_io.clone(),
-            test_runtime(),
-            Arc::new(object_cache.clone()),
-        )
+    fn test_manifest() -> Manifest {
+        Manifest::parse_avro(&testdata("manifests/pyiceberg-v2-data.avro")).unwrap()
     }
 
-    fn render_template(template: &str, ctx: Value) -> String {
-        let mut env = Environment::new();
-        env.set_auto_escape_callback(|_| AutoEscape::None);
-        env.render_str(template, ctx).unwrap()
-    }
-
-    struct TableTestFixture {
-        table_location: String,
-        table: Table,
-    }
-
-    impl TableTestFixture {
-        fn new() -> Self {
-            let tmp_dir = TempDir::new().unwrap();
-            let table_location = tmp_dir.path().join("table1");
-            let manifest_list1_location = table_location.join("metadata/manifests_list_1.avro");
-            let manifest_list2_location = table_location.join("metadata/manifests_list_2.avro");
-            let table_metadata1_location = table_location.join("metadata/v1.json");
-
-            let file_io = FileIO::new_with_fs();
-
-            let table_metadata = {
-                let template_json_str = fs::read_to_string(format!(
-                    "{}/testdata/example_table_metadata_v2.json",
-                    env!("CARGO_MANIFEST_DIR")
-                ))
-                .unwrap();
-                let metadata_json = render_template(&template_json_str, context! {
-                    table_location => &table_location,
-                    manifest_list_1_location => &manifest_list1_location,
-                    manifest_list_2_location => &manifest_list2_location,
-                    table_metadata_1_location => &table_metadata1_location,
-                });
-                serde_json::from_str::<TableMetadata>(&metadata_json).unwrap()
-            };
-
-            let table = Table::builder()
-                .metadata(table_metadata)
-                .identifier(TableIdent::from_strs(["db", "table1"]).unwrap())
-                .file_io(file_io.clone())
-                .metadata_location(table_metadata1_location.as_os_str().to_str().unwrap())
-                .runtime(test_runtime())
-                .build()
-                .unwrap();
-
-            Self {
-                table_location: table_location.to_str().unwrap().to_string(),
-                table,
-            }
-        }
-
-        fn next_manifest_file(&self) -> OutputFile {
-            self.table
-                .file_io()
-                .new_output(format!(
-                    "{}/metadata/manifest_{}.avro",
-                    self.table_location,
-                    Uuid::new_v4()
-                ))
-                .unwrap()
-        }
-
-        async fn setup_manifest_files(&mut self) {
-            let current_snapshot = self.table.metadata().current_snapshot().unwrap();
-            let current_schema = current_snapshot.schema(self.table.metadata()).unwrap();
-            let current_partition_spec = self.table.metadata().default_partition_spec();
-
-            // Write data files
-            let mut writer = ManifestWriterBuilder::new(
-                self.next_manifest_file(),
-                Some(current_snapshot.snapshot_id()),
-                current_schema.clone(),
-                current_partition_spec.as_ref().clone(),
-            )
-            .build_v2_data();
-            writer
-                .add_entry(
-                    ManifestEntry::builder()
-                        .status(ManifestStatus::Added)
-                        .data_file(
-                            DataFileBuilder::default()
-                                .partition_spec_id(0)
-                                .content(DataContentType::Data)
-                                .file_path(format!("{}/1.parquet", &self.table_location))
-                                .file_format(DataFileFormat::Parquet)
-                                .file_size_in_bytes(100)
-                                .record_count(1)
-                                .partition(Struct::from_iter([Some(Literal::long(100))]))
-                                .build()
-                                .unwrap(),
-                        )
-                        .build(),
-                )
-                .unwrap();
-            let data_file_manifest = writer.write_manifest_file().await.unwrap();
-
-            // Write to manifest list
-            let manifest_list_writer = self
-                .table
-                .file_io()
-                .new_output(current_snapshot.manifest_list())
-                .unwrap()
-                .writer()
-                .await
-                .unwrap();
-            let mut manifest_list_write = ManifestListWriter::v2(
-                manifest_list_writer,
-                current_snapshot.snapshot_id(),
-                current_snapshot.parent_snapshot_id(),
-                current_snapshot.sequence_number(),
-            );
-            manifest_list_write
-                .add_manifests(vec![data_file_manifest].into_iter())
-                .unwrap();
-            manifest_list_write.close().await.unwrap();
-        }
-
-        async fn setup_v1_manifest_files(&mut self) {
-            let current_snapshot = self.table.metadata().current_snapshot().unwrap();
-            let current_schema = current_snapshot.schema(self.table.metadata()).unwrap();
-            let current_partition_spec = self.table.metadata().default_partition_spec();
-
-            // Write data files
-            let mut writer = ManifestWriterBuilder::new(
-                self.next_manifest_file(),
-                Some(current_snapshot.snapshot_id()),
-                current_schema.clone(),
-                current_partition_spec.as_ref().clone(),
-            )
-            .build_v1();
-            writer
-                .add_entry(
-                    ManifestEntry::builder()
-                        .status(ManifestStatus::Added)
-                        .data_file(
-                            DataFileBuilder::default()
-                                .partition_spec_id(0)
-                                .content(DataContentType::Data)
-                                .file_path(format!("{}/1.parquet", &self.table_location))
-                                .file_format(DataFileFormat::Parquet)
-                                .file_size_in_bytes(100)
-                                .record_count(1)
-                                .partition(Struct::from_iter([Some(Literal::long(100))]))
-                                .build()
-                                .unwrap(),
-                        )
-                        .build(),
-                )
-                .unwrap();
-            let data_file_manifest = writer.write_manifest_file().await.unwrap();
-
-            // Write to manifest list
-            let manifest_list_writer = self
-                .table
-                .file_io()
-                .new_output(current_snapshot.manifest_list())
-                .unwrap()
-                .writer()
-                .await
-                .unwrap();
-            let mut manifest_list_write = ManifestListWriter::v1(
-                manifest_list_writer,
-                current_snapshot.snapshot_id(),
-                current_snapshot.parent_snapshot_id(),
-            );
-            manifest_list_write
-                .add_manifests(vec![data_file_manifest].into_iter())
-                .unwrap();
-            manifest_list_write.close().await.unwrap();
-        }
+    /// A loader that fails, so a lookup that returns `Ok` must have been a hit.
+    async fn not_loaded<T>() -> Result<T> {
+        Err(Error::new(ErrorKind::Unexpected, "loader must not run"))
     }
 
     #[test]
@@ -426,368 +237,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_manifest_list_and_manifest_from_disabled_cache() {
-        let mut fixture = TableTestFixture::new();
-        fixture.setup_manifest_files().await;
-
-        let object_cache = ObjectCache::with_disabled_cache();
-
-        let result_manifest_list = manifest_list_reader(
-            &object_cache,
-            fixture.table.file_io(),
-            fixture.table.metadata().current_snapshot().unwrap(),
-            &fixture.table.metadata_ref(),
-        )
-        .load()
-        .await
-        .unwrap();
-
-        assert_eq!(result_manifest_list.entries().len(), 1);
-
-        let manifest_file = result_manifest_list.entries().first().unwrap();
-        let result_manifest = manifest_reader(&object_cache, fixture.table.file_io())
-            .read(manifest_file)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            result_manifest
-                .entries()
-                .first()
-                .unwrap()
-                .file_path()
-                .split("/")
-                .last()
-                .unwrap(),
-            "1.parquet"
-        );
-        assert!(object_cache.cache.get().is_none());
-    }
-
-    #[tokio::test]
-    async fn test_get_manifest_list_and_manifest_from_default_cache() {
-        let mut fixture = TableTestFixture::new();
-        fixture.setup_manifest_files().await;
-
+    async fn test_hit_skips_load_and_is_shared_across_clones() {
         let object_cache = ObjectCache::new();
         let cloned = object_cache.clone();
+        let location = "memory:///metadata/snap-1.avro";
+
+        let manifest_list = object_cache
+            .get_or_load_manifest_list(location, async { Ok(test_manifest_list()) })
+            .await
+            .unwrap();
+        let manifest_file = &manifest_list.entries()[0];
+        let manifest = object_cache
+            .get_or_load_manifest(manifest_file, async { Ok(test_manifest()) })
+            .await
+            .unwrap();
+
+        let cached_manifest_list = cloned
+            .get_or_load_manifest_list(location, not_loaded())
+            .await
+            .unwrap();
+        let cached_manifest = cloned
+            .get_or_load_manifest(manifest_file, not_loaded())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&manifest_list, &cached_manifest_list));
+        assert!(Arc::ptr_eq(&manifest, &cached_manifest));
+    }
+
+    #[tokio::test]
+    async fn test_disabled_cache_always_loads() {
+        let object_cache = ObjectCache::with_disabled_cache();
+        let location = "memory:///metadata/snap-1.avro";
+
+        let manifest_list = object_cache
+            .get_or_load_manifest_list(location, async { Ok(test_manifest_list()) })
+            .await
+            .unwrap();
+        let manifest_file = &manifest_list.entries()[0];
+        object_cache
+            .get_or_load_manifest(manifest_file, async { Ok(test_manifest()) })
+            .await
+            .unwrap();
+
+        assert!(
+            object_cache
+                .get_or_load_manifest_list(location, not_loaded())
+                .await
+                .is_err()
+        );
+        assert!(
+            object_cache
+                .get_or_load_manifest(manifest_file, not_loaded())
+                .await
+                .is_err()
+        );
         assert!(object_cache.cache.get().is_none());
-
-        // not in cache
-        let result_manifest_list = manifest_list_reader(
-            &object_cache,
-            fixture.table.file_io(),
-            fixture.table.metadata().current_snapshot().unwrap(),
-            &fixture.table.metadata_ref(),
-        )
-        .load()
-        .await
-        .unwrap();
-
-        assert_eq!(result_manifest_list.entries().len(), 1);
-
-        // retrieve cached version
-        let first_manifest_list = result_manifest_list;
-        let result_manifest_list = manifest_list_reader(
-            &cloned,
-            fixture.table.file_io(),
-            fixture.table.metadata().current_snapshot().unwrap(),
-            &fixture.table.metadata_ref(),
-        )
-        .load()
-        .await
-        .unwrap();
-
-        assert!(Arc::ptr_eq(&first_manifest_list, &result_manifest_list));
-
-        let manifest_file = result_manifest_list.entries().first().unwrap();
-
-        // not in cache
-        let result_manifest = manifest_reader(&object_cache, fixture.table.file_io())
-            .read(manifest_file)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            result_manifest
-                .entries()
-                .first()
-                .unwrap()
-                .file_path()
-                .split("/")
-                .last()
-                .unwrap(),
-            "1.parquet"
-        );
-
-        // retrieve cached version
-        let cached_manifest = manifest_reader(&cloned, fixture.table.file_io())
-            .read(manifest_file)
-            .await
-            .unwrap();
-        assert!(Arc::ptr_eq(&result_manifest, &cached_manifest));
-    }
-
-    #[tokio::test]
-    async fn test_get_manifest_list_with_no_schema_id() {
-        let mut fixture = TableTestFixture::new();
-        fixture.setup_manifest_files().await;
-
-        let current_snapshot = fixture.table.metadata().current_snapshot().unwrap();
-
-        // The spec marks `schema-id` optional in every version (v1-v3), so a
-        // snapshot may omit it; fetching its manifest list must not depend on the
-        // schema-id being present.
-        let snapshot_without_schema_id: SnapshotRef = Snapshot::builder()
-            .with_snapshot_id(current_snapshot.snapshot_id())
-            .with_sequence_number(current_snapshot.sequence_number())
-            .with_timestamp_ms(current_snapshot.timestamp_ms())
-            .with_manifest_list(current_snapshot.manifest_list())
-            .with_summary(Summary {
-                operation: Operation::Append,
-                additional_properties: HashMap::new(),
-            })
-            .build()
-            .into();
-        assert!(snapshot_without_schema_id.schema_id().is_none());
-        assert!(current_snapshot.schema_id().is_some());
-
-        let object_cache = ObjectCache::new();
-
-        // Cold miss: the schema-id-less snapshot populates the cache.
-        let inserted = manifest_list_reader(
-            &object_cache,
-            fixture.table.file_io(),
-            &snapshot_without_schema_id,
-            &fixture.table.metadata_ref(),
-        )
-        .load()
-        .await
-        .unwrap();
-        assert_eq!(inserted.entries().len(), 1);
-
-        // Warm hit: the original snapshot carries a schema-id but points at the same
-        // manifest-list location, so it returns the same cached entry.
-        let cached = manifest_list_reader(
-            &object_cache,
-            fixture.table.file_io(),
-            current_snapshot,
-            &fixture.table.metadata_ref(),
-        )
-        .load()
-        .await
-        .unwrap();
-        assert!(
-            Arc::ptr_eq(&inserted, &cached),
-            "snapshots with and without schema-id at one location must share a cache entry"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_manifest_list_serves_cached_v1_parse_after_upgrade() {
-        let mut fixture = TableTestFixture::new();
-        fixture.setup_v1_manifest_files().await;
-
-        let current_snapshot = fixture.table.metadata().current_snapshot().unwrap();
-
-        // The manifest list on disk is v1. The fixture table is v2, so clone its
-        // metadata as v1 to model the state before an in-place upgrade; the real
-        // metadata_ref models the state after it. Both drive lookups at the same
-        // location through one cache.
-        let metadata_v2 = fixture.table.metadata_ref();
-        let mut metadata_v1 = fixture.table.metadata().clone();
-        metadata_v1.format_version = FormatVersion::V1;
-        let metadata_v1: TableMetadataRef = Arc::new(metadata_v1);
-        assert_ne!(
-            metadata_v2.format_version, metadata_v1.format_version,
-            "setup invariant: the two metadata refs must differ in format version"
-        );
-
-        let object_cache = ObjectCache::new();
-
-        // Cold miss under v1 parses the v1 bytes as v1: content defaults to Data and
-        // the sequence number to 0.
-        let cached_under_v1 = manifest_list_reader(
-            &object_cache,
-            fixture.table.file_io(),
-            current_snapshot,
-            &metadata_v1,
-        )
-        .load()
-        .await
-        .unwrap();
-        let entry = cached_under_v1.entries().first().unwrap();
-        assert_eq!(entry.content, ManifestContentType::Data);
-        assert_eq!(entry.sequence_number, 0);
-
-        // Warm hit under v2 at the same location returns the cached v1 parse rather
-        // than reparsing the v1 bytes as v2, so the upgraded caller sees the same
-        // correct content.
-        let cached_under_v2 = manifest_list_reader(
-            &object_cache,
-            fixture.table.file_io(),
-            current_snapshot,
-            &metadata_v2,
-        )
-        .load()
-        .await
-        .unwrap();
-        assert!(
-            Arc::ptr_eq(&cached_under_v1, &cached_under_v2),
-            "lookups at one location must share a cache entry across format versions"
-        );
-        let entry = cached_under_v2.entries().first().unwrap();
-        assert_eq!(entry.content, ManifestContentType::Data);
-        assert_eq!(entry.sequence_number, 0);
-    }
-
-    #[tokio::test]
-    async fn test_get_manifest_keys_on_first_row_id() {
-        use crate::spec::{NestedField, PartitionSpec, PrimitiveType, Schema, SchemaRef, Type};
-
-        let io = FileIO::new_with_memory();
-        let path = "memory:///metadata/first_row_id_manifest.avro";
-
-        let schema: SchemaRef = Schema::builder()
-            .with_fields(vec![
-                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
-            ])
-            .build()
-            .unwrap()
-            .into();
-        let partition_spec = PartitionSpec::builder(schema.clone())
-            .with_spec_id(0)
-            .build()
-            .unwrap();
-
-        let mut writer = ManifestWriterBuilder::new(
-            io.new_output(path).unwrap(),
-            Some(1),
-            schema,
-            partition_spec,
-        )
-        .build_v3_data();
-        writer
-            .add_entry(
-                ManifestEntry::builder()
-                    .status(ManifestStatus::Added)
-                    .data_file(
-                        DataFileBuilder::default()
-                            .content(DataContentType::Data)
-                            .file_path(path.to_string())
-                            .file_format(DataFileFormat::Parquet)
-                            .file_size_in_bytes(100)
-                            .record_count(1)
-                            .build()
-                            .unwrap(),
-                    )
-                    .build(),
-            )
-            .unwrap();
-        let manifest_file = writer.write_manifest_file().await.unwrap();
-
-        // Two manifest-list references to the same physical manifest carrying
-        // different offsets, as time travel or two branches would produce.
-        let mut manifest_file_a = manifest_file.clone();
-        manifest_file_a.first_row_id = Some(1000);
-        let mut manifest_file_b = manifest_file;
-        manifest_file_b.first_row_id = Some(2000);
-
-        let object_cache = ObjectCache::new();
-
-        let manifest_a = manifest_reader(&object_cache, &io)
-            .read(&manifest_file_a)
-            .await
-            .unwrap();
-        let manifest_b = manifest_reader(&object_cache, &io)
-            .read(&manifest_file_b)
-            .await
-            .unwrap();
-
-        // A cache keyed on path alone would serve manifest_a's inherited ids for
-        // the second read; keying on first_row_id keeps them distinct.
-        assert_eq!(
-            manifest_a.entries()[0].data_file().first_row_id(),
-            Some(1000)
-        );
-        assert_eq!(
-            manifest_b.entries()[0].data_file().first_row_id(),
-            Some(2000)
-        );
-    }
-
-    /// A transaction retry reuses the manifest it wrote during an earlier
-    /// attempt, but the retry's manifest list assigns it a newer sequence
-    /// number. Entries inherit that number on read, so a cache that already
-    /// holds the earlier attempt's parse must not serve it for the retry.
-    #[tokio::test]
-    async fn test_get_manifest_keys_on_sequence_number() {
-        use crate::spec::{NestedField, PartitionSpec, PrimitiveType, Schema, SchemaRef, Type};
-
-        let io = FileIO::new_with_memory();
-        let path = "memory:///metadata/retried_manifest.avro";
-
-        let schema: SchemaRef = Schema::builder()
-            .with_fields(vec![
-                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
-            ])
-            .build()
-            .unwrap()
-            .into();
-        let partition_spec = PartitionSpec::builder(schema.clone())
-            .with_spec_id(0)
-            .build()
-            .unwrap();
-
-        // A v2 manifest: entries carry no sequence number of their own and
-        // `first_row_id` stays `None`, so only the sequence number distinguishes
-        // the two references below.
-        let mut writer = ManifestWriterBuilder::new(
-            io.new_output(path).unwrap(),
-            Some(1),
-            schema,
-            partition_spec,
-        )
-        .build_v2_data();
-        writer
-            .add_entry(
-                ManifestEntry::builder()
-                    .status(ManifestStatus::Added)
-                    .data_file(
-                        DataFileBuilder::default()
-                            .content(DataContentType::Data)
-                            .file_path(path.to_string())
-                            .file_format(DataFileFormat::Parquet)
-                            .file_size_in_bytes(100)
-                            .record_count(1)
-                            .build()
-                            .unwrap(),
-                    )
-                    .build(),
-            )
-            .unwrap();
-        let manifest_file = writer.write_manifest_file().await.unwrap();
-        assert_eq!(manifest_file.first_row_id, None);
-
-        // First attempt's manifest list assigns 35; after a rebase the retry's
-        // manifest list assigns 36 to the same physical manifest.
-        let mut first_attempt = manifest_file.clone();
-        first_attempt.sequence_number = 35;
-        let mut retry = manifest_file;
-        retry.sequence_number = 36;
-
-        let object_cache = ObjectCache::new();
-
-        let first = manifest_reader(&object_cache, &io)
-            .read(&first_attempt)
-            .await
-            .unwrap();
-        let second = manifest_reader(&object_cache, &io)
-            .read(&retry)
-            .await
-            .unwrap();
-
-        assert_eq!(first.entries()[0].sequence_number(), Some(35));
-        assert_eq!(second.entries()[0].sequence_number(), Some(36));
     }
 }

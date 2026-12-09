@@ -337,6 +337,92 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_cached_read_keys_on_first_row_id() {
+        let schema = test_schema();
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .build()
+            .unwrap();
+
+        let io = FileIO::new_with_memory();
+        let path = "memory:///table/metadata/first_row_id.avro";
+        let mut writer = ManifestWriterBuilder::new(
+            io.new_output(path).unwrap(),
+            Some(1),
+            schema,
+            partition_spec,
+        )
+        .build_v3_data();
+        writer.add_entry(test_entry()).unwrap();
+        let manifest_file = writer.write_manifest_file().await.unwrap();
+
+        // Two manifest-list references to the same physical manifest carrying
+        // different offsets, as time travel or two branches would produce.
+        let mut manifest_file_a = manifest_file.clone();
+        manifest_file_a.first_row_id = Some(1000);
+        let mut manifest_file_b = manifest_file;
+        manifest_file_b.first_row_id = Some(2000);
+
+        let reader = ManifestReader::new(io, test_runtime(), Arc::new(ObjectCache::new()));
+        let manifest_a = reader.read(&manifest_file_a).await.unwrap();
+        let manifest_b = reader.read(&manifest_file_b).await.unwrap();
+
+        // A cache keyed on path alone would serve manifest_a's inherited ids for
+        // the second read; keying on first_row_id keeps them distinct.
+        assert_eq!(
+            manifest_a.entries()[0].data_file().first_row_id(),
+            Some(1000)
+        );
+        assert_eq!(
+            manifest_b.entries()[0].data_file().first_row_id(),
+            Some(2000)
+        );
+    }
+
+    /// A transaction retry reuses the manifest it wrote during an earlier
+    /// attempt, but the retry's manifest list assigns it a newer sequence
+    /// number. Entries inherit that number on read, so a cache that already
+    /// holds the earlier attempt's parse must not serve it for the retry.
+    #[tokio::test]
+    async fn test_cached_read_keys_on_sequence_number() {
+        let schema = test_schema();
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .build()
+            .unwrap();
+
+        // A v2 manifest: entries carry no sequence number of their own and
+        // `first_row_id` stays `None`, so only the sequence number distinguishes
+        // the two references below.
+        let io = FileIO::new_with_memory();
+        let path = "memory:///table/metadata/retried.avro";
+        let mut writer = ManifestWriterBuilder::new(
+            io.new_output(path).unwrap(),
+            Some(1),
+            schema,
+            partition_spec,
+        )
+        .build_v2_data();
+        writer.add_entry(test_entry()).unwrap();
+        let manifest_file = writer.write_manifest_file().await.unwrap();
+        assert_eq!(manifest_file.first_row_id, None);
+
+        // First attempt's manifest list assigns 35; after a rebase the retry's
+        // manifest list assigns 36 to the same physical manifest.
+        let mut first_attempt = manifest_file.clone();
+        first_attempt.sequence_number = 35;
+        let mut retry = manifest_file;
+        retry.sequence_number = 36;
+
+        let reader = ManifestReader::new(io, test_runtime(), Arc::new(ObjectCache::new()));
+        let first = reader.read(&first_attempt).await.unwrap();
+        let second = reader.read(&retry).await.unwrap();
+
+        assert_eq!(first.entries()[0].sequence_number(), Some(35));
+        assert_eq!(second.entries()[0].sequence_number(), Some(36));
+    }
+
     fn test_schema() -> Arc<Schema> {
         Arc::new(
             Schema::builder()

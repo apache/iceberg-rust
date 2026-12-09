@@ -98,6 +98,7 @@ impl ManifestListReader {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use super::ManifestListReader;
@@ -105,7 +106,11 @@ mod tests {
     use crate::encryption::{EncryptionManager, SensitiveBytes};
     use crate::io::FileIO;
     use crate::io::object_cache::ObjectCache;
-    use crate::spec::{TableMetadata, TableMetadataRef};
+    use crate::spec::{
+        FormatVersion, ManifestContentType, Operation, Snapshot, SnapshotRef, Summary,
+        TableMetadata, TableMetadataRef,
+    };
+    use crate::test_utils::scan::TableTestFixture;
 
     fn encryption_test_metadata() -> TableMetadata {
         let path = format!(
@@ -188,5 +193,102 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(manifest_list.entries().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_cached_load_ignores_schema_id() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+
+        let current_snapshot = fixture.table.metadata().current_snapshot().unwrap();
+
+        // The spec marks `schema-id` optional in every version (v1-v3), so a
+        // snapshot may omit it; fetching its manifest list must not depend on the
+        // schema-id being present.
+        let snapshot_without_schema_id: SnapshotRef = Snapshot::builder()
+            .with_snapshot_id(current_snapshot.snapshot_id())
+            .with_sequence_number(current_snapshot.sequence_number())
+            .with_timestamp_ms(current_snapshot.timestamp_ms())
+            .with_manifest_list(current_snapshot.manifest_list())
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .build()
+            .into();
+        assert!(snapshot_without_schema_id.schema_id().is_none());
+        assert!(current_snapshot.schema_id().is_some());
+
+        // Cold miss: the schema-id-less snapshot populates the cache.
+        let inserted = fixture
+            .table
+            .manifest_list_reader(&snapshot_without_schema_id)
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(inserted.entries().len(), 1);
+
+        // Warm hit: the original snapshot carries a schema-id but points at the same
+        // manifest-list location, so it returns the same cached entry.
+        let cached = fixture
+            .table
+            .manifest_list_reader(current_snapshot)
+            .load()
+            .await
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&inserted, &cached),
+            "snapshots with and without schema-id at one location must share a cache entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cached_load_serves_v1_parse_after_upgrade() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_v1_manifest_files().await;
+
+        let current_snapshot = fixture.table.metadata().current_snapshot().unwrap();
+
+        // The manifest list on disk is v1. The fixture table is v2, so a copy of it
+        // with v1 metadata models the state before an in-place upgrade; the fixture
+        // table models the state after it. `with_metadata` keeps the cache, so both
+        // drive lookups at the same location through one cache.
+        let mut metadata_v1 = fixture.table.metadata().clone();
+        metadata_v1.format_version = FormatVersion::V1;
+        let table_v1 = fixture
+            .table
+            .clone()
+            .with_metadata(Arc::new(metadata_v1))
+            .unwrap();
+        assert_ne!(
+            fixture.table.metadata().format_version,
+            table_v1.metadata().format_version,
+            "setup invariant: the two tables must differ in format version"
+        );
+
+        // Cold miss under v1 parses the v1 bytes as v1: content defaults to Data and
+        // the sequence number to 0.
+        let cached_under_v1 = table_v1
+            .manifest_list_reader(current_snapshot)
+            .load()
+            .await
+            .unwrap();
+        let entry = cached_under_v1.entries().first().unwrap();
+        assert_eq!(entry.content, ManifestContentType::Data);
+        assert_eq!(entry.sequence_number, 0);
+
+        // Warm hit under v2 at the same location returns the cached v1 parse rather
+        // than reparsing the v1 bytes as v2, so the upgraded caller sees the same
+        // correct content.
+        let cached_under_v2 = fixture
+            .table
+            .manifest_list_reader(current_snapshot)
+            .load()
+            .await
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&cached_under_v1, &cached_under_v2),
+            "lookups at one location must share a cache entry across format versions"
+        );
     }
 }
