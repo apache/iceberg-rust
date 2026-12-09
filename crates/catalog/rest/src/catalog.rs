@@ -1279,10 +1279,11 @@ impl SessionCatalog for RestSessionCatalog {
         }
 
         let client = &self.client;
-        let request = HttpRequest::build(client.http_client.request(
-            Method::POST,
-            client.unregister_table_endpoint(table_ident),
-        ))?;
+        let request = HttpRequest::build(
+            client
+                .http_client
+                .request(Method::POST, client.unregister_table_endpoint(table_ident)),
+        )?;
 
         client.invalidate_table(context, table_ident);
         let http_response = client.query_catalog(context, request).await?;
@@ -5428,9 +5429,8 @@ mod tests {
             .create_async()
             .await;
 
-        let catalog = session_catalog(
-            RestCatalogTestFixture::builder().uri(server.url()).build(),
-        ).await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
         let ident = TableIdent::from_strs(["ns1", "test1"]).unwrap();
         let table = catalog
             .unregister_table(&SessionContext::empty(), &ident)
@@ -5458,9 +5458,8 @@ mod tests {
             .create_async()
             .await;
 
-        let catalog = session_catalog(
-            RestCatalogTestFixture::builder().uri(server.url()).build(),
-        ).await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
         let ident = TableIdent::from_strs(["ns1", "missing"]).unwrap();
         let err = catalog
             .unregister_table(&SessionContext::empty(), &ident)
@@ -5487,9 +5486,8 @@ mod tests {
             .create_async()
             .await;
 
-        let catalog = session_catalog(
-            RestCatalogTestFixture::builder().uri(server.url()).build(),
-        ).await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
         let ident = TableIdent::from_strs(["ns1", "test1"]).unwrap();
         let err = catalog
             .unregister_table(&SessionContext::empty(), &ident)
@@ -5505,9 +5503,8 @@ mod tests {
     async fn test_unregister_table_unsupported_without_advertised_endpoint() {
         let mut server = Server::new_async().await;
         let config_mock = create_config_mock(&mut server).await;
-        let catalog = session_catalog(
-            RestCatalogTestFixture::builder().uri(server.url()).build(),
-        ).await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
         let ident = TableIdent::from_strs(["ns1", "test1"]).unwrap();
 
         let err = catalog
