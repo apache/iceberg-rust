@@ -314,17 +314,25 @@ impl Display for Datum {
             }
             (_, PrimitiveLiteral::Float(val)) => write!(f, "{val}"),
             (_, PrimitiveLiteral::Double(val)) => write!(f, "{val}"),
-            (PrimitiveType::Date, PrimitiveLiteral::Int(val)) => {
-                write!(f, "{}", date::days_to_date(*val))
-            }
+            (PrimitiveType::Date, PrimitiveLiteral::Int(val)) => match date::try_days_to_date(*val)
+            {
+                Some(d) => write!(f, "{d}"),
+                None => write!(f, "{val} days since epoch"),
+            },
             (PrimitiveType::Time, PrimitiveLiteral::Long(val)) => {
                 write!(f, "{}", time::microseconds_to_time(*val))
             }
             (PrimitiveType::Timestamp, PrimitiveLiteral::Long(val)) => {
-                write!(f, "{}", timestamp::microseconds_to_datetime(*val))
+                match timestamp::try_microseconds_to_datetime(*val) {
+                    Some(ts) => write!(f, "{ts}"),
+                    None => write!(f, "{val} microseconds since epoch"),
+                }
             }
             (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(val)) => {
-                write!(f, "{}", timestamptz::microseconds_to_datetimetz(*val))
+                match timestamptz::try_microseconds_to_datetimetz(*val) {
+                    Some(ts) => write!(f, "{ts}"),
+                    None => write!(f, "{val} microseconds since epoch UTC"),
+                }
             }
             (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(val)) => {
                 write!(f, "{}", timestamp::nanoseconds_to_datetime(*val))
