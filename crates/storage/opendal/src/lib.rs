@@ -668,7 +668,7 @@ impl OpenDalStorage {
 
     /// Most paths `delete_stream` passes to one bulk delete.
     #[allow(unreachable_patterns)]
-    pub(crate) fn delete_batch_size(&self) -> usize {
+    fn delete_batch_size(&self) -> usize {
         match self {
             #[cfg(feature = "opendal-s3")]
             OpenDalStorage::S3 {
