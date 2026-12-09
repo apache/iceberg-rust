@@ -2425,14 +2425,14 @@ fn test_decimal_rejects_oversized_mantissa() {
 #[test]
 fn test_decimal_from_json_validates_precision_at_target_scale() {
     let decimal_type = Type::decimal(6, 2).unwrap();
-    for (input, mantissa) in [("1e3", 100000), ("1.234", 123), ("-0e1000", 0)] {
+    for (input, mantissa) in [("-0e1000", 0), ("9999.99", 999999)] {
         assert_eq!(
             Literal::try_from_json(JsonValue::String(input.to_string()), &decimal_type).unwrap(),
             Some(Literal::decimal(mantissa)),
             "{input}"
         );
     }
-    for input in ["1e4", "9999.999", "1e1000"] {
+    for input in ["1e4", "10000.00", "1e1000"] {
         assert_eq!(
             Literal::try_from_json(JsonValue::String(input.to_string()), &decimal_type)
                 .unwrap_err()

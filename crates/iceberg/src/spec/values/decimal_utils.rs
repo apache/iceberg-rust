@@ -119,7 +119,14 @@ pub(super) fn decimal_mantissa_at_scale(
 
     let shift = i64::from(scale) - i64::from(value.fractional_digits_count());
     if shift < 0 {
-        value = value.rescale(scale as i16);
+        let rescaled = value.rescale(scale as i16);
+        ensure_data_valid!(
+            rescaled == value,
+            "Decimal {} cannot be represented at scale {} without rounding",
+            value,
+            scale
+        );
+        value = rescaled;
     }
     if value.is_zero() {
         return Ok(0);
