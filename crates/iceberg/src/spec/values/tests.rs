@@ -1561,6 +1561,45 @@ fn test_pre_epoch_timestamptz_formatting() {
 }
 
 #[test]
+fn test_display_outside_chrono_range() {
+    assert_eq!(
+        Datum::date(106_751_991).to_string(),
+        "106751991 days since epoch"
+    );
+    assert_eq!(
+        Datum::date(-106_751_991).to_string(),
+        "-106751991 days since epoch"
+    );
+    assert_eq!(
+        Datum::timestamp_micros(9_223_372_022_400_000_000).to_string(),
+        "9223372022400000000 microseconds since epoch"
+    );
+    assert_eq!(
+        Datum::timestamp_micros(i64::MIN).to_string(),
+        "-9223372036854775808 microseconds since epoch"
+    );
+    assert_eq!(
+        Datum::timestamptz_micros(9_223_372_022_400_000_000).to_string(),
+        "9223372022400000000 microseconds since epoch UTC"
+    );
+    assert_eq!(
+        Datum::timestamptz_micros(i64::MIN).to_string(),
+        "-9223372036854775808 microseconds since epoch UTC"
+    );
+
+    // i64 nanoseconds always fall inside chrono's range (~1678-2262), so these
+    // keep formatting as datetimes.
+    assert_eq!(
+        Datum::timestamp_nanos(i64::MAX).to_string(),
+        "2262-04-11 23:47:16.854775807"
+    );
+    assert_eq!(
+        Datum::timestamptz_nanos(i64::MIN).to_string(),
+        "1677-09-21 00:12:43.145224192 UTC"
+    );
+}
+
+#[test]
 fn test_datum_ser_deser() {
     let test_fn = |datum: Datum| {
         let json = serde_json::to_value(&datum).unwrap();
