@@ -1254,7 +1254,9 @@ mod tests {
     use std::sync::Arc;
 
     use iceberg::io::LocalFsStorageFactory;
-    use iceberg::spec::{NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder, Type};
+    use iceberg::spec::{
+        NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder, TableProperties, Type,
+    };
     use iceberg::table::Table;
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
     use iceberg::{
@@ -1572,15 +1574,29 @@ mod tests {
         );
     }
 
-    /// Creates `ns.t` in `catalog` and commits a property update to it.
-    async fn commit_property_update(catalog: &SqlCatalog) -> iceberg::Result<Table> {
+    /// Creates `ns.t`, which commits without retries, in `catalog`.
+    async fn create_table_without_retries(catalog: &SqlCatalog) -> Table {
         let namespace_ident = NamespaceIdent::new("ns".into());
         create_namespace(catalog, &namespace_ident).await;
-        let table_ident = TableIdent::new(namespace_ident, "t".into());
-        create_table(catalog, &table_ident).await;
+        catalog
+            .create_table(
+                &namespace_ident,
+                TableCreation::builder()
+                    .name("t".into())
+                    .schema(simple_table_schema())
+                    .location(temp_path())
+                    .properties(HashMap::from([(
+                        TableProperties::PROPERTY_COMMIT_NUM_RETRIES.to_string(),
+                        "0".to_string(),
+                    )]))
+                    .build(),
+            )
+            .await
+            .unwrap()
+    }
 
-        let table = catalog.load_table(&table_ident).await.unwrap();
-        let tx = Transaction::new(&table);
+    async fn commit_property_update(catalog: &SqlCatalog, table: &Table) -> iceberg::Result<Table> {
+        let tx = Transaction::new(table);
         tx.update_table_properties()
             .set("key".to_string(), "value".to_string())
             .apply(tx)
@@ -1590,8 +1606,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_update_table_failure_before_update_is_cleanable() {
+        let catalog = new_commit_error_catalog().await;
+        let table = create_table_without_retries(&catalog).await;
+        // update_table cannot derive the next metadata location from a file
+        // name that does not follow the `<version>-<uuid>` convention.
+        let location = table.metadata_location().unwrap();
+        let renamed = format!(
+            "{}/renamed.metadata.json",
+            location.rsplit_once('/').unwrap().0
+        );
+        std::fs::copy(location, &renamed).unwrap();
+        let renamed_ident = TableIdent::new(table.identifier().namespace().clone(), "r".into());
+        let renamed_table = catalog
+            .register_table(&renamed_ident, renamed)
+            .await
+            .unwrap();
+
+        let err = commit_property_update(&catalog, &renamed_table)
+            .await
+            .unwrap_err();
+
+        assert_eq!((err.kind(), err.cleanable()), (ErrorKind::Unexpected, true));
+    }
+
+    #[tokio::test]
     async fn test_update_table_matching_no_row_is_cleanable_conflict() {
         let catalog = new_commit_error_catalog().await;
+        let table = create_table_without_retries(&catalog).await;
         // Skipping the row makes the UPDATE affect no row, as when another
         // writer changed the metadata location first.
         let trigger = format!(
@@ -1601,7 +1643,7 @@ mod tests {
         );
         catalog.connection.execute(trigger.as_str()).await.unwrap();
 
-        let err = commit_property_update(&catalog).await.unwrap_err();
+        let err = commit_property_update(&catalog, &table).await.unwrap_err();
 
         assert_eq!(
             (err.kind(), err.retryable(), err.cleanable()),
@@ -1612,6 +1654,7 @@ mod tests {
     #[tokio::test]
     async fn test_update_table_failed_update_transaction_is_not_cleanable() {
         let catalog = new_commit_error_catalog().await;
+        let table = create_table_without_retries(&catalog).await;
         // The UPDATE runs, and its transaction fails at COMMIT.
         let trigger = format!(
             "CREATE TRIGGER fail_table_commit
@@ -1620,7 +1663,7 @@ mod tests {
         );
         catalog.connection.execute(trigger.as_str()).await.unwrap();
 
-        let err = commit_property_update(&catalog).await.unwrap_err();
+        let err = commit_property_update(&catalog, &table).await.unwrap_err();
 
         assert_eq!(
             (err.kind(), err.cleanable()),

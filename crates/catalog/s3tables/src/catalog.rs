@@ -723,6 +723,9 @@ impl Catalog for S3TablesCatalog {
         // The SDK retries timeouts and server errors, and a retry of an update
         // that was applied fails with a conflict, so these errors are not
         // marked cleanable: the update may have been applied.
+        // TODO: tell an applied update from a real conflict by checking the
+        // table's metadata location, as Iceberg Java's checkCommitStatus does;
+        // until then a conflict stays retryable.
         let _ = builder
             .send()
             .await

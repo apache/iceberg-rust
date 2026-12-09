@@ -249,7 +249,8 @@ impl Error {
         }
     }
 
-    /// Set retryable of the error.
+    /// Set retryable of the error. An error of kind
+    /// [`ErrorKind::CommitStateUnknown`] is never retryable.
     pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.retryable = retryable;
         self
@@ -263,6 +264,9 @@ impl Error {
     /// apply, such as a conflict it rejected. Leave it unset whenever the
     /// commit may have been applied. An error of kind
     /// [`ErrorKind::CommitStateUnknown`] is never cleanable.
+    ///
+    /// The flag describes only the call that returned this error. When a
+    /// commit was retried, an earlier attempt may still have been applied.
     pub fn with_cleanable(mut self, cleanable: bool) -> Self {
         self.cleanable = cleanable;
         self
@@ -348,7 +352,7 @@ impl Error {
 
     /// Return error's retryable status
     pub fn retryable(&self) -> bool {
-        self.retryable
+        self.retryable && self.kind != ErrorKind::CommitStateUnknown
     }
 
     /// Whether the failed operation is known to have had no effect.
@@ -660,8 +664,10 @@ Backtrace:
     }
 
     #[test]
-    fn test_commit_state_unknown_is_never_cleanable() {
-        let error = Error::new(ErrorKind::CommitStateUnknown, "unknown").with_cleanable(true);
-        assert!(!error.cleanable());
+    fn test_commit_state_unknown_is_never_retryable_or_cleanable() {
+        let error = Error::new(ErrorKind::CommitStateUnknown, "unknown")
+            .with_retryable(true)
+            .with_cleanable(true);
+        assert_eq!((error.retryable(), error.cleanable()), (false, false));
     }
 }

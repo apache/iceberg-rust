@@ -128,10 +128,12 @@ pub trait Catalog: Debug + Sync + Send {
     /// Mark an error [cleanable](Error::with_cleanable) only when the commit
     /// was certainly not applied, for example a conflict the catalog rejected
     /// or a failure before the request was sent. A caller may then delete
-    /// the files it wrote for the commit.
+    /// the files it wrote for this call; the mark says nothing about earlier
+    /// attempts of a retried commit.
     ///
     /// Return [`ErrorKind::CommitStateUnknown`] when the catalog cannot tell
-    /// whether it applied the commit, and do not mark that error retryable.
+    /// whether it applied the commit. Such an error is never retryable or
+    /// cleanable.
     async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult>;
 }
 
