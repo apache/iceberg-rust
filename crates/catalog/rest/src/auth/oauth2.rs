@@ -29,7 +29,7 @@ use reqwest::header::HeaderMap;
 use tokio::sync::Mutex;
 
 use super::{AuthManager, AuthSession, HttpRequest};
-use crate::client::HttpClient;
+use crate::client::{HttpClient, response_parse_error};
 use crate::properties::{
     REST_CATALOG_PROP_AUDIENCE, REST_CATALOG_PROP_CREDENTIAL, REST_CATALOG_PROP_OAUTH2_SERVER_URI,
     REST_CATALOG_PROP_RESOURCE, REST_CATALOG_PROP_SCOPE, REST_CATALOG_PROP_TOKEN,
@@ -389,14 +389,9 @@ impl ClientCredentialsConfig {
 
         let auth_res: TokenResponse = if status == StatusCode::OK {
             Ok(serde_json::from_slice(body).map_err(|e| {
-                Error::new(
-                    ErrorKind::Unexpected,
-                    "Failed to parse response from rest catalog server!",
-                )
-                .with_context("operation", "auth")
-                .with_context("url", self.token_endpoint.clone())
-                .with_context("json", String::from_utf8_lossy(body))
-                .with_source(e)
+                response_parse_error(e)
+                    .with_context("operation", "auth")
+                    .with_context("url", self.token_endpoint.clone())
             })?)
         } else {
             let e: ErrorResponse = serde_json::from_slice(body).map_err(|e| {
@@ -582,5 +577,44 @@ mod tests {
             req.headers().get("authorization").unwrap(),
             "Bearer tok-static"
         );
+    }
+
+    #[tokio::test]
+    async fn test_token_response_parse_error_omits_body() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/v1/oauth/tokens")
+            .with_status(200)
+            .with_body(
+                r#"{"access_token": "tok-leaked", "token_type": "Bearer", "expires_in": "3599"}"#,
+            )
+            .create_async()
+            .await;
+        let manager = OAuth2Manager::new(format!("{}/v1/oauth/tokens", server.url()))
+            .with_credential(Some("client1".to_string()), "secret1".to_string());
+        let session = manager
+            .init_session(&test_client(), &HashMap::new())
+            .await
+            .unwrap();
+        let mut req = HttpRequest::new(
+            Client::new()
+                .get("https://rest.example.com/v1/config")
+                .build()
+                .unwrap(),
+        );
+
+        let err = session.authenticate(&mut req).await.unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::Unexpected,
+                "Failed to parse response from rest catalog server; the body is omitted because it may contain credentials"
+            )
+        );
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("tok-leaked"), "{text}");
+        }
+        mock.assert_async().await;
     }
 }
