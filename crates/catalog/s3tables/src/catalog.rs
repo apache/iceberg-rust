@@ -691,17 +691,25 @@ impl Catalog for S3TablesCatalog {
     async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         let table_ident = commit.identifier().clone();
         let table_namespace = table_ident.namespace();
-        let (current_table, version_token) =
-            self.load_table_with_version_token(&table_ident).await?;
+        // Nothing changes in the catalog until the update below, so an error up
+        // to it means the commit was not applied.
+        let (version_token, staged_table, staged_metadata_location) = async {
+            let (current_table, version_token) =
+                self.load_table_with_version_token(&table_ident).await?;
 
-        let staged_table = commit.apply(current_table)?;
-        let staged_metadata_location_str = staged_table.metadata_location_result()?;
-        let staged_metadata_location = MetadataLocation::from_str(staged_metadata_location_str)?;
+            let staged_table = commit.apply(current_table)?;
+            let staged_metadata_location =
+                MetadataLocation::from_str(staged_table.metadata_location_result()?)?;
 
-        staged_table
-            .metadata()
-            .write_to(staged_table.file_io(), &staged_metadata_location)
-            .await?;
+            staged_table
+                .metadata()
+                .write_to(staged_table.file_io(), &staged_metadata_location)
+                .await?;
+            Ok::<_, Error>((version_token, staged_table, staged_metadata_location))
+        }
+        .await
+        .map_err(|error| error.with_cleanable(true))?;
+        let staged_metadata_location_str = staged_metadata_location.to_string();
 
         let builder = self
             .s3tables_client
@@ -710,8 +718,11 @@ impl Catalog for S3TablesCatalog {
             .namespace(table_namespace.to_url_string())
             .name(table_ident.name())
             .version_token(version_token)
-            .metadata_location(staged_metadata_location_str);
+            .metadata_location(&staged_metadata_location_str);
 
+        // The SDK retries timeouts and server errors, and a retry of an update
+        // that was applied fails with a conflict, so these errors are not
+        // marked cleanable: the update may have been applied.
         let _ = builder
             .send()
             .await
@@ -899,6 +910,156 @@ mod tests {
                     .downcast_ref::<aws_sdk_s3tables::error::SdkError<GetTableError>>())
                 .is_some()
         );
+    }
+
+    /// A catalog whose S3 Tables requests go to `server` and are not retried.
+    async fn mock_s3tables_catalog(server: &mockito::Server) -> S3TablesCatalog {
+        use aws_sdk_s3tables::config::retry::RetryConfig;
+        use aws_sdk_s3tables::config::{BehaviorVersion, Credentials, Region};
+
+        let config = aws_sdk_s3tables::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("test", "test", None, None, "test"))
+            .endpoint_url(server.url())
+            .retry_config(RetryConfig::disabled())
+            .build();
+        S3TablesCatalogBuilder::default()
+            .with_client(aws_sdk_s3tables::Client::from_conf(config))
+            .with_storage_factory(Arc::new(iceberg::io::MemoryStorageFactory))
+            .load(
+                "s3tables",
+                HashMap::from([(
+                    S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN.to_string(),
+                    "arn:aws:s3tables:us-east-1:123456789012:bucket/test".to_string(),
+                )]),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Writes metadata for a table that is never retried on commit, and
+    /// returns its location.
+    async fn write_table_metadata(catalog: &S3TablesCatalog) -> String {
+        let metadata = TableMetadataBuilder::from_table_creation(
+            TableCreation::builder()
+                .name("t".to_string())
+                .location("memory:///warehouse/t".to_string())
+                .schema(
+                    Schema::builder()
+                        .with_fields(vec![
+                            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
+                                .into(),
+                        ])
+                        .build()
+                        .unwrap(),
+                )
+                .properties(HashMap::from([(
+                    iceberg::spec::TableProperties::PROPERTY_COMMIT_NUM_RETRIES.to_string(),
+                    "0".to_string(),
+                )]))
+                .build(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let metadata_location = MetadataLocation::try_new_with_metadata(&metadata).unwrap();
+        metadata
+            .write_to(&catalog.file_io, &metadata_location)
+            .await
+            .unwrap();
+        metadata_location.to_string()
+    }
+
+    fn get_table_mock(server: &mut mockito::Server, metadata_location: &str) -> mockito::Mock {
+        server
+            .mock("GET", "/get-table")
+            .match_query(mockito::Matcher::Any)
+            .with_body(format!(
+                r#"{{"versionToken":"v1","metadataLocation":"{metadata_location}"}}"#
+            ))
+    }
+
+    fn rejection_mock(mock: mockito::Mock, status: usize, error_type: &str) -> mockito::Mock {
+        mock.with_status(status)
+            .with_header("x-amzn-errortype", error_type)
+            .with_body(r#"{"message":"rejected"}"#)
+    }
+
+    async fn commit_property_update(catalog: &S3TablesCatalog) -> Result<Table> {
+        let table = catalog
+            .load_table(&TableIdent::from_strs(["ns", "t"]).unwrap())
+            .await
+            .unwrap();
+        let tx = Transaction::new(&table);
+        tx.update_table_properties()
+            .set("key".to_string(), "value".to_string())
+            .apply(tx)
+            .unwrap()
+            .commit(catalog)
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_update_table_failure_before_update_is_cleanable() {
+        let mut server = mockito::Server::new_async().await;
+        let catalog = mock_s3tables_catalog(&server).await;
+        let metadata_location = write_table_metadata(&catalog).await;
+        // The test and the transaction load the table; update_table finds it gone.
+        let _loaded = get_table_mock(&mut server, &metadata_location)
+            .expect(2)
+            .create_async()
+            .await;
+        let _gone = rejection_mock(
+            server
+                .mock("GET", "/get-table")
+                .match_query(mockito::Matcher::Any),
+            404,
+            "NotFoundException",
+        )
+        .create_async()
+        .await;
+
+        let err = commit_property_update(&catalog).await.unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.cleanable()),
+            (ErrorKind::TableNotFound, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_table_rejected_update_is_not_cleanable() {
+        let mut server = mockito::Server::new_async().await;
+        let catalog = mock_s3tables_catalog(&server).await;
+        let metadata_location = write_table_metadata(&catalog).await;
+        let _loaded = get_table_mock(&mut server, &metadata_location)
+            .create_async()
+            .await;
+
+        let mut errors = Vec::new();
+        for (status, error_type) in [(409, "ConflictException"), (404, "NotFoundException")] {
+            let update = rejection_mock(
+                server.mock(
+                    "PUT",
+                    mockito::Matcher::Regex("/metadata-location$".to_string()),
+                ),
+                status,
+                error_type,
+            )
+            .create_async()
+            .await;
+            let err = commit_property_update(&catalog).await.unwrap_err();
+            update.assert_async().await;
+            update.remove_async().await;
+            errors.push((err.kind(), err.cleanable()));
+        }
+
+        assert_eq!(errors, vec![
+            (ErrorKind::CatalogCommitConflicts, false),
+            (ErrorKind::TableNotFound, false),
+        ]);
     }
 
     async fn load_s3tables_catalog_from_env() -> Result<Option<S3TablesCatalog>> {

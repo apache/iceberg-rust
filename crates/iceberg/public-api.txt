@@ -3853,6 +3853,7 @@ pub fn iceberg::writer::base_writer::position_delete_writer::PositionDeleteFileW
 pub macro iceberg::ensure_data_valid!
 #[non_exhaustive] pub enum iceberg::ErrorKind
 pub iceberg::ErrorKind::CatalogCommitConflicts
+pub iceberg::ErrorKind::CommitStateUnknown
 pub iceberg::ErrorKind::DataInvalid
 pub iceberg::ErrorKind::FeatureUnsupported
 pub iceberg::ErrorKind::NamespaceAlreadyExists
@@ -3999,10 +4000,12 @@ pub fn iceberg::ViewUpdate::deserialize<__D>(__deserializer: __D) -> core::resul
 pub struct iceberg::Error
 impl iceberg::Error
 pub fn iceberg::Error::backtrace(&self) -> &std::backtrace::Backtrace
+pub fn iceberg::Error::cleanable(&self) -> bool
 pub fn iceberg::Error::kind(&self) -> iceberg::ErrorKind
 pub fn iceberg::Error::message(&self) -> &str
 pub fn iceberg::Error::new(kind: iceberg::ErrorKind, message: impl core::convert::Into<alloc::string::String>) -> Self
 pub fn iceberg::Error::retryable(&self) -> bool
+pub fn iceberg::Error::with_cleanable(self, cleanable: bool) -> Self
 pub fn iceberg::Error::with_context(self, key: &'static str, value: impl core::convert::Into<alloc::string::String>) -> Self
 pub fn iceberg::Error::with_retryable(self, retryable: bool) -> Self
 pub fn iceberg::Error::with_source(self, src: impl core::convert::Into<anyhow::Error>) -> Self

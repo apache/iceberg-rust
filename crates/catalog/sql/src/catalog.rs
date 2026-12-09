@@ -1172,18 +1172,32 @@ impl Catalog for SqlCatalog {
     /// Updates an existing table within the SQL catalog.
     async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         let table_ident = commit.identifier().clone();
-        let current_table = self.load_table(&table_ident).await?;
-        let current_metadata_location = current_table.metadata_location_result()?.to_string();
-        let base_metadata = current_table.metadata_ref();
+        // Nothing changes in the catalog until the UPDATE below, so an error up
+        // to it means the commit was not applied.
+        let (current_metadata_location, base_metadata, staged_table, staged_metadata_location) =
+            async {
+                let current_table = self.load_table(&table_ident).await?;
+                let current_metadata_location =
+                    current_table.metadata_location_result()?.to_string();
+                let base_metadata = current_table.metadata_ref();
 
-        let staged_table = commit.apply(current_table)?;
-        let staged_metadata_location_str = staged_table.metadata_location_result()?;
-        let staged_metadata_location = MetadataLocation::from_str(staged_metadata_location_str)?;
+                let staged_table = commit.apply(current_table)?;
+                let staged_metadata_location =
+                    MetadataLocation::from_str(staged_table.metadata_location_result()?)?;
 
-        staged_table
-            .metadata()
-            .write_to(staged_table.file_io(), &staged_metadata_location)
-            .await?;
+                staged_table
+                    .metadata()
+                    .write_to(staged_table.file_io(), &staged_metadata_location)
+                    .await?;
+                Ok::<_, Error>((
+                    current_metadata_location,
+                    base_metadata,
+                    staged_table,
+                    staged_metadata_location,
+                ))
+            }
+            .await
+            .map_err(|error| error.with_cleanable(true))?;
 
         let staged_metadata_location_str = staged_metadata_location.to_string();
         let update_result = self
@@ -1215,7 +1229,8 @@ impl Catalog for SqlCatalog {
                 ErrorKind::CatalogCommitConflicts,
                 format!("Commit conflicted for table: {table_ident}"),
             )
-            .with_retryable(true));
+            .with_retryable(true)
+            .with_cleanable(true));
         }
 
         delete_removed_metadata_files(
@@ -1241,6 +1256,7 @@ mod tests {
     use iceberg::io::LocalFsStorageFactory;
     use iceberg::spec::{NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder, Type};
     use iceberg::table::Table;
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
     use iceberg::{
         Catalog, CatalogBuilder, ErrorKind, Namespace, NamespaceIdent, TableCreation, TableIdent,
     };
@@ -1553,6 +1569,62 @@ mod tests {
                 .namespace_exists(&committed_namespace)
                 .await
                 .unwrap()
+        );
+    }
+
+    /// Creates `ns.t` in `catalog` and commits a property update to it.
+    async fn commit_property_update(catalog: &SqlCatalog) -> iceberg::Result<Table> {
+        let namespace_ident = NamespaceIdent::new("ns".into());
+        create_namespace(catalog, &namespace_ident).await;
+        let table_ident = TableIdent::new(namespace_ident, "t".into());
+        create_table(catalog, &table_ident).await;
+
+        let table = catalog.load_table(&table_ident).await.unwrap();
+        let tx = Transaction::new(&table);
+        tx.update_table_properties()
+            .set("key".to_string(), "value".to_string())
+            .apply(tx)
+            .unwrap()
+            .commit(catalog)
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_update_table_matching_no_row_is_cleanable_conflict() {
+        let catalog = new_commit_error_catalog().await;
+        // Skipping the row makes the UPDATE affect no row, as when another
+        // writer changed the metadata location first.
+        let trigger = format!(
+            "CREATE TRIGGER skip_table_update
+             BEFORE UPDATE ON {CATALOG_TABLE_NAME}
+             BEGIN SELECT RAISE(IGNORE); END"
+        );
+        catalog.connection.execute(trigger.as_str()).await.unwrap();
+
+        let err = commit_property_update(&catalog).await.unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.retryable(), err.cleanable()),
+            (ErrorKind::CatalogCommitConflicts, true, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_table_failed_update_transaction_is_not_cleanable() {
+        let catalog = new_commit_error_catalog().await;
+        // The UPDATE runs, and its transaction fails at COMMIT.
+        let trigger = format!(
+            "CREATE TRIGGER fail_table_commit
+             AFTER UPDATE ON {CATALOG_TABLE_NAME}
+             BEGIN INSERT INTO child VALUES (1); END"
+        );
+        catalog.connection.execute(trigger.as_str()).await.unwrap();
+
+        let err = commit_property_update(&catalog).await.unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.cleanable()),
+            (ErrorKind::Unexpected, false)
         );
     }
 

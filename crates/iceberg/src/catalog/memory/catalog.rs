@@ -34,8 +34,8 @@ use crate::runtime::Runtime;
 use crate::spec::{TableMetadata, TableMetadataBuilder};
 use crate::table::Table;
 use crate::{
-    Catalog, CatalogBuilder, MetadataLocation, Namespace, NamespaceIdent, Result, TableCommit,
-    TableCreation, TableIdent, UpdateTableResult, delete_removed_metadata_files,
+    Catalog, CatalogBuilder, Error, MetadataLocation, Namespace, NamespaceIdent, Result,
+    TableCommit, TableCreation, TableIdent, UpdateTableResult, delete_removed_metadata_files,
 };
 
 /// Memory catalog warehouse location
@@ -401,39 +401,46 @@ impl Catalog for MemoryCatalog {
 
     /// Update a table in the catalog.
     async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
-        let mut root_namespace_state = self.root_namespace_state.lock().await;
+        // The table is swapped under the lock, so a failed update was not applied.
+        async {
+            let mut root_namespace_state = self.root_namespace_state.lock().await;
 
-        let current_table = self
-            .load_table_from_locked_state(commit.identifier(), &root_namespace_state)
-            .await?;
-        let base_metadata = current_table.metadata_ref();
+            let current_table = self
+                .load_table_from_locked_state(commit.identifier(), &root_namespace_state)
+                .await?;
+            let base_metadata = current_table.metadata_ref();
 
-        // Apply TableCommit to get staged table
-        let staged_table = commit.apply(current_table)?;
+            // Apply TableCommit to get staged table
+            let staged_table = commit.apply(current_table)?;
 
-        // Write table metadata to the new location
-        let metadata_location =
-            MetadataLocation::from_str(staged_table.metadata_location_result()?)?;
-        staged_table
-            .metadata()
-            .write_to(staged_table.file_io(), &metadata_location)
-            .await?;
+            // Write table metadata to the new location
+            let metadata_location =
+                MetadataLocation::from_str(staged_table.metadata_location_result()?)?;
+            staged_table
+                .metadata()
+                .write_to(staged_table.file_io(), &metadata_location)
+                .await?;
 
-        // Flip the pointer to reference the new metadata file.
-        let updated_table = root_namespace_state.commit_table_update(staged_table)?;
-        drop(root_namespace_state);
+            // Flip the pointer to reference the new metadata file.
+            let updated_table = root_namespace_state.commit_table_update(staged_table)?;
+            drop(root_namespace_state);
 
-        delete_removed_metadata_files(
-            updated_table.file_io(),
-            &base_metadata,
-            updated_table.metadata(),
-        )
-        .await;
+            delete_removed_metadata_files(
+                updated_table.file_io(),
+                &base_metadata,
+                updated_table.metadata(),
+            )
+            .await;
 
-        Ok(UpdateTableResult::builder()
-            .metadata_location(metadata_location.to_string())
-            .metadata(updated_table.metadata_ref())
-            .build())
+            Ok::<_, Error>(
+                UpdateTableResult::builder()
+                    .metadata_location(metadata_location.to_string())
+                    .metadata(updated_table.metadata_ref())
+                    .build(),
+            )
+        }
+        .await
+        .map_err(|error| error.with_cleanable(true))
     }
 }
 
@@ -448,7 +455,6 @@ pub(crate) mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::ErrorKind;
     use crate::encryption::kms::MemoryKmsClientFactory;
     use crate::io::{FileIO, LocalFsStorageFactory};
     use crate::spec::{
@@ -456,6 +462,7 @@ pub(crate) mod tests {
     };
     use crate::test_utils::test_runtime;
     use crate::transaction::{ApplyTransactionAction, Transaction};
+    use crate::{ErrorKind, TableRequirement};
 
     fn temp_path() -> String {
         let temp_dir = TempDir::new().unwrap();
@@ -2212,6 +2219,37 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::TableNotFound);
+    }
+
+    #[tokio::test]
+    async fn test_update_table_failures_are_cleanable() {
+        let catalog = new_memory_catalog().await;
+        let table = create_table_with_namespace(&catalog).await;
+        let missing_ident =
+            TableIdent::new(table.identifier().namespace().clone(), "missing".into());
+
+        let conflict = TableCommit::builder()
+            .ident(table.identifier().clone())
+            .updates(vec![])
+            .requirements(vec![TableRequirement::UuidMatch {
+                uuid: uuid::Uuid::nil(),
+            }])
+            .build();
+        let not_found = TableCommit::builder()
+            .ident(missing_ident)
+            .updates(vec![])
+            .requirements(vec![])
+            .build();
+
+        let mut errors = Vec::new();
+        for commit in [conflict, not_found] {
+            let err = catalog.update_table(commit).await.unwrap_err();
+            errors.push((err.kind(), err.cleanable()));
+        }
+        assert_eq!(errors, vec![
+            (ErrorKind::CatalogCommitConflicts, true),
+            (ErrorKind::TableNotFound, true),
+        ]);
     }
 
     /// Master key bytes used to generate the encrypted testdata fixtures.

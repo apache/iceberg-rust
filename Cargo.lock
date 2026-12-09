@@ -3004,6 +3004,7 @@ dependencies = [
  "iceberg-storage-opendal",
  "iceberg_test_utils",
  "itertools 0.13.0",
+ "mockito",
  "parquet",
  "tokio",
  "uuid",
