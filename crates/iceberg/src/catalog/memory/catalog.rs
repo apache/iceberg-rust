@@ -2292,8 +2292,8 @@ pub(crate) mod tests {
 
         let snapshot_ref = table.metadata().current_snapshot().unwrap();
         let manifest_list = table
-            .object_cache()
-            .get_manifest_list(snapshot_ref, &table.metadata_ref())
+            .manifest_list_reader(snapshot_ref)
+            .load()
             .await
             .unwrap();
         assert_eq!(manifest_list.entries().len(), 0);

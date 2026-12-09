@@ -21,16 +21,19 @@ use super::ManifestList;
 use crate::encryption::{EncryptedInputFile, EncryptionManager};
 use crate::error::Result;
 use crate::io::FileIO;
+use crate::io::object_cache::ObjectCache;
 use crate::spec::{SnapshotRef, TableMetadataRef};
 use crate::{Error, ErrorKind};
 
-/// A manifest list reader that encapsulates the logic for loading and parsing a [`ManifestList`]
-/// from a snapshot.
+/// A manifest list reader that encapsulates the logic for loading, parsing and caching a
+/// [`ManifestList`] from a snapshot.
+#[derive(Debug)]
 pub struct ManifestListReader {
     snapshot: SnapshotRef,
     file_io: FileIO,
     table_metadata: TableMetadataRef,
     encryption_manager: Option<Arc<EncryptionManager>>,
+    object_cache: Arc<ObjectCache>,
 }
 
 impl ManifestListReader {
@@ -39,17 +42,34 @@ impl ManifestListReader {
         file_io: FileIO,
         table_metadata: TableMetadataRef,
         encryption_manager: Option<Arc<EncryptionManager>>,
+        object_cache: Arc<ObjectCache>,
     ) -> Self {
         Self {
             snapshot,
             file_io,
             table_metadata,
             encryption_manager,
+            object_cache,
         }
     }
 
-    /// Loads and returns the [`ManifestList`] for this snapshot.
-    pub async fn load(&self) -> Result<ManifestList> {
+    /// Returns the [`ManifestList`] for this snapshot, loading it only if the reader's cache does
+    /// not already hold it.
+    ///
+    /// The returned manifest list may be shared with the cache and other readers.
+    pub async fn load(&self) -> Result<Arc<ManifestList>> {
+        self.object_cache
+            .get_or_load_manifest_list(self.snapshot.manifest_list(), self.load_uncached())
+            .await
+    }
+
+    /// Like [`Self::load`], but returns an owned [`ManifestList`], cloning it when the cache
+    /// shares it.
+    pub async fn load_owned(&self) -> Result<ManifestList> {
+        self.load().await.map(Arc::unwrap_or_clone)
+    }
+
+    async fn load_uncached(&self) -> Result<ManifestList> {
         let manifest_list_content = match self.snapshot.encryption_key_id() {
             Some(key_id) => {
                 let em = self.encryption_manager.as_ref().ok_or_else(|| {
@@ -84,6 +104,7 @@ mod tests {
     use crate::encryption::kms::MemoryKeyManagementClient;
     use crate::encryption::{EncryptionManager, SensitiveBytes};
     use crate::io::FileIO;
+    use crate::io::object_cache::ObjectCache;
     use crate::spec::{TableMetadata, TableMetadataRef};
 
     fn encryption_test_metadata() -> TableMetadata {
@@ -111,10 +132,16 @@ mod tests {
         let snapshot_ref = metadata.current_snapshot().unwrap().clone();
         let metadata_ref = TableMetadataRef::new(metadata);
 
-        let err = ManifestListReader::new(snapshot_ref, FileIO::new_with_fs(), metadata_ref, None)
-            .load()
-            .await
-            .unwrap_err();
+        let err = ManifestListReader::new(
+            snapshot_ref,
+            FileIO::new_with_fs(),
+            metadata_ref,
+            None,
+            Arc::new(ObjectCache::with_disabled_cache()),
+        )
+        .load()
+        .await
+        .unwrap_err();
         assert_eq!(err.kind(), crate::ErrorKind::PreconditionFailed);
     }
 
@@ -155,6 +182,7 @@ mod tests {
             FileIO::new_with_fs(),
             metadata_ref,
             Some(Arc::new(mgr)),
+            Arc::new(ObjectCache::with_disabled_cache()),
         )
         .load()
         .await

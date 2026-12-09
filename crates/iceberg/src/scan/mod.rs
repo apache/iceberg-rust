@@ -402,13 +402,14 @@ impl<'a> TableScanBuilder<'a> {
         );
 
         let plan_context = PlanContext {
+            manifest_list_reader: self.table.manifest_list_reader(&snapshot),
             snapshot,
             table_metadata: self.table.metadata_ref(),
             snapshot_schema: schema,
             case_sensitive: self.case_sensitive,
             predicate: self.filter.map(Arc::new),
             snapshot_bound_predicate,
-            object_cache: self.table.object_cache(),
+            manifest_reader: Arc::new(self.table.manifest_reader()),
             field_ids: Arc::new(field_ids),
             name_mapping,
             partition_filter_cache: Arc::new(PartitionFilterCache::new()),
@@ -4525,7 +4526,7 @@ mod tests {
                 .iter()
                 .find(|file| file.content == content)
                 .unwrap();
-            let manifest = context.object_cache.get_manifest(source).await.unwrap();
+            let manifest = context.manifest_reader.read(source).await.unwrap();
             let builder = ManifestWriterBuilder::new(
                 fixture.next_manifest_file(),
                 Some(snapshot.snapshot_id()),
@@ -4639,8 +4640,8 @@ mod tests {
             let context = scan.plan_context.as_ref().unwrap();
             let list = context.get_manifest_list().await.unwrap();
             let manifest = context
-                .object_cache
-                .get_manifest(&list.entries()[0])
+                .manifest_reader
+                .read(&list.entries()[0])
                 .await
                 .unwrap();
             let entry = manifest

@@ -15,36 +15,60 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::sync::Arc;
+
 use super::Manifest;
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::{Result, invalid_data};
 use crate::io::FileIO;
+use crate::io::object_cache::ObjectCache;
 use crate::runtime::Runtime;
 use crate::spec::{ManifestContentType, ManifestEntry, ManifestFile};
 
 /// Reads a manifest file referenced by a manifest list entry, transparently
-/// decrypting it when the entry records key metadata.
+/// decrypting it when the entry records key metadata and caching the result.
+#[derive(Debug)]
 pub struct ManifestReader {
     file_io: FileIO,
     /// Manifests are parsed on this runtime's cpu handle, so the Avro decoding
     /// of many manifests runs in parallel instead of on the calling task.
     runtime: Runtime,
+    object_cache: Arc<ObjectCache>,
 }
 
 impl ManifestReader {
-    /// Create a manifest reader that parses manifests on `runtime`.
-    pub(crate) fn new(file_io: FileIO, runtime: Runtime) -> Self {
-        Self { file_io, runtime }
+    /// Create a manifest reader that parses manifests on `runtime` and caches
+    /// them in `object_cache`.
+    pub(crate) fn new(file_io: FileIO, runtime: Runtime, object_cache: Arc<ObjectCache>) -> Self {
+        Self {
+            file_io,
+            runtime,
+            object_cache,
+        }
     }
 
-    /// Read, decrypt, parse and return the manifest described by
-    /// `manifest_file`.
+    /// Returns the manifest described by `manifest_file`, reading, decrypting
+    /// and parsing it only if the reader's cache does not already hold it.
+    ///
+    /// The returned manifest may be shared with the cache and other readers.
     ///
     /// The file is fetched on the calling task and parsed on the reader's cpu
     /// runtime. A parse that panics, or a cpu runtime that has shut down, returns
     /// an [`ErrorKind::Unexpected`](crate::ErrorKind::Unexpected) error naming the
     /// manifest.
-    pub async fn read(self, manifest_file: &ManifestFile) -> Result<Manifest> {
+    pub async fn read(&self, manifest_file: &ManifestFile) -> Result<Arc<Manifest>> {
+        self.object_cache
+            .get_or_load_manifest(manifest_file, self.read_uncached(manifest_file))
+            .await
+    }
+
+    /// Like [`Self::read`], but returns an owned [`Manifest`], cloning it when
+    /// the cache shares it.
+    pub async fn read_owned(&self, manifest_file: &ManifestFile) -> Result<Manifest> {
+        self.read(manifest_file).await.map(Arc::unwrap_or_clone)
+    }
+
+    async fn read_uncached(&self, manifest_file: &ManifestFile) -> Result<Manifest> {
         let input_file = self.file_io.new_input(&manifest_file.manifest_path)?;
         let key_metadata = manifest_file
             .key_metadata
@@ -155,7 +179,7 @@ mod tests {
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, ManifestEntry, ManifestStatus,
         ManifestWriterBuilder, NestedField, PartitionSpec, PrimitiveType, Schema, Struct, Type,
     };
-    use crate::test_utils::test_runtime;
+    use crate::test_utils::{test_runtime, uncached_manifest_reader};
 
     #[tokio::test]
     async fn test_read_plaintext_manifest_inherits_entries() {
@@ -178,7 +202,7 @@ mod tests {
         // Writing the manifest yields the manifest list entry describing it.
         let manifest_file = writer.write_manifest_file().await.unwrap();
 
-        let manifest = ManifestReader::new(io, test_runtime())
+        let manifest = uncached_manifest_reader(io, test_runtime())
             .read(&manifest_file)
             .await
             .unwrap();
@@ -222,7 +246,7 @@ mod tests {
         let mut manifest_file = writer.write_manifest_file().await.unwrap();
         manifest_file.sequence_number = 36;
 
-        let manifest = ManifestReader::new(io, test_runtime())
+        let manifest = uncached_manifest_reader(io, test_runtime())
             .read(&manifest_file)
             .await
             .unwrap();
@@ -256,7 +280,7 @@ mod tests {
         let runtime = Runtime::new(&cpu_rt);
         cpu_rt.shutdown_background();
 
-        let err = ManifestReader::new(io, runtime)
+        let err = uncached_manifest_reader(io, runtime)
             .read(&manifest_file)
             .await
             .expect_err("a cancelled parse must fail the read");
@@ -291,7 +315,7 @@ mod tests {
         assert!(manifest_file.key_metadata.is_some());
 
         // Reading with the recorded key metadata must recover the entry.
-        let manifest = ManifestReader::new(io.clone(), test_runtime())
+        let manifest = uncached_manifest_reader(io.clone(), test_runtime())
             .read(&manifest_file)
             .await
             .unwrap();
@@ -305,7 +329,7 @@ mod tests {
         let mut plaintext_entry = manifest_file.clone();
         plaintext_entry.key_metadata = None;
         assert!(
-            ManifestReader::new(io, test_runtime())
+            uncached_manifest_reader(io, test_runtime())
                 .read(&plaintext_entry)
                 .await
                 .is_err(),
@@ -365,7 +389,7 @@ mod tests {
     /// A reader with an unused in-memory `FileIO`, for exercising the pure
     /// row-id assignment logic without touching storage.
     fn test_reader() -> ManifestReader {
-        ManifestReader::new(FileIO::new_with_memory(), test_runtime())
+        uncached_manifest_reader(FileIO::new_with_memory(), test_runtime())
     }
 
     /// Builds a data-file manifest entry with the given status, record count,
