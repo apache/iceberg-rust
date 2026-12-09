@@ -1172,32 +1172,18 @@ impl Catalog for SqlCatalog {
     /// Updates an existing table within the SQL catalog.
     async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         let table_ident = commit.identifier().clone();
-        // Nothing changes in the catalog until the UPDATE below, so an error up
-        // to it means the commit was not applied.
-        let (current_metadata_location, base_metadata, staged_table, staged_metadata_location) =
-            async {
-                let current_table = self.load_table(&table_ident).await?;
-                let current_metadata_location =
-                    current_table.metadata_location_result()?.to_string();
-                let base_metadata = current_table.metadata_ref();
+        let current_table = self.load_table(&table_ident).await?;
+        let current_metadata_location = current_table.metadata_location_result()?.to_string();
+        let base_metadata = current_table.metadata_ref();
 
-                let staged_table = commit.apply(current_table)?;
-                let staged_metadata_location =
-                    MetadataLocation::from_str(staged_table.metadata_location_result()?)?;
+        let staged_table = commit.apply(current_table)?;
+        let staged_metadata_location_str = staged_table.metadata_location_result()?;
+        let staged_metadata_location = MetadataLocation::from_str(staged_metadata_location_str)?;
 
-                staged_table
-                    .metadata()
-                    .write_to(staged_table.file_io(), &staged_metadata_location)
-                    .await?;
-                Ok::<_, Error>((
-                    current_metadata_location,
-                    base_metadata,
-                    staged_table,
-                    staged_metadata_location,
-                ))
-            }
-            .await
-            .map_err(|error| error.with_cleanable(true))?;
+        staged_table
+            .metadata()
+            .write_to(staged_table.file_io(), &staged_metadata_location)
+            .await?;
 
         let staged_metadata_location_str = staged_metadata_location.to_string();
         let update_result = self
@@ -1603,31 +1589,6 @@ mod tests {
             .unwrap()
             .commit(catalog)
             .await
-    }
-
-    #[tokio::test]
-    async fn test_update_table_failure_before_update_is_cleanable() {
-        let catalog = new_commit_error_catalog().await;
-        let table = create_table_without_retries(&catalog).await;
-        // update_table cannot derive the next metadata location from a file
-        // name that does not follow the `<version>-<uuid>` convention.
-        let location = table.metadata_location().unwrap();
-        let renamed = format!(
-            "{}/renamed.metadata.json",
-            location.rsplit_once('/').unwrap().0
-        );
-        std::fs::copy(location, &renamed).unwrap();
-        let renamed_ident = TableIdent::new(table.identifier().namespace().clone(), "r".into());
-        let renamed_table = catalog
-            .register_table(&renamed_ident, renamed)
-            .await
-            .unwrap();
-
-        let err = commit_property_update(&catalog, &renamed_table)
-            .await
-            .unwrap_err();
-
-        assert_eq!((err.kind(), err.cleanable()), (ErrorKind::Unexpected, true));
     }
 
     #[tokio::test]
