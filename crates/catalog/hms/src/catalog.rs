@@ -21,9 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hive_metastore::error::ServerError;
 use hive_metastore::transport::Framing;
-use hive_metastore::{Client, DropDatabaseOptions, Error as HmsError};
+use hive_metastore::{Client, DropDatabaseOptions};
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
 use iceberg::io::{FileIO, FileIOBuilder, StorageFactory};
 use iceberg::spec::{TableMetadata, TableMetadataBuilder};
@@ -36,7 +35,10 @@ use iceberg_property_macro::Properties;
 use tracing::warn;
 
 use super::utils::*;
-use crate::error::from_hms_error;
+use crate::error::{
+    from_hms_error, is_confirmed_create_rejection, map_create_namespace_error,
+    map_create_table_error, map_table_not_found,
+};
 
 /// HMS catalog address
 pub const HMS_CATALOG_PROP_URI: &str = "uri";
@@ -168,57 +170,6 @@ fn parse_timeout_secs(value: &str) -> Result<Duration> {
         ));
     }
     Ok(Duration::from_secs(seconds))
-}
-
-fn namespace_already_exists_error(namespace: &NamespaceIdent, error: HmsError) -> Error {
-    Error::new(
-        ErrorKind::NamespaceAlreadyExists,
-        format!("Namespace {namespace:?} already exists"),
-    )
-    .with_source(error)
-}
-
-fn map_create_namespace_error(namespace: &NamespaceIdent, error: HmsError) -> Error {
-    if error.is_already_exists() {
-        namespace_already_exists_error(namespace, error)
-    } else {
-        from_hms_error(error)
-    }
-}
-
-fn map_create_table_error(table: &TableIdent, error: HmsError) -> Error {
-    if error.is_already_exists() {
-        Error::new(
-            ErrorKind::TableAlreadyExists,
-            format!("Table {table:?} already exists"),
-        )
-        .with_source(error)
-    } else {
-        from_hms_error(error)
-    }
-}
-
-/// Whether an HMS create failure definitely means the table was not
-/// registered, so the metadata written for this attempt may be removed.
-///
-/// A typed duplicate and an `InvalidObjectException` are confirmed rejections.
-/// HMS raises the latter before the create can commit, including while
-/// validating the request or resolving its database. A generic server
-/// exception (for example `MetaException`), a timeout, or a transport failure
-/// does not prove the create did not apply, and its metadata must be preserved.
-fn should_delete_metadata_after_create_error(error: &HmsError) -> bool {
-    error.is_already_exists()
-        || matches!(
-            error.server_error(),
-            Some(ServerError::InvalidObjectException { .. })
-        )
-}
-
-fn map_table_not_found(table: &TableIdent) -> Error {
-    Error::new(
-        ErrorKind::TableNotFound,
-        format!("Table {table:?} does not exist"),
-    )
 }
 
 /// HMS catalog properties parsed from the `load` property map.
@@ -618,7 +569,7 @@ impl Catalog for HmsCatalog {
         }
 
         if let Err(error) = self.client.create_table(&hive_table).await {
-            if should_delete_metadata_after_create_error(&error) {
+            if is_confirmed_create_rejection(&error) {
                 self.delete_metadata_written_for_failed_create(&metadata_location_str)
                     .await;
             }
@@ -791,7 +742,6 @@ impl Catalog for HmsCatalog {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error as _;
     use std::mem::discriminant;
     use std::sync::Mutex;
 
@@ -922,74 +872,6 @@ mod tests {
             error.to_string().contains(key),
             "the error must name the invalid property: {error}"
         );
-    }
-
-    #[test]
-    fn test_create_namespace_already_exists_keeps_typed_source() {
-        let namespace = NamespaceIdent::new("existing".to_string());
-        let hms_error = HmsError::from(ServerError::AlreadyExistsException {
-            message: "Database existing already exists".to_string(),
-        });
-        let error = map_create_namespace_error(&namespace, hms_error);
-
-        assert_eq!(error.kind(), ErrorKind::NamespaceAlreadyExists);
-        let source = error
-            .source()
-            .and_then(|source| source.downcast_ref::<HmsError>())
-            .expect("the typed HMS error must remain the source");
-        assert!(source.is_already_exists());
-    }
-
-    #[test]
-    fn test_create_table_already_exists_keeps_typed_source() {
-        let table = TableIdent::new(NamespaceIdent::new("db".to_string()), "tbl".to_string());
-        let hms_error = HmsError::from(ServerError::AlreadyExistsException {
-            message: "Table db.tbl already exists".to_string(),
-        });
-        let error = map_create_table_error(&table, hms_error);
-
-        assert_eq!(error.kind(), ErrorKind::TableAlreadyExists);
-        let source = error
-            .source()
-            .and_then(|source| source.downcast_ref::<HmsError>())
-            .expect("the typed HMS error must remain the source");
-        assert!(source.is_already_exists());
-    }
-
-    #[test]
-    fn test_metadata_deletion_disposition_is_confirmed_rejection_only() {
-        for error in [
-            ServerError::AlreadyExistsException {
-                message: "Table db.tbl already exists".to_string(),
-            },
-            ServerError::InvalidObjectException {
-                message: "Table name is not a valid object name".to_string(),
-            },
-        ] {
-            let error = HmsError::from(error);
-            assert!(
-                should_delete_metadata_after_create_error(&error),
-                "a confirmed create rejection must delete the metadata: {error:?}"
-            );
-        }
-
-        for error in [
-            ServerError::MetaException {
-                message: "generic application error".to_string(),
-            },
-            ServerError::NoSuchObjectException {
-                message: "db does not exist".to_string(),
-            },
-            ServerError::InvalidOperationException {
-                message: "cannot create".to_string(),
-            },
-        ] {
-            let error = HmsError::from(error);
-            assert!(
-                !should_delete_metadata_after_create_error(&error),
-                "a server rejection that does not confirm failure must keep the metadata: {error:?}"
-            );
-        }
     }
 
     #[rstest]
