@@ -27,6 +27,14 @@ impl core::fmt::Debug for iceberg_catalog_rest::PayloadHashMode
 pub fn iceberg_catalog_rest::PayloadHashMode::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for iceberg_catalog_rest::PayloadHashMode
 impl core::marker::StructuralPartialEq for iceberg_catalog_rest::PayloadHashMode
+#[non_exhaustive] pub enum iceberg_catalog_rest::SnapshotLoadingMode
+pub iceberg_catalog_rest::SnapshotLoadingMode::All
+pub iceberg_catalog_rest::SnapshotLoadingMode::Refs
+impl core::clone::Clone for iceberg_catalog_rest::SnapshotLoadingMode
+pub fn iceberg_catalog_rest::SnapshotLoadingMode::clone(&self) -> iceberg_catalog_rest::SnapshotLoadingMode
+impl core::fmt::Debug for iceberg_catalog_rest::SnapshotLoadingMode
+pub fn iceberg_catalog_rest::SnapshotLoadingMode::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for iceberg_catalog_rest::SnapshotLoadingMode
 pub struct iceberg_catalog_rest::CommitTableRequest
 pub iceberg_catalog_rest::CommitTableRequest::identifier: core::option::Option<iceberg::catalog::TableIdent>
 pub iceberg_catalog_rest::CommitTableRequest::requirements: alloc::vec::Vec<iceberg::catalog::TableRequirement>
@@ -280,6 +288,8 @@ pub fn iceberg_catalog_rest::RenameTableRequest::serialize<__S>(&self, __seriali
 impl<'de> serde_core::de::Deserialize<'de> for iceberg_catalog_rest::RenameTableRequest
 pub fn iceberg_catalog_rest::RenameTableRequest::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub struct iceberg_catalog_rest::RestCatalog
+impl iceberg_catalog_rest::RestCatalog
+pub async fn iceberg_catalog_rest::RestCatalog::load_table_with_snapshots(&self, table_ident: &iceberg::catalog::TableIdent, snapshots: iceberg_catalog_rest::SnapshotLoadingMode) -> iceberg::error::Result<iceberg::table::Table>
 impl core::fmt::Debug for iceberg_catalog_rest::RestCatalog
 pub fn iceberg_catalog_rest::RestCatalog::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl iceberg::catalog::Catalog for iceberg_catalog_rest::RestCatalog
@@ -315,6 +325,8 @@ pub fn iceberg_catalog_rest::RestCatalogBuilder::with_kms_client_factory(self, k
 pub fn iceberg_catalog_rest::RestCatalogBuilder::with_runtime(self, runtime: iceberg::runtime::Runtime) -> Self
 pub fn iceberg_catalog_rest::RestCatalogBuilder::with_storage_factory(self, storage_factory: alloc::sync::Arc<dyn iceberg::io::storage::StorageFactory>) -> Self
 pub struct iceberg_catalog_rest::RestSessionCatalog
+impl iceberg_catalog_rest::RestSessionCatalog
+pub async fn iceberg_catalog_rest::RestSessionCatalog::load_table_with_snapshots(&self, context: &iceberg::catalog::session::SessionContext, table_ident: &iceberg::catalog::TableIdent, snapshots: iceberg_catalog_rest::SnapshotLoadingMode) -> iceberg::error::Result<iceberg::table::Table>
 impl core::fmt::Debug for iceberg_catalog_rest::RestSessionCatalog
 pub fn iceberg_catalog_rest::RestSessionCatalog::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl iceberg::catalog::session::SessionCatalog for iceberg_catalog_rest::RestSessionCatalog
