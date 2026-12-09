@@ -217,7 +217,7 @@ pub(crate) fn s3_config_build(
 
     if let Some(loader) = customized_credential_load {
         let chain = ProvideCredentialChain::new().push(Arc::clone(&loader.0));
-        builder = builder.credential_provider_chain(chain);
+        builder = builder.credential_provider(chain);
     }
 
     Operator::new(builder).map_err(from_opendal_error)

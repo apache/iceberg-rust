@@ -20,7 +20,7 @@ use std::collections::HashMap;
 
 use iceberg::io::{
     GCS_ALLOW_ANONYMOUS, GCS_CREDENTIALS_JSON, GCS_DISABLE_CONFIG_LOAD, GCS_DISABLE_VM_METADATA,
-    GCS_NO_AUTH, GCS_SERVICE_HOST, GCS_TOKEN,
+    GCS_NO_AUTH, GCS_SERVICE_HOST, GCS_TOKEN, GCS_USER_PROJECT,
 };
 use iceberg::{Error, ErrorKind, Result};
 use opendal::Operator;
@@ -32,6 +32,7 @@ use crate::utils::{from_opendal_error, is_truthy};
 /// Parse iceberg properties to [`GcsConfig`].
 pub(crate) fn gcs_config_parse(mut m: HashMap<String, String>) -> Result<GcsConfig> {
     let mut cfg = GcsConfig::default();
+    cfg.user_project = m.remove(GCS_USER_PROJECT);
 
     if let Some(cred) = m.remove(GCS_CREDENTIALS_JSON) {
         cfg.credential = Some(cred);
@@ -83,4 +84,56 @@ pub(crate) fn gcs_config_build(cfg: &GcsConfig, path: &str) -> Result<Operator> 
     let mut cfg = cfg.clone();
     cfg.bucket = bucket.to_string();
     Operator::from_config(cfg).map_err(from_opendal_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use iceberg::io::GCS_PROJECT_ID;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some("billing-project"))]
+    #[case(Some("123456789"))]
+    fn test_user_project_config(#[case] user_project: Option<&str>) {
+        let mut properties =
+            HashMap::from([(GCS_PROJECT_ID.to_string(), "bucket-project".to_string())]);
+        if let Some(project) = user_project {
+            properties.insert(GCS_USER_PROJECT.to_string(), project.to_string());
+        }
+        let config = gcs_config_parse(properties).unwrap();
+        let mut expected = GcsConfig::default();
+        expected.user_project = user_project.map(str::to_string);
+        assert_eq!(config, expected);
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case(" \t\n")]
+    fn test_user_project_rejects_blank_values(#[case] project: &str) {
+        let config = gcs_config_parse(HashMap::from([
+            (GCS_USER_PROJECT.to_string(), project.to_string()),
+            (GCS_NO_AUTH.to_string(), "true".to_string()),
+        ]))
+        .unwrap();
+        let error = gcs_config_build(&config, "gs://bucket/object").unwrap_err();
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<opendal::Error>()
+            .unwrap();
+        assert_eq!(source.kind(), opendal::ErrorKind::ConfigInvalid);
+    }
+
+    #[test]
+    fn test_gcs_config_without_user_project_deserializes() {
+        let config: GcsConfig = serde_json::from_value(serde_json::json!({
+            "bucket": "bucket"
+        }))
+        .unwrap();
+        let mut expected = GcsConfig::default();
+        expected.bucket = "bucket".to_string();
+        assert_eq!(config, expected);
+    }
 }

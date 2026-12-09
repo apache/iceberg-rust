@@ -116,7 +116,7 @@ moka = "0.12.10"
 motore-macros = "0.4.3"
 murmur3 = "0.5.2"
 once_cell = "1.20"
-opendal = "0.59"
+opendal = { git = "https://github.com/apache/opendal.git", rev = "3c847325be68edc8a5aa5c980ff0e1aa8f9ea16d" }
 ordered-float = "4"
 parquet = "60.2"
 parquet-geospatial = "60.2"
