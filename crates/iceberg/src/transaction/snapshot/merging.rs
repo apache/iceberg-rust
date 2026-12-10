@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(first.snapshot_id(), second.snapshot_id());
         assert_ne!(first.manifest_list(), second.manifest_list());
 
-        let paths = |list: crate::spec::ManifestList| {
+        let paths = |list: std::sync::Arc<crate::spec::ManifestList>| {
             let mut p: Vec<_> = list
                 .entries()
                 .iter()
@@ -1355,7 +1355,7 @@ mod tests {
         let second = added_snapshot(&mut second);
         assert_eq!(producer.manifest_counter, 4);
 
-        let own_paths = |list: crate::spec::ManifestList, snapshot_id: i64| {
+        let own_paths = |list: std::sync::Arc<crate::spec::ManifestList>, snapshot_id: i64| {
             let mut p: Vec<_> = list
                 .entries()
                 .iter()

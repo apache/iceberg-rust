@@ -32,6 +32,7 @@ pub(crate) mod merging;
 pub(crate) mod simple;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use futures::TryStreamExt;
 use futures::stream::FuturesUnordered;
@@ -173,11 +174,12 @@ pub(crate) async fn current_manifests(table: &Table) -> Result<Vec<ManifestFile>
     let manifest_list = table.manifest_list_reader(snapshot).load().await?;
 
     Ok(manifest_list
-        .consume_entries()
-        .into_iter()
+        .entries()
+        .iter()
         .filter(|entry| {
             entry.has_added_files() || entry.has_existing_files() || entry.has_deleted_files()
         })
+        .cloned()
         .collect())
 }
 
@@ -318,17 +320,18 @@ pub(crate) async fn validate_files_not_live(table: &Table, data_files: &[DataFil
 
     let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
     let runtime = table.runtime();
-    let object_cache = table.object_cache();
+    let manifest_reader = Arc::new(table.manifest_reader());
 
     let new_files_ref = &new_files;
     let referenced_files: Vec<String> = manifest_list
-        .consume_entries()
-        .into_iter()
+        .entries()
+        .iter()
+        .cloned()
         .map(|entry| {
-            let object_cache = object_cache.clone();
+            let manifest_reader = manifest_reader.clone();
             runtime
                 .io()
-                .spawn(async move { object_cache.get_manifest(&entry).await })
+                .spawn(async move { manifest_reader.read(&entry).await })
         })
         .collect::<FuturesUnordered<_>>()
         .try_fold(Vec::new(), |mut acc, manifest| async move {
