@@ -114,6 +114,13 @@ impl ObjectCache {
         Self::new_with_capacity(0)
     }
 
+    /// Drops every cached entry, without initializing a cache that was never used.
+    pub(crate) fn invalidate_all(&self) {
+        if let Some(cache) = self.cache.get() {
+            cache.invalidate_all();
+        }
+    }
+
     fn cache(&self) -> Option<&moka::future::Cache<CachedObjectKey, CachedItem>> {
         if self.cache_size_bytes == 0 {
             return None;

@@ -262,6 +262,11 @@ impl Table {
         &self.file_io
     }
 
+    /// Drops every manifest and manifest list cached for this table and its clones.
+    pub(crate) fn invalidate_object_cache(&self) {
+        self.object_cache.invalidate_all();
+    }
+
     /// Returns the [`EncryptionManager`] for this table, if encryption is
     /// configured.
     ///
