@@ -316,10 +316,6 @@ impl ManifestWriter {
     /// Add a delete manifest entry. This method will update following status of the entry:
     /// - Update the entry status to `Deleted`
     /// - Set the snapshot id to the current snapshot id
-    ///
-    /// # TODO
-    /// Remove this allow later
-    #[allow(dead_code)]
     pub(crate) fn add_delete_entry(&mut self, mut entry: ManifestEntry) -> Result<()> {
         self.check_data_file(&entry.data_file)?;
         entry.status = ManifestStatus::Deleted;
@@ -351,10 +347,6 @@ impl ManifestWriter {
 
     /// Add an existing manifest entry. This method will update following status of the entry:
     /// - Update the entry status to `Existing`
-    ///
-    /// # TODO
-    /// Remove this allow later
-    #[allow(dead_code)]
     pub(crate) fn add_existing_entry(&mut self, mut entry: ManifestEntry) -> Result<()> {
         self.check_data_file(&entry.data_file)?;
         entry.status = ManifestStatus::Existing;
@@ -590,9 +582,10 @@ mod tests {
     use crate::io::FileIO;
     use crate::runtime::Runtime;
     use crate::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, Literal, Manifest, ManifestReader,
-        NestedField, PrimitiveType, Schema, Struct, Transform, Type,
+        DataContentType, DataFileBuilder, DataFileFormat, Literal, Manifest, NestedField,
+        PrimitiveType, Schema, Struct, Transform, Type,
     };
+    use crate::test_utils::uncached_manifest_reader;
 
     #[tokio::test]
     async fn test_add_delete_existing() {
@@ -1145,7 +1138,7 @@ mod tests {
         writer.add_file(data_file, 1).unwrap();
         let manifest_file = writer.write_manifest_file().await.unwrap();
 
-        let manifest = ManifestReader::new(io, Runtime::current())
+        let manifest = uncached_manifest_reader(io, Runtime::current())
             .read(&manifest_file)
             .await
             .unwrap();
