@@ -592,6 +592,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_table_readers_keep_error_kind_of_failed_loads() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let table = &fixture.table;
+        let snapshot = table.metadata().current_snapshot().unwrap();
+
+        let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        let manifest_file = &manifest_list.entries()[0];
+        fs::remove_file(&manifest_file.manifest_path).unwrap();
+        let err = table
+            .manifest_reader()
+            .read(manifest_file)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(
+            err.to_string().contains(&manifest_file.manifest_path),
+            "{err}"
+        );
+
+        // The fixture never writes the parent snapshot's manifest list.
+        let parent = snapshot.parent_snapshot(table.metadata()).unwrap();
+        let err = table
+            .manifest_list_reader(&parent)
+            .load()
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(err.to_string().contains(parent.manifest_list()), "{err}");
+    }
+
     fn make_kms() -> Arc<dyn KeyManagementClient> {
         let kms = MemoryKeyManagementClient::new();
         kms.add_master_key("master-1").unwrap();

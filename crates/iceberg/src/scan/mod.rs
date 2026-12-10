@@ -3677,7 +3677,7 @@ mod tests {
         let err = plan_files_with_timeout(&fixture.table)
             .await
             .expect_err("a corrupt manifest must fail the plan");
-        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.to_string().contains(&path), "{err}");
     }
 
@@ -3691,7 +3691,7 @@ mod tests {
         let err = plan_files_with_timeout(&fixture.table)
             .await
             .expect_err("a missing manifest must fail the plan");
-        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.to_string().contains(&path), "{err}");
     }
 

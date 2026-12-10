@@ -151,7 +151,7 @@ impl ObjectCache {
             .await
             .map_err(|err| {
                 Error::new(
-                    ErrorKind::Unexpected,
+                    err.kind(),
                     format!("Failed to load manifest {}", manifest_file.manifest_path),
                 )
                 .with_source(err)
@@ -187,13 +187,11 @@ impl ObjectCache {
             })
             .await
             .map_err(|err| {
-                Arc::try_unwrap(err).unwrap_or_else(|err| {
-                    Error::new(
-                        ErrorKind::Unexpected,
-                        "Failed to load manifest list in cache",
-                    )
-                    .with_source(err)
-                })
+                Error::new(
+                    err.kind(),
+                    format!("Failed to load manifest list {location}"),
+                )
+                .with_source(err)
             })?
             .into_value();
 
