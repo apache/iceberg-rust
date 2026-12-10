@@ -513,7 +513,7 @@
 <a href=#513 id=513 data-nosnippet>513</a>        <span class="macro">assert_eq!</span>(first.snapshot_id(), second.snapshot_id());
 <a href=#514 id=514 data-nosnippet>514</a>        <span class="macro">assert_ne!</span>(first.manifest_list(), second.manifest_list());
 <a href=#515 id=515 data-nosnippet>515</a>
-<a href=#516 id=516 data-nosnippet>516</a>        <span class="kw">let </span>paths = |list: <span class="kw">crate</span>::spec::ManifestList| {
+<a href=#516 id=516 data-nosnippet>516</a>        <span class="kw">let </span>paths = |list: std::sync::Arc&lt;<span class="kw">crate</span>::spec::ManifestList&gt;| {
 <a href=#517 id=517 data-nosnippet>517</a>            <span class="kw">let </span><span class="kw-2">mut </span>p: Vec&lt;<span class="kw">_</span>&gt; = list
 <a href=#518 id=518 data-nosnippet>518</a>                .entries()
 <a href=#519 id=519 data-nosnippet>519</a>                .iter()
@@ -1347,7 +1347,7 @@
 <a href=#1347 id=1347 data-nosnippet>1347</a>        <span class="kw">let </span>second = added_snapshot(<span class="kw-2">&amp;mut </span>second);
 <a href=#1348 id=1348 data-nosnippet>1348</a>        <span class="macro">assert_eq!</span>(producer.manifest_counter, <span class="number">4</span>);
 <a href=#1349 id=1349 data-nosnippet>1349</a>
-<a href=#1350 id=1350 data-nosnippet>1350</a>        <span class="kw">let </span>own_paths = |list: <span class="kw">crate</span>::spec::ManifestList, snapshot_id: i64| {
+<a href=#1350 id=1350 data-nosnippet>1350</a>        <span class="kw">let </span>own_paths = |list: std::sync::Arc&lt;<span class="kw">crate</span>::spec::ManifestList&gt;, snapshot_id: i64| {
 <a href=#1351 id=1351 data-nosnippet>1351</a>            <span class="kw">let </span><span class="kw-2">mut </span>p: Vec&lt;<span class="kw">_</span>&gt; = list
 <a href=#1352 id=1352 data-nosnippet>1352</a>                .entries()
 <a href=#1353 id=1353 data-nosnippet>1353</a>                .iter()

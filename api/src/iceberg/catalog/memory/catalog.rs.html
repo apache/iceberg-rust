@@ -2361,8 +2361,8 @@
 <a href=#2361 id=2361 data-nosnippet>2361</a>
 <a href=#2362 id=2362 data-nosnippet>2362</a>        <span class="kw">let </span>snapshot_ref = table.metadata().current_snapshot().unwrap();
 <a href=#2363 id=2363 data-nosnippet>2363</a>        <span class="kw">let </span>manifest_list = table
-<a href=#2364 id=2364 data-nosnippet>2364</a>            .object_cache()
-<a href=#2365 id=2365 data-nosnippet>2365</a>            .get_manifest_list(snapshot_ref, <span class="kw-2">&amp;</span>table.metadata_ref())
+<a href=#2364 id=2364 data-nosnippet>2364</a>            .manifest_list_reader(snapshot_ref)
+<a href=#2365 id=2365 data-nosnippet>2365</a>            .load()
 <a href=#2366 id=2366 data-nosnippet>2366</a>            .<span class="kw">await
 <a href=#2367 id=2367 data-nosnippet>2367</a>            </span>.unwrap();
 <a href=#2368 id=2368 data-nosnippet>2368</a>        <span class="macro">assert_eq!</span>(manifest_list.entries().len(), <span class="number">0</span>);
