@@ -1561,6 +1561,16 @@ fn test_pre_epoch_timestamptz_formatting() {
 }
 
 #[test]
+fn test_out_of_range_time_datum_formatting() {
+    let negative_time = Datum::try_from_bytes(&(-1i64).to_le_bytes(), PrimitiveType::Time).unwrap();
+    assert_eq!(negative_time.to_string(), "-1us");
+
+    let time_after_end_of_day =
+        Datum::try_from_bytes(&86_400_000_000i64.to_le_bytes(), PrimitiveType::Time).unwrap();
+    assert_eq!(time_after_end_of_day.to_string(), "86400000000us");
+}
+
+#[test]
 fn test_datum_ser_deser() {
     let test_fn = |datum: Datum| {
         let json = serde_json::to_value(&datum).unwrap();
