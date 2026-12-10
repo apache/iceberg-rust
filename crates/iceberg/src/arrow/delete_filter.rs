@@ -268,7 +268,8 @@ impl DeleteFilter {
         }
     }
 
-    /// Retrieve the equality delete predicate for a given eq delete file path
+    /// Retrieve the equality delete predicate for a given eq delete file path, or `None` if
+    /// the file is not being loaded or the awaited load was dropped.
     pub(crate) async fn get_equality_delete_predicate_for_delete_file_path(
         &self,
         file_path: &str,
@@ -292,7 +293,7 @@ impl DeleteFilter {
 
         match self.state.read().unwrap().equality_deletes.get(file_path) {
             Some(EqDelState::Loaded(predicate)) => Some(predicate.clone()),
-            _ => unreachable!("Cannot be any other state than loaded"),
+            _ => None,
         }
     }
 
@@ -533,6 +534,27 @@ pub(crate) mod tests {
             .await
             .expect("waiter did not wake after the predicate arrived");
         assert_eq!(loaded, Some(predicate));
+    }
+
+    #[tokio::test]
+    async fn test_eq_del_waiter_gets_none_when_load_is_dropped() {
+        let filter = DeleteFilter::new(Runtime::current());
+        let path = "s3://bucket/eq-delete.parquet";
+        let EqDelLoadAction::Load(notify) = filter.try_start_eq_del_load(path) else {
+            panic!("expected Load for a new file");
+        };
+
+        let mut waiter = Box::pin(filter.get_equality_delete_predicate_for_delete_file_path(path));
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Predicate>();
+        filter.insert_equality_delete(path, notify, rx);
+        drop(tx);
+
+        let loaded = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter did not wake after the load was dropped");
+        assert_eq!(loaded, None);
     }
 
     #[tokio::test]
