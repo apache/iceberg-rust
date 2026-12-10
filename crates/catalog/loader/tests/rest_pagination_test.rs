@@ -20,13 +20,14 @@
 mod common;
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use common::{cleanup_namespace_dyn, table_creation};
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, Result};
-use iceberg_catalog_rest::{REST_CATALOG_PROP_URI, RestCatalogBuilder};
+use iceberg_catalog_rest::{
+    REST_CATALOG_PROP_PAGE_SIZE, REST_CATALOG_PROP_URI, RestCatalogBuilder,
+};
 use iceberg_test_utils::{get_rest_catalog_endpoint, normalize_test_name_with_parts, set_up};
 
 #[tokio::test]
@@ -34,13 +35,15 @@ async fn test_rest_lists_all_namespaces_and_tables_with_page_size() -> Result<()
     set_up();
     let catalog = RestCatalogBuilder::default()
         .with_storage_factory(Arc::new(LocalFsStorageFactory))
-        .with_page_size(NonZeroU32::MIN)
         .load(
             "rest",
-            HashMap::from([(
-                REST_CATALOG_PROP_URI.to_string(),
-                get_rest_catalog_endpoint(),
-            )]),
+            HashMap::from([
+                (
+                    REST_CATALOG_PROP_URI.to_string(),
+                    get_rest_catalog_endpoint(),
+                ),
+                (REST_CATALOG_PROP_PAGE_SIZE.to_string(), "1".to_string()),
+            ]),
         )
         .await?;
     let parent_name = normalize_test_name_with_parts!("pagination");
