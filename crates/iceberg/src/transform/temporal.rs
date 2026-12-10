@@ -45,13 +45,14 @@ const NANOSECONDS_PER_DAY: i64 = 86_400_000_000_000;
 /// Re-tag timestamp arrays as UTC so calendar fields match Iceberg's
 /// epoch-based computation. `date_part` converts into the array's timezone
 /// tag before reading year/month; Iceberg always uses UTC.
-fn timestamp_array_in_utc(input: ArrayRef) -> ArrayRef {
+fn timestamp_array_in_utc(input: ArrayRef) -> Result<ArrayRef> {
     match input.data_type() {
         DataType::Timestamp(unit, Some(_)) => {
             let utc = DataType::Timestamp(*unit, Some(crate::arrow::UTC_TIME_ZONE.into()));
-            arrow_cast::cast(&input, &utc).expect("timezone-only timestamp cast")
+            arrow_cast::cast(&input, &utc)
+                .map_err(|err| Error::new(ErrorKind::Unexpected, format!("{err}")))
         }
-        _ => input,
+        _ => Ok(input),
     }
 }
 
@@ -76,7 +77,7 @@ impl Year {
 
 impl TransformFunction for Year {
     fn transform(&self, input: ArrayRef) -> Result<ArrayRef> {
-        let utc_input = timestamp_array_in_utc(input);
+        let utc_input = timestamp_array_in_utc(input)?;
         let array = date_part(&utc_input, DatePart::Year)
             .map_err(|err| Error::new(ErrorKind::Unexpected, format!("{err}")))?;
         Ok(Arc::<Int32Array>::new(
@@ -161,7 +162,7 @@ impl Month {
 
 impl TransformFunction for Month {
     fn transform(&self, input: ArrayRef) -> Result<ArrayRef> {
-        let utc_input = timestamp_array_in_utc(input);
+        let utc_input = timestamp_array_in_utc(input)?;
         let year_array = date_part(&utc_input, DatePart::Year)
             .map_err(|err| Error::new(ErrorKind::Unexpected, format!("{err}")))?;
         let year_array: Int32Array = year_array
