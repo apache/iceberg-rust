@@ -104,6 +104,18 @@ pub(crate) enum PosDelLoadAction {
     WaitFor(PosDelWait),
 }
 
+/// Action to take when trying to start loading an equality delete file
+pub(crate) enum EqDelLoadAction {
+    /// The file is not loaded, the caller should load it and pass the notifier to
+    /// [`DeleteFilter::insert_equality_delete`].
+    Load(Arc<Notify>),
+    /// The file is already loaded, nothing to do.
+    AlreadyLoaded,
+    /// The file is being loaded by another task. The caller must await this, then call
+    /// [`DeleteFilter::try_start_eq_del_load`] again, since that load may be dropped.
+    WaitFor(OwnedNotified),
+}
+
 /// Ownership of an in-progress positional delete load, returned by
 /// [`DeleteFilter::try_start_pos_del_load`].
 ///
@@ -168,12 +180,15 @@ impl DeleteFilter {
             .and_then(|st| st.delete_vectors.get(data_file_path).cloned())
     }
 
-    pub(crate) fn try_start_eq_del_load(&self, file_path: &str) -> Option<Arc<Notify>> {
+    pub(crate) fn try_start_eq_del_load(&self, file_path: &str) -> EqDelLoadAction {
         let mut state = self.state.write().unwrap();
 
-        // Skip if already loaded/loading - another task owns it
-        if state.equality_deletes.contains_key(file_path) {
-            return None;
+        match state.equality_deletes.get(file_path) {
+            Some(EqDelState::Loaded(_)) => return EqDelLoadAction::AlreadyLoaded,
+            Some(EqDelState::Loading(notifier)) => {
+                return EqDelLoadAction::WaitFor(notifier.clone().notified_owned());
+            }
+            None => {}
         }
 
         // Mark as loading to prevent duplicate work
@@ -182,7 +197,7 @@ impl DeleteFilter {
             .equality_deletes
             .insert(file_path.to_string(), EqDelState::Loading(notifier.clone()));
 
-        Some(notifier)
+        EqDelLoadAction::Load(notifier)
     }
 
     /// Attempts to mark a positional delete file as "loading".
@@ -354,12 +369,17 @@ impl DeleteFilter {
         let state = self.state.clone();
         let delete_file_path = delete_file_path.to_string();
         self.runtime.cpu().spawn(async move {
-            let eq_del = eq_del.await.unwrap();
+            let eq_del = eq_del.await;
             {
                 let mut state = state.write().unwrap();
-                state
-                    .equality_deletes
-                    .insert(delete_file_path, EqDelState::Loaded(eq_del));
+                if let Ok(eq_del) = eq_del {
+                    state
+                        .equality_deletes
+                        .insert(delete_file_path, EqDelState::Loaded(eq_del));
+                } else {
+                    // The load failed or was dropped. The waiters load the file themselves.
+                    state.equality_deletes.remove(&delete_file_path);
+                }
             }
             notify.notify_waiters();
         });
@@ -496,7 +516,9 @@ pub(crate) mod tests {
     async fn test_eq_del_waiter_registered_before_insert_is_woken() {
         let filter = DeleteFilter::new(Runtime::current());
         let path = "s3://bucket/eq-delete.parquet";
-        let notify = filter.try_start_eq_del_load(path).unwrap();
+        let EqDelLoadAction::Load(notify) = filter.try_start_eq_del_load(path) else {
+            panic!("expected Load for a new file");
+        };
 
         let mut waiter = Box::pin(filter.get_equality_delete_predicate_for_delete_file_path(path));
         // Registers the waiter on the notifier that `try_start_eq_del_load` stored.
@@ -751,7 +773,9 @@ pub(crate) mod tests {
         // ---------- insert equality delete predicate ----------
         let pred = Reference::new("id").equal_to(Datum::long(10));
 
-        let notify = filter.try_start_eq_del_load("eq-del.parquet").unwrap();
+        let EqDelLoadAction::Load(notify) = filter.try_start_eq_del_load("eq-del.parquet") else {
+            panic!("expected Load for a new file");
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
         filter.insert_equality_delete("eq-del.parquet", notify, rx);
 

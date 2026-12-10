@@ -164,7 +164,7 @@ impl FileScanTaskReader {
         let should_load_page_index = (self.row_selection_enabled && task.predicate().is_some())
             || !task.deletes().is_empty();
 
-        let delete_filter_rx = self
+        let loading_deletes = self
             .delete_file_loader
             .load_deletes(task.deletes(), task.schema_ref());
 
@@ -504,7 +504,7 @@ impl FileScanTaskReader {
             record_batch_stream_builder = record_batch_stream_builder.with_batch_size(batch_size);
         }
 
-        let delete_filter = delete_filter_rx.await.unwrap()?;
+        let delete_filter = loading_deletes.await??;
         let delete_predicate = delete_filter.build_equality_delete_predicate(&task).await?;
 
         // In addition to the optional predicate supplied in the `FileScanTask`,
