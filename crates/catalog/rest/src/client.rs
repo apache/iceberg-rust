@@ -199,16 +199,21 @@ impl HttpClient {
 pub(crate) fn deserialize_catalog_response<R: DeserializeOwned>(
     response: HttpResponse,
 ) -> Result<R> {
-    let bytes = response.body();
+    serde_json::from_slice::<R>(response.body()).map_err(response_parse_error)
+}
 
-    serde_json::from_slice::<R>(bytes).map_err(|e| {
-        Error::new(
-            ErrorKind::Unexpected,
-            "Failed to parse response from rest catalog server",
-        )
-        .with_context("json", String::from_utf8_lossy(bytes))
-        .with_source(e)
-    })
+/// Returns the error for a successful response whose body failed to parse.
+///
+/// The body is left out of the error because it may carry credentials, such
+/// as the storage credentials a `loadTable` response vends or the token a
+/// token endpoint issues, and redacting them by key name can't be made
+/// complete.
+pub(crate) fn response_parse_error(source: serde_json::Error) -> Error {
+    Error::new(
+        ErrorKind::Unexpected,
+        "Failed to parse response from rest catalog server; the body is omitted because it may contain credentials",
+    )
+    .with_source(source)
 }
 
 /// Returns true if the header may carry a secret (matched by substring, so
