@@ -155,6 +155,27 @@ pub(crate) fn validate_equality_ids(schema: &Schema, equality_ids: &[i32]) -> Re
     }
 }
 
+/// Returns `schema` pruned to the equality fields, keeping the parent structs of nested fields
+/// (Java's `TypeUtil.selectInIdOrder` in `DeleteFilter`). This is the schema an equality delete
+/// file is read as, and the source of the Iceberg types of its equality columns.
+pub(crate) fn equality_delete_schema(schema: &Schema, equality_ids: &[i32]) -> Result<Arc<Schema>> {
+    validate_equality_ids(schema, equality_ids)?;
+    let crate::spec::Type::Struct(pruned) =
+        prune_columns(schema, equality_ids.iter().copied(), false)?
+    else {
+        return Err(Error::new(
+            ErrorKind::Unexpected,
+            "pruning a schema did not return a struct",
+        ));
+    };
+    Ok(Arc::new(
+        Schema::builder()
+            .with_schema_id(schema.schema_id())
+            .with_fields(pruned.fields().to_vec())
+            .build()?,
+    ))
+}
+
 /// Reads an equality delete file as `schema` pruned to its equality fields, the way Java's
 /// `DeleteFilter` selects them, so a field nested in a struct keeps its parent struct.
 ///
@@ -166,22 +187,13 @@ pub(crate) fn evolve_equality_delete_stream(
     schema: &Schema,
     equality_ids: &[i32],
 ) -> Result<ArrowRecordBatchStream> {
-    validate_equality_ids(schema, equality_ids)?;
-    let crate::spec::Type::Struct(pruned) =
-        prune_columns(schema, equality_ids.iter().copied(), false)?
-    else {
-        return Err(Error::new(
-            ErrorKind::Unexpected,
-            "pruning a schema did not return a struct",
-        ));
-    };
-    let projection: Vec<i32> = pruned.fields().iter().map(|field| field.id).collect();
-    let pruned = Arc::new(
-        Schema::builder()
-            .with_schema_id(schema.schema_id())
-            .with_fields(pruned.fields().to_vec())
-            .build()?,
-    );
+    let pruned = equality_delete_schema(schema, equality_ids)?;
+    let projection: Vec<i32> = pruned
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|field| field.id)
+        .collect();
     let mut transformer = RecordBatchTransformerBuilder::new(pruned.clone(), &projection).build();
     // The batches of a file share its schema, so the nesting is worked out once and only
     // rebuilt if a batch comes with a different schema.
