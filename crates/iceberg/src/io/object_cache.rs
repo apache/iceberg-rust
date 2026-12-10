@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::fmt;
 use std::future::Future;
 use std::mem::size_of_val;
 use std::sync::{Arc, OnceLock};
@@ -72,10 +73,23 @@ impl ManifestKey {
 }
 
 /// Caches metadata objects deserialized from immutable files
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ObjectCache {
     cache: Arc<OnceLock<moka::future::Cache<CachedObjectKey, CachedItem>>>,
     cache_size_bytes: u64,
+}
+
+// moka's `Debug` prints every entry, which would dump each cached manifest.
+impl fmt::Debug for ObjectCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectCache")
+            .field("cache_size_bytes", &self.cache_size_bytes)
+            .field(
+                "entry_count",
+                &self.cache.get().map(|cache| cache.entry_count()),
+            )
+            .finish()
+    }
 }
 
 impl ObjectCache {
@@ -234,6 +248,27 @@ mod tests {
         let cache = cloned.cache().unwrap();
         assert!(std::ptr::eq(cache, another_clone.cache().unwrap()));
         assert_eq!(cache.policy().max_capacity(), Some(1024));
+    }
+
+    #[tokio::test]
+    async fn test_debug_omits_cached_entries() {
+        let object_cache = ObjectCache::new_with_capacity(1024 * 1024);
+        assert_eq!(
+            format!("{object_cache:?}"),
+            "ObjectCache { cache_size_bytes: 1048576, entry_count: None }"
+        );
+
+        object_cache
+            .get_or_load_manifest_list("memory:///metadata/snap-1.avro", async {
+                Ok(test_manifest_list())
+            })
+            .await
+            .unwrap();
+        object_cache.cache().unwrap().run_pending_tasks().await;
+        assert_eq!(
+            format!("{object_cache:?}"),
+            "ObjectCache { cache_size_bytes: 1048576, entry_count: Some(1) }"
+        );
     }
 
     #[tokio::test]
