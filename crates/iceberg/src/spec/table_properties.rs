@@ -350,6 +350,17 @@ pub struct TableProperties {
 }
 
 impl TableProperties<'_> {
+    /// Property key for the default metrics mode of the columns of a data file.
+    pub(crate) const PROPERTY_METRICS_DEFAULT: &'static str = "write.metadata.metrics.default";
+    /// Prefix of the property keys that set the metrics mode of one column.
+    pub(crate) const PROPERTY_METRICS_COLUMN_PREFIX: &'static str =
+        "write.metadata.metrics.column.";
+
+    /// The raw, unparsed properties.
+    pub(crate) fn raw(&self) -> &HashMap<String, String> {
+        self.properties
+    }
+
     /// Reserved table property for table format version.
     ///
     /// Iceberg will default a new table's format version to the latest stable and recommended

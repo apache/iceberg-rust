@@ -35,6 +35,7 @@ use parquet::file::statistics::Statistics;
 use parquet::geospatial::bounding_box::BoundingBox;
 use parquet_geospatial::interval::{Interval, IntervalTrait, WraparoundInterval};
 
+use super::metrics_modes::MetricsModes;
 use super::{FileWriter, FileWriterBuilder};
 use crate::arrow::{
     ArrowFileReader, DEFAULT_MAP_FIELD_NAME, FieldMatchMode, NanValueCountVisitor,
@@ -65,6 +66,7 @@ pub struct ParquetWriterBuilder {
     schema: SchemaRef,
     match_mode: FieldMatchMode,
     encryption_manager: Option<Arc<EncryptionManager>>,
+    metrics_modes: MetricsModes,
 }
 
 impl ParquetWriterBuilder {
@@ -89,12 +91,19 @@ impl ParquetWriterBuilder {
             schema,
             match_mode,
             encryption_manager: None,
+            metrics_modes: MetricsModes::default(),
         }
     }
 
     /// Build a `ParquetWriterBuilder` from Iceberg table properties and a
     /// schema, translating `write.parquet.*` settings into `WriterProperties`
     /// instead of using parquet-rs defaults.
+    ///
+    /// The `write.metadata.metrics.default` and `write.metadata.metrics.column.<name>`
+    /// properties choose which column metrics each data file records: `none` records
+    /// nothing for the column, `counts` records no bounds, and `full` or `truncate(N)`
+    /// record counts and bounds. The writer does not truncate bounds, so `truncate(N)` is
+    /// the same as `full`.
     pub fn from_table_properties(
         table_props: &TableProperties<'_>,
         schema: SchemaRef,
@@ -117,7 +126,10 @@ impl ParquetWriterBuilder {
             .set_data_page_row_count_limit(table_props.parquet_page_row_limit()?)
             .set_dictionary_page_size_limit(table_props.parquet_dict_size_bytes()?)
             .build();
-        Ok(Self::new_with_match_mode(props, schema, FieldMatchMode::Id))
+        let metrics_modes = MetricsModes::new(table_props, &schema);
+        let mut builder = Self::new_with_match_mode(props, schema, FieldMatchMode::Id);
+        builder.metrics_modes = metrics_modes;
+        Ok(builder)
     }
 
     /// Set the field match mode used to map Arrow fields to Iceberg fields.
@@ -175,8 +187,10 @@ impl FileWriterBuilder for ParquetWriterBuilder {
             .as_ref()
             .map(|em| em.generate_key_metadata());
         let mut props = self.props.clone();
-        // Like Java's `MetricsConfig.forPositionDelete`, keep full statistics for a position
-        // delete file. A truncated `file_path` has no exact bounds, so the file can no
+        let mut metrics_modes = self.metrics_modes.clone();
+        // Like Java's `MetricsConfig.forPositionDelete`, keep full statistics for the `file_path`
+        // and `pos` columns of a position delete file and none for the others. A truncated
+        // `file_path` has no exact bounds, so the file can no
         // longer be matched to the one data file it references.
         if self
             .schema
@@ -187,6 +201,7 @@ impl FileWriterBuilder for ParquetWriterBuilder {
                 .into_builder()
                 .set_statistics_truncate_length(None)
                 .build();
+            metrics_modes = MetricsModes::for_position_delete();
         }
         let writer_properties = resolve_writer_properties(props, key_metadata.as_ref())?;
         Ok(ParquetWriter {
@@ -197,6 +212,7 @@ impl FileWriterBuilder for ParquetWriterBuilder {
             output_file,
             nan_value_count_visitor: NanValueCountVisitor::new_with_match_mode(self.match_mode),
             key_metadata,
+            metrics_modes,
         })
     }
 }
@@ -332,6 +348,7 @@ pub struct ParquetWriter {
     current_row_num: usize,
     nan_value_count_visitor: NanValueCountVisitor,
     key_metadata: Option<StandardKeyMetadata>,
+    metrics_modes: MetricsModes,
 }
 
 /// Used to aggregate min and max value of each column.
@@ -554,6 +571,10 @@ impl ParquetWriter {
     ) -> Result<Vec<DataFile>> {
         // TODO: support adding to partitioned table
         let mut data_files: Vec<DataFile> = Vec::new();
+        let metrics_modes = MetricsModes::new(
+            &TableProperties::new(table_metadata.properties()),
+            table_metadata.current_schema(),
+        );
 
         for file_path in file_paths {
             let input_file = file_io.new_input(&file_path)?;
@@ -574,6 +595,7 @@ impl ParquetWriter {
                 // TODO: Implement nan_value_counts here
                 HashMap::new(),
                 None,
+                &metrics_modes,
             )?;
             builder.partition_spec_id(table_metadata.default_partition_spec_id());
             let data_file = builder.build().unwrap();
@@ -591,6 +613,7 @@ impl ParquetWriter {
         file_path: String,
         nan_value_counts: HashMap<i32, u64>,
         key_metadata: Option<StandardKeyMetadata>,
+        metrics_modes: &MetricsModes,
     ) -> Result<DataFileBuilder> {
         let index_by_parquet_path = {
             let mut visitor = IndexByParquetPathName::new();
@@ -611,13 +634,19 @@ impl ParquetWriter {
                     let Some(&field_id) = index_by_parquet_path.get(&parquet_path) else {
                         continue;
                     };
+                    let mode = metrics_modes.mode(field_id);
+                    if !mode.has_counts() {
+                        continue;
+                    }
 
                     *per_col_size.entry(field_id).or_insert(0) +=
                         column_chunk_metadata.compressed_size() as u64;
                     *per_col_val_num.entry(field_id).or_insert(0) +=
                         column_chunk_metadata.num_values() as u64;
 
-                    min_max_agg.update(field_id, column_chunk_metadata)?;
+                    if mode.has_bounds() {
+                        min_max_agg.update(field_id, column_chunk_metadata)?;
+                    }
 
                     if let Some(null_count) = column_chunk_metadata
                         .statistics()
@@ -639,6 +668,11 @@ impl ParquetWriter {
             Some(m) => Some(m.encode()?.into_vec()),
             None => None,
         };
+
+        let nan_value_counts: HashMap<i32, u64> = nan_value_counts
+            .into_iter()
+            .filter(|(field_id, _)| metrics_modes.mode(*field_id).has_counts())
+            .collect();
 
         let mut builder = DataFileBuilder::default();
         builder
@@ -823,6 +857,7 @@ impl FileWriter for ParquetWriter {
                 self.output_file.location().to_string(),
                 self.nan_value_count_visitor.nan_value_counts,
                 self.key_metadata,
+                &self.metrics_modes,
             )?])
         }
     }
@@ -1163,6 +1198,159 @@ mod tests {
         // check the written file
         let expect_batch = concat_batches(&schema, vec![&to_write, &to_write_null]).unwrap();
         check_parquet_data_file(&file_io, &data_file, &expect_batch).await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_parquet_writer_honors_metrics_modes() -> Result<()> {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "data", Type::Primitive(PrimitiveType::Float)).into(),
+                    NestedField::optional(3, "name", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema: ArrowSchemaRef = Arc::new(schema.as_ref().try_into().unwrap());
+        let to_write = RecordBatch::try_new(arrow_schema, vec![
+            Arc::new(Int64Array::from_iter_values(0..4)) as ArrayRef,
+            Arc::new(Float32Array::from(vec![
+                Some(1.0),
+                Some(f32::NAN),
+                None,
+                Some(2.0),
+            ])) as ArrayRef,
+            Arc::new(arrow_array::StringArray::from(vec!["a", "b", "c", "d"])) as ArrayRef,
+        ])
+        .unwrap();
+
+        // Each case is the table properties and the field ids that keep counts and bounds.
+        type Case = (Vec<(&'static str, &'static str)>, Vec<i32>, Vec<i32>);
+        let cases: Vec<Case> = vec![
+            (vec![], vec![1, 2, 3], vec![1, 2, 3]),
+            (
+                vec![("write.metadata.metrics.default", "none")],
+                vec![],
+                vec![],
+            ),
+            (
+                vec![("write.metadata.metrics.default", "counts")],
+                vec![1, 2, 3],
+                vec![],
+            ),
+            (
+                vec![
+                    ("write.metadata.metrics.default", "none"),
+                    ("write.metadata.metrics.column.id", "full"),
+                    ("write.metadata.metrics.column.data", "counts"),
+                ],
+                vec![1, 2],
+                vec![1],
+            ),
+            (
+                vec![
+                    ("write.metadata.metrics.default", "truncate(16)"),
+                    ("write.metadata.metrics.column.name", "none"),
+                ],
+                vec![1, 2],
+                vec![1, 2],
+            ),
+            // Invalid modes are ignored like in Java's `MetricsConfig`: an invalid default
+            // stays `full` and a column with an invalid mode keeps the default mode.
+            (
+                vec![("write.metadata.metrics.default", "everything")],
+                vec![1, 2, 3],
+                vec![1, 2, 3],
+            ),
+            (
+                vec![
+                    ("write.metadata.metrics.default", "counts"),
+                    ("write.metadata.metrics.column.id", "everything"),
+                ],
+                vec![1, 2, 3],
+                vec![],
+            ),
+        ];
+
+        for (properties, counted, bounded) in cases {
+            let raw_properties: HashMap<String, String> = properties
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let temp_dir = TempDir::new().unwrap();
+            let file_io = FileIO::new_with_fs();
+            let location_gen = DefaultLocationGenerator::with_data_location(
+                temp_dir.path().to_str().unwrap().to_string(),
+            );
+            let file_name_gen =
+                DefaultFileNameGenerator::new("test".to_string(), None, DataFileFormat::Parquet);
+            let output_file = file_io.new_output(
+                location_gen.generate_location(None, &file_name_gen.generate_file_name()),
+            )?;
+
+            let mut pw = ParquetWriterBuilder::from_table_properties(
+                &TableProperties::new(&raw_properties),
+                schema.clone(),
+            )?
+            .build(output_file)
+            .await?;
+            pw.write(&to_write).await?;
+            let data_file = pw
+                .close()
+                .await?
+                .into_iter()
+                .next()
+                .unwrap()
+                .content(DataContentType::Data)
+                .partition(Struct::empty())
+                .partition_spec_id(0)
+                .build()
+                .unwrap();
+
+            let keys = |ids: Vec<&i32>| {
+                let mut ids: Vec<i32> = ids.into_iter().copied().collect();
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(data_file.record_count(), 4, "{properties:?}");
+            assert_eq!(
+                keys(data_file.column_sizes().keys().collect()),
+                counted,
+                "{properties:?}"
+            );
+            assert_eq!(
+                keys(data_file.value_counts().keys().collect()),
+                counted,
+                "{properties:?}"
+            );
+            assert_eq!(
+                keys(data_file.null_value_counts().keys().collect()),
+                counted,
+                "{properties:?}"
+            );
+            assert_eq!(
+                keys(data_file.lower_bounds().keys().collect()),
+                bounded,
+                "{properties:?}"
+            );
+            assert_eq!(
+                keys(data_file.upper_bounds().keys().collect()),
+                bounded,
+                "{properties:?}"
+            );
+            assert_eq!(
+                keys(data_file.nan_value_counts().keys().collect()),
+                counted
+                    .iter()
+                    .copied()
+                    .filter(|id| *id == 2)
+                    .collect::<Vec<_>>(),
+                "{properties:?}"
+            );
+        }
 
         Ok(())
     }
@@ -3298,6 +3486,100 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_position_delete_metrics_full_for_path_and_pos_none_for_row() -> Result<()> {
+        use crate::metadata_columns::{
+            RESERVED_FIELD_ID_DELETE_FILE_PATH, RESERVED_FIELD_ID_DELETE_FILE_POS,
+            delete_file_path_field, delete_file_pos_field,
+        };
+
+        // A position delete schema with the optional `row` struct, written with a table
+        // default of `counts` that must not apply to a position delete file.
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    delete_file_path_field().clone(),
+                    delete_file_pos_field().clone(),
+                    NestedField::optional(
+                        2147483544,
+                        "row",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::required(7, "v", Type::Primitive(PrimitiveType::Long))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema: ArrowSchemaRef = Arc::new(schema.as_ref().try_into().unwrap());
+        let row = StructArray::try_new(
+            arrow_schema
+                .field_with_name("row")
+                .map(|f| match f.data_type() {
+                    DataType::Struct(fields) => fields.clone(),
+                    _ => unreachable!(),
+                })
+                .unwrap(),
+            vec![Arc::new(Int64Array::from_iter_values(0..2)) as ArrayRef],
+            None,
+        )
+        .unwrap();
+        let to_write = RecordBatch::try_new(arrow_schema, vec![
+            Arc::new(arrow_array::StringArray::from(vec!["a", "b"])) as ArrayRef,
+            Arc::new(Int64Array::from_iter_values(0..2)) as ArrayRef,
+            Arc::new(row) as ArrayRef,
+        ])
+        .unwrap();
+
+        let temp_dir = TempDir::new().unwrap();
+        let file_io = FileIO::new_with_fs();
+        let location_gen = DefaultLocationGenerator::with_data_location(
+            temp_dir.path().to_str().unwrap().to_string(),
+        );
+        let file_name_gen =
+            DefaultFileNameGenerator::new("test".to_string(), None, DataFileFormat::Parquet);
+        let output_file = file_io.new_output(
+            location_gen.generate_location(None, &file_name_gen.generate_file_name()),
+        )?;
+        let raw_properties = HashMap::from([(
+            "write.metadata.metrics.default".to_string(),
+            "counts".to_string(),
+        )]);
+        let mut pw = ParquetWriterBuilder::from_table_properties(
+            &TableProperties::new(&raw_properties),
+            schema,
+        )?
+        .build(output_file)
+        .await?;
+        pw.write(&to_write).await?;
+        let data_file = pw
+            .close()
+            .await?
+            .into_iter()
+            .next()
+            .unwrap()
+            .content(DataContentType::PositionDeletes)
+            .partition(Struct::empty())
+            .partition_spec_id(0)
+            .build()
+            .unwrap();
+
+        let mut counted: Vec<i32> = data_file.value_counts().keys().copied().collect();
+        counted.sort_unstable();
+        let mut bounded: Vec<i32> = data_file.lower_bounds().keys().copied().collect();
+        bounded.sort_unstable();
+        let mut expected = vec![
+            RESERVED_FIELD_ID_DELETE_FILE_PATH,
+            RESERVED_FIELD_ID_DELETE_FILE_POS,
+        ];
+        expected.sort_unstable();
+        assert_eq!(counted, expected);
+        assert_eq!(bounded, expected);
+        Ok(())
     }
 
     #[test]
