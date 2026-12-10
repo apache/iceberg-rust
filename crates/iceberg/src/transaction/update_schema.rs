@@ -580,7 +580,6 @@ impl StatelessAction for UpdateSchemaAction {
 mod tests {
     use std::collections::HashMap;
     use std::io::BufReader;
-    use std::sync::Arc;
 
     use as_any::Downcast;
 
@@ -1287,7 +1286,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        table.with_metadata(Arc::new(metadata)).unwrap()
+        table.into_builder().metadata(metadata).build().unwrap()
     }
 
     fn mapped(id: i32, name: &str, fields: Vec<MappedField>) -> MappedField {

@@ -16,7 +16,6 @@
 // under the License.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use crate::error::Result;
 use crate::spec::{
@@ -81,5 +80,10 @@ pub(crate) fn with_snapshot(table: &Table, snapshot: SnapshotRef) -> Table {
         .build()
         .unwrap()
         .metadata;
-    table.clone().with_metadata(Arc::new(metadata)).unwrap()
+    table
+        .clone()
+        .into_builder()
+        .metadata(metadata)
+        .build()
+        .unwrap()
 }

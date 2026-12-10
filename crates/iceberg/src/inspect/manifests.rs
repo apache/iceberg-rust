@@ -283,8 +283,6 @@ impl<'a> ManifestsTable<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use arrow_array::{Array, ListArray, StructArray};
     use expect_test::expect;
     use futures::TryStreamExt;
@@ -419,7 +417,9 @@ mod tests {
         let table = fixture
             .table
             .clone()
-            .with_metadata(Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
 
         let batches: Vec<_> = table

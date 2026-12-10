@@ -3509,6 +3509,7 @@ pub fn iceberg::table::Table::encryption_manager(&self) -> core::option::Option<
 pub fn iceberg::table::Table::file_io(&self) -> &iceberg::io::FileIO
 pub fn iceberg::table::Table::identifier(&self) -> &iceberg::TableIdent
 pub fn iceberg::table::Table::inspect(&self) -> iceberg::inspect::MetadataTable<'_>
+pub fn iceberg::table::Table::into_builder(self) -> iceberg::table::TableBuilder
 pub fn iceberg::table::Table::manifest_list_reader(&self, snapshot: &iceberg::spec::SnapshotRef) -> iceberg::spec::ManifestListReader
 pub fn iceberg::table::Table::manifest_reader(&self) -> iceberg::spec::ManifestReader
 pub fn iceberg::table::Table::metadata(&self) -> &iceberg::spec::TableMetadata

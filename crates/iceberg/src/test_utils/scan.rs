@@ -267,7 +267,11 @@ impl TableTestFixture {
 
         Self {
             table_location,
-            table: table.with_metadata(new_table_metadata).unwrap(),
+            table: table
+                .into_builder()
+                .metadata(new_table_metadata)
+                .build()
+                .unwrap(),
         }
     }
 
@@ -294,7 +298,9 @@ impl TableTestFixture {
         Self {
             table: fixture
                 .table
-                .with_metadata(Arc::new(new_table_metadata))
+                .into_builder()
+                .metadata(new_table_metadata)
+                .build()
                 .unwrap(),
             ..fixture
         }
@@ -875,7 +881,9 @@ impl TableTestFixture {
         self.table = self
             .table
             .clone()
-            .with_metadata(Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
 
         let current_snapshot = self.table.metadata().current_snapshot().unwrap();
@@ -976,7 +984,9 @@ impl TableTestFixture {
         self.table = self
             .table
             .clone()
-            .with_metadata(Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
     }
 

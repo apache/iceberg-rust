@@ -63,7 +63,6 @@ mod update_schema;
 mod update_statistics;
 mod upgrade_format_version;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWithContext};
@@ -104,7 +103,10 @@ impl Transaction {
             metadata_builder = update.clone().apply(metadata_builder)?;
         }
 
-        table.with_metadata(Arc::new(metadata_builder.build()?.metadata))
+        table
+            .into_builder()
+            .metadata(metadata_builder.build()?.metadata)
+            .build()
     }
 
     /// Applies an [`ActionCommit`] to the given [`Table`], returning a new [`Table`] with updated metadata.
@@ -275,11 +277,12 @@ impl Transaction {
             .build();
 
         let result = catalog.update_table(table_commit).await?;
-        Ok(self
-            .table
+        self.table
             .clone()
-            .with_metadata(result.metadata_ref())?
-            .with_metadata_location(result.metadata_location().to_string()))
+            .into_builder()
+            .metadata(result.metadata_ref())
+            .metadata_location(result.metadata_location().to_string())
+            .build()
     }
 }
 
@@ -288,7 +291,6 @@ mod tests {
     use std::collections::HashMap;
     use std::fs::File;
     use std::io::BufReader;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::catalog::{MockCatalog, UpdateTableResult};
@@ -402,7 +404,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        table.with_metadata(Arc::new(metadata)).unwrap()
+        table.into_builder().metadata(metadata).build().unwrap()
     }
 
     async fn make_v2_minimal_readonly_table() -> Table {
@@ -481,7 +483,7 @@ mod tests {
             .unwrap()
             .metadata;
 
-        table.with_metadata(Arc::new(metadata)).unwrap()
+        table.into_builder().metadata(metadata).build().unwrap()
     }
 
     /// Helper function to create a transaction with a simple update action

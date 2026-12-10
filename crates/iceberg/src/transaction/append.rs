@@ -526,7 +526,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = base.with_metadata(Arc::new(metadata)).unwrap();
+        let table = base.into_builder().metadata(metadata).build().unwrap();
 
         let data_file = DataFileBuilder::default()
             .content(DataContentType::Data)
@@ -1021,7 +1021,7 @@ mod tests {
                 .build()
                 .unwrap()
                 .metadata;
-            let table = table.with_metadata(Arc::new(metadata)).unwrap();
+            let table = table.into_builder().metadata(metadata).build().unwrap();
             let table = with_bucket_partition_spec(table).with_metadata_location(
                 "s3://bucket/test/location/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json".to_string(),
             );
