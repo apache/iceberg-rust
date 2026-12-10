@@ -209,7 +209,7 @@ impl Transaction {
         ExpireSnapshotsAction::new()
     }
 
-    /// Creates a manage snapshots action, for changing tags and ref retention.
+    /// Creates a manage snapshots action, for changing branches and tags.
     pub fn manage_snapshots(&self) -> ManageSnapshotsAction {
         ManageSnapshotsAction::new()
     }

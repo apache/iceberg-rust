@@ -3601,10 +3601,17 @@ impl core::clone::Clone for iceberg::transaction::FastAppendAction
 pub fn iceberg::transaction::FastAppendAction::clone(&self) -> iceberg::transaction::FastAppendAction
 pub struct iceberg::transaction::ManageSnapshotsAction
 impl iceberg::transaction::ManageSnapshotsAction
+pub fn iceberg::transaction::ManageSnapshotsAction::create_branch(self, name: impl core::convert::Into<alloc::string::String>, target: iceberg::transaction::SnapshotTarget) -> Self
 pub fn iceberg::transaction::ManageSnapshotsAction::create_tag(self, name: impl core::convert::Into<alloc::string::String>, target: iceberg::transaction::SnapshotTarget) -> Self
+pub fn iceberg::transaction::ManageSnapshotsAction::fast_forward_branch(self, name: impl core::convert::Into<alloc::string::String>, target: iceberg::transaction::SnapshotTarget) -> Self
+pub fn iceberg::transaction::ManageSnapshotsAction::remove_branch(self, name: impl core::convert::Into<alloc::string::String>) -> Self
 pub fn iceberg::transaction::ManageSnapshotsAction::remove_tag(self, name: impl core::convert::Into<alloc::string::String>) -> Self
+pub fn iceberg::transaction::ManageSnapshotsAction::rename_branch(self, name: impl core::convert::Into<alloc::string::String>, new_name: impl core::convert::Into<alloc::string::String>) -> Self
+pub fn iceberg::transaction::ManageSnapshotsAction::replace_branch(self, name: impl core::convert::Into<alloc::string::String>, target: iceberg::transaction::SnapshotTarget) -> Self
 pub fn iceberg::transaction::ManageSnapshotsAction::replace_tag(self, name: impl core::convert::Into<alloc::string::String>, target: iceberg::transaction::SnapshotTarget) -> Self
 pub fn iceberg::transaction::ManageSnapshotsAction::set_max_ref_age_ms(self, name: impl core::convert::Into<alloc::string::String>, max_ref_age_ms: i64) -> Self
+pub fn iceberg::transaction::ManageSnapshotsAction::set_max_snapshot_age_ms(self, name: impl core::convert::Into<alloc::string::String>, max_snapshot_age_ms: i64) -> Self
+pub fn iceberg::transaction::ManageSnapshotsAction::set_min_snapshots_to_keep(self, name: impl core::convert::Into<alloc::string::String>, min_snapshots_to_keep: i32) -> Self
 impl core::clone::Clone for iceberg::transaction::ManageSnapshotsAction
 pub fn iceberg::transaction::ManageSnapshotsAction::clone(&self) -> iceberg::transaction::ManageSnapshotsAction
 impl core::fmt::Debug for iceberg::transaction::ManageSnapshotsAction

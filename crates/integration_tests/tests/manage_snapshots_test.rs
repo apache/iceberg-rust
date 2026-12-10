@@ -23,12 +23,13 @@ use std::sync::Arc;
 
 use common::{random_ns, test_schema};
 use iceberg::spec::{
-    DataContentType, DataFile, DataFileBuilder, DataFileFormat, MAIN_BRANCH, Struct,
+    DataContentType, DataFile, DataFileBuilder, DataFileFormat, MAIN_BRANCH, SnapshotReference,
+    SnapshotRetention, Struct,
 };
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, SnapshotTarget, Transaction};
 use iceberg::{Catalog, CatalogBuilder, TableCreation};
-use iceberg_catalog_rest::RestCatalogBuilder;
+use iceberg_catalog_rest::{RestCatalog, RestCatalogBuilder};
 use iceberg_integration_tests::get_test_fixture;
 use iceberg_storage_opendal::OpenDalStorageFactory;
 
@@ -45,15 +46,14 @@ fn data_file(table: &Table, path: &str) -> DataFile {
         .unwrap()
 }
 
-fn tagged_snapshot_id(table: &Table, tag: &str) -> Option<i64> {
+fn ref_snapshot_id(table: &Table, name: &str) -> Option<i64> {
     table
         .metadata()
-        .snapshot_for_ref(tag)
+        .snapshot_for_ref(name)
         .map(|snapshot| snapshot.snapshot_id())
 }
 
-#[tokio::test]
-async fn test_tag_lifecycle() {
+async fn catalog_and_table() -> (RestCatalog, Table) {
     let fixture = get_test_fixture();
     let rest_catalog = RestCatalogBuilder::default()
         .with_storage_factory(Arc::new(OpenDalStorageFactory::S3 {
@@ -73,6 +73,22 @@ async fn test_tag_lifecycle() {
         )
         .await
         .unwrap();
+    (rest_catalog, table)
+}
+
+async fn append(catalog: &RestCatalog, table: &Table, path: &str) -> Table {
+    let tx = Transaction::new(table);
+    let tx = tx
+        .fast_append()
+        .add_data_files(vec![data_file(table, path)])
+        .apply(tx)
+        .unwrap();
+    tx.commit(catalog).await.unwrap()
+}
+
+#[tokio::test]
+async fn test_tag_lifecycle() {
+    let (rest_catalog, table) = catalog_and_table().await;
     let ident = table.identifier().clone();
 
     // The append and the tag on its snapshot are one commit.
@@ -93,19 +109,13 @@ async fn test_tag_lifecycle() {
     assert_eq!(table.metadata().snapshots().len(), 1);
 
     let table = rest_catalog.load_table(&ident).await.unwrap();
-    assert_eq!(tagged_snapshot_id(&table, "v1"), Some(first));
+    assert_eq!(ref_snapshot_id(&table, "v1"), Some(first));
 
     // The tag stays on its snapshot when `main` moves on.
-    let tx = Transaction::new(&table);
-    let tx = tx
-        .fast_append()
-        .add_data_files(vec![data_file(&table, "b.parquet")])
-        .apply(tx)
-        .unwrap();
-    let table = tx.commit(&rest_catalog).await.unwrap();
+    let table = append(&rest_catalog, &table, "b.parquet").await;
     let second = table.metadata().current_snapshot_id().unwrap();
     assert_ne!(second, first);
-    assert_eq!(tagged_snapshot_id(&table, "v1"), Some(first));
+    assert_eq!(ref_snapshot_id(&table, "v1"), Some(first));
 
     let tx = Transaction::new(&table);
     let tx = tx
@@ -115,11 +125,87 @@ async fn test_tag_lifecycle() {
         .unwrap();
     tx.commit(&rest_catalog).await.unwrap();
     let table = rest_catalog.load_table(&ident).await.unwrap();
-    assert_eq!(tagged_snapshot_id(&table, "v1"), Some(second));
+    assert_eq!(ref_snapshot_id(&table, "v1"), Some(second));
 
     let tx = Transaction::new(&table);
     let tx = tx.manage_snapshots().remove_tag("v1").apply(tx).unwrap();
     tx.commit(&rest_catalog).await.unwrap();
     let table = rest_catalog.load_table(&ident).await.unwrap();
-    assert_eq!(tagged_snapshot_id(&table, "v1"), None);
+    assert_eq!(ref_snapshot_id(&table, "v1"), None);
+}
+
+#[tokio::test]
+async fn test_branch_lifecycle() {
+    let (rest_catalog, table) = catalog_and_table().await;
+    let ident = table.identifier().clone();
+
+    let table = append(&rest_catalog, &table, "a.parquet").await;
+    let first = table.metadata().current_snapshot_id().unwrap();
+
+    let tx = Transaction::new(&table);
+    let tx = tx
+        .manage_snapshots()
+        .create_branch("audit", SnapshotTarget::Ref(MAIN_BRANCH.to_string()))
+        .set_min_snapshots_to_keep("audit", 2)
+        .apply(tx)
+        .unwrap();
+    tx.commit(&rest_catalog).await.unwrap();
+    let table = rest_catalog.load_table(&ident).await.unwrap();
+    assert_eq!(ref_snapshot_id(&table, "audit"), Some(first));
+
+    let table = append(&rest_catalog, &table, "b.parquet").await;
+    let second = table.metadata().current_snapshot_id().unwrap();
+    assert_eq!(ref_snapshot_id(&table, "audit"), Some(first));
+
+    let tx = Transaction::new(&table);
+    let tx = tx
+        .manage_snapshots()
+        .fast_forward_branch("audit", SnapshotTarget::Ref(MAIN_BRANCH.to_string()))
+        .apply(tx)
+        .unwrap();
+    tx.commit(&rest_catalog).await.unwrap();
+    let table = rest_catalog.load_table(&ident).await.unwrap();
+    assert_eq!(ref_snapshot_id(&table, "audit"), Some(second));
+
+    let tx = Transaction::new(&table);
+    let tx = tx
+        .manage_snapshots()
+        .replace_branch(MAIN_BRANCH, SnapshotTarget::Snapshot(first))
+        .apply(tx)
+        .unwrap();
+    tx.commit(&rest_catalog).await.unwrap();
+    let table = rest_catalog.load_table(&ident).await.unwrap();
+    assert_eq!(table.metadata().current_snapshot_id(), Some(first));
+
+    let tx = Transaction::new(&table);
+    let tx = tx
+        .manage_snapshots()
+        .rename_branch("audit", "released")
+        .apply(tx)
+        .unwrap();
+    tx.commit(&rest_catalog).await.unwrap();
+    let table = rest_catalog.load_table(&ident).await.unwrap();
+    assert_eq!(
+        (
+            table.metadata().refs().get("audit"),
+            table.metadata().refs().get("released")
+        ),
+        (
+            None,
+            Some(&SnapshotReference::new(
+                second,
+                SnapshotRetention::branch(Some(2), None, None)
+            ))
+        )
+    );
+
+    let tx = Transaction::new(&table);
+    let tx = tx
+        .manage_snapshots()
+        .remove_branch("released")
+        .apply(tx)
+        .unwrap();
+    tx.commit(&rest_catalog).await.unwrap();
+    let table = rest_catalog.load_table(&ident).await.unwrap();
+    assert_eq!(ref_snapshot_id(&table, "released"), None);
 }
