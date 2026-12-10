@@ -874,7 +874,9 @@ impl Catalog for GlueCatalog {
         let current_metadata_location = current_table.metadata_location_result()?.to_string();
         let base_metadata = current_table.metadata_ref();
 
-        let staged_table = commit.apply(current_table)?;
+        let staged_table = commit
+            .apply(current_table)
+            .map_err(|e| e.with_cleanable(true))?;
         let staged_metadata_location_str = staged_table.metadata_location_result()?;
         let staged_metadata_location = MetadataLocation::from_str(staged_metadata_location_str)?;
 

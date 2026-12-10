@@ -694,7 +694,9 @@ impl Catalog for S3TablesCatalog {
         let (current_table, version_token) =
             self.load_table_with_version_token(&table_ident).await?;
 
-        let staged_table = commit.apply(current_table)?;
+        let staged_table = commit
+            .apply(current_table)
+            .map_err(|e| e.with_cleanable(true))?;
         let staged_metadata_location_str = staged_table.metadata_location_result()?;
         let staged_metadata_location = MetadataLocation::from_str(staged_metadata_location_str)?;
 

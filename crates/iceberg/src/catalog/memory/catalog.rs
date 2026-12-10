@@ -409,7 +409,9 @@ impl Catalog for MemoryCatalog {
         let base_metadata = current_table.metadata_ref();
 
         // Apply TableCommit to get staged table
-        let staged_table = commit.apply(current_table)?;
+        let staged_table = commit
+            .apply(current_table)
+            .map_err(|e| e.with_cleanable(true))?;
 
         // Write table metadata to the new location
         let metadata_location =

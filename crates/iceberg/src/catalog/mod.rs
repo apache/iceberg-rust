@@ -127,11 +127,15 @@ pub trait Catalog: Debug + Sync + Send {
     ///
     /// Mark an error [cleanable](Error::with_cleanable) only when the commit
     /// was certainly not applied, for example a conflict the catalog
-    /// rejected. Errors from [`TableCommit::apply`] are already marked, so
-    /// call it before changing anything for the commit. An unmarked error is
-    /// safe: the caller keeps the files it wrote. A caller may delete the
-    /// files it wrote for a call that failed with a cleanable error; the mark
-    /// says nothing about earlier attempts of a retried commit.
+    /// rejected or a failed [`TableCommit::apply`] before anything changed.
+    /// An unmarked error is safe: the caller keeps the files it wrote. A
+    /// caller may delete the files it wrote for a call that failed with a
+    /// cleanable error; the mark says nothing about earlier attempts of a
+    /// retried commit.
+    ///
+    /// Mark an error [retryable](Error::with_retryable) only when re-running
+    /// the whole transaction is safe, that is, when this call did not apply
+    /// the commit.
     ///
     /// Return [`ErrorKind::CommitStateUnknown`] when the catalog cannot tell
     /// whether it applied the commit. Such an error is never retryable or
@@ -425,18 +429,7 @@ impl TableCommit {
     ///
     /// Returns a new [`Table`] with updated metadata,
     /// or an error if validation or application fails.
-    ///
-    /// # Errors
-    ///
-    /// Errors are marked [cleanable](Error::cleanable): `apply` changes
-    /// nothing in the catalog, so a commit that fails here was not applied,
-    /// provided the catalog calls it before changing anything for the commit.
     pub fn apply(self, table: Table) -> Result<Table> {
-        self.apply_updates(table)
-            .map_err(|error| error.with_cleanable(true))
-    }
-
-    fn apply_updates(self, table: Table) -> Result<Table> {
         // check requirements
         for requirement in self.requirements {
             requirement.check(Some(table.metadata()))?;
@@ -2510,27 +2503,29 @@ mod tests {
         );
     }
 
+    fn table_commit_test_table() -> Table {
+        let file = File::open(format!(
+            "{}/testdata/table_metadata/{}",
+            env!("CARGO_MANIFEST_DIR"),
+            "TableMetadataV2Valid.json"
+        ))
+        .unwrap();
+        let reader = BufReader::new(file);
+        let resp = serde_json::from_reader::<_, TableMetadata>(reader).unwrap();
+
+        Table::builder()
+            .metadata(resp)
+            .metadata_location("s3://bucket/test/location/metadata/00000-8a62c37d-4573-4021-952a-c0baef7d21d0.metadata.json")
+            .identifier(TableIdent::from_strs(["ns1", "test1"]).unwrap())
+            .file_io(FileIO::new_with_memory())
+            .runtime(test_runtime())
+            .build()
+            .unwrap()
+    }
+
     #[test]
     fn test_table_commit() {
-        let table = {
-            let file = File::open(format!(
-                "{}/testdata/table_metadata/{}",
-                env!("CARGO_MANIFEST_DIR"),
-                "TableMetadataV2Valid.json"
-            ))
-            .unwrap();
-            let reader = BufReader::new(file);
-            let resp = serde_json::from_reader::<_, TableMetadata>(reader).unwrap();
-
-            Table::builder()
-                .metadata(resp)
-                .metadata_location("s3://bucket/test/location/metadata/00000-8a62c37d-4573-4021-952a-c0baef7d21d0.metadata.json")
-                .identifier(TableIdent::from_strs(["ns1", "test1"]).unwrap())
-                .file_io(FileIO::new_with_memory())
-                .runtime(test_runtime())
-                .build()
-                .unwrap()
-        };
+        let table = table_commit_test_table();
 
         let updates = vec![
             TableUpdate::SetLocation {
@@ -2579,6 +2574,25 @@ mod tests {
         assert_eq!(
             updated_table.metadata().location,
             "s3://bucket/test/new_location/data",
+        );
+    }
+
+    #[test]
+    fn test_table_commit_apply_error_is_not_cleanable() {
+        let table = table_commit_test_table();
+        let table_commit = TableCommit::builder()
+            .ident(table.identifier().to_owned())
+            .updates(vec![])
+            .requirements(vec![TableRequirement::UuidMatch {
+                uuid: uuid::Uuid::nil(),
+            }])
+            .build();
+
+        let err = table_commit.apply(table).unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.cleanable()),
+            (ErrorKind::CatalogCommitConflicts, false)
         );
     }
 }
