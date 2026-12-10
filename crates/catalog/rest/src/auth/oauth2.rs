@@ -31,7 +31,7 @@ use crate::catalog::{
     REST_CATALOG_PROP_URI, RestCatalogConfig, credential_from_props, default_token_endpoint,
     explicit_headers_from_props,
 };
-use crate::client::{HttpClient, error_response_body, redacted_json_body};
+use crate::client::{HttpClient, response_parse_error};
 use crate::types::{ErrorResponse, TokenResponse};
 
 /// The manager's own OAuth2 options, which properties are merged onto.
@@ -288,17 +288,9 @@ impl ClientCredentialsConfig {
 
         let auth_res: TokenResponse = if status == StatusCode::OK {
             Ok(serde_json::from_slice(body).map_err(|e| {
-                let mut err = Error::new(
-                    ErrorKind::Unexpected,
-                    "Failed to parse response from rest catalog server!",
-                )
-                .with_context("operation", "auth")
-                .with_context("url", self.token_endpoint.clone())
-                .with_source(e);
-                if let Some(json) = redacted_json_body(body) {
-                    err = err.with_context("json", json);
-                }
-                err
+                response_parse_error(e)
+                    .with_context("operation", "auth")
+                    .with_context("url", self.token_endpoint.clone())
             })?)
         } else {
             let e: ErrorResponse = serde_json::from_slice(body).map_err(|e| {
@@ -306,7 +298,7 @@ impl ClientCredentialsConfig {
                     .with_context("code", status.to_string())
                     .with_context("operation", "auth")
                     .with_context("url", self.token_endpoint.clone())
-                    .with_context("json", error_response_body(body))
+                    .with_context("json", String::from_utf8_lossy(body))
                     .with_source(e)
             })?;
             Err(Error::from(e))
@@ -384,14 +376,15 @@ mod tests {
         );
     }
 
-    /// Returns the `Display` and `Debug` output of the error from exchanging a
-    /// credential at a token endpoint answering `status` with `body`.
-    async fn token_exchange_error(status: usize, body: &str) -> String {
+    #[tokio::test]
+    async fn test_token_response_parse_error_omits_body() {
         let mut server = mockito::Server::new_async().await;
         let mock = server
             .mock("POST", "/v1/oauth/tokens")
-            .with_status(status)
-            .with_body(body)
+            .with_status(200)
+            .with_body(
+                r#"{"access_token": "tok-leaked", "token_type": "Bearer", "expires_in": "3599"}"#,
+            )
             .create_async()
             .await;
         let manager = OAuth2Manager::new(format!("{}/v1/oauth/tokens", server.url()))
@@ -409,32 +402,16 @@ mod tests {
 
         let err = session.authenticate(&mut req).await.unwrap_err();
 
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::Unexpected,
+                "Failed to parse response from rest catalog server; the body is omitted because it may contain credentials"
+            )
+        );
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("tok-leaked"), "{text}");
+        }
         mock.assert_async().await;
-        format!("{err} {err:?}")
-    }
-
-    #[tokio::test]
-    async fn test_token_response_parse_error_redacts_access_token() {
-        let err = token_exchange_error(
-            200,
-            r#"{"access_token": "tok-leaked", "token_type": "Bearer", "expires_in": "3599"}"#,
-        )
-        .await;
-
-        assert!(!err.contains("tok-leaked"), "{err}");
-        assert!(err.contains(r#""access_token":"[REDACTED]""#), "{err}");
-        assert!(err.contains(r#""expires_in":"3599""#), "{err}");
-    }
-
-    #[tokio::test]
-    async fn test_token_error_response_keeps_error_description() {
-        let err = token_exchange_error(
-            401,
-            r#"{"error": "invalid_client", "error_description": "Client authentication failed"}"#,
-        )
-        .await;
-
-        assert!(err.contains("invalid_client"), "{err}");
-        assert!(err.contains("Client authentication failed"), "{err}");
     }
 }

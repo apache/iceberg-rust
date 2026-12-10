@@ -199,67 +199,21 @@ impl HttpClient {
 pub(crate) fn deserialize_catalog_response<R: DeserializeOwned>(
     response: HttpResponse,
 ) -> Result<R> {
-    let bytes = response.body();
-
-    serde_json::from_slice::<R>(bytes).map_err(|e| {
-        let mut err = Error::new(
-            ErrorKind::Unexpected,
-            "Failed to parse response from rest catalog server",
-        )
-        .with_source(e);
-        // A body that isn't JSON can't be redacted, so it's left out.
-        if let Some(json) = redacted_json_body(bytes) {
-            err = err.with_context("json", json);
-        }
-        err
-    })
+    serde_json::from_slice::<R>(response.body()).map_err(response_parse_error)
 }
 
-/// Returns the JSON in `bytes` with every value that may be a secret replaced
-/// by `[REDACTED]`, or `None` if `bytes` is not JSON.
+/// Returns the error for a successful response whose body failed to parse.
 ///
-/// The values replaced are those under property maps, such as the `config`
-/// that carries vended storage credentials, and under keys naming a token,
-/// secret, password or credential. Keys and all other values are kept.
-pub(crate) fn redacted_json_body(bytes: &[u8]) -> Option<String> {
-    let mut value = serde_json::from_slice(bytes).ok()?;
-    redact_json_value(&mut value, false);
-    Some(value.to_string())
-}
-
-/// Returns an error response's body for an error context: redacted if it is
-/// JSON, and as text otherwise so that an HTML or plain-text error page stays
-/// readable.
-pub(crate) fn error_response_body(bytes: &[u8]) -> String {
-    redacted_json_body(bytes).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
-}
-
-/// Returns true if the values under the JSON object key may be secrets.
-fn is_sensitive_body_key(key: &str) -> bool {
-    let key_lower = key.to_lowercase();
-    matches!(
-        key_lower.as_str(),
-        "config" | "defaults" | "overrides" | "properties"
-    ) || ["token", "secret", "password", "credential"]
-        .iter()
-        .any(|pattern| key_lower.contains(pattern))
-}
-
-fn redact_json_value(value: &mut serde_json::Value, redact: bool) {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (key, value) in map {
-                redact_json_value(value, redact || is_sensitive_body_key(key));
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                redact_json_value(value, redact);
-            }
-        }
-        _ if redact => *value = serde_json::Value::String("[REDACTED]".to_string()),
-        _ => {}
-    }
+/// The body is left out of the error because it may carry credentials, such
+/// as the storage credentials a `loadTable` response vends or the token a
+/// token endpoint issues, and redacting them by key name can't be made
+/// complete.
+pub(crate) fn response_parse_error(source: serde_json::Error) -> Error {
+    Error::new(
+        ErrorKind::Unexpected,
+        "Failed to parse response from rest catalog server; the body is omitted because it may contain credentials",
+    )
+    .with_source(source)
 }
 
 /// Returns true if the header may carry a secret (matched by substring, so
@@ -326,13 +280,11 @@ pub(crate) fn deserialize_unexpected_catalog_error(
     if bytes.is_empty() {
         return err;
     }
-    err.with_context("json", error_response_body(bytes))
+    err.with_context("json", String::from_utf8_lossy(bytes))
 }
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-
     use super::*;
 
     #[derive(Debug)]
@@ -426,99 +378,6 @@ mod tests {
         assert!(err.contains("abc123"), "{err}");
         assert!(err.contains("nope"), "{err}");
         assert!(!err.contains("leaked"), "{err}");
-    }
-
-    #[rstest]
-    #[case::json_body(
-        r#"{"config": {"s3.secret-access-key": "vended-secret-key"}}"#,
-        r#"{"config":{"s3.secret-access-key":"[REDACTED]"}}"#
-    )]
-    #[case::text_body("<html>502 Bad Gateway</html>", "<html>502 Bad Gateway</html>")]
-    fn test_unexpected_error_redacts_json_body_and_keeps_text_body(
-        #[case] body: &str,
-        #[case] expected: &str,
-    ) {
-        let response = HttpResponse::new(
-            http::StatusCode::CREATED,
-            HeaderMap::new(),
-            body.as_bytes().to_vec(),
-        );
-
-        let err = deserialize_unexpected_catalog_error(response, false).to_string();
-
-        assert!(err.contains(&format!("json: {expected}")), "{err}");
-    }
-
-    #[test]
-    fn test_parse_error_omits_body_that_is_not_json() {
-        let response = HttpResponse::new(
-            http::StatusCode::OK,
-            HeaderMap::new(),
-            br#"{"config": {"s3.secret-access-key": "vended-secret-key""#.to_vec(),
-        );
-
-        let err =
-            deserialize_catalog_response::<crate::types::LoadTableResult>(response).unwrap_err();
-
-        for text in [err.to_string(), format!("{err:?}")] {
-            assert!(!text.contains("vended-secret-key"), "{text}");
-        }
-    }
-
-    #[test]
-    fn test_redacted_json_body_redacts_values_that_may_be_secrets() {
-        let body = serde_json::json!({
-            "metadata-location": "s3://warehouse/ns/t/metadata/00000.metadata.json",
-            "metadata": {
-                "format-version": 4,
-                "fields": [{"id": 1, "name": "m", "type": {
-                    "type": "map", "key-id": 2, "key": "string", "value-id": 3, "value": "geometry"
-                }}],
-                "properties": {"owner": "alice"}
-            },
-            "config": {"s3.secret-access-key": "vended-secret-key"},
-            "storage-credentials": [{
-                "prefix": "s3://warehouse/ns/t",
-                "config": {"gcs.oauth2.token": "vended-gcs-token"}
-            }],
-            "defaults": {"credential": "client:secret"},
-            "overrides": {"rest-page-size": 100},
-            "access_token": "tok",
-            "Client-Secret": "secret",
-            "password": ["hunter2"],
-            "expires_in": 3599,
-            "error": {"message": "Table does not exist", "type": "NoSuchTableException", "code": 404}
-        });
-
-        let redacted: serde_json::Value =
-            serde_json::from_str(&redacted_json_body(body.to_string().as_bytes()).unwrap())
-                .unwrap();
-
-        assert_eq!(
-            redacted,
-            serde_json::json!({
-                "metadata-location": "s3://warehouse/ns/t/metadata/00000.metadata.json",
-                "metadata": {
-                    "format-version": 4,
-                    "fields": [{"id": 1, "name": "m", "type": {
-                        "type": "map", "key-id": 2, "key": "string", "value-id": 3, "value": "geometry"
-                    }}],
-                    "properties": {"owner": "[REDACTED]"}
-                },
-                "config": {"s3.secret-access-key": "[REDACTED]"},
-                "storage-credentials": [{
-                    "prefix": "[REDACTED]",
-                    "config": {"gcs.oauth2.token": "[REDACTED]"}
-                }],
-                "defaults": {"credential": "[REDACTED]"},
-                "overrides": {"rest-page-size": "[REDACTED]"},
-                "access_token": "[REDACTED]",
-                "Client-Secret": "[REDACTED]",
-                "password": ["[REDACTED]"],
-                "expires_in": 3599,
-                "error": {"message": "Table does not exist", "type": "NoSuchTableException", "code": 404}
-            })
-        );
     }
 
     #[tokio::test]

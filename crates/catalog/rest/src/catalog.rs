@@ -3789,14 +3789,16 @@ mod tests {
             .await
             .unwrap_err();
 
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::Unexpected,
+                "Failed to parse response from rest catalog server; the body is omitted because it may contain credentials"
+            )
+        );
         for text in [err.to_string(), format!("{err:?}")] {
             assert!(!text.contains("vended-secret-key"), "{text}");
             assert!(!text.contains("vended-session-token"), "{text}");
-            assert!(
-                text.contains(r#""s3.secret-access-key":"[REDACTED]""#),
-                "{text}"
-            );
-            assert!(text.contains("metadata-location"), "{text}");
         }
         load.assert_async().await;
     }
