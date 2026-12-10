@@ -17,7 +17,9 @@
 
 //! Filtering manifests read into Arrow by a scan's row filter.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::str::from_utf8;
 use std::sync::Arc;
 
 use arrow_arith::boolean::{and, is_null, not, or};
@@ -30,6 +32,7 @@ use arrow_array::{
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_ord::cmp::{gt, gt_eq, lt, lt_eq};
 use arrow_schema::ArrowError;
+use arrow_select::nullif::nullif;
 use arrow_select::take::take;
 use fnv::FnvHashSet;
 use typed_builder::TypedBuilder;
@@ -96,13 +99,7 @@ pub struct ManifestFilter {
     case_sensitive: bool,
     /// The filter projected to each spec's partition values, by spec ID.
     #[builder(setter(skip), default)]
-    partition_filters: HashMap<i32, PartitionFilter>,
-}
-
-#[derive(Debug)]
-struct PartitionFilter {
-    field_count: usize,
-    filter: BoundPredicate,
+    partition_filters: HashMap<i32, BoundPredicate>,
 }
 
 impl From<ManifestFilter> for Result<ManifestFilter> {
@@ -113,29 +110,28 @@ impl From<ManifestFilter> for Result<ManifestFilter> {
             manifest_filter.schema.clone(),
             manifest_filter.case_sensitive,
         )?;
+        let mut partition_filters = HashMap::with_capacity(manifest_filter.partition_specs.len());
         for spec in &manifest_filter.partition_specs {
-            let partition_filter = PartitionFilter {
-                field_count: spec.fields().len(),
-                // A spec that references a dropped source column can't prune, as
-                // in `TableScan`.
-                filter: project_partition_filter(
-                    &manifest_filter.schema,
-                    spec,
-                    &filter,
-                    manifest_filter.case_sensitive,
-                )?
-                .unwrap_or(BoundPredicate::AlwaysTrue),
-            };
-            let previous = manifest_filter
-                .partition_filters
-                .insert(spec.spec_id(), partition_filter);
-            if previous.is_some() {
+            // A spec that references a dropped source column can't prune, as in
+            // `TableScan`.
+            let partition_filter = project_partition_filter(
+                &manifest_filter.schema,
+                spec,
+                &filter,
+                manifest_filter.case_sensitive,
+            )?
+            .unwrap_or(BoundPredicate::AlwaysTrue);
+            if partition_filters
+                .insert(spec.spec_id(), partition_filter)
+                .is_some()
+            {
                 return Err(invalid_data!(
                     "duplicate partition spec ID {}",
                     spec.spec_id()
                 ));
             }
         }
+        manifest_filter.partition_filters = partition_filters;
         Ok(manifest_filter)
     }
 }
@@ -144,12 +140,15 @@ impl ManifestFilter {
     /// Returns true for each manifest in `batch` that may contain rows matching
     /// the filter, judged by its partition summaries.
     ///
+    /// Unlike `TableScan`, this evaluates delete manifests without added or
+    /// existing files, so their errors below are reported too.
+    ///
     /// # Errors
     ///
     /// Returns an error if `batch` doesn't have the schema that
     /// [`read_manifest_list`](crate::arrow::read_manifest_list) returns, if a
-    /// manifest's partition spec isn't one the filter was built with, or if its
-    /// partition summaries don't match the spec.
+    /// manifest's partition spec isn't one the filter was built with, or if the
+    /// filter reads a partition summary that is missing or doesn't decode.
     pub fn manifest_list_mask(&self, batch: &RecordBatch) -> Result<BooleanArray> {
         let spec_ids = column(batch, "partition_spec_id")?
             .as_primitive_opt::<Int32Type>()
@@ -166,8 +165,8 @@ impl ManifestFilter {
             if spec_ids.is_null(row) {
                 return Err(invalid_data!("manifest has no partition_spec_id"));
             }
-            // `TableScan` looks up every manifest's spec, including manifests
-            // without partition summaries.
+            // `TableScan` looks up the spec of every manifest it evaluates,
+            // including manifests without partition summaries.
             let spec_id = spec_ids.value(row);
             if !self.partition_filters.contains_key(&spec_id) {
                 return Err(invalid_data!("no partition spec with ID {spec_id}"));
@@ -184,26 +183,22 @@ impl ManifestFilter {
                 .partition_filters
                 .get(&spec_id)
                 .ok_or_else(|| invalid_data!("no partition spec with ID {spec_id}"))?;
-            let mut starts = Vec::with_capacity(rows.len());
-            for &row in &rows {
-                let length = usize::try_from(partitions.value_length(row))?;
-                if length != partition_filter.field_count {
-                    return Err(invalid_data!(
-                        "manifest has {length} partition summaries but partition spec {spec_id} has {} fields",
-                        partition_filter.field_count
-                    ));
-                }
-                starts.push(partitions.value_offsets()[row]);
-            }
-            if matches!(partition_filter.filter, BoundPredicate::AlwaysTrue) {
+            if matches!(partition_filter, BoundPredicate::AlwaysTrue) {
                 continue;
             }
             let mut visitor = SummaryVisitor {
                 summaries: &summaries,
-                starts,
+                starts: rows
+                    .iter()
+                    .map(|&row| partitions.value_offsets()[row])
+                    .collect(),
+                lengths: rows
+                    .iter()
+                    .map(|&row| partitions.value_length(row))
+                    .collect(),
                 fields: HashMap::new(),
             };
-            let spec_mask = visit(&mut visitor, &partition_filter.filter)?;
+            let spec_mask = visit(&mut visitor, partition_filter)?;
             for (index, row) in rows.into_iter().enumerate() {
                 mask.set_bit(row, spec_mask.value(index));
             }
@@ -263,17 +258,29 @@ struct FieldSummaries {
     contains_nan: BooleanArray,
     lower_bound: BinaryArray,
     upper_bound: BinaryArray,
-    /// The bounds decoded into arrays that order values the way `Datum` does.
-    lower: ArrayRef,
-    upper: ArrayRef,
-    is_floating: bool,
+    field_type: PrimitiveType,
+    /// The bounds decoded by `decode_bounds` when a comparison first reads
+    /// them, as `ManifestEvaluator` decodes only the bound it compares.
+    lower: OnceCell<ArrayRef>,
+    upper: OnceCell<ArrayRef>,
 }
 
 impl FieldSummaries {
+    fn lower(&self) -> Result<&ArrayRef> {
+        decoded(&self.lower, &self.lower_bound, &self.field_type)
+    }
+
+    fn upper(&self) -> Result<&ArrayRef> {
+        decoded(&self.upper, &self.upper_bound, &self.field_type)
+    }
+
     /// Whether every partition value is null, as in `ManifestEvaluator`.
     fn are_all_null(&self) -> Result<BooleanArray> {
         let all_null = and(&self.contains_null, &is_null(&self.lower_bound)?)?;
-        if self.is_floating {
+        if matches!(
+            self.field_type,
+            PrimitiveType::Float | PrimitiveType::Double
+        ) {
             // NaN values have no bounds either, so a float field is all null
             // only if it's known to contain no NaN.
             let no_nan = null_as_false(&not(&self.contains_nan)?);
@@ -285,10 +292,11 @@ impl FieldSummaries {
 }
 
 /// Evaluates a partition filter over the summaries of the manifests whose
-/// summaries start at `starts`.
+/// summaries start at `starts` and have `lengths`.
 struct SummaryVisitor<'a> {
     summaries: &'a SummaryColumns<'a>,
     starts: Vec<i32>,
+    lengths: Vec<i32>,
     /// Summaries by partition field position, taken when a predicate first
     /// references the field.
     fields: HashMap<usize, FieldSummaries>,
@@ -307,7 +315,13 @@ impl SummaryVisitor<'_> {
             let indices = Int32Array::from(
                 self.starts
                     .iter()
-                    .map(|start| {
+                    .zip(&self.lengths)
+                    .map(|(start, &length)| {
+                        if offset >= length {
+                            return Err(invalid_data!(
+                                "manifest has {length} partition summaries, but the filter reads partition field {position}"
+                            ));
+                        }
                         start
                             .checked_add(offset)
                             .ok_or_else(|| invalid_data!("partition summary index overflows"))
@@ -320,16 +334,14 @@ impl SummaryVisitor<'_> {
             let take_binary = |array: &BinaryArray| -> Result<BinaryArray> {
                 Ok(take(array, &indices, None)?.as_binary::<i32>().clone())
             };
-            let lower_bound = take_binary(self.summaries.lower_bound)?;
-            let upper_bound = take_binary(self.summaries.upper_bound)?;
             let summaries = FieldSummaries {
                 contains_null: null_as_false(&take_boolean(self.summaries.contains_null)?),
                 contains_nan: take_boolean(self.summaries.contains_nan)?,
-                lower: decode_bounds(&lower_bound, field_type)?,
-                upper: decode_bounds(&upper_bound, field_type)?,
-                lower_bound,
-                upper_bound,
-                is_floating: matches!(field_type, PrimitiveType::Float | PrimitiveType::Double),
+                lower_bound: take_binary(self.summaries.lower_bound)?,
+                upper_bound: take_binary(self.summaries.upper_bound)?,
+                field_type: field_type.clone(),
+                lower: OnceCell::new(),
+                upper: OnceCell::new(),
             };
             self.fields.insert(position, summaries);
         }
@@ -406,7 +418,7 @@ impl BoundPredicateVisitor for SummaryVisitor<'_> {
         _: &BoundPredicate,
     ) -> Result<BooleanArray> {
         let literal = literal_scalar(datum)?;
-        compare(lt, &self.field(reference)?.lower, &literal)
+        compare(lt, self.field(reference)?.lower()?, &literal)
     }
 
     fn less_than_or_eq(
@@ -416,7 +428,7 @@ impl BoundPredicateVisitor for SummaryVisitor<'_> {
         _: &BoundPredicate,
     ) -> Result<BooleanArray> {
         let literal = literal_scalar(datum)?;
-        compare(lt_eq, &self.field(reference)?.lower, &literal)
+        compare(lt_eq, self.field(reference)?.lower()?, &literal)
     }
 
     fn greater_than(
@@ -426,7 +438,7 @@ impl BoundPredicateVisitor for SummaryVisitor<'_> {
         _: &BoundPredicate,
     ) -> Result<BooleanArray> {
         let literal = literal_scalar(datum)?;
-        compare(gt, &self.field(reference)?.upper, &literal)
+        compare(gt, self.field(reference)?.upper()?, &literal)
     }
 
     fn greater_than_or_eq(
@@ -436,7 +448,7 @@ impl BoundPredicateVisitor for SummaryVisitor<'_> {
         _: &BoundPredicate,
     ) -> Result<BooleanArray> {
         let literal = literal_scalar(datum)?;
-        compare(gt_eq, &self.field(reference)?.upper, &literal)
+        compare(gt_eq, self.field(reference)?.upper()?, &literal)
     }
 
     fn eq(
@@ -447,10 +459,19 @@ impl BoundPredicateVisitor for SummaryVisitor<'_> {
     ) -> Result<BooleanArray> {
         let literal = literal_scalar(datum)?;
         let field = self.field(reference)?;
-        Ok(and(
-            &compare(lt_eq, &field.lower, &literal)?,
-            &compare(gt_eq, &field.upper, &literal)?,
-        )?)
+        // `ManifestEvaluator` reads neither bound of a manifest missing one,
+        // and reads the upper bound only if the lower bound doesn't rule the
+        // literal out.
+        let lower = decode_bounds(
+            &null_where(&field.lower_bound, &is_null(&field.upper_bound)?)?,
+            &field.field_type,
+        )?;
+        let might_match_lower = compare(lt_eq, &lower, &literal)?;
+        let upper = decode_bounds(
+            &null_where(&field.upper_bound, &not(&might_match_lower)?)?,
+            &field.field_type,
+        )?;
+        compare(gt_eq, &upper, &literal)
     }
 
     fn not_eq(
@@ -537,13 +558,20 @@ impl BoundPredicateVisitor for SummaryVisitor<'_> {
         if literals.len() > IN_PREDICATE_LIMIT || out_of_range {
             return Ok(has_lower);
         }
+        let lower = field.lower()?;
+        // `ManifestEvaluator` doesn't read the upper bound of a manifest without
+        // a lower bound.
+        let upper = decode_bounds(
+            &null_where(&field.upper_bound, &not(&has_lower)?)?,
+            &field.field_type,
+        )?;
         let no_upper = is_null(&field.upper_bound)?;
         let mut any_inside = BooleanArray::new(BooleanBuffer::new_unset(has_lower.len()), None);
         for literal in literals {
             let literal = literal_scalar(literal)?;
             let inside = and(
-                &compare(lt_eq, &field.lower, &literal)?,
-                &or(&no_upper, &compare(gt_eq, &field.upper, &literal)?)?,
+                &compare(lt_eq, lower, &literal)?,
+                &or(&no_upper, &compare(gt_eq, &upper, &literal)?)?,
             )?;
             any_inside = or(&any_inside, &inside)?;
         }
@@ -588,10 +616,31 @@ fn string_literal<'a>(datum: &'a Datum, message: &str) -> Result<&'a [u8]> {
     }
 }
 
+/// Returns `bounds` with null where `mask` is true, so `decode_bounds` skips
+/// those bounds.
+fn null_where(bounds: &BinaryArray, mask: &BooleanArray) -> Result<BinaryArray> {
+    // `nullif` returns an array of its input's type.
+    Ok(nullif(bounds, mask)?.as_binary::<i32>().clone())
+}
+
+/// Returns the bounds in `cell`, decoding them on first use.
+fn decoded<'a>(
+    cell: &'a OnceCell<ArrayRef>,
+    bounds: &BinaryArray,
+    field_type: &PrimitiveType,
+) -> Result<&'a ArrayRef> {
+    if let Some(decoded) = cell.get() {
+        return Ok(decoded);
+    }
+    let decoded = decode_bounds(bounds, field_type)?;
+    Ok(cell.get_or_init(|| decoded))
+}
+
 /// Decodes binary single-value serialized bounds the way
 /// `Datum::try_from_bytes` does, into an array that Arrow orders the way
 /// `Datum` does. Both order floats by IEEE 754 `totalOrder`. Strings, binary,
-/// fixed, and uuid compare bytewise, so their bounds stay as they are.
+/// fixed, and uuid compare bytewise, so their bounds stay as they are once
+/// strings are checked for UTF-8 and uuids for length.
 fn decode_bounds(bounds: &BinaryArray, field_type: &PrimitiveType) -> Result<ArrayRef> {
     fn decode<T, A: FromIterator<Option<T>>>(
         bounds: &BinaryArray,
@@ -643,10 +692,21 @@ fn decode_bounds(bounds: &BinaryArray, field_type: &PrimitiveType) -> Result<Arr
             i128_from_be_bytes(bytes)
                 .ok_or_else(|| invalid_data!("Can't convert bytes to i128: {bytes:?}"))
         })?),
-        PrimitiveType::String
-        | PrimitiveType::Uuid
-        | PrimitiveType::Fixed(_)
-        | PrimitiveType::Binary => Arc::new(bounds.clone()),
+        PrimitiveType::String => {
+            for bound in bounds.iter().flatten() {
+                from_utf8(bound).map_err(|error| {
+                    invalid_data!("partition summary bound is not valid UTF-8: {error}")
+                })?;
+            }
+            Arc::new(bounds.clone())
+        }
+        PrimitiveType::Uuid => {
+            for bound in bounds.iter().flatten() {
+                <[u8; 16]>::try_from(bound)?;
+            }
+            Arc::new(bounds.clone())
+        }
+        PrimitiveType::Fixed(_) | PrimitiveType::Binary => Arc::new(bounds.clone()),
         PrimitiveType::Unknown | PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) => {
             return Err(Error::new(
                 ErrorKind::FeatureUnsupported,
@@ -802,6 +862,10 @@ mod tests {
         AllNull,
         AllNan,
         NanUnknown,
+        LowerOnly,
+        UpperOnly,
+        AllNullNanUnknown,
+        NullAndNan,
     }
 
     fn field_summary(summary: Summary, lower: &Datum, upper: &Datum) -> FieldSummary {
@@ -817,6 +881,10 @@ mod tests {
             Summary::AllNull => (true, Some(false), (None, None)),
             Summary::AllNan => (false, Some(true), (None, None)),
             Summary::NanUnknown => (false, None, bounds()),
+            Summary::LowerOnly => (false, Some(false), (bounds().0, None)),
+            Summary::UpperOnly => (false, Some(false), (None, bounds().1)),
+            Summary::AllNullNanUnknown => (true, None, (None, None)),
+            Summary::NullAndNan => (true, Some(true), (None, None)),
         };
         FieldSummary {
             contains_null,
@@ -843,6 +911,10 @@ mod tests {
             Summary::AllNull,
             Summary::AllNan,
             Summary::NanUnknown,
+            Summary::LowerOnly,
+            Summary::UpperOnly,
+            Summary::AllNullNanUnknown,
+            Summary::NullAndNan,
         ];
         let identity_columns = partition_specs()[0]
             .fields()
@@ -1169,8 +1241,8 @@ mod tests {
         assert!(error.message().contains(message), "{error}");
     }
 
-    /// `TableScan` looks up the spec of every manifest, with or without
-    /// partition summaries.
+    /// `TableScan` looks up the spec of every manifest it evaluates, with or
+    /// without partition summaries.
     #[tokio::test]
     async fn test_unknown_partition_spec_is_an_error() {
         let batch = manifest_list_batch(FormatVersion::V2, vec![
@@ -1190,14 +1262,277 @@ mod tests {
         );
     }
 
+    /// Bounded summaries for spec 0's identity fields, in spec order.
+    fn identity_summaries() -> Vec<FieldSummary> {
+        partition_specs()[0]
+            .fields()
+            .iter()
+            .map(|field| {
+                let values = values(field.name.trim_end_matches("_identity"));
+                field_summary(Summary::Bounded, &values[1], &values[3])
+            })
+            .collect()
+    }
+
+    async fn assert_masks_are_data_invalid(
+        manifests: Vec<ManifestFile>,
+        predicates: Vec<Predicate>,
+        message: &str,
+    ) {
+        let batch = manifest_list_batch(FormatVersion::V2, manifests).await;
+        for predicate in predicates {
+            let filter = ManifestFilter::builder()
+                .schema(table_schema())
+                .partition_specs(partition_specs())
+                .filter(predicate.clone())
+                .build()
+                .unwrap();
+            match filter.manifest_list_mask(&batch) {
+                Ok(mask) => panic!("{predicate}: expected an error, got {mask:?}"),
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::DataInvalid, "{predicate}: {error}");
+                    assert!(error.message().contains(message), "{predicate}: {error}");
+                }
+            }
+        }
+    }
+
+    /// A manifest's summaries need to match its spec only where the filter
+    /// reads them. `ManifestEvaluator` ignores extra summaries.
     #[tokio::test]
-    async fn test_wrong_number_of_summaries_is_an_error() {
-        let summaries = transformed_bounds()[..2]
+    async fn test_summary_count_mismatch_fails_only_filters_that_read_a_missing_summary() {
+        let summaries = transformed_bounds()
             .iter()
             .map(|(lower, upper)| field_summary(Summary::Bounded, lower, upper))
-            .collect();
+            .collect::<Vec<_>>();
+        let fewer = manifest("fewer", 1, Some(summaries[..2].to_vec()));
+        let more = manifest(
+            "more",
+            1,
+            Some([summaries.clone(), vec![summaries[0].clone()]].concat()),
+        );
+        // `day(ts)` is spec 1's third field.
+        let reads_third_field = Reference::new("ts").less_than(Datum::timestamp_micros(1000));
+
+        let pruned = assert_masks_match_manifest_evaluator(
+            &table_schema(),
+            &partition_specs(),
+            vec![fewer.clone(), more.clone()],
+            vec![
+                // `bucket[4](i)` projects `<` to always true.
+                Reference::new("i").less_than(Datum::int(10)),
+                Reference::new("s").equal_to(Datum::string("abc")),
+                Reference::new("s").equal_to(Datum::string("b")),
+            ],
+            FormatVersion::V2,
+            true,
+        )
+        .await;
+        assert!(pruned > 0);
+        assert_masks_match_manifest_evaluator(
+            &table_schema(),
+            &partition_specs(),
+            vec![more],
+            vec![reads_third_field.clone()],
+            FormatVersion::V2,
+            true,
+        )
+        .await;
+        assert_masks_are_data_invalid(
+            vec![fewer],
+            vec![reads_third_field],
+            "manifest has 2 partition summaries, but the filter reads partition field 2",
+        )
+        .await;
+    }
+
+    /// A bound that doesn't decode fails only the comparisons that read it, as
+    /// in `ManifestEvaluator`.
+    #[tokio::test]
+    async fn test_malformed_bound_fails_only_comparisons_that_read_it() {
+        let i = || Reference::new("i");
+        let read_neither = || {
+            vec![
+                i().is_null(),
+                i().is_not_null(),
+                i().not_equal_to(Datum::int(15)),
+                i().is_not_in([Datum::int(15), Datum::int(16)]),
+                i().is_in((1000..=1200).map(Datum::int)),
+                Reference::new("l").less_than(Datum::long(15)),
+            ]
+        };
+        // `i` is spec 0's first field. An int bound has 4 bytes.
+        let malformed = || Some(vec![1, 2, 3].into());
+
+        let mut summaries = identity_summaries();
+        summaries[0].lower_bound = malformed();
+        let bad_lower = vec![manifest("bad-lower", 0, Some(summaries))];
+        let mut read_upper = read_neither();
+        read_upper.extend([
+            i().greater_than(Datum::int(15)),
+            i().greater_than_or_equal_to(Datum::int(15)),
+        ]);
+        assert_masks_match_manifest_evaluator(
+            &table_schema(),
+            &partition_specs(),
+            bad_lower.clone(),
+            read_upper,
+            FormatVersion::V2,
+            true,
+        )
+        .await;
+        assert_masks_are_data_invalid(
+            bad_lower,
+            vec![
+                i().less_than(Datum::int(15)),
+                i().less_than_or_equal_to(Datum::int(15)),
+                i().equal_to(Datum::int(15)),
+                i().is_in([Datum::int(15), Datum::int(16)]),
+            ],
+            "failed to convert byte slice to array",
+        )
+        .await;
+
+        let mut summaries = identity_summaries();
+        summaries[0].upper_bound = malformed();
+        let bad_upper = vec![manifest("bad-upper", 0, Some(summaries))];
+        let mut read_lower = read_neither();
+        read_lower.extend([
+            i().less_than(Datum::int(15)),
+            i().less_than_or_equal_to(Datum::int(15)),
+            // The lower bound, 10, rules out 5 before `=` reads the upper bound.
+            i().equal_to(Datum::int(5)),
+        ]);
+        let pruned = assert_masks_match_manifest_evaluator(
+            &table_schema(),
+            &partition_specs(),
+            bad_upper.clone(),
+            read_lower,
+            FormatVersion::V2,
+            true,
+        )
+        .await;
+        assert!(pruned > 0);
+        assert_masks_are_data_invalid(
+            bad_upper,
+            vec![
+                i().greater_than(Datum::int(15)),
+                i().greater_than_or_equal_to(Datum::int(15)),
+                i().equal_to(Datum::int(15)),
+                i().is_in([Datum::int(15), Datum::int(16)]),
+            ],
+            "failed to convert byte slice to array",
+        )
+        .await;
+    }
+
+    /// For `=`, `ManifestEvaluator` reads neither bound of a manifest missing
+    /// one. For `IN`, it doesn't read the upper bound of a manifest without a
+    /// lower bound.
+    #[tokio::test]
+    async fn test_bound_of_manifest_missing_the_other_is_not_read() {
+        let one_bound = |lower: Option<Vec<u8>>, upper: Option<Vec<u8>>| {
+            let mut summaries = identity_summaries();
+            summaries[0].lower_bound = lower.map(Into::into);
+            summaries[0].upper_bound = upper.map(Into::into);
+            summaries
+        };
+        let malformed = || Some(vec![1, 2, 3]);
+        let lower_only = manifest("lower-only", 0, Some(one_bound(malformed(), None)));
+        let upper_only = manifest("upper-only", 0, Some(one_bound(None, malformed())));
+        let i = || Reference::new("i");
+
+        let pruned = assert_masks_match_manifest_evaluator(
+            &table_schema(),
+            &partition_specs(),
+            vec![lower_only, upper_only.clone()],
+            vec![i().equal_to(Datum::int(15))],
+            FormatVersion::V2,
+            true,
+        )
+        .await;
+        assert_eq!(pruned, 2);
+        let pruned = assert_masks_match_manifest_evaluator(
+            &table_schema(),
+            &partition_specs(),
+            vec![upper_only],
+            vec![i().is_in([Datum::int(15), Datum::int(16)])],
+            FormatVersion::V2,
+            true,
+        )
+        .await;
+        assert_eq!(pruned, 1);
+    }
+
+    /// Where a comparison reads them, string bounds need to be UTF-8 and uuid
+    /// bounds 16 bytes, as `Datum::try_from_bytes` requires.
+    #[tokio::test]
+    async fn test_invalid_string_and_uuid_bounds_are_errors() {
+        let mut summaries = identity_summaries();
+        // `s` is spec 0's fifth field. 0xff never appears in UTF-8.
+        summaries[4].lower_bound = Some(vec![b'a', b'b', 0xff].into());
+        // `u` is spec 0's twelfth field.
+        summaries[11].upper_bound = Some(vec![0; 15].into());
+        let manifests = vec![manifest("m", 0, Some(summaries))];
+        let s = || Reference::new("s");
+        let u = || Reference::new("u");
+        let uuid = || Datum::uuid(Uuid::from_u128(3));
+
+        assert_masks_match_manifest_evaluator(
+            &table_schema(),
+            &partition_specs(),
+            manifests.clone(),
+            vec![
+                s().greater_than(Datum::string("abc")),
+                // `ManifestEvaluator` compares prefixes with the raw bounds.
+                s().starts_with(Datum::string("ab")),
+                s().not_starts_with(Datum::string("ab")),
+                u().less_than(uuid()),
+            ],
+            FormatVersion::V2,
+            true,
+        )
+        .await;
+        assert_masks_are_data_invalid(
+            manifests.clone(),
+            vec![s().less_than(Datum::string("abz"))],
+            "is not valid UTF-8",
+        )
+        .await;
+        assert_masks_are_data_invalid(
+            manifests,
+            vec![u().greater_than(uuid())],
+            "failed to convert byte slice to array",
+        )
+        .await;
+    }
+
+    /// `build()` finishes through the public `From` impl, which a caller can
+    /// also apply to a built filter.
+    #[test]
+    fn test_converting_a_built_filter_again() {
+        let filter = ManifestFilter::builder()
+            .schema(table_schema())
+            .partition_specs(partition_specs())
+            .filter(Reference::new("i").less_than(Datum::int(10)))
+            .build()
+            .unwrap();
+        let again: Result<ManifestFilter> = filter.into();
+        assert_eq!(again.unwrap().partition_filters.len(), 2);
+    }
+
+    /// `read_manifest_list` declares `partition_spec_id` non-nullable, but a
+    /// caller can pass any batch.
+    #[tokio::test]
+    async fn test_null_partition_spec_id_is_an_error() {
+        let batch = manifest_list_batch(FormatVersion::V2, vec![manifest("m", 0, None)]).await;
+        let index = batch.schema().index_of("partition_spec_id").unwrap();
+        let mut fields = batch.schema().fields().to_vec();
+        fields[index] = Arc::new(fields[index].as_ref().clone().with_nullable(true));
+        let mut columns = batch.columns().to_vec();
+        columns[index] = Arc::new(Int32Array::from(vec![None::<i32>]));
         let batch =
-            manifest_list_batch(FormatVersion::V2, vec![manifest("m", 1, Some(summaries))]).await;
+            RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns).unwrap();
         let filter = ManifestFilter::builder()
             .schema(table_schema())
             .partition_specs(partition_specs())
@@ -1206,30 +1541,7 @@ mod tests {
             .unwrap();
         assert_data_invalid(
             filter.manifest_list_mask(&batch),
-            "manifest has 2 partition summaries but partition spec 1 has 3 fields",
-        );
-    }
-
-    /// `ManifestEvaluator` panics on a bound that doesn't decode.
-    #[tokio::test]
-    async fn test_malformed_bound_is_an_error() {
-        let mut summaries = transformed_bounds()
-            .iter()
-            .map(|(lower, upper)| field_summary(Summary::Bounded, lower, upper))
-            .collect::<Vec<_>>();
-        // The bucket field is an int, which has 4 bytes.
-        summaries[0].lower_bound = Some(vec![1, 2, 3].into());
-        let batch =
-            manifest_list_batch(FormatVersion::V2, vec![manifest("m", 1, Some(summaries))]).await;
-        let filter = ManifestFilter::builder()
-            .schema(table_schema())
-            .partition_specs(partition_specs())
-            .filter(Reference::new("i").equal_to(Datum::int(10)))
-            .build()
-            .unwrap();
-        assert_data_invalid(
-            filter.manifest_list_mask(&batch),
-            "failed to convert byte slice to array",
+            "manifest has no partition_spec_id",
         );
     }
 
