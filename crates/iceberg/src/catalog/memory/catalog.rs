@@ -383,9 +383,10 @@ impl Catalog for MemoryCatalog {
         metadata_location: String,
     ) -> Result<Table> {
         let mut root_namespace_state = self.root_namespace_state.lock().await;
-        root_namespace_state.insert_new_table(&table_ident.clone(), metadata_location.clone())?;
-
+        // read before registering, this way a failed read does not leave the table registered
         let metadata = TableMetadata::read_from(&self.file_io, &metadata_location).await?;
+
+        root_namespace_state.insert_new_table(&table_ident.clone(), metadata_location.clone())?;
 
         let mut builder = Table::builder()
             .file_io(self.file_io.clone())
@@ -1978,6 +1979,43 @@ pub(crate) mod tests {
             loaded_table.metadata_location().unwrap().to_string(),
             metadata_location
         );
+    }
+
+    #[tokio::test]
+    async fn test_register_table_with_unreadable_metadata_does_not_register() {
+        let catalog = new_memory_catalog().await;
+        let namespace_ident = NamespaceIdent::new("test_namespace".into());
+        create_namespace(&catalog, &namespace_ident).await;
+
+        let source_table_ident = TableIdent::new(namespace_ident.clone(), "source_table".into());
+        create_table(&catalog, &source_table_ident).await;
+        let metadata_location = catalog
+            .load_table(&source_table_ident)
+            .await
+            .unwrap()
+            .metadata_location()
+            .unwrap()
+            .to_string();
+
+        let register_table_ident = TableIdent::new(namespace_ident, "register_table".into());
+        catalog
+            .register_table(
+                &register_table_ident,
+                "memory://nonexistent/metadata.json".to_string(),
+            )
+            .await
+            .unwrap_err();
+        assert!(!catalog.table_exists(&register_table_ident).await.unwrap());
+
+        let registered_table = catalog
+            .register_table(&register_table_ident, metadata_location.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            registered_table.metadata_location().unwrap(),
+            metadata_location
+        );
+        assert!(catalog.table_exists(&register_table_ident).await.unwrap());
     }
 
     #[tokio::test]
