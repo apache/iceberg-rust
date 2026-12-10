@@ -114,6 +114,11 @@ impl ObjectCache {
         Self::new_with_capacity(0)
     }
 
+    /// Returns the configured cache capacity in bytes (`0` means caching is disabled).
+    pub(crate) fn cache_size_bytes(&self) -> u64 {
+        self.cache_size_bytes
+    }
+
     /// Drops every cached entry, without initializing a cache that was never used.
     pub(crate) fn invalidate_all(&self) {
         if let Some(cache) = self.cache.get() {

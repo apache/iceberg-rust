@@ -797,10 +797,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_to_encrypted_table() {
-        let table = make_encrypted_table().await.with_metadata_location(
-            "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
-                .to_string(),
-        );
+        let table = make_encrypted_table()
+            .await
+            .into_builder()
+            .metadata_location(
+                "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json",
+            )
+            .build()
+            .unwrap();
         let refreshed_table = table.clone();
         let update_table = table.clone();
         let mut mock_catalog = MockCatalog::new();

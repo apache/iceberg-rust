@@ -43,6 +43,7 @@ pub struct TableBuilder {
     readonly: bool,
     disable_cache: bool,
     cache_size_bytes: Option<u64>,
+    object_cache: Option<Arc<ObjectCache>>,
     runtime: Option<Runtime>,
 }
 
@@ -57,6 +58,7 @@ impl TableBuilder {
             readonly: false,
             disable_cache: false,
             cache_size_bytes: None,
+            object_cache: None,
             runtime: None,
         }
     }
@@ -82,6 +84,7 @@ impl TableBuilder {
     /// required - passes in the TableIdent to use for the Table
     pub fn identifier(mut self, identifier: TableIdent) -> Self {
         self.identifier = Some(identifier);
+        self.object_cache = None;
         self
     }
 
@@ -96,12 +99,14 @@ impl TableBuilder {
     /// get cached.
     pub fn disable_cache(mut self) -> Self {
         self.disable_cache = true;
+        self.object_cache = None;
         self
     }
 
     /// optionally set a non-default metadata cache size
     pub fn cache_size_bytes(mut self, cache_size_bytes: u64) -> Self {
         self.cache_size_bytes = Some(cache_size_bytes);
+        self.object_cache = None;
         self
     }
 
@@ -132,6 +137,7 @@ impl TableBuilder {
             readonly,
             disable_cache,
             cache_size_bytes,
+            object_cache,
             runtime,
         } = self;
 
@@ -162,7 +168,9 @@ impl TableBuilder {
         let encryption_manager =
             EncryptionManager::from_table_metadata(kms_client.as_ref(), &metadata)?;
 
-        let object_cache = if disable_cache {
+        let object_cache = if let Some(object_cache) = object_cache {
+            object_cache
+        } else if disable_cache {
             Arc::new(ObjectCache::with_disabled_cache())
         } else if let Some(cache_size_bytes) = cache_size_bytes {
             Arc::new(ObjectCache::new_with_capacity(cache_size_bytes))
@@ -197,26 +205,6 @@ pub struct Table {
 }
 
 impl Table {
-    /// Sets the [`Table`] metadata and returns an updated instance with the new metadata applied.
-    pub(crate) fn with_metadata(mut self, metadata: TableMetadataRef) -> Result<Self> {
-        // The new metadata may hold keys the old manager doesn't, such as keys
-        // another writer committed.
-        let encryption_manager = EncryptionManager::from_table_metadata(
-            self.encryption_manager.as_ref().map(|em| em.kms_client()),
-            &metadata,
-        )?;
-        self.encryption_manager = encryption_manager;
-        self.metadata = metadata;
-        Ok(self)
-    }
-
-    /// Sets the [`Table`] metadata location and returns an updated instance.
-    #[cfg(test)]
-    pub(crate) fn with_metadata_location(mut self, metadata_location: String) -> Self {
-        self.metadata_location = Some(metadata_location);
-        self
-    }
-
     /// Returns this table bound to `runtime`, sharing its manifest cache.
     ///
     /// Tasks such as scan planning and reads are spawned on `runtime`. A table rebuilt
@@ -249,6 +237,7 @@ impl Table {
             readonly: self.readonly,
             disable_cache,
             cache_size_bytes,
+            object_cache: Some(self.object_cache),
             runtime: Some(self.runtime),
         }
     }
@@ -743,6 +732,7 @@ mod tests {
             .build()
             .unwrap();
 
+        let original_cache = Arc::clone(&custom_cache_table.object_cache);
         let rebuilt = custom_cache_table
             .into_builder()
             .metadata_location("s3://bucket/metadata/v2.metadata.json")
@@ -757,7 +747,16 @@ mod tests {
             Some("s3://bucket/metadata/v2.metadata.json")
         );
         assert!(rebuilt.readonly());
-        assert_eq!(rebuilt.object_cache().cache_size_bytes(), 1024);
+        assert_eq!(rebuilt.object_cache.cache_size_bytes(), 1024);
+        assert!(Arc::ptr_eq(&original_cache, &rebuilt.object_cache));
+
+        let resized = rebuilt
+            .into_builder()
+            .cache_size_bytes(2048)
+            .build()
+            .unwrap();
+        assert_eq!(resized.object_cache.cache_size_bytes(), 2048);
+        assert!(!Arc::ptr_eq(&original_cache, &resized.object_cache));
 
         let disabled_cache_table = Table::builder()
             .file_io(FileIO::new_with_memory())
@@ -769,7 +768,7 @@ mod tests {
             .unwrap();
 
         let rebuilt_disabled = disabled_cache_table.into_builder().build().unwrap();
-        assert_eq!(rebuilt_disabled.object_cache().cache_size_bytes(), 0);
+        assert_eq!(rebuilt_disabled.object_cache.cache_size_bytes(), 0);
         assert!(!rebuilt_disabled.readonly());
     }
 
