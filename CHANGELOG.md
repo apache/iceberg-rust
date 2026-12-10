@@ -32,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking Changes
 
+* `RestCatalogBuilder::load` and `RestSessionCatalogBuilder::load` now complete the REST configuration handshake and initialize authentication before returning. Handshake and authentication failures are reported by `load`. Empty or whitespace-only catalog names are rejected.
+* Removed `RestCatalogBuilder::with_page_size` and `RestSessionCatalogBuilder::with_page_size`. Configure pagination via the `REST_CATALOG_PROP_PAGE_SIZE` (`"rest-page-size"`) property passed to `load`.
+* REST `create_table`, `load_table`, and `register_table` now build FileIO with server-default < client < server-override < table-response property precedence, so table-vended configuration and credentials take precedence over catalog properties.
+
+* `TableScan::to_arrow` now requires `ArrowReaderOptions`; pass `Default::default()` for default reader settings. Move reader-setting calls from `TableScanBuilder` and `ArrowReaderBuilder` to `ArrowReaderOptions::builder()`, then pass the options to `to_arrow(options)` or `ArrowReaderBuilder::with_options(options)`. Configure Parquet I/O through the nested `ParquetReadOptions`. Scan `with_concurrency_limit()` now bounds manifest planning only; set `with_data_file_concurrency_limit` on the reader-options builder to bound data-file and delete-file reads. Unset reader concurrency uses execution-host parallelism. See [#3514](https://github.com/apache/iceberg-rust/pull/3514).
+
 * `FileWrite::close`, `EncryptedOutputFile::write`, `ManifestListWriter::close`, and `PuffinWriter::close` now return `Result<io::FileMetadata>` instead of `Result<()>`. The returned size is the on-disk size, including encryption overhead. Custom `FileWrite` implementations must return the number of bytes stored.
 * `EncryptedOutputFile::key_metadata()` is replaced by `key_metadata_with_saved_file_metadata(&FileMetadata)`. Pass the metadata returned by `write()` or the writer's `close()` to include the stored length before encoding key metadata.
 * `EncryptedInputFile::metadata()` is now synchronous and derives the plaintext size from key metadata without a storage stat. Remove `.await` from calls to this method.
@@ -39,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 * `iceberg_catalog_loader::BoxedCatalogBuilder` has a new required method, `with_runtime`. Types implementing `CatalogBuilder` get it through the blanket impl; types implementing `BoxedCatalogBuilder` directly (for example, a wrapper around another `Box<dyn BoxedCatalogBuilder>`) must implement it, typically by forwarding the runtime to the builder they wrap.
 * `Transaction::commit` now returns `ErrorKind::PreconditionFailed` for read-only tables (`Table::readonly()`, e.g. from `StaticTable::into_table` or `TableBuilder::readonly(true)`), including empty transactions, which previously returned the table unchanged. Java treats an empty transaction on a static table as a no-op.
 * `ArrowReader` reads nested struct fields as null for Parquet files that have neither field ids nor a name mapping, as iceberg-java does. Earlier versions returned their stored values by position. Tables migrated without field ids need a name mapping (`schema.name-mapping.default`) that covers nested fields to read them.
+* `Catalog` and `SessionCatalog` have a new required method, `unregister_table`, which removes a table from the catalog without deleting its data or metadata files and returns the last committed table as read-only. Custom implementations must implement it; catalogs that cannot support it should return `ErrorKind::FeatureUnsupported`.
 
 ## [v0.10.1] - 2026-07-28
 

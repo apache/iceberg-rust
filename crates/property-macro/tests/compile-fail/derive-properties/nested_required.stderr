@@ -1,0 +1,6 @@
+error: nested fields cannot declare required in #[property(...)]
+  --> tests/compile-fail/derive-properties/nested_required.rs:28:5
+   |
+28 | /     #[property(nested, required)]
+29 | |     inner: Inner,
+   | |________________^

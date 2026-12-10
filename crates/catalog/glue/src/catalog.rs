@@ -34,7 +34,8 @@ use iceberg::spec::{TableMetadata, TableMetadataBuilder};
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, Result,
-    Runtime, TableCommit, TableCreation, TableIdent,
+    Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
+    delete_removed_metadata_files,
 };
 use iceberg_property_macro::Properties;
 use iceberg_storage_opendal::OpenDalStorageFactory;
@@ -864,13 +865,31 @@ impl Catalog for GlueCatalog {
         Ok(builder.build()?)
     }
 
-    async fn update_table(&self, commit: TableCommit) -> Result<Table> {
+    async fn unregister_table(&self, table: &TableIdent) -> Result<Table> {
+        let table_info = self.load_table(table).await?;
+        let mut builder = Table::builder()
+            .file_io(self.file_io())
+            .metadata_location(table_info.metadata_location_result()?)
+            .metadata(table_info.metadata_ref())
+            .identifier(table.clone())
+            .runtime(self.runtime.clone())
+            .readonly(true);
+        if let Some(kms_client) = self.kms_client.clone() {
+            builder = builder.kms_client(kms_client);
+        }
+        let unregistered_table = builder.build()?;
+        self.drop_table(table).await?;
+        Ok(unregistered_table)
+    }
+
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         let table_ident = commit.identifier().clone();
         let table_namespace = validate_namespace(table_ident.namespace())?;
 
         let (current_table, current_version_id) =
             self.load_table_with_version_id(&table_ident).await?;
         let current_metadata_location = current_table.metadata_location_result()?.to_string();
+        let base_metadata = current_table.metadata_ref();
 
         let staged_table = commit.apply(current_table)?;
         let staged_metadata_location_str = staged_table.metadata_location_result()?;
@@ -923,7 +942,17 @@ impl Catalog for GlueCatalog {
             .with_source(anyhow!("aws sdk error: {error:?}"))
         })?;
 
-        Ok(staged_table)
+        delete_removed_metadata_files(
+            staged_table.file_io(),
+            &base_metadata,
+            staged_table.metadata(),
+        )
+        .await;
+
+        Ok(UpdateTableResult::builder()
+            .metadata_location(staged_metadata_location_str)
+            .metadata(staged_table.metadata_ref())
+            .build())
     }
 }
 
