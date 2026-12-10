@@ -136,12 +136,16 @@ impl AppendRange {
     /// The metadata this range reads: every snapshot's manifest list is a source,
     /// narrowed to the data manifests those snapshots added and, within them, to
     /// the entries added by a snapshot of the range.
-    fn manifest_selection(&self) -> ManifestSelection {
+    fn manifest_selection(&self, table: &Table) -> ManifestSelection {
         let manifest_snapshot_ids = self.snapshot_ids();
         let entry_snapshot_ids = self.snapshot_ids();
 
         ManifestSelection {
-            snapshots: self.snapshots.clone(),
+            manifest_lists: self
+                .snapshots
+                .iter()
+                .map(|snapshot| table.manifest_list_reader(snapshot))
+                .collect(),
             manifest_filter: Some(Arc::new(move |manifest_file| {
                 manifest_file.content != ManifestContentType::Deletes
                     && manifest_snapshot_ids.contains(&manifest_file.added_snapshot_id)
@@ -159,7 +163,7 @@ impl AppendRange {
 /// An incremental scan of data appended between two snapshots.
 #[derive(Debug)]
 pub struct IncrementalAppendScan {
-    append_range: AppendRange,
+    manifest_selection: ManifestSelection,
     plan_context: PlanContext,
     file_io: FileIO,
     column_names: Option<Vec<String>>,
@@ -173,7 +177,7 @@ impl IncrementalAppendScan {
     pub async fn plan_files(&self) -> Result<FileScanTaskStream> {
         plan_scan_files(
             &self.plan_context,
-            self.append_range.manifest_selection(),
+            &self.manifest_selection,
             &self.runtime,
             self.concurrency_limit_manifest_files,
             self.concurrency_limit_manifest_entries,
@@ -355,7 +359,7 @@ impl<'a> IncrementalAppendScanBuilder<'a> {
             case_sensitive: self.case_sensitive,
             predicate: self.filter.map(Arc::new),
             scan_bound_predicate,
-            object_cache: self.table.object_cache(),
+            manifest_reader: Arc::new(self.table.manifest_reader()),
             field_ids: Arc::new(field_ids),
             name_mapping,
             partition_filter_cache: Arc::new(PartitionFilterCache::new()),
@@ -367,7 +371,7 @@ impl<'a> IncrementalAppendScanBuilder<'a> {
         };
 
         Ok(IncrementalAppendScan {
-            append_range,
+            manifest_selection: append_range.manifest_selection(self.table),
             plan_context,
             file_io: self.table.file_io().clone(),
             column_names: self.column_names,
@@ -551,7 +555,7 @@ mod tests {
         );
 
         let scan = result.unwrap();
-        assert_eq!(scan.append_range.snapshots.len(), 1);
+        assert_eq!(scan.manifest_selection.manifest_lists.len(), 1);
     }
 
     #[test]

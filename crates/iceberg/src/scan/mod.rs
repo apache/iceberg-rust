@@ -361,6 +361,7 @@ impl<'a> TableScanBuilder<'a> {
                         file_io: self.table.file_io().clone(),
                         snapshot: None,
                         plan_context: None,
+                        manifest_selection: None,
                         concurrency_limit_manifest_entries: self.concurrency_limit_manifest_entries,
                         concurrency_limit_manifest_files: self.concurrency_limit_manifest_files,
                         runtime: self.table.runtime().clone(),
@@ -404,13 +405,15 @@ impl<'a> TableScanBuilder<'a> {
                 .collect::<HashMap<i64, SortOrderRef>>(),
         );
 
+        let manifest_selection =
+            ManifestSelection::from_manifest_list(self.table.manifest_list_reader(&snapshot));
         let plan_context = PlanContext {
             table_metadata: self.table.metadata_ref(),
             scan_schema: schema,
             case_sensitive: self.case_sensitive,
             predicate: self.filter.map(Arc::new),
             scan_bound_predicate,
-            object_cache: self.table.object_cache(),
+            manifest_reader: Arc::new(self.table.manifest_reader()),
             field_ids: Arc::new(field_ids),
             name_mapping,
             partition_filter_cache: Arc::new(PartitionFilterCache::new()),
@@ -426,6 +429,7 @@ impl<'a> TableScanBuilder<'a> {
             file_io: self.table.file_io().clone(),
             snapshot: Some(snapshot),
             plan_context: Some(plan_context),
+            manifest_selection: Some(manifest_selection),
             concurrency_limit_manifest_entries: self.concurrency_limit_manifest_entries,
             concurrency_limit_manifest_files: self.concurrency_limit_manifest_files,
             runtime: self.table.runtime().clone(),
@@ -438,6 +442,7 @@ impl<'a> TableScanBuilder<'a> {
 pub struct TableScan {
     snapshot: Option<SnapshotRef>,
     plan_context: Option<PlanContext>,
+    manifest_selection: Option<ManifestSelection>,
     file_io: FileIO,
     column_names: Option<Vec<String>>,
     /// The maximum number of manifest files that will be
@@ -453,7 +458,7 @@ pub struct TableScan {
 
 pub(crate) async fn plan_scan_files<T, F, Fut>(
     plan_context: &PlanContext,
-    selection: ManifestSelection,
+    selection: &ManifestSelection,
     runtime: &Runtime,
     concurrency_limit_manifest_files: usize,
     concurrency_limit_manifest_entries: usize,
@@ -587,14 +592,14 @@ impl TableScan {
         F: Fn(ManifestEntryContext) -> Fut + Copy + Send + Sync + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
-        let (Some(plan_context), Some(snapshot)) =
-            (self.plan_context.as_ref(), self.snapshot.as_ref())
+        let (Some(plan_context), Some(manifest_selection)) =
+            (self.plan_context.as_ref(), self.manifest_selection.as_ref())
         else {
             return Ok(Box::pin(futures::stream::empty()));
         };
         plan_scan_files(
             plan_context,
-            ManifestSelection::from_snapshot(snapshot.clone()),
+            manifest_selection,
             &self.runtime,
             self.concurrency_limit_manifest_files,
             self.concurrency_limit_manifest_entries,
@@ -3689,7 +3694,7 @@ mod tests {
         let err = plan_files_with_timeout(&fixture.table)
             .await
             .expect_err("a corrupt manifest must fail the plan");
-        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.to_string().contains(&path), "{err}");
     }
 
@@ -3703,7 +3708,7 @@ mod tests {
         let err = plan_files_with_timeout(&fixture.table)
             .await
             .expect_err("a missing manifest must fail the plan");
-        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.to_string().contains(&path), "{err}");
     }
 
@@ -4532,9 +4537,8 @@ mod tests {
                 tasks.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
             }
             let context = scan.plan_context.as_ref().unwrap();
-            let list = context
-                .object_cache
-                .get_manifest_list(scan.snapshot().unwrap(), &context.table_metadata)
+            let list = scan.manifest_selection.as_ref().unwrap().manifest_lists[0]
+                .load()
                 .await
                 .unwrap();
             let source = list
@@ -4542,7 +4546,7 @@ mod tests {
                 .iter()
                 .find(|file| file.content == content)
                 .unwrap();
-            let manifest = context.object_cache.get_manifest(source).await.unwrap();
+            let manifest = context.manifest_reader.read(source).await.unwrap();
             let builder = ManifestWriterBuilder::new(
                 fixture.next_manifest_file(),
                 Some(snapshot.snapshot_id()),
@@ -4654,14 +4658,13 @@ mod tests {
             let snapshot = fixture.table.metadata().current_snapshot().unwrap();
             let scan = fixture.table.scan().build().unwrap();
             let context = scan.plan_context.as_ref().unwrap();
-            let list = context
-                .object_cache
-                .get_manifest_list(scan.snapshot().unwrap(), &context.table_metadata)
+            let list = scan.manifest_selection.as_ref().unwrap().manifest_lists[0]
+                .load()
                 .await
                 .unwrap();
             let manifest = context
-                .object_cache
-                .get_manifest(&list.entries()[0])
+                .manifest_reader
+                .read(&list.entries()[0])
                 .await
                 .unwrap();
             let entry = manifest
@@ -4723,10 +4726,8 @@ mod tests {
                 .unwrap();
             for cow in [false, true] {
                 let scan = table.scan().build().unwrap();
-                let context = scan.plan_context.as_ref().unwrap();
-                let counts = context
-                    .object_cache
-                    .get_manifest_list(scan.snapshot().unwrap(), &context.table_metadata)
+                let counts = scan.manifest_selection.as_ref().unwrap().manifest_lists[0]
+                    .load()
                     .await
                     .unwrap();
                 assert_eq!(

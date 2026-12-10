@@ -23,15 +23,14 @@ use futures::{SinkExt, StreamExt, TryFutureExt, TryStreamExt};
 
 use crate::delete_file_index::DeleteFileIndex;
 use crate::expr::{Bind, BoundPredicate, Predicate};
-use crate::io::object_cache::ObjectCache;
 use crate::scan::{
     BoundPredicates, ColumnStatsColumns, ExpressionEvaluatorCache, FileScanTask,
     FileScanTaskColumnStats, ManifestEvaluatorCache, PartitionFilterCache,
 };
 use crate::spec::{
-    ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList, NameMapping,
-    PartitionSpecRef, PrimitiveType, SchemaRef, SnapshotRef, SortOrderRef, StructType,
-    TableMetadataRef,
+    ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList, ManifestListReader,
+    ManifestReader, NameMapping, PartitionSpecRef, PrimitiveType, SchemaRef, SortOrderRef,
+    StructType, TableMetadataRef,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -43,23 +42,30 @@ pub(crate) type ManifestFileFilter = Arc<dyn Fn(&ManifestFile) -> bool + Send + 
 /// Returns `true` to include the entry, `false` to skip it.
 pub(crate) type ManifestEntryFilter = Arc<dyn Fn(&ManifestEntryRef) -> bool + Send + Sync>;
 
-/// Declares the metadata a scan reads: the snapshots whose manifest lists the
-/// manifests are drawn from, plus the filters that narrow those manifests and
-/// their entries.
+/// Declares the metadata a scan reads: the manifest lists the manifests are
+/// drawn from, plus the filters that narrow those manifests and their entries.
 pub(crate) struct ManifestSelection {
-    pub snapshots: Vec<SnapshotRef>,
+    pub manifest_lists: Vec<ManifestListReader>,
     pub manifest_filter: Option<ManifestFileFilter>,
     pub entry_filter: Option<ManifestEntryFilter>,
 }
 
 impl ManifestSelection {
     /// Every manifest listed by a single snapshot.
-    pub(crate) fn from_snapshot(snapshot: SnapshotRef) -> Self {
+    pub(crate) fn from_manifest_list(manifest_list: ManifestListReader) -> Self {
         Self {
-            snapshots: vec![snapshot],
+            manifest_lists: vec![manifest_list],
             manifest_filter: None,
             entry_filter: None,
         }
+    }
+}
+
+impl std::fmt::Debug for ManifestSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManifestSelection")
+            .field("manifest_lists", &self.manifest_lists)
+            .finish_non_exhaustive()
     }
 }
 
@@ -72,7 +78,7 @@ pub(crate) struct ManifestFileContext {
 
     field_ids: Arc<Vec<i32>>,
     bound_predicates: Option<Arc<BoundPredicates>>,
-    object_cache: Arc<ObjectCache>,
+    manifest_reader: Arc<ManifestReader>,
     scan_schema: SchemaRef,
     expression_evaluator_cache: Arc<ExpressionEvaluatorCache>,
     delete_file_index: DeleteFileIndex,
@@ -131,7 +137,7 @@ impl ManifestFileContext {
     /// Fetches the manifest and streams its live entries to the context's channel.
     pub(crate) async fn fetch_manifest_and_stream_manifest_entries(self) -> Result<()> {
         let ManifestFileContext {
-            object_cache,
+            manifest_reader,
             manifest_file,
             bound_predicates,
             scan_schema,
@@ -148,7 +154,7 @@ impl ManifestFileContext {
             column_stats_columns,
         } = self;
 
-        let manifest = object_cache.get_manifest(&manifest_file).await?;
+        let manifest = manifest_reader.read(&manifest_file).await?;
 
         // A manifest written under an older schema stores partition values in that
         // schema's (narrower) types. When the current partition type widens the one the
@@ -298,7 +304,7 @@ pub(crate) struct PlanContext {
     pub case_sensitive: bool,
     pub predicate: Option<Arc<Predicate>>,
     pub scan_bound_predicate: Option<Arc<BoundPredicate>>,
-    pub object_cache: Arc<ObjectCache>,
+    pub manifest_reader: Arc<ManifestReader>,
     pub field_ids: Arc<Vec<i32>>,
     pub name_mapping: Option<Arc<NameMapping>>,
 
@@ -325,14 +331,12 @@ impl PlanContext {
         selection: &ManifestSelection,
         concurrency_limit: usize,
     ) -> Result<Vec<ManifestFile>> {
-        let manifest_lists: Vec<Arc<ManifestList>> = futures::stream::iter(&selection.snapshots)
-            .map(|snapshot| {
-                self.object_cache
-                    .get_manifest_list(snapshot, &self.table_metadata)
-            })
-            .buffered(concurrency_limit.max(1))
-            .try_collect()
-            .await?;
+        let manifest_lists: Vec<Arc<ManifestList>> =
+            futures::stream::iter(&selection.manifest_lists)
+                .map(|reader| reader.load())
+                .buffered(concurrency_limit.max(1))
+                .try_collect()
+                .await?;
 
         let mut seen = HashSet::new();
 
@@ -375,14 +379,14 @@ impl PlanContext {
 
     pub(crate) async fn build_manifest_file_contexts(
         &self,
-        selection: ManifestSelection,
+        selection: &ManifestSelection,
         concurrency_limit_manifest_files: usize,
         tx_data: Sender<ManifestEntryContext>,
         delete_file_idx: DeleteFileIndex,
         delete_file_tx: Sender<ManifestEntryContext>,
     ) -> Result<Box<impl Iterator<Item = Result<ManifestFileContext>> + 'static>> {
         let mut manifest_files = self
-            .manifest_files(&selection, concurrency_limit_manifest_files)
+            .manifest_files(selection, concurrency_limit_manifest_files)
             .await?;
 
         // Sort manifest files to process delete manifests first.
@@ -473,7 +477,7 @@ impl PlanContext {
             manifest_file: manifest_file.clone(),
             bound_predicates,
             sender,
-            object_cache: self.object_cache.clone(),
+            manifest_reader: self.manifest_reader.clone(),
             scan_schema: self.scan_schema.clone(),
             field_ids: self.field_ids.clone(),
             expression_evaluator_cache: self.expression_evaluator_cache.clone(),
