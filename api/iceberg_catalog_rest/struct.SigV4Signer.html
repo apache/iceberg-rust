@@ -8,7 +8,7 @@ Finally, call <code>.build()</code> to create the instance of <code>SigV4Signer<
     &amp;self,
     request: &amp;mut <a class="struct" href="struct.HttpRequest.html" title="struct iceberg_catalog_rest::HttpRequest">HttpRequest</a>,
     credentials: &amp;<a class="struct" href="struct.Credentials.html" title="struct iceberg_catalog_rest::Credentials">Credentials</a>,
-) -&gt; Result&lt;<a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.unit.html">()</a>&gt;</h4></section></summary><div class="docblock"><p>Signs <code>request</code> in place. An existing <code>Authorization</code> moves to
+) -&gt; <a class="type" href="../iceberg/error/type.Result.html" title="type iceberg::error::Result">Result</a>&lt;<a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.unit.html">()</a>&gt;</h4></section></summary><div class="docblock"><p>Signs <code>request</code> in place. An existing <code>Authorization</code> moves to
 <code>Original-Authorization</code>, and a caller’s <code>x-amz-date</code>,
 <code>x-amz-content-sha256</code> or <code>x-amz-security-token</code> that the signer
 overwrites moves to <code>Original-&lt;name&gt;</code> (Java keeps a caller’s content

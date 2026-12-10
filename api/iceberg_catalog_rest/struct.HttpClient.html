@@ -5,7 +5,7 @@ requests share the catalog’s connection pool and configuration.</p>
     url: &amp;<a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.str.html">str</a>,
     headers: &amp;HeaderMap,
     form: &amp;<a class="struct" href="https://doc.rust-lang.org/nightly/std/collections/hash/map/struct.HashMap.html" title="struct std::collections::hash::map::HashMap">HashMap</a>&lt;&amp;<a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.str.html">str</a>, &amp;<a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.str.html">str</a>&gt;,
-) -&gt; Result&lt;<a class="struct" href="struct.HttpResponse.html" title="struct iceberg_catalog_rest::HttpResponse">HttpResponse</a>&gt;</h4></section></summary><div class="docblock"><p>Sends an unauthenticated form-encoded POST and returns the response,
+) -&gt; <a class="type" href="../iceberg/error/type.Result.html" title="type iceberg::error::Result">Result</a>&lt;<a class="struct" href="struct.HttpResponse.html" title="struct iceberg_catalog_rest::HttpResponse">HttpResponse</a>&gt;</h4></section></summary><div class="docblock"><p>Sends an unauthenticated form-encoded POST and returns the response,
 which is what an <a href="trait.AuthManager.html" title="trait iceberg_catalog_rest::AuthManager"><code>AuthManager</code></a> needs to exchange a credential for a
 token.</p>
 <p>Only <code>headers</code> are sent: neither the catalog’s extra headers nor
