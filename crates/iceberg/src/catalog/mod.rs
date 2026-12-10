@@ -48,7 +48,7 @@ use crate::runtime::Runtime;
 use crate::spec::{
     EncryptedKey, FormatVersion, PartitionStatisticsFile, Schema, SchemaId, Snapshot,
     SnapshotReference, SortOrder, StatisticsFile, TableMetadata, TableMetadataBuilder,
-    UnboundPartitionSpec, ViewFormatVersion, ViewRepresentations, ViewVersion,
+    TableMetadataRef, UnboundPartitionSpec, ViewFormatVersion, ViewRepresentations, ViewVersion,
 };
 use crate::table::Table;
 use crate::{Error, ErrorKind, Result};
@@ -121,8 +121,14 @@ pub trait Catalog: Debug + Sync + Send {
     /// Register an existing table to the catalog.
     async fn register_table(&self, table: &TableIdent, metadata_location: String) -> Result<Table>;
 
-    /// Update a table to the catalog.
-    async fn update_table(&self, commit: TableCommit) -> Result<Table>;
+    /// Unregister a table without deleting its data or metadata files.
+    ///
+    /// The returned table contains the last committed metadata and its location,
+    /// which can be passed to [`Catalog::register_table`] to register it again.
+    async fn unregister_table(&self, table: &TableIdent) -> Result<Table>;
+
+    /// Update a table to the catalog, returning its metadata after the commit.
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult>;
 }
 
 /// Common interface for all catalog builders.
@@ -205,6 +211,14 @@ impl NamespaceIdent {
     /// Create a new namespace identifier with only one level.
     pub fn new(name: String) -> Self {
         Self(vec![name])
+    }
+
+    /// Create the namespace identifier with no levels.
+    ///
+    /// A view version has it as default namespace when the view was created without a
+    /// current namespace. [`Self::from_vec`] refuses an empty vector.
+    pub fn empty() -> Self {
+        Self(Vec::new())
     }
 
     /// Create a multi-level namespace identifier from vector.
@@ -430,8 +444,44 @@ impl TableCommit {
             .to_string();
 
         Ok(table
-            .with_metadata(Arc::new(new_metadata))
+            .with_metadata(Arc::new(new_metadata))?
             .with_metadata_location(new_metadata_location))
+    }
+}
+
+/// The result of [`Catalog::update_table`]: the table's metadata after the
+/// commit.
+#[derive(Debug, TypedBuilder)]
+pub struct UpdateTableResult {
+    #[builder(setter(into))]
+    metadata_location: String,
+    #[builder(setter(into))]
+    metadata: TableMetadataRef,
+}
+
+impl UpdateTableResult {
+    /// The metadata of `table`, which must have a metadata location.
+    #[cfg(test)]
+    pub(crate) fn from_table(table: &Table) -> Result<Self> {
+        Ok(Self {
+            metadata_location: table.metadata_location_result()?.to_string(),
+            metadata: table.metadata_ref(),
+        })
+    }
+
+    /// Returns the location of the new metadata file.
+    pub fn metadata_location(&self) -> &str {
+        &self.metadata_location
+    }
+
+    /// Returns the new metadata.
+    pub fn metadata(&self) -> &TableMetadata {
+        &self.metadata
+    }
+
+    /// Returns a shared reference to the new metadata.
+    pub fn metadata_ref(&self) -> TableMetadataRef {
+        self.metadata.clone()
     }
 }
 
@@ -1109,8 +1159,20 @@ mod tests {
     use crate::table::Table;
     use crate::test_utils::test_runtime;
     use crate::{
-        NamespaceIdent, TableCommit, TableCreation, TableIdent, TableRequirement, TableUpdate,
+        ErrorKind, NamespaceIdent, TableCommit, TableCreation, TableIdent, TableRequirement,
+        TableUpdate,
     };
+
+    #[test]
+    fn test_empty_namespace_ident() {
+        let empty = NamespaceIdent::empty();
+        assert_eq!(empty, serde_json::from_str::<NamespaceIdent>("[]").unwrap());
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "[]");
+        assert_eq!(
+            NamespaceIdent::from_vec(vec![]).unwrap_err().kind(),
+            ErrorKind::DataInvalid
+        );
+    }
 
     #[test]
     fn test_parent_namespace() {
