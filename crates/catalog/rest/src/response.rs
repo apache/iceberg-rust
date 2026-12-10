@@ -130,6 +130,12 @@ fn gunzip(body: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use http::header::CONTENT_TYPE;
+
     use super::*;
 
     #[test]
@@ -166,5 +172,38 @@ mod tests {
             "application/json"
         );
         assert_eq!(response.body(), b"{}");
+    }
+
+    #[tokio::test]
+    async fn test_read_decompresses_gzip_body_and_removes_encoding_headers() {
+        let body = br#"{"namespaces": []}"#;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(body).unwrap();
+        let gzipped = encoder.finish().unwrap();
+        let response = http::Response::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_ENCODING, "gzip")
+            .header(CONTENT_LENGTH, gzipped.len())
+            .body(gzipped)
+            .unwrap();
+
+        let response = HttpResponse::read(response.into()).await.unwrap();
+
+        let mut expected_headers = HeaderMap::new();
+        expected_headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+        assert_eq!(response.headers(), &expected_headers);
+        assert_eq!(response.body(), body);
+    }
+
+    #[tokio::test]
+    async fn test_read_rejects_invalid_gzip_body() {
+        let response = http::Response::builder()
+            .header(CONTENT_ENCODING, "gzip")
+            .body(br#"{"namespaces": []}"#.to_vec())
+            .unwrap();
+
+        let err = HttpResponse::read(response.into()).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
     }
 }

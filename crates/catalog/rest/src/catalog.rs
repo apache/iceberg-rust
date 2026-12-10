@@ -2633,6 +2633,7 @@ mod tests {
         config_mock.assert_async().await;
         exists_mock.assert_async().await;
     }
+
     #[tokio::test]
     async fn test_auth_type_none_disables_auth() {
         // An explicit `rest.auth.type=none` wins over a configured token.
