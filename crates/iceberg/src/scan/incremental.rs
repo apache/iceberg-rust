@@ -395,7 +395,7 @@ mod tests {
         metadata
             .sort_orders
             .insert(0, Arc::new(SortOrder::unsorted_order()));
-        fixture.table = fixture.table.with_metadata(Arc::new(metadata));
+        fixture.table = fixture.table.with_metadata(Arc::new(metadata)).unwrap();
         fixture
             .setup_manifest_files_with_sort_order_ids([Some(3), None, Some(99), Some(0)])
             .await;

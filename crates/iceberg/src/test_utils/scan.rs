@@ -317,7 +317,7 @@ impl TableTestFixture {
 
         Self {
             table_location,
-            table: table.with_metadata(new_table_metadata),
+            table: table.with_metadata(new_table_metadata).unwrap(),
         }
     }
 
@@ -342,7 +342,10 @@ impl TableTestFixture {
             .metadata;
 
         Self {
-            table: fixture.table.with_metadata(Arc::new(new_table_metadata)),
+            table: fixture
+                .table
+                .with_metadata(Arc::new(new_table_metadata))
+                .unwrap(),
             ..fixture
         }
     }
@@ -1209,7 +1212,11 @@ impl TableTestFixture {
             .build()
             .unwrap()
             .metadata;
-        self.table = self.table.clone().with_metadata(Arc::new(metadata));
+        self.table = self
+            .table
+            .clone()
+            .with_metadata(Arc::new(metadata))
+            .unwrap();
 
         let current_snapshot = self.table.metadata().current_snapshot().unwrap();
         let current_schema = self.table.metadata().current_schema().clone();
@@ -1306,7 +1313,11 @@ impl TableTestFixture {
             .build()
             .unwrap()
             .metadata;
-        self.table = self.table.clone().with_metadata(Arc::new(metadata));
+        self.table = self
+            .table
+            .clone()
+            .with_metadata(Arc::new(metadata))
+            .unwrap();
     }
 
     /// Writes identical Parquet data files (1.parquet, 2.parquet, 3.parquet)
