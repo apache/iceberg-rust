@@ -641,13 +641,18 @@ impl Catalog for SqlCatalog {
 
         if let Some(parent) = parent {
             if self.namespace_exists(parent).await? {
-                let parent_str = parent.join(".");
+                let parent_levels = parent.as_ref();
 
                 for row in namespace_rows.iter() {
                     let nsp = row.try_get::<String, _>(0).map_err(from_sqlx_error)?;
-                    // if parent = a, then we only want to see a.b, a.c returned.
-                    if nsp != parent_str && nsp.starts_with(&parent_str) {
-                        namespaces.insert(NamespaceIdent::from_strs(nsp.split("."))?);
+                    let levels = nsp.split('.').collect::<Vec<&str>>();
+                    // if parent = a, then we only want to see the direct children a.b, a.c
+                    // returned, not a.b.d (reported as a.b) nor the sibling ab.x.
+                    if levels.len() > parent_levels.len()
+                        && levels.iter().zip(parent_levels).all(|(l, p)| l == p)
+                    {
+                        namespaces
+                            .insert(NamespaceIdent::from_strs(&levels[..=parent_levels.len()])?);
                     }
                 }
 
@@ -3228,5 +3233,21 @@ mod tests {
             .expect("legacy sql_bind_style key should still be accepted");
 
         assert_eq!(catalog.properties.sql_bind_style, SqlBindStyle::QMark);
+    }
+
+    #[tokio::test]
+    async fn test_list_namespaces_under_parent_returns_only_direct_children() {
+        let catalog = new_sql_catalog(temp_path(), Some("iceberg")).await;
+        let a = NamespaceIdent::new("a".into());
+        let a_b = NamespaceIdent::from_strs(vec!["a", "b"]).unwrap();
+        let a_b_c = NamespaceIdent::from_strs(vec!["a", "b", "c"]).unwrap();
+        let ab = NamespaceIdent::new("ab".into());
+        let ab_x = NamespaceIdent::from_strs(vec!["ab", "x"]).unwrap();
+        create_namespaces(&catalog, &vec![&a, &a_b, &a_b_c, &ab, &ab_x]).await;
+
+        assert_eq!(
+            to_set(catalog.list_namespaces(Some(&a)).await.unwrap()),
+            to_set(vec![a_b])
+        );
     }
 }
