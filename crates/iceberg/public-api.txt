@@ -2431,7 +2431,6 @@ impl core::marker::StructuralPartialEq for iceberg::spec::ManifestList
 pub struct iceberg::spec::ManifestListReader
 impl iceberg::spec::ManifestListReader
 pub async fn iceberg::spec::ManifestListReader::load(&self) -> iceberg::Result<alloc::sync::Arc<iceberg::spec::ManifestList>>
-pub async fn iceberg::spec::ManifestListReader::load_owned(&self) -> iceberg::Result<iceberg::spec::ManifestList>
 impl core::fmt::Debug for iceberg::spec::ManifestListReader
 pub fn iceberg::spec::ManifestListReader::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct iceberg::spec::ManifestListWriter
@@ -2470,7 +2469,6 @@ pub fn iceberg::spec::ManifestMetadata::builder() -> ManifestMetadataBuilder<(()
 pub struct iceberg::spec::ManifestReader
 impl iceberg::spec::ManifestReader
 pub async fn iceberg::spec::ManifestReader::read(&self, manifest_file: &iceberg::spec::ManifestFile) -> iceberg::Result<alloc::sync::Arc<iceberg::spec::Manifest>>
-pub async fn iceberg::spec::ManifestReader::read_owned(&self, manifest_file: &iceberg::spec::ManifestFile) -> iceberg::Result<iceberg::spec::Manifest>
 impl core::fmt::Debug for iceberg::spec::ManifestReader
 pub fn iceberg::spec::ManifestReader::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct iceberg::spec::ManifestWriter

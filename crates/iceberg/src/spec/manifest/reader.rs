@@ -62,12 +62,6 @@ impl ManifestReader {
             .await
     }
 
-    /// Like [`Self::read`], but returns an owned [`Manifest`], cloning it when
-    /// the cache shares it.
-    pub async fn read_owned(&self, manifest_file: &ManifestFile) -> Result<Manifest> {
-        self.read(manifest_file).await.map(Arc::unwrap_or_clone)
-    }
-
     async fn read_uncached(&self, manifest_file: &ManifestFile) -> Result<Manifest> {
         let input_file = self.file_io.new_input(&manifest_file.manifest_path)?;
         let key_metadata = manifest_file

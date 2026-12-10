@@ -585,11 +585,6 @@ mod tests {
             &manifest,
             &manifest_reader.read(manifest_file).await.unwrap()
         ));
-        assert_eq!(list_reader.load_owned().await.unwrap(), *manifest_list);
-        assert_eq!(
-            manifest_reader.read_owned(manifest_file).await.unwrap(),
-            *manifest
-        );
     }
 
     #[tokio::test]

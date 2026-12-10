@@ -63,12 +63,6 @@ impl ManifestListReader {
             .await
     }
 
-    /// Like [`Self::load`], but returns an owned [`ManifestList`], cloning it when the cache
-    /// shares it.
-    pub async fn load_owned(&self) -> Result<ManifestList> {
-        self.load().await.map(Arc::unwrap_or_clone)
-    }
-
     async fn load_uncached(&self) -> Result<ManifestList> {
         let manifest_list_content = match self.snapshot.encryption_key_id() {
             Some(key_id) => {
