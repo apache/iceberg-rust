@@ -36,13 +36,20 @@ use iceberg::{
 use itertools::Itertools;
 use reqwest::{Client, Method, StatusCode, Url, header};
 
-use crate::auth::{AUTH_TYPE_OAUTH2, AuthManager, AuthSession, NoopAuthManager, OAuth2Manager};
+#[cfg(feature = "sigv4")]
+use crate::auth::{AUTH_TYPE_NONE, SigV4AuthManager};
+use crate::auth::{
+    AUTH_TYPE_OAUTH2, AUTH_TYPE_SIGV4, AuthManager, AuthSession, NoopAuthManager, OAuth2Manager,
+};
 use crate::client::{
     HttpClient, deserialize_catalog_response, deserialize_unexpected_catalog_error,
 };
 use crate::endpoint::{Endpoint, V1_NAMESPACE_EXISTS, V1_TABLE_EXISTS, V1_UNREGISTER_TABLE};
+#[cfg(feature = "sigv4")]
+use crate::properties::REST_CATALOG_PROP_SIGV4_DELEGATE_AUTH_TYPE;
 use crate::properties::{
-    AuthType, REST_CATALOG_PROP_AUTH_TYPE, REST_CATALOG_PROP_URI, RestCatalogProperties,
+    AuthType, REST_CATALOG_PROP_AUTH_TYPE, REST_CATALOG_PROP_SIGV4_ENABLED, REST_CATALOG_PROP_URI,
+    RestCatalogProperties,
 };
 use crate::request::HttpRequest;
 use crate::response::HttpResponse;
@@ -109,6 +116,8 @@ impl CatalogBuilder for RestCatalogBuilder {
 
 impl RestCatalogBuilder {
     /// Configures the catalog with a custom HTTP client.
+    ///
+    /// With SigV4 signing, the client must not follow redirects.
     pub fn with_client(mut self, client: Client) -> Self {
         self.inner = self.inner.with_client(client);
         self
@@ -199,9 +208,20 @@ impl RestCatalogClient {
             return Ok(auth_manager);
         }
         let mut auth_type = config.auth_type();
-        // Java parity (`AuthManagers`): make the inference visible so users
-        // configure the type explicitly.
-        if !props.contains_key(REST_CATALOG_PROP_AUTH_TYPE) && OAuth2Manager::is_configured(props) {
+        if props
+            .get(REST_CATALOG_PROP_SIGV4_ENABLED)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        {
+            auth_type = &AuthType::SigV4;
+            tracing::warn!(
+                "'{REST_CATALOG_PROP_SIGV4_ENABLED}' is deprecated; set \
+                 '{REST_CATALOG_PROP_AUTH_TYPE}={AUTH_TYPE_SIGV4}' instead"
+            );
+        } else if !props.contains_key(REST_CATALOG_PROP_AUTH_TYPE)
+            && OAuth2Manager::is_configured(props)
+        {
+            // Java parity (`AuthManagers`): make the inference visible so users
+            // configure the type explicitly.
             auth_type = &AuthType::OAuth2;
             tracing::warn!(
                 "Inferring {REST_CATALOG_PROP_AUTH_TYPE}={AUTH_TYPE_OAUTH2} from the configured \
@@ -211,6 +231,33 @@ impl RestCatalogClient {
         match auth_type {
             AuthType::None => Ok(Arc::new(NoopAuthManager)),
             AuthType::OAuth2 => Ok(Arc::new(OAuth2Manager::from_properties(props)?)),
+            #[cfg(feature = "sigv4")]
+            AuthType::SigV4 => {
+                let delegate_type = props
+                    .get(REST_CATALOG_PROP_SIGV4_DELEGATE_AUTH_TYPE)
+                    .map(|value| value.to_ascii_lowercase());
+                // OAuth2 even without a token: `/v1/config` may supply one.
+                let delegate: Arc<dyn AuthManager> = match delegate_type.as_deref() {
+                    Some(AUTH_TYPE_NONE) => Arc::new(NoopAuthManager),
+                    Some(AUTH_TYPE_OAUTH2) | None => {
+                        Arc::new(OAuth2Manager::from_properties(props)?)
+                    }
+                    Some(other) => {
+                        return Err(Error::new(
+                            ErrorKind::DataInvalid,
+                            format!(
+                                "unknown '{REST_CATALOG_PROP_SIGV4_DELEGATE_AUTH_TYPE}': {other}"
+                            ),
+                        ));
+                    }
+                };
+                Ok(Arc::new(SigV4AuthManager::new(delegate)))
+            }
+            #[cfg(not(feature = "sigv4"))]
+            AuthType::SigV4 => Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "SigV4 authentication requires the `sigv4` feature",
+            )),
             AuthType::Custom(other) => Err(Error::new(
                 ErrorKind::DataInvalid,
                 format!(
@@ -271,13 +318,30 @@ impl RestCatalogClient {
     /// catalog authentication session shared by one REST catalog instance.
     async fn init(
         user_props: &HashMap<String, String>,
-        client: Client,
+        client: Option<Client>,
         auth_manager_override: Option<Arc<dyn AuthManager>>,
     ) -> Result<Self> {
         let user_config = RestCatalogProperties::for_handshake(user_props)?;
         let auth_manager =
             Self::resolve_auth_manager(&user_config, user_props, auth_manager_override)?;
-        let http_client = HttpClient::new(client, &user_config);
+        let signs_requests = auth_manager.signs_requests();
+        let client = match client {
+            Some(client) => {
+                if signs_requests {
+                    tracing::warn!(
+                        "Requests are signed, so the injected HTTP client must not follow redirects: \
+                         a redirect to another host would carry the request's credentials"
+                    );
+                }
+                client
+            }
+            None if signs_requests => Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            None => Client::default(),
+        };
+        let http_client =
+            HttpClient::new(client, &user_config).with_signed_requests(signs_requests);
         // The init session lives only for the config handshake, so a
         // manager whose session guards a one-shot resource can release
         // it before deriving the catalog session.
@@ -563,12 +627,8 @@ impl RestSessionCatalog {
         kms_client: Option<Arc<dyn KeyManagementClient>>,
     ) -> Result<Self> {
         let props = config.into_props();
-        let client = RestCatalogClient::init(
-            &props,
-            Client::default(),
-            auth_manager_override.map(Arc::from),
-        )
-        .await?;
+        let client =
+            RestCatalogClient::init(&props, None, auth_manager_override.map(Arc::from)).await?;
         Ok(Self {
             name: "test".to_string(),
             client,
@@ -1407,6 +1467,8 @@ pub struct RestSessionCatalogBuilder {
 
 impl RestSessionCatalogBuilder {
     /// Configures the catalog with a custom HTTP client.
+    ///
+    /// With SigV4 signing, the client must not follow redirects.
     pub fn with_client(mut self, client: Client) -> Self {
         self.client = Some(client);
         self
@@ -1523,12 +1585,9 @@ impl RestSessionCatalogBuilder {
                 Some(factory) => Some(factory.create_kms_client(&props).await?),
                 None => None,
             };
-            let client = RestCatalogClient::init(
-                &props,
-                self.client.unwrap_or_default(),
-                self.auth_manager.map(Arc::from),
-            )
-            .await?;
+            let client =
+                RestCatalogClient::init(&props, self.client, self.auth_manager.map(Arc::from))
+                    .await?;
             Ok(RestSessionCatalog {
                 name,
                 client,
@@ -1853,7 +1912,7 @@ mod tests {
         table_mock.assert_async().await;
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     struct PlainContextSession;
 
     #[async_trait]
@@ -1920,6 +1979,33 @@ mod tests {
             }
             Ok(Arc::new(ContextSession(context.session_id().to_string())))
         }
+    }
+
+    #[cfg(feature = "sigv4")]
+    fn test_sigv4_manager() -> SigV4AuthManager {
+        use aws_credential_types::provider::SharedCredentialsProvider;
+
+        use crate::auth::SigV4AuthManager;
+
+        SigV4AuthManager::new(Arc::new(NoopAuthManager)).with_credentials_provider(
+            SharedCredentialsProvider::new(aws_credential_types::Credentials::new(
+                "ak",
+                "sk",
+                None::<String>,
+                None,
+                "test",
+            )),
+        )
+    }
+
+    /// `pairs` plus a signing region.
+    #[cfg(feature = "sigv4")]
+    fn sigv4_test_props<const N: usize>(pairs: [(&str, &str); N]) -> HashMap<String, String> {
+        pairs
+            .into_iter()
+            .chain([(crate::auth::REST_CATALOG_PROP_SIGNING_REGION, "us-east-1")])
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     async fn test_catalog_with<M>(
@@ -3560,6 +3646,456 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message().contains(REST_CATALOG_PROP_AUTH_TYPE));
+    }
+
+    #[cfg(feature = "sigv4")]
+    fn sigv4_props() -> HashMap<String, String> {
+        HashMap::from([
+            (REST_CATALOG_PROP_AUTH_TYPE.into(), "SiGv4".into()),
+            (
+                crate::REST_CATALOG_PROP_SIGNING_REGION.into(),
+                "us-east-1".into(),
+            ),
+            (
+                crate::REST_CATALOG_PROP_ACCESS_KEY_ID.into(),
+                "CATALOG".into(),
+            ),
+            (
+                crate::REST_CATALOG_PROP_SECRET_ACCESS_KEY.into(),
+                "catalog-secret".into(),
+            ),
+        ])
+    }
+
+    #[cfg(feature = "sigv4")]
+    #[tokio::test]
+    async fn test_configured_sigv4_signs_handshake_catalog_and_context_requests() {
+        use mockito::Matcher;
+
+        let mut server = Server::new_async().await;
+        let config = server
+            .mock("GET", "/v1/config")
+            .match_header(
+                "authorization",
+                Matcher::Regex(
+                    r"^AWS4-HMAC-SHA256 Credential=CATALOG/\d{8}/us-east-1/execute-api/".into(),
+                ),
+            )
+            .match_header("original-authorization", Matcher::Missing)
+            .with_status(200)
+            .with_body(
+                r#"{"defaults":{},"overrides":{
+                "rest.signing-region":"eu-west-1",
+                "rest.access-key-id":"SERVER",
+                "rest.secret-access-key":"server-secret",
+                "token":"server-token"
+            }}"#,
+            )
+            .create_async()
+            .await;
+        let catalog_request = server
+            .mock("GET", "/v1/namespaces")
+            .match_header(
+                "authorization",
+                Matcher::Regex(
+                    r"^AWS4-HMAC-SHA256 Credential=SERVER/\d{8}/eu-west-1/execute-api/".into(),
+                ),
+            )
+            .match_header("original-authorization", "Bearer server-token")
+            .with_status(200)
+            .with_body(r#"{"namespaces":[]}"#)
+            .create_async()
+            .await;
+        let context_request = server
+            .mock("GET", "/v1/namespaces")
+            .match_header(
+                "authorization",
+                Matcher::Regex(
+                    r"^AWS4-HMAC-SHA256 Credential=CONTEXT/\d{8}/ap-south-1/execute-api/".into(),
+                ),
+            )
+            .match_header("original-authorization", "Bearer server-token")
+            .match_header("x-amz-security-token", "context-token")
+            .with_status(200)
+            .with_body(r#"{"namespaces":[]}"#)
+            .create_async()
+            .await;
+        let catalog = RestSessionCatalog::new(
+            RestCatalogTestFixture::builder()
+                .uri(server.url())
+                .props(sigv4_props())
+                .build(),
+            None,
+            None,
+            Runtime::current(),
+            None,
+        )
+        .await
+        .unwrap();
+        catalog
+            .list_namespaces(&SessionContext::empty(), None)
+            .await
+            .unwrap();
+        let context = SessionContext::builder()
+            .properties(HashMap::from([(
+                crate::REST_CATALOG_PROP_SIGNING_REGION.into(),
+                "ap-south-1".into(),
+            )]))
+            .credentials(HashMap::from([
+                (
+                    crate::REST_CATALOG_PROP_ACCESS_KEY_ID.into(),
+                    "CONTEXT".to_string().into(),
+                ),
+                (
+                    crate::REST_CATALOG_PROP_SECRET_ACCESS_KEY.into(),
+                    "context-secret".to_string().into(),
+                ),
+                (
+                    crate::REST_CATALOG_PROP_SESSION_TOKEN.into(),
+                    "context-token".to_string().into(),
+                ),
+            ]))
+            .build();
+        catalog.list_namespaces(&context, None).await.unwrap();
+        config.assert_async().await;
+        catalog_request.assert_async().await;
+        context_request.assert_async().await;
+    }
+
+    #[cfg(feature = "sigv4")]
+    #[tokio::test]
+    async fn test_configured_sigv4_delegate_modes() {
+        for delegate in [None, Some("OAuth2"), Some("none")] {
+            let mut props = sigv4_props();
+            props.insert("token".into(), "delegate-token".into());
+            if let Some(delegate) = delegate {
+                props.insert(
+                    REST_CATALOG_PROP_SIGV4_DELEGATE_AUTH_TYPE.into(),
+                    delegate.into(),
+                );
+            }
+            let manager = RestCatalogTestFixture::builder()
+                .uri("http://localhost".into())
+                .props(props.clone())
+                .build()
+                .auth_manager(None)
+                .unwrap();
+            let session = manager.init_session(&test_client(), &props).await.unwrap();
+            let mut request = HttpRequest::new(
+                Client::new()
+                    .get("https://rest.example.com/v1/config")
+                    .build()
+                    .unwrap(),
+            );
+            session.authenticate(&mut request).await.unwrap();
+            assert!(
+                request
+                    .headers()
+                    .get("authorization")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("AWS4-HMAC-SHA256 ")
+            );
+            if delegate == Some("none") {
+                assert!(!request.headers().contains_key("original-authorization"));
+            } else {
+                assert_eq!(
+                    request.headers().get("original-authorization").unwrap(),
+                    "Bearer delegate-token"
+                );
+            }
+        }
+        let mut props = sigv4_props();
+        props.insert(
+            REST_CATALOG_PROP_SIGV4_DELEGATE_AUTH_TYPE.into(),
+            "sigv4".into(),
+        );
+        let err = RestCatalogTestFixture::builder()
+            .uri("http://localhost".into())
+            .props(props)
+            .build()
+            .auth_manager(None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(
+            err.message()
+                .contains(REST_CATALOG_PROP_SIGV4_DELEGATE_AUTH_TYPE)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_legacy_sigv4_switch_and_injected_manager_precedence() {
+        let config = || {
+            RestCatalogTestFixture::builder()
+                .uri("http://localhost".into())
+                .props(HashMap::from([
+                    (REST_CATALOG_PROP_AUTH_TYPE.into(), "none".into()),
+                    (REST_CATALOG_PROP_SIGV4_ENABLED.into(), "TRUE".into()),
+                ]))
+                .build()
+        };
+        #[cfg(feature = "sigv4")]
+        assert!(config().auth_manager(None).unwrap().signs_requests());
+        let manager = config()
+            .auth_manager(Some(Arc::new(NoopAuthManager)))
+            .unwrap();
+        assert!(!manager.signs_requests());
+    }
+
+    #[cfg(not(feature = "sigv4"))]
+    #[tokio::test]
+    async fn test_configured_sigv4_requires_the_feature() {
+        for (key, value) in [
+            (REST_CATALOG_PROP_AUTH_TYPE, AUTH_TYPE_SIGV4),
+            (REST_CATALOG_PROP_SIGV4_ENABLED, "true"),
+        ] {
+            let err = RestCatalogTestFixture::builder()
+                .uri("http://localhost".into())
+                .props(HashMap::from([(key.into(), value.into())]))
+                .build()
+                .auth_manager(None)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
+            assert!(err.message().contains("`sigv4` feature"));
+        }
+    }
+
+    #[cfg(feature = "sigv4")]
+    #[tokio::test]
+    async fn test_configured_sigv4_does_not_follow_redirects() {
+        for legacy in [false, true] {
+            let mut server = Server::new_async().await;
+            let redirect = server
+                .mock("GET", "/v1/config")
+                .with_status(307)
+                .with_header("location", "/redirected")
+                .create_async()
+                .await;
+            let target = server
+                .mock("GET", "/redirected")
+                .expect(0)
+                .create_async()
+                .await;
+            let mut props = sigv4_props();
+            if legacy {
+                props.insert(REST_CATALOG_PROP_AUTH_TYPE.into(), AUTH_TYPE_NONE.into());
+                props.insert(REST_CATALOG_PROP_SIGV4_ENABLED.into(), "true".into());
+            }
+            let config = RestCatalogTestFixture::builder()
+                .uri(server.url())
+                .props(props)
+                .build();
+            let err = RestSessionCatalog::new(config, None, None, Runtime::current(), None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("307"), "{err}");
+            redirect.assert_async().await;
+            target.assert_async().await;
+        }
+    }
+
+    #[cfg(feature = "sigv4")]
+    #[tokio::test]
+    async fn test_a_signing_manager_does_not_follow_redirects() {
+        let mut server = Server::new_async().await;
+        let redirect = server
+            .mock("GET", "/v1/config")
+            .with_status(307)
+            .with_header("location", "https://elsewhere.example.com/v1/config")
+            .create_async()
+            .await;
+
+        let config = RestCatalogTestFixture::builder()
+            .uri(server.url())
+            .props(sigv4_test_props([]))
+            .build();
+        let manager = Box::new(test_sigv4_manager());
+        let err = RestSessionCatalog::new(config, Some(manager), None, Runtime::current(), None)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("307"), "{err}");
+        redirect.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_a_non_signing_manager_still_follows_redirects() {
+        let mut server = Server::new_async().await;
+        let redirect = server
+            .mock("GET", "/v1/config")
+            .with_status(307)
+            .with_header("location", "/v1/config-final")
+            .create_async()
+            .await;
+        let final_config = server
+            .mock("GET", "/v1/config-final")
+            .with_status(200)
+            .with_body(r#"{"overrides": {}, "defaults": {}}"#)
+            .create_async()
+            .await;
+        let namespaces = server
+            .mock("GET", "/v1/namespaces")
+            .with_status(200)
+            .with_body(r#"{"namespaces": []}"#)
+            .create_async()
+            .await;
+
+        let config = RestCatalogTestFixture::builder().uri(server.url()).build();
+        test_catalog_with(config, NoopAuthManager)
+            .await
+            .list_namespaces(&SessionContext::empty(), None)
+            .await
+            .unwrap();
+
+        redirect.assert_async().await;
+        final_config.assert_async().await;
+        namespaces.assert_async().await;
+    }
+
+    /// Hands out copies of `session`, which it says sign if `signs`.
+    #[derive(Debug)]
+    struct StubManager<S> {
+        session: S,
+        signs: bool,
+    }
+
+    #[async_trait]
+    impl<S: AuthSession + Clone> AuthManager for StubManager<S> {
+        async fn init_session(
+            &self,
+            _: &HttpClient,
+            _: &HashMap<String, String>,
+        ) -> Result<Box<dyn AuthSession>> {
+            Ok(Box::new(self.session.clone()))
+        }
+
+        async fn catalog_session(
+            &self,
+            _: &HttpClient,
+            _: &HashMap<String, String>,
+        ) -> Result<Arc<dyn AuthSession>> {
+            Ok(Arc::new(self.session.clone()))
+        }
+
+        fn signs_requests(&self) -> bool {
+            self.signs
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_signing_manager_warns_about_an_injected_client() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let mut warned = Vec::new();
+        for client in [None, Some(Client::new())] {
+            let log = crate::test_utils::CapturedLog::default();
+            let _guard = tracing::subscriber::set_default(log.clone());
+            let mut builder = RestSessionCatalogBuilder::default().with_auth_manager(StubManager {
+                session: PlainContextSession,
+                signs: true,
+            });
+            if let Some(client) = client {
+                builder = builder.with_client(client);
+            }
+            let props = RestCatalogTestFixture::builder()
+                .uri(server.url())
+                .build()
+                .into_props();
+            builder.load("test", props).await.unwrap();
+            warned.push(log.0.lock().unwrap().contains("must not follow redirects"));
+        }
+
+        assert_eq!(warned, [false, true]);
+    }
+
+    #[tokio::test]
+    async fn test_header_prop_overrides_a_header_the_session_sets() {
+        #[derive(Debug, Clone)]
+        struct BearerSession;
+
+        #[async_trait]
+        impl AuthSession for BearerSession {
+            async fn authenticate(&self, request: &mut HttpRequest) -> Result<()> {
+                request
+                    .headers_mut()
+                    .insert("authorization", HeaderValue::from_static("Bearer session"));
+                Ok(())
+            }
+        }
+
+        let mut server = Server::new_async().await;
+        let config_mock = server
+            .mock("GET", "/v1/config")
+            .match_header("authorization", "Basic xyz")
+            .with_body(r#"{"overrides": {}, "defaults": {}}"#)
+            .create_async()
+            .await;
+        let namespaces_mock = server
+            .mock("GET", "/v1/namespaces")
+            .match_header("authorization", "Basic xyz")
+            .with_body(r#"{"namespaces": []}"#)
+            .create_async()
+            .await;
+        let config = RestCatalogTestFixture::builder()
+            .uri(server.url())
+            .props(HashMap::from([(
+                "header.authorization".to_string(),
+                "Basic xyz".to_string(),
+            )]))
+            .build();
+
+        let manager = StubManager {
+            session: BearerSession,
+            signs: false,
+        };
+        test_catalog_with(config, manager)
+            .await
+            .list_namespaces(&SessionContext::empty(), None)
+            .await
+            .unwrap();
+
+        config_mock.assert_async().await;
+        namespaces_mock.assert_async().await;
+    }
+
+    #[cfg(feature = "sigv4")]
+    #[tokio::test]
+    async fn test_configured_authorization_header_does_not_clobber_the_signature() {
+        use mockito::{Matcher, Mock};
+
+        let mut server = Server::new_async().await;
+        let signed = |m: Mock| {
+            m.match_header("authorization", Matcher::Regex("^AWS4-HMAC-SHA256 ".into()))
+                .match_header("original-authorization", "Bearer configured")
+        };
+        let config_mock = signed(server.mock("GET", "/v1/config"))
+            .with_status(200)
+            .with_body(r#"{"overrides": {}, "defaults": {}}"#)
+            .create_async()
+            .await;
+        let namespaces_mock = signed(server.mock("GET", "/v1/namespaces"))
+            .with_status(200)
+            .with_body(r#"{"namespaces": []}"#)
+            .create_async()
+            .await;
+
+        let config = RestCatalogTestFixture::builder()
+            .uri(server.url())
+            .props(sigv4_test_props([(
+                "header.authorization",
+                "Bearer configured",
+            )]))
+            .build();
+        let catalog = test_catalog_with(config, test_sigv4_manager()).await;
+
+        catalog
+            .list_namespaces(&SessionContext::empty(), None)
+            .await
+            .unwrap();
+
+        config_mock.assert_async().await;
+        namespaces_mock.assert_async().await;
     }
 
     #[tokio::test]

@@ -17,12 +17,28 @@
 
 //! AWS SigV4 request signing for the REST catalog.
 
-use chrono::{DateTime, Utc};
-use iceberg::{Error, ErrorKind, Result};
-use sha2::{Digest, Sha256};
-use typed_builder::TypedBuilder;
+use std::any::Any;
+use std::collections::HashMap;
+use std::fmt::{Debug, Formatter};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
-use super::Credentials;
+use async_trait::async_trait;
+use aws_config::default_provider::credentials::DefaultCredentialsChain;
+use aws_config::default_provider::region::DefaultRegionChain;
+use aws_config::sts::AssumeRoleProvider;
+use aws_config::{BehaviorVersion, Region};
+use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
+use chrono::{DateTime, Utc};
+use iceberg::io::{S3_ASSUME_ROLE_ARN, S3_ASSUME_ROLE_EXTERNAL_ID, S3_ASSUME_ROLE_SESSION_NAME};
+use iceberg::{Error, ErrorKind, Result, SessionContext};
+use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
+use typed_builder::TypedBuilder;
+use uuid::Uuid;
+
+use super::{AuthManager, AuthSession, Credentials};
+use crate::client::HttpClient;
 
 /// How the payload hash is encoded in the `x-amz-content-sha256` header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +77,7 @@ fn payload_hashes(body: Option<&[u8]>, mode: PayloadHashMode) -> (String, String
 ///
 /// Built with [`SigV4Signer::builder`].
 #[derive(Clone, Debug, TypedBuilder)]
-pub struct SigV4Signer {
+pub(crate) struct SigV4Signer {
     /// The signing region, e.g. `us-east-1`.
     #[builder(setter(into))]
     region: String,
@@ -364,12 +380,451 @@ fn relocate_conflicting(
     }
 }
 
+/// SigV4 signing region.
+pub const REST_CATALOG_PROP_SIGNING_REGION: &str = "rest.signing-region";
+/// SigV4 signing name; defaults to [`SIGNING_NAME_DEFAULT`].
+pub const REST_CATALOG_PROP_SIGNING_NAME: &str = "rest.signing-name";
+/// Static SigV4 access key id.
+pub const REST_CATALOG_PROP_ACCESS_KEY_ID: &str = "rest.access-key-id";
+/// Static SigV4 secret access key.
+pub const REST_CATALOG_PROP_SECRET_ACCESS_KEY: &str = "rest.secret-access-key";
+/// Static SigV4 session token.
+pub const REST_CATALOG_PROP_SESSION_TOKEN: &str = "rest.session-token";
+
+/// Default SigV4 signing name.
+pub const SIGNING_NAME_DEFAULT: &str = "execute-api";
+
+const SIGNING_PROPERTIES: [&str; 5] = [
+    REST_CATALOG_PROP_SIGNING_REGION,
+    REST_CATALOG_PROP_SIGNING_NAME,
+    REST_CATALOG_PROP_ACCESS_KEY_ID,
+    REST_CATALOG_PROP_SECRET_ACCESS_KEY,
+    REST_CATALOG_PROP_SESSION_TOKEN,
+];
+
+/// Applies `overrides` to `signer` and `credentials`. Any credential override
+/// replaces the credentials as a set.
+fn overlay_signing(
+    signer: &SigV4Signer,
+    credentials: &SharedCredentialsProvider,
+    overrides: &HashMap<String, String>,
+) -> Result<(SigV4Signer, SharedCredentialsProvider)> {
+    let signer = SigV4Signer {
+        region: non_blank(overrides, REST_CATALOG_PROP_SIGNING_REGION)
+            .unwrap_or_else(|| signer.region.clone()),
+        service: non_blank(overrides, REST_CATALOG_PROP_SIGNING_NAME)
+            .unwrap_or_else(|| signer.service.clone()),
+        mode: signer.mode,
+    };
+    let credentials = static_credentials(overrides)?.unwrap_or_else(|| credentials.clone());
+    Ok((signer, credentials))
+}
+
+/// Trims a property, treating blank as absent.
+fn non_blank(props: &HashMap<String, String>, key: &str) -> Option<String> {
+    props
+        .get(key)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+/// Static credentials from `props`, if any. A secret or session token without
+/// an access key id is an error.
+fn static_credentials(
+    props: &HashMap<String, String>,
+) -> Result<Option<SharedCredentialsProvider>> {
+    let Some(access_key_id) = non_blank(props, REST_CATALOG_PROP_ACCESS_KEY_ID) else {
+        for key in [
+            REST_CATALOG_PROP_SECRET_ACCESS_KEY,
+            REST_CATALOG_PROP_SESSION_TOKEN,
+        ] {
+            if non_blank(props, key).is_some() {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!("'{key}' is set without '{REST_CATALOG_PROP_ACCESS_KEY_ID}'"),
+                ));
+            }
+        }
+        return Ok(None);
+    };
+    let secret_access_key = non_blank(props, REST_CATALOG_PROP_SECRET_ACCESS_KEY).ok_or_else(|| {
+        Error::new(
+            ErrorKind::DataInvalid,
+            format!("'{REST_CATALOG_PROP_ACCESS_KEY_ID}' is set without '{REST_CATALOG_PROP_SECRET_ACCESS_KEY}'"),
+        )
+    })?;
+    Ok(Some(SharedCredentialsProvider::new(Credentials::new(
+        access_key_id,
+        secret_access_key,
+        non_blank(props, REST_CATALOG_PROP_SESSION_TOKEN),
+        None,
+        "iceberg-rest-properties",
+    ))))
+}
+
+const CREDENTIALS_REFRESH_BUFFER: Duration = Duration::from_secs(10);
+const CREDENTIALS_DEFAULT_LIFETIME: Duration = Duration::from_secs(15 * 60);
+
+/// Caches credentials as the AWS SDK does; AWS credential providers don't.
+struct CachedCredentials {
+    provider: SharedCredentialsProvider,
+    cached: tokio::sync::Mutex<Option<(Credentials, SystemTime)>>,
+}
+
+impl CachedCredentials {
+    fn new(provider: SharedCredentialsProvider) -> Self {
+        Self {
+            provider,
+            cached: tokio::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl Debug for CachedCredentials {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedCredentials")
+            .field("provider", &self.provider)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProvideCredentials for CachedCredentials {
+    fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+    where Self: 'a {
+        future::ProvideCredentials::new(async move {
+            // Held while resolving, so concurrent requests resolve once.
+            let mut cached = self.cached.lock().await;
+            let now = SystemTime::now();
+            if let Some((credentials, refresh_at)) = cached.as_ref()
+                && now < *refresh_at
+            {
+                return Ok(credentials.clone());
+            }
+            let credentials = self.provider.provide_credentials().await?;
+            let expiry = credentials
+                .expiry()
+                .unwrap_or(now + CREDENTIALS_DEFAULT_LIFETIME);
+            let refresh_at = expiry
+                .checked_sub(CREDENTIALS_REFRESH_BUFFER)
+                .unwrap_or(now);
+            *cached = Some((credentials.clone(), refresh_at));
+            Ok(credentials)
+        })
+    }
+}
+
+const CLIENT_ASSUME_ROLE_REGION: &str = "client.assume-role.region";
+const CLIENT_ASSUME_ROLE_TIMEOUT_SEC: &str = "client.assume-role.timeout-sec";
+const CLIENT_ASSUME_ROLE_TAGS_PREFIX: &str = "client.assume-role.tags.";
+const CLIENT_ASSUME_ROLE_TIMEOUT_SEC_DEFAULT: u64 = 3600;
+
+/// A role to assume, from Java's `client.assume-role.*` properties.
+#[derive(Debug, PartialEq)]
+struct AssumeRole {
+    arn: String,
+    region: String,
+    external_id: Option<String>,
+    session_name: String,
+    session_length: Duration,
+    tags: Vec<(String, String)>,
+}
+
+impl AssumeRole {
+    /// The role in `props`. As in Java, one without a region is skipped with a
+    /// warning.
+    fn from_props(props: &HashMap<String, String>) -> Result<Option<Self>> {
+        let Some(arn) = non_blank(props, S3_ASSUME_ROLE_ARN) else {
+            return Ok(None);
+        };
+        let Some(region) = non_blank(props, CLIENT_ASSUME_ROLE_REGION) else {
+            tracing::warn!(
+                "Cannot assume role {arn} to sign REST requests because \
+                 {CLIENT_ASSUME_ROLE_REGION} is not set; falling back to the default \
+                 credentials chain"
+            );
+            return Ok(None);
+        };
+        let session_length = match non_blank(props, CLIENT_ASSUME_ROLE_TIMEOUT_SEC) {
+            Some(value) => value.parse().map_err(|e| {
+                Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "'{CLIENT_ASSUME_ROLE_TIMEOUT_SEC}' is not a number of seconds: {value}"
+                    ),
+                )
+                .with_source(e)
+            })?,
+            None => CLIENT_ASSUME_ROLE_TIMEOUT_SEC_DEFAULT,
+        };
+        let mut tags: Vec<_> = props
+            .iter()
+            .filter_map(|(key, value)| {
+                let key = key.strip_prefix(CLIENT_ASSUME_ROLE_TAGS_PREFIX)?;
+                Some((key.to_string(), value.clone()))
+            })
+            .collect();
+        tags.sort();
+        Ok(Some(Self {
+            arn,
+            region,
+            external_id: non_blank(props, S3_ASSUME_ROLE_EXTERNAL_ID),
+            session_name: non_blank(props, S3_ASSUME_ROLE_SESSION_NAME)
+                .unwrap_or_else(|| format!("iceberg-aws-{}", Uuid::new_v4())),
+            session_length: Duration::from_secs(session_length),
+            tags,
+        }))
+    }
+
+    /// Credentials for the role, assumed with the default AWS credentials chain.
+    async fn credentials(self) -> SharedCredentialsProvider {
+        let config = aws_config::defaults(BehaviorVersion::latest())
+            .region(Region::new(self.region))
+            .load()
+            .await;
+        let mut builder = AssumeRoleProvider::builder(self.arn)
+            .configure(&config)
+            .session_name(self.session_name)
+            .session_length(self.session_length);
+        if let Some(external_id) = self.external_id {
+            builder = builder.external_id(external_id);
+        }
+        if !self.tags.is_empty() {
+            builder = builder.tags(self.tags);
+        }
+        SharedCredentialsProvider::new(CachedCredentials::new(SharedCredentialsProvider::new(
+            builder.build().await,
+        )))
+    }
+}
+
+/// [`AuthManager`] that SigV4-signs requests on top of a delegate, like Java's
+/// `RESTSigV4AuthManager`. The delegate's `Authorization` is sent as
+/// `Original-Authorization`.
+///
+/// Sessions read the signing region, signing name and static credentials from
+/// their properties, falling back as Java's `AwsProperties` does: the region to
+/// the default AWS region chain, and credentials to
+/// [`Self::with_credentials_provider`]'s provider, then the role in
+/// `client.assume-role.*`, then the default AWS credentials chain. Without a
+/// region, a session fails with [`ErrorKind::DataInvalid`]. Context values
+/// override the catalog session's; context credentials replace its credentials
+/// as a set.
+///
+/// As in Java, [`AuthManager::contextual_session`] accepts only a catalog
+/// session this manager created.
+///
+/// Set signing-relevant headers as `header.*` properties: an injected client's
+/// default headers are added after signing.
+#[derive(Debug)]
+pub struct SigV4AuthManager {
+    delegate: Arc<dyn AuthManager>,
+    credentials: Option<SharedCredentialsProvider>,
+    mode: PayloadHashMode,
+    /// The default AWS chains, resolved on first use. A failed region lookup is
+    /// retried.
+    default_region: OnceCell<String>,
+    default_credentials: OnceCell<SharedCredentialsProvider>,
+}
+
+impl SigV4AuthManager {
+    /// Signs on top of `delegate`, with [`PayloadHashMode::IcebergRest`].
+    pub fn new(delegate: Arc<dyn AuthManager>) -> Self {
+        Self {
+            delegate,
+            credentials: None,
+            mode: PayloadHashMode::IcebergRest,
+            default_region: OnceCell::new(),
+            default_credentials: OnceCell::new(),
+        }
+    }
+
+    /// Signs with `provider` when the properties hold no static credentials,
+    /// caching its credentials as the AWS SDK does.
+    pub fn with_credentials_provider(mut self, provider: SharedCredentialsProvider) -> Self {
+        self.credentials = Some(SharedCredentialsProvider::new(CachedCredentials::new(
+            provider,
+        )));
+        self
+    }
+
+    /// Sets how the payload hash is encoded.
+    pub fn with_payload_hash_mode(mut self, mode: PayloadHashMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    async fn signing_for(
+        &self,
+        props: &HashMap<String, String>,
+    ) -> Result<(SigV4Signer, SharedCredentialsProvider)> {
+        // Before the region lookup, which may wait on the network.
+        let static_credentials = static_credentials(props)?;
+        let role = match (&static_credentials, &self.credentials) {
+            (None, None) => AssumeRole::from_props(props)?,
+            _ => None,
+        };
+        let region = match non_blank(props, REST_CATALOG_PROP_SIGNING_REGION) {
+            Some(region) => region,
+            None => self.default_region().await.ok_or_else(|| {
+                Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "'{REST_CATALOG_PROP_SIGNING_REGION}' is not set and the default AWS \
+                         region chain found no region"
+                    ),
+                )
+            })?,
+        };
+        let service = non_blank(props, REST_CATALOG_PROP_SIGNING_NAME)
+            .unwrap_or_else(|| SIGNING_NAME_DEFAULT.into());
+        let credentials = match (static_credentials, &self.credentials) {
+            (Some(credentials), _) => credentials,
+            (None, Some(provider)) => provider.clone(),
+            (None, None) => match role {
+                Some(role) => role.credentials().await,
+                None => self.default_credentials().await,
+            },
+        };
+        let signer = SigV4Signer::builder()
+            .region(region)
+            .service(service)
+            .mode(self.mode)
+            .build();
+        Ok((signer, credentials))
+    }
+
+    async fn default_region(&self) -> Option<String> {
+        let region = self
+            .default_region
+            .get_or_try_init(|| async {
+                let region = DefaultRegionChain::builder().build().region().await;
+                region.map(|region| region.to_string()).ok_or(())
+            })
+            .await;
+        region.ok().cloned()
+    }
+
+    /// Built once; as in Java, it resolves its own region for STS.
+    async fn default_credentials(&self) -> SharedCredentialsProvider {
+        self.default_credentials
+            .get_or_init(|| async {
+                let chain = DefaultCredentialsChain::builder().build().await;
+                SharedCredentialsProvider::new(CachedCredentials::new(
+                    SharedCredentialsProvider::new(chain),
+                ))
+            })
+            .await
+            .clone()
+    }
+}
+
+/// Non-blank signing values from a context; credentials win over properties.
+fn context_signing_overrides(context: &SessionContext) -> HashMap<String, String> {
+    SIGNING_PROPERTIES
+        .iter()
+        .filter_map(|key| {
+            let credential = context.credentials().get(*key).map(|v| v.expose());
+            let property = context.properties().get(*key).map(String::as_str);
+            let value = [credential, property]
+                .into_iter()
+                .flatten()
+                .find(|v| !v.trim().is_empty())?;
+            Some((key.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+#[async_trait]
+impl AuthManager for SigV4AuthManager {
+    async fn init_session(
+        &self,
+        client: &HttpClient,
+        props: &HashMap<String, String>,
+    ) -> Result<Box<dyn AuthSession>> {
+        let (signer, credentials) = self.signing_for(props).await?;
+        Ok(Box::new(SigV4Session {
+            delegate: Arc::from(self.delegate.init_session(client, props).await?),
+            signer,
+            credentials,
+        }))
+    }
+
+    async fn catalog_session(
+        &self,
+        client: &HttpClient,
+        props: &HashMap<String, String>,
+    ) -> Result<Arc<dyn AuthSession>> {
+        let (signer, credentials) = self.signing_for(props).await?;
+        Ok(Arc::new(SigV4Session {
+            delegate: self.delegate.catalog_session(client, props).await?,
+            signer,
+            credentials,
+        }))
+    }
+
+    async fn contextual_session(
+        &self,
+        context: &SessionContext,
+        catalog_session: Arc<dyn AuthSession>,
+    ) -> Result<Arc<dyn AuthSession>> {
+        let parent = (&*catalog_session as &dyn Any)
+            .downcast_ref::<SigV4Session>()
+            .ok_or_else(|| {
+                Error::new(ErrorKind::DataInvalid, "unexpected SigV4 catalog session")
+            })?;
+
+        let delegate = self
+            .delegate
+            .contextual_session(context, parent.delegate.clone())
+            .await?;
+        let overrides = context_signing_overrides(context);
+        if overrides.is_empty() && Arc::ptr_eq(&delegate, &parent.delegate) {
+            return Ok(catalog_session);
+        }
+        let (signer, credentials) =
+            overlay_signing(&parent.signer, &parent.credentials, &overrides)?;
+        Ok(Arc::new(SigV4Session {
+            delegate,
+            signer,
+            credentials,
+        }))
+    }
+
+    fn signs_requests(&self) -> bool {
+        true
+    }
+}
+
+/// [`AuthSession`] applying the delegate's auth, then SigV4-signing.
+#[derive(Debug)]
+struct SigV4Session {
+    delegate: Arc<dyn AuthSession>,
+    signer: SigV4Signer,
+    credentials: SharedCredentialsProvider,
+}
+
+#[async_trait]
+impl AuthSession for SigV4Session {
+    async fn authenticate(&self, request: &mut crate::HttpRequest) -> Result<()> {
+        self.delegate.authenticate(request).await?;
+        // Resolved per request; caching is the provider's job.
+        let credentials = self.credentials.provide_credentials().await.map_err(|e| {
+            Error::new(ErrorKind::Unexpected, "failed to resolve AWS credentials").with_source(e)
+        })?;
+        self.signer.sign(request, &credentials)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use chrono::TimeZone;
 
     use super::*;
     use crate::HttpRequest;
+    use crate::test_utils::CapturedLog;
 
     const EMPTY_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -510,32 +965,6 @@ mod tests {
             .collect();
         pairs.sort();
         pairs
-    }
-
-    /// Records every event field.
-    #[derive(Clone, Default)]
-    struct CapturedLog(std::sync::Arc<std::sync::Mutex<String>>);
-
-    impl tracing::field::Visit for CapturedLog {
-        fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0.lock().unwrap().push_str(&format!("{value:?}"));
-        }
-    }
-
-    impl tracing::Subscriber for CapturedLog {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::Id {
-            tracing::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::Id, _: &tracing::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            event.record(&mut self.clone());
-        }
-        fn enter(&self, _: &tracing::Id) {}
-        fn exit(&self, _: &tracing::Id) {}
     }
 
     /// `aws_sigv4` does not redact `Original-Authorization` itself.
@@ -1221,5 +1650,925 @@ mod tests {
             before.trunc_subsecs(0) <= stamped && stamped <= after,
             "{date}"
         );
+    }
+
+    fn test_credentials_provider() -> SharedCredentialsProvider {
+        SharedCredentialsProvider::new(test_credentials())
+    }
+
+    fn test_session() -> SigV4Session {
+        SigV4Session {
+            delegate: Arc::new(crate::auth::NoopSession),
+            signer: test_signer(PayloadHashMode::IcebergRest),
+            credentials: test_credentials_provider(),
+        }
+    }
+
+    fn request_with(headers: &[(&'static str, &str)]) -> HttpRequest {
+        let mut builder = reqwest::Client::new().get("https://rest.example.com/v1/config");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        HttpRequest::new(builder.build().unwrap())
+    }
+
+    #[tokio::test]
+    async fn relocation_keeps_an_existing_original_authorization() {
+        let mut request = request_with(&[
+            ("original-authorization", "credential-A"),
+            ("authorization", "credential-B"),
+        ]);
+
+        test_session().authenticate(&mut request).await.unwrap();
+
+        let relocated: Vec<_> = request
+            .headers()
+            .get_all("original-authorization")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(relocated, ["credential-A", "credential-B"]);
+        assert!(
+            request
+                .headers()
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("AWS4-HMAC-SHA256 ")
+        );
+    }
+
+    #[tokio::test]
+    async fn credentials_are_resolved_once_per_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = {
+            let calls = calls.clone();
+            aws_credential_types::credential_fn::provide_credentials_fn(move || {
+                let calls = calls.clone();
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Credentials::new(
+                        format!("AKID{n}"),
+                        "secret",
+                        None::<String>,
+                        None,
+                        "test",
+                    ))
+                }
+            })
+        };
+        let session = SigV4Session {
+            delegate: Arc::new(crate::auth::NoopSession),
+            signer: test_signer(PayloadHashMode::IcebergRest),
+            credentials: SharedCredentialsProvider::new(counted),
+        };
+
+        let mut first = request_with(&[]);
+        session.authenticate(&mut first).await.unwrap();
+        let mut second = request_with(&[]);
+        session.authenticate(&mut second).await.unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let auth = |r: &HttpRequest| {
+            r.headers()
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(auth(&first).contains("AKID0/"), "{}", auth(&first));
+        assert!(auth(&second).contains("AKID1/"), "{}", auth(&second));
+    }
+
+    #[tokio::test]
+    async fn the_delegate_authenticates_before_signing() {
+        #[derive(Debug)]
+        struct Bearer;
+        #[async_trait]
+        impl AuthSession for Bearer {
+            async fn authenticate(&self, request: &mut HttpRequest) -> Result<()> {
+                request
+                    .headers_mut()
+                    .insert("authorization", "Bearer delegate".parse().unwrap());
+                Ok(())
+            }
+        }
+
+        let session = SigV4Session {
+            delegate: Arc::new(Bearer),
+            signer: test_signer(PayloadHashMode::IcebergRest),
+            credentials: test_credentials_provider(),
+        };
+        let mut request = request_with(&[]);
+        session.authenticate(&mut request).await.unwrap();
+
+        assert_eq!(
+            request.headers().get("original-authorization").unwrap(),
+            "Bearer delegate"
+        );
+        let auth = request.headers().get("authorization").unwrap();
+        assert!(auth.to_str().unwrap().contains("original-authorization"));
+    }
+
+    fn props(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Credentials that fail to resolve, named `name`.
+    fn failing_credentials(name: &'static str) -> SharedCredentialsProvider {
+        SharedCredentialsProvider::new(aws_credential_types::credential_fn::provide_credentials_fn(
+            move || async move {
+                Err(aws_credential_types::provider::error::CredentialsError::not_loaded(name))
+            },
+        ))
+    }
+
+    /// A manager whose default chains give `credentials`, and `region` if set.
+    fn manager_with_defaults(
+        region: Option<&str>,
+        credentials: SharedCredentialsProvider,
+    ) -> SigV4AuthManager {
+        let mut manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()));
+        manager.default_region = OnceCell::new_with(region.map(str::to_string));
+        manager.default_credentials = OnceCell::new_with(Some(credentials));
+        manager
+    }
+
+    /// The signing of a session with `props`, whose default credentials fail.
+    async fn signing_from(
+        props: &HashMap<String, String>,
+    ) -> Result<(SigV4Signer, SharedCredentialsProvider)> {
+        manager_with_defaults(None, failing_credentials("default chain"))
+            .signing_for(props)
+            .await
+    }
+
+    #[tokio::test]
+    async fn signing_comes_from_trimmed_properties() {
+        let (signer, credentials) = signing_from(&props(&[
+            (REST_CATALOG_PROP_SIGNING_REGION, "  cn-hangzhou  "),
+            (REST_CATALOG_PROP_SIGNING_NAME, "glue"),
+            (REST_CATALOG_PROP_ACCESS_KEY_ID, "  AKID  "),
+            (REST_CATALOG_PROP_SECRET_ACCESS_KEY, "secret"),
+            (REST_CATALOG_PROP_SESSION_TOKEN, "token"),
+        ]))
+        .await
+        .unwrap();
+
+        let resolved = credentials.provide_credentials().await.unwrap();
+        assert_eq!(
+            (
+                signer.region.as_str(),
+                signer.service.as_str(),
+                resolved.access_key_id(),
+                resolved.session_token(),
+            ),
+            ("cn-hangzhou", "glue", "AKID", Some("token"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_blank_region_comes_from_the_default_region_chain() {
+        let manager =
+            manager_with_defaults(Some("ap-east-1"), failing_credentials("default chain"));
+
+        for region in [None, Some("   ")] {
+            let mut props = props(&[
+                (REST_CATALOG_PROP_ACCESS_KEY_ID, "AKID"),
+                (REST_CATALOG_PROP_SECRET_ACCESS_KEY, "secret"),
+            ]);
+            props.extend(region.map(|r| (REST_CATALOG_PROP_SIGNING_REGION.to_string(), r.into())));
+            let (signer, _) = manager.signing_for(&props).await.unwrap();
+            assert_eq!(signer.region, "ap-east-1");
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_credentials_are_rejected_even_with_a_provider() {
+        for (present, missing) in [
+            (
+                REST_CATALOG_PROP_ACCESS_KEY_ID,
+                REST_CATALOG_PROP_SECRET_ACCESS_KEY,
+            ),
+            (
+                REST_CATALOG_PROP_SECRET_ACCESS_KEY,
+                REST_CATALOG_PROP_ACCESS_KEY_ID,
+            ),
+            (
+                REST_CATALOG_PROP_SESSION_TOKEN,
+                REST_CATALOG_PROP_ACCESS_KEY_ID,
+            ),
+        ] {
+            let without_provider =
+                manager_with_defaults(None, failing_credentials("default chain"));
+            let with_provider = manager_with_defaults(None, failing_credentials("default chain"))
+                .with_credentials_provider(test_credentials_provider());
+            for manager in [without_provider, with_provider] {
+                // No region either: the credentials are checked first.
+                let err = manager
+                    .signing_for(&props(&[(present, "value")]))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::DataInvalid, "{err}");
+                let message = err.message();
+                assert!(message.contains(present), "{err}");
+                assert!(message.contains(missing), "{err}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn credentials_fall_back_to_the_provider_then_the_role_then_the_default_chain() {
+        let default_chain = SharedCredentialsProvider::new(Credentials::new(
+            "DEFAULT",
+            "default-secret",
+            None,
+            None,
+            "test",
+        ));
+        let region = props(&[(REST_CATALOG_PROP_SIGNING_REGION, "us-east-1")]);
+        let mut role = region.clone();
+        role.extend(props(&[
+            (S3_ASSUME_ROLE_ARN, "arn:aws:iam::123456789012:role/catalog"),
+            (CLIENT_ASSUME_ROLE_REGION, "us-west-2"),
+        ]));
+        let manager = || manager_with_defaults(None, default_chain.clone());
+
+        let (_, provided) = manager()
+            .with_credentials_provider(test_credentials_provider())
+            .signing_for(&role)
+            .await
+            .unwrap();
+        let (_, assumed) = manager().signing_for(&role).await.unwrap();
+        let (_, default) = manager().signing_for(&region).await.unwrap();
+
+        let access_key = |c: Credentials| c.access_key_id().to_string();
+        assert_eq!(
+            access_key(provided.provide_credentials().await.unwrap()),
+            "ak"
+        );
+        assert!(
+            format!("{assumed:?}").contains("role/catalog"),
+            "{assumed:?}"
+        );
+        assert_eq!(
+            access_key(default.provide_credentials().await.unwrap()),
+            "DEFAULT"
+        );
+    }
+
+    #[test]
+    fn assume_role_reads_the_java_properties() {
+        let role = AssumeRole::from_props(&props(&[
+            (S3_ASSUME_ROLE_ARN, "arn:aws:iam::123456789012:role/catalog"),
+            (CLIENT_ASSUME_ROLE_REGION, "us-west-2"),
+            (S3_ASSUME_ROLE_EXTERNAL_ID, "external"),
+            (S3_ASSUME_ROLE_SESSION_NAME, "session"),
+            (CLIENT_ASSUME_ROLE_TIMEOUT_SEC, "900"),
+            ("client.assume-role.tags.team", "data"),
+            ("client.assume-role.tags.env", "prod"),
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            role,
+            Some(AssumeRole {
+                arn: "arn:aws:iam::123456789012:role/catalog".to_string(),
+                region: "us-west-2".to_string(),
+                external_id: Some("external".to_string()),
+                session_name: "session".to_string(),
+                session_length: Duration::from_secs(900),
+                tags: vec![
+                    ("env".to_string(), "prod".to_string()),
+                    ("team".to_string(), "data".to_string()),
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn assume_role_defaults_as_in_java() {
+        let arn = (S3_ASSUME_ROLE_ARN, "arn:aws:iam::123456789012:role/catalog");
+        let log = CapturedLog::default();
+
+        let without_region = tracing::subscriber::with_default(log.clone(), || {
+            AssumeRole::from_props(&props(&[arn]))
+        });
+        let role = AssumeRole::from_props(&props(&[arn, (CLIENT_ASSUME_ROLE_REGION, "us-west-2")]))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(without_region.unwrap(), None);
+        let captured = log.0.lock().unwrap().clone();
+        assert!(captured.contains(CLIENT_ASSUME_ROLE_REGION), "{captured}");
+        assert_eq!(role.session_length, Duration::from_secs(3600));
+        assert!(role.session_name.starts_with("iceberg-aws-"), "{role:?}");
+    }
+
+    #[test]
+    fn an_invalid_assume_role_timeout_is_rejected() {
+        let err = AssumeRole::from_props(&props(&[
+            (S3_ASSUME_ROLE_ARN, "arn:aws:iam::123456789012:role/catalog"),
+            (CLIENT_ASSUME_ROLE_REGION, "us-west-2"),
+            (CLIENT_ASSUME_ROLE_TIMEOUT_SEC, "an hour"),
+        ]))
+        .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid, "{err}");
+        assert!(
+            err.message().contains(CLIENT_ASSUME_ROLE_TIMEOUT_SEC),
+            "{err}"
+        );
+    }
+
+    /// Credentials expiring after `lifetime`, and a count of resolutions.
+    fn counted_credentials(
+        lifetime: Option<Duration>,
+    ) -> (
+        SharedCredentialsProvider,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = {
+            let calls = calls.clone();
+            aws_credential_types::credential_fn::provide_credentials_fn(move || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    let expiry = lifetime.map(|lifetime| SystemTime::now() + lifetime);
+                    Ok(Credentials::new("AKID", "secret", None, expiry, "test"))
+                }
+            })
+        };
+        (SharedCredentialsProvider::new(counted), calls)
+    }
+
+    /// How many of two cached requests reach the provider.
+    async fn cached_resolutions(lifetime: Option<Duration>) -> usize {
+        let (provider, calls) = counted_credentials(lifetime);
+        let cached = CachedCredentials::new(provider);
+
+        for _ in 0..2 {
+            cached.provide_credentials().await.unwrap();
+        }
+        calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn an_injected_provider_is_cached() {
+        let (provider, calls) = counted_credentials(None);
+        let manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()))
+            .with_credentials_provider(provider);
+
+        for _ in 0..2 {
+            let injected = manager.credentials.as_ref().unwrap();
+            injected.provide_credentials().await.unwrap();
+        }
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cached_credentials_are_refreshed_only_near_their_expiry() {
+        assert_eq!(
+            [
+                cached_resolutions(Some(Duration::from_secs(3600))).await,
+                cached_resolutions(Some(Duration::from_secs(5))).await,
+                cached_resolutions(None).await,
+            ],
+            [1, 2, 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_delegate_stops_the_request_unsigned() {
+        #[derive(Debug)]
+        struct Failing;
+        #[async_trait]
+        impl AuthSession for Failing {
+            async fn authenticate(&self, _: &mut HttpRequest) -> Result<()> {
+                Err(Error::new(ErrorKind::Unexpected, "token refresh failed"))
+            }
+        }
+
+        let session = SigV4Session {
+            delegate: Arc::new(Failing),
+            signer: test_signer(PayloadHashMode::IcebergRest),
+            credentials: test_credentials_provider(),
+        };
+        let mut request = request_with(&[]);
+        let err = session.authenticate(&mut request).await.unwrap_err();
+
+        assert!(err.message().contains("token refresh failed"), "{err}");
+        assert!(request.headers().get("authorization").is_none());
+    }
+
+    /// Records which delegate method ran and with which properties.
+    #[derive(Debug, Default)]
+    struct RecordingManager {
+        calls: Mutex<Vec<(&'static str, HashMap<String, String>)>>,
+    }
+
+    #[async_trait]
+    impl AuthManager for RecordingManager {
+        async fn init_session(
+            &self,
+            _: &HttpClient,
+            props: &HashMap<String, String>,
+        ) -> Result<Box<dyn AuthSession>> {
+            self.calls.lock().unwrap().push(("init", props.clone()));
+            Ok(Box::new(crate::auth::NoopSession))
+        }
+
+        async fn catalog_session(
+            &self,
+            _: &HttpClient,
+            props: &HashMap<String, String>,
+        ) -> Result<Arc<dyn AuthSession>> {
+            self.calls.lock().unwrap().push(("catalog", props.clone()));
+            Ok(Arc::new(crate::auth::NoopSession))
+        }
+    }
+
+    fn test_client() -> HttpClient {
+        crate::catalog::RestCatalogTestFixture::builder()
+            .uri("http://localhost".to_string())
+            .build()
+            .http_client()
+            .unwrap()
+    }
+
+    #[derive(Debug)]
+    struct ContextDelegate {
+        parent: Arc<dyn AuthSession>,
+    }
+
+    #[derive(Debug)]
+    struct ContextBearer(String);
+
+    #[async_trait]
+    impl AuthSession for ContextBearer {
+        async fn authenticate(&self, request: &mut HttpRequest) -> Result<()> {
+            request.headers_mut().insert(
+                "authorization",
+                format!("Bearer {}", self.0).parse().unwrap(),
+            );
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl AuthManager for ContextDelegate {
+        async fn init_session(
+            &self,
+            _: &HttpClient,
+            _: &HashMap<String, String>,
+        ) -> Result<Box<dyn AuthSession>> {
+            Ok(Box::new(crate::auth::NoopSession))
+        }
+
+        async fn catalog_session(
+            &self,
+            _: &HttpClient,
+            _: &HashMap<String, String>,
+        ) -> Result<Arc<dyn AuthSession>> {
+            Ok(self.parent.clone())
+        }
+
+        async fn contextual_session(
+            &self,
+            context: &SessionContext,
+            parent: Arc<dyn AuthSession>,
+        ) -> Result<Arc<dyn AuthSession>> {
+            assert!(Arc::ptr_eq(&parent, &self.parent));
+            match context.identity() {
+                Some("fail") => Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    "delegate context failed",
+                )),
+                Some(identity) => Ok(Arc::new(ContextBearer(identity.to_string()))),
+                None => Ok(parent),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn contextual_sigv4_sessions_use_the_delegate_and_context_credentials() {
+        let base = props(&[
+            (REST_CATALOG_PROP_SIGNING_REGION, "us-east-1"),
+            (REST_CATALOG_PROP_ACCESS_KEY_ID, "CATALOG"),
+            (REST_CATALOG_PROP_SECRET_ACCESS_KEY, "catalog-secret"),
+        ]);
+        let manager = SigV4AuthManager::new(Arc::new(ContextDelegate {
+            parent: Arc::new(crate::auth::NoopSession),
+        }));
+        let parent = manager
+            .catalog_session(&test_client(), &base)
+            .await
+            .unwrap();
+        let context = SessionContext::builder()
+            .identity("alice".to_string())
+            .properties(props(&[
+                (REST_CATALOG_PROP_SIGNING_REGION, "eu-west-1"),
+                (REST_CATALOG_PROP_ACCESS_KEY_ID, "PROPERTY-KEY"),
+            ]))
+            .credentials(
+                props(&[
+                    (REST_CATALOG_PROP_ACCESS_KEY_ID, "CONTEXT-KEY"),
+                    (REST_CATALOG_PROP_SECRET_ACCESS_KEY, "context-secret"),
+                    (REST_CATALOG_PROP_SESSION_TOKEN, "context-token"),
+                ])
+                .into_iter()
+                .map(|(k, v)| (k, v.into()))
+                .collect(),
+            )
+            .build();
+        let session = manager
+            .contextual_session(&context, parent.clone())
+            .await
+            .unwrap();
+        let mut request = request_with(&[]);
+        session.authenticate(&mut request).await.unwrap();
+        let authorization = request
+            .headers()
+            .get("authorization")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            authorization.contains("Credential=CONTEXT-KEY/"),
+            "{authorization}"
+        );
+        assert!(
+            authorization.contains("/eu-west-1/execute-api/"),
+            "{authorization}"
+        );
+        assert_eq!(
+            request.headers().get("original-authorization").unwrap(),
+            "Bearer alice"
+        );
+        assert_eq!(
+            request.headers().get("x-amz-security-token").unwrap(),
+            "context-token"
+        );
+
+        let date = request
+            .headers()
+            .get("x-amz-date")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let now = chrono::NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ")
+            .unwrap()
+            .and_utc();
+        let mut expected = request_with(&[("authorization", "Bearer alice")]);
+        SigV4Signer::builder()
+            .region("eu-west-1")
+            .service("execute-api")
+            .mode(PayloadHashMode::IcebergRest)
+            .build()
+            .sign_at(
+                &mut expected,
+                &Credentials::new(
+                    "CONTEXT-KEY",
+                    "context-secret",
+                    Some("context-token".into()),
+                    None,
+                    "test",
+                ),
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            request.headers().get("authorization"),
+            expected.headers().get("authorization")
+        );
+
+        let unchanged = manager
+            .contextual_session(&SessionContext::empty(), parent.clone())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&parent, &unchanged));
+        assert!(scope_of(parent.as_ref()).await.starts_with("CATALOG/"));
+
+        let failed = SessionContext::builder().identity("fail".into()).build();
+        let err = manager
+            .contextual_session(&failed, parent)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "delegate context failed");
+        assert!(!format!("{manager:?}").contains("catalog-secret"));
+    }
+
+    #[tokio::test]
+    async fn context_credentials_replace_the_catalog_credentials_as_a_set() {
+        let base = props(&[
+            (REST_CATALOG_PROP_SIGNING_REGION, "us-east-1"),
+            (REST_CATALOG_PROP_ACCESS_KEY_ID, "CATALOG"),
+            (REST_CATALOG_PROP_SECRET_ACCESS_KEY, "catalog-secret"),
+            (REST_CATALOG_PROP_SESSION_TOKEN, "catalog-token"),
+        ]);
+        let manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()));
+        let parent = manager
+            .catalog_session(&test_client(), &base)
+            .await
+            .unwrap();
+        let context = SessionContext::builder()
+            .properties(props(&[(REST_CATALOG_PROP_SIGNING_REGION, " ")]))
+            .credentials(
+                props(&[
+                    (REST_CATALOG_PROP_ACCESS_KEY_ID, "CONTEXT"),
+                    (REST_CATALOG_PROP_SECRET_ACCESS_KEY, "context-secret"),
+                ])
+                .into_iter()
+                .map(|(k, v)| (k, v.into()))
+                .collect(),
+            )
+            .build();
+
+        let session = manager.contextual_session(&context, parent).await.unwrap();
+
+        let mut request = request_with(&[]);
+        session.authenticate(&mut request).await.unwrap();
+        let mut expected = request_with(&[]);
+        let date = request
+            .headers()
+            .get("x-amz-date")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let now = chrono::NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ")
+            .unwrap()
+            .and_utc();
+        test_signer(PayloadHashMode::IcebergRest)
+            .sign_at(
+                &mut expected,
+                &Credentials::new("CONTEXT", "context-secret", None, None, "test"),
+                now,
+            )
+            .unwrap();
+        assert_eq!(header_list(&request), header_list(&expected));
+    }
+
+    #[tokio::test]
+    async fn context_session_token_alone_does_not_reuse_catalog_keys() {
+        let base = props(&[
+            (REST_CATALOG_PROP_SIGNING_REGION, "us-east-1"),
+            (REST_CATALOG_PROP_ACCESS_KEY_ID, "CATALOG"),
+            (REST_CATALOG_PROP_SECRET_ACCESS_KEY, "catalog-secret"),
+        ]);
+        let manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()));
+        let parent = manager
+            .catalog_session(&test_client(), &base)
+            .await
+            .unwrap();
+        let context = SessionContext::builder()
+            .credentials(
+                props(&[(REST_CATALOG_PROP_SESSION_TOKEN, "context-token")])
+                    .into_iter()
+                    .map(|(k, v)| (k, v.into()))
+                    .collect(),
+            )
+            .build();
+
+        let err = manager
+            .contextual_session(&context, parent)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid, "{err}");
+        assert!(
+            err.message().contains(REST_CATALOG_PROP_SESSION_TOKEN),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_manager_forwards_to_the_matching_delegate_method() {
+        let delegate = Arc::new(RecordingManager::default());
+        let manager = SigV4AuthManager::new(delegate.clone())
+            .with_credentials_provider(test_credentials_provider());
+        let init_props = props(&[("a", "1"), (REST_CATALOG_PROP_SIGNING_REGION, "us-east-1")]);
+        let catalog_props = props(&[("b", "2"), (REST_CATALOG_PROP_SIGNING_REGION, "us-east-1")]);
+
+        manager
+            .init_session(&test_client(), &init_props)
+            .await
+            .unwrap();
+        manager
+            .catalog_session(&test_client(), &catalog_props)
+            .await
+            .unwrap();
+
+        let calls = delegate.calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![
+            ("init", init_props),
+            ("catalog", catalog_props)
+        ]);
+    }
+
+    /// The credential scope a session signs with.
+    async fn scope_of(session: &dyn AuthSession) -> String {
+        let mut request = request_with(&[]);
+        session.authenticate(&mut request).await.unwrap();
+        let auth = request
+            .headers()
+            .get("authorization")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let scope = auth.split("Credential=").nth(1).unwrap();
+        scope.split(',').next().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn each_session_signs_as_its_own_properties_describe() {
+        let manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()));
+        let init_props = props(&[
+            (REST_CATALOG_PROP_SIGNING_REGION, "us-east-1"),
+            (REST_CATALOG_PROP_ACCESS_KEY_ID, "AKID"),
+            (REST_CATALOG_PROP_SECRET_ACCESS_KEY, "secret"),
+        ]);
+        let catalog_props = props(&[
+            (REST_CATALOG_PROP_SIGNING_REGION, "eu-west-1"),
+            (REST_CATALOG_PROP_SIGNING_NAME, "glue"),
+            (REST_CATALOG_PROP_ACCESS_KEY_ID, "ROTATED"),
+            (REST_CATALOG_PROP_SECRET_ACCESS_KEY, "rotated-secret"),
+        ]);
+
+        let init = manager
+            .init_session(&test_client(), &init_props)
+            .await
+            .unwrap();
+        let catalog = manager
+            .catalog_session(&test_client(), &catalog_props)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            [
+                signing_of(init.as_ref()).await,
+                signing_of(catalog.as_ref()).await,
+            ],
+            [
+                (
+                    "AKID".to_string(),
+                    "us-east-1".to_string(),
+                    SIGNING_NAME_DEFAULT.to_string(),
+                    PayloadHashMode::IcebergRest,
+                ),
+                (
+                    "ROTATED".to_string(),
+                    "eu-west-1".to_string(),
+                    "glue".to_string(),
+                    PayloadHashMode::IcebergRest,
+                ),
+            ]
+        );
+    }
+
+    /// The access key, region, service and payload hash mode a session signs with.
+    async fn signing_of(session: &dyn AuthSession) -> (String, String, String, PayloadHashMode) {
+        let session = (session as &dyn Any)
+            .downcast_ref::<SigV4Session>()
+            .unwrap();
+        let credentials = session.credentials.provide_credentials().await.unwrap();
+        (
+            credentials.access_key_id().to_string(),
+            session.signer.region.clone(),
+            session.signer.service.clone(),
+            session.signer.mode,
+        )
+    }
+
+    #[tokio::test]
+    async fn static_credentials_take_precedence_over_an_injected_provider() {
+        let manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()))
+            .with_credentials_provider(test_credentials_provider())
+            .with_payload_hash_mode(PayloadHashMode::StandardAws);
+        let region = (REST_CATALOG_PROP_SIGNING_REGION, "eu-west-1");
+        let credentials = props(&[
+            (REST_CATALOG_PROP_ACCESS_KEY_ID, "OTHER"),
+            (REST_CATALOG_PROP_SECRET_ACCESS_KEY, "other"),
+        ]);
+        let mut with_credentials = credentials.clone();
+        with_credentials.extend(props(&[region]));
+
+        let from_provider = manager
+            .catalog_session(&test_client(), &props(&[region]))
+            .await
+            .unwrap();
+        let from_properties = manager
+            .catalog_session(&test_client(), &with_credentials)
+            .await
+            .unwrap();
+        let context = SessionContext::builder()
+            .credentials(
+                credentials
+                    .into_iter()
+                    .map(|(k, v)| (k, v.into()))
+                    .collect(),
+            )
+            .build();
+        let contextual = manager
+            .contextual_session(&context, from_provider.clone())
+            .await
+            .unwrap();
+
+        let expected = |access_key_id: &str| {
+            (
+                access_key_id.to_string(),
+                "eu-west-1".to_string(),
+                SIGNING_NAME_DEFAULT.to_string(),
+                PayloadHashMode::StandardAws,
+            )
+        };
+        assert_eq!(
+            [
+                signing_of(from_provider.as_ref()).await,
+                signing_of(from_properties.as_ref()).await,
+                signing_of(contextual.as_ref()).await,
+            ],
+            [expected("ak"), expected("OTHER"), expected("OTHER")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_context_derives_from_the_catalog_session_it_is_given() {
+        let manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()))
+            .with_credentials_provider(test_credentials_provider());
+        let context = SessionContext::builder()
+            .properties(props(&[(REST_CATALOG_PROP_SIGNING_NAME, "glue")]))
+            .build();
+
+        let mut regions = Vec::new();
+        for region in ["eu-west-1", "ap-south-1"] {
+            let catalog = manager
+                .catalog_session(
+                    &test_client(),
+                    &props(&[(REST_CATALOG_PROP_SIGNING_REGION, region)]),
+                )
+                .await
+                .unwrap();
+            let session = manager.contextual_session(&context, catalog).await.unwrap();
+            regions.push(signing_of(session.as_ref()).await.1);
+        }
+
+        assert_eq!(regions, ["eu-west-1", "ap-south-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_catalog_session_of_another_manager_is_rejected() {
+        let manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()));
+
+        let err = manager
+            .contextual_session(&SessionContext::empty(), Arc::new(crate::auth::NoopSession))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid, "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_request_the_signer_rejects_fails_the_session() {
+        let session = SigV4Session {
+            delegate: Arc::new(crate::auth::NoopSession),
+            signer: test_signer(PayloadHashMode::IcebergRest),
+            credentials: test_credentials_provider(),
+        };
+        let mut request = HttpRequest::new(
+            reqwest::Client::new()
+                .post("https://rest.example.com/v1/namespaces")
+                .body(reqwest::Body::wrap_stream(futures::stream::once(async {
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"chunk"))
+                })))
+                .build()
+                .unwrap(),
+        );
+
+        let err = session.authenticate(&mut request).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{err}");
+        assert!(request.headers().get("authorization").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failing_credentials_provider_fails_the_session() {
+        let session = SigV4Session {
+            delegate: Arc::new(crate::auth::NoopSession),
+            signer: test_signer(PayloadHashMode::IcebergRest),
+            credentials: failing_credentials("no creds"),
+        };
+        let mut request = request_with(&[]);
+
+        let err = session.authenticate(&mut request).await.unwrap_err();
+        assert!(err.message().contains("resolve AWS credentials"), "{err}");
+        assert!(request.headers().get("authorization").is_none());
     }
 }
