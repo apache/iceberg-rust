@@ -22,14 +22,15 @@ use std::sync::Arc;
 
 use arrow_array::types::{Decimal128Type, validate_decimal_precision_and_scale};
 use arrow_array::{
-    BinaryArray, BooleanArray, Date32Array, Datum as ArrowDatum, Decimal128Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Datum as ArrowDatum, Decimal128Array,
     FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array, Int64Array, Scalar, StringArray,
-    TimestampMicrosecondArray, TimestampNanosecondArray,
+    TimestampMicrosecondArray, TimestampNanosecondArray, new_empty_array, new_null_array,
 };
 use arrow_schema::extension::{ExtensionType, Uuid as UuidExtensionType};
 use arrow_schema::{
     ArrowError, DataType, Field, FieldRef, Fields, Schema as ArrowSchema, TimeUnit,
 };
+use arrow_select::concat::concat;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::statistics::Statistics;
 use parquet_geospatial::{WkbEdges, WkbMetadata, WkbType, WkbTypeHint};
@@ -1071,6 +1072,48 @@ pub(crate) fn get_arrow_datum(datum: &Datum) -> Result<Arc<dyn ArrowDatum + Send
             format!("Converting datum from type {primitive_type:?} to arrow not supported yet."),
         )),
     }
+}
+
+/// Builds an array of `arrow_type` from one optional [`Datum`] per row.
+///
+/// A datum whose Arrow type is not `arrow_type` is rendered as null rather than reported as
+/// an error: metadata that has outlived a schema change can carry values of a column's older
+/// type, and dropping such a value is better than failing the read of everything around it.
+pub(crate) fn datum_array(
+    arrow_type: &DataType,
+    datums: impl ExactSizeIterator<Item = Option<Datum>>,
+) -> Result<ArrayRef> {
+    if datums.len() == 0 {
+        return Ok(new_empty_array(arrow_type));
+    }
+
+    // Converting each datum to its own single-row array spares this function a match over
+    // every primitive type, at the cost of a concat.
+    let mut rows: Vec<ArrayRef> = Vec::with_capacity(datums.len());
+    for datum in datums {
+        let row = match datum {
+            Some(datum) => {
+                let scalar = get_arrow_datum(&datum)?;
+                let (array, _) = scalar.get();
+                if array.data_type() == arrow_type {
+                    array.slice(0, 1)
+                } else {
+                    new_null_array(arrow_type, 1)
+                }
+            }
+            None => new_null_array(arrow_type, 1),
+        };
+        rows.push(row);
+    }
+
+    let rows: Vec<&dyn Array> = rows.iter().map(|row| row.as_ref()).collect();
+    concat(&rows).map_err(|e| {
+        Error::new(
+            ErrorKind::Unexpected,
+            format!("Failed to build an array of type {arrow_type}"),
+        )
+        .with_source(e)
+    })
 }
 
 pub(crate) fn get_parquet_stat_min_as_datum(
