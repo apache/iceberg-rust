@@ -164,11 +164,15 @@ impl ArrowReader {
         let leaf_field_id_set: HashSet<i32> = leaf_field_ids.iter().copied().collect();
         // Keep presence leaves here too, or a map whose value struct lost every child
         // keeps only its key and fails conversion.
-        let presence: BTreeSet<usize> =
-            presence_leaves(fields, &projected.struct_ids, &leaf_field_id_set)
-                .into_iter()
-                .flat_map(|candidate| candidate.leaves)
-                .collect();
+        let presence: BTreeSet<usize> = presence_leaves(
+            fields,
+            &projected.struct_ids,
+            &leaf_field_id_set,
+            iceberg_schema_of_task,
+        )?
+        .into_iter()
+        .flat_map(|candidate| candidate.leaves)
+        .collect();
 
         let projected_variant_ids: HashSet<i32> = leaf_field_ids
             .iter()
@@ -588,7 +592,7 @@ fn build_field_id_map_from_arrow_schema(arrow_schema: &ArrowSchemaRef) -> HashMa
 }
 
 /// Returns the field ID in `field`'s `PARQUET:field_id` metadata, if it has a valid one.
-fn parquet_field_id(field: &Field) -> Option<i32> {
+pub(super) fn parquet_field_id(field: &Field) -> Option<i32> {
     field
         .metadata()
         .get(PARQUET_FIELD_ID_META_KEY)
@@ -599,8 +603,9 @@ fn parquet_field_id(field: &Field) -> Option<i32> {
 #[derive(Default)]
 struct ProjectedFields {
     leaf_ids: Vec<i32>,
-    /// Non-empty structs, which may need a presence leaf.
-    struct_ids: HashSet<i32>,
+    /// Non-empty structs, which may need a presence leaf, and whether a child has an
+    /// initial-default, which applies only where the struct is present.
+    struct_ids: HashMap<i32, bool>,
 }
 
 impl ProjectedFields {
@@ -613,7 +618,11 @@ impl ProjectedFields {
             }
             Type::Struct(struct_type) => {
                 if !struct_type.fields().is_empty() {
-                    self.struct_ids.insert(field.id);
+                    let has_default = struct_type
+                        .fields()
+                        .iter()
+                        .any(|child| child.initial_default.is_some());
+                    self.struct_ids.insert(field.id, has_default);
                 }
                 for nested_field in struct_type.fields() {
                     self.include(nested_field);
@@ -645,31 +654,46 @@ struct PresenceCandidate {
 /// One file leaf under each projected struct that no selected leaf covers, so the
 /// struct keeps its definition level. Like Java's `PresenceColumnSelector`, inner
 /// structs go first, and the leaf with the lowest repetition level wins, then the first.
+/// Like Java, errors if no leaf can track a struct whose child has an initial-default.
 fn presence_leaves(
     fields: &Fields,
-    projected_structs: &HashSet<i32>,
+    projected_structs: &HashMap<i32, bool>,
     leaf_field_ids: &HashSet<i32>,
-) -> Vec<PresenceCandidate> {
+    schema: &Schema,
+) -> Result<Vec<PresenceCandidate>> {
     if projected_structs.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut walk = PresenceWalk {
         projected_structs,
         leaf_field_ids,
         index: 0,
         chosen: Vec::new(),
+        untracked: None,
     };
     for field in fields {
         walk.visit(field, 0, false);
     }
-    walk.chosen
+    if let Some(id) = walk.untracked {
+        return Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            format!(
+                "Cannot apply initial-default: no readable column tracks whether struct `{}` \
+                 is present",
+                schema.name_by_field_id(id).unwrap_or_default()
+            ),
+        ));
+    }
+    Ok(walk.chosen)
 }
 
 struct PresenceWalk<'a> {
-    projected_structs: &'a HashSet<i32>,
+    projected_structs: &'a HashMap<i32, bool>,
     leaf_field_ids: &'a HashSet<i32>,
     index: usize,
     chosen: Vec<PresenceCandidate>,
+    /// A struct with a defaulted child that is in the file but has no presence leaf.
+    untracked: Option<i32>,
 }
 
 impl PresenceWalk<'_> {
@@ -692,8 +716,10 @@ impl PresenceWalk<'_> {
         let id = parquet_field_id(field);
         let (covered, best) = match data_type {
             DataType::Struct(children) => {
-                let projected = id.is_some_and(|id| self.projected_structs.contains(&id));
-                let mut covered = false;
+                let has_default = id.and_then(|id| self.projected_structs.get(&id).copied());
+                let projected = has_default.is_some();
+                // A projected variant is a struct whose leaves have no field id.
+                let mut covered = id.is_some_and(|id| self.leaf_field_ids.contains(&id));
                 let mut best: Option<PresenceCandidate> = None;
                 for child in children {
                     let (child_covered, child_best) =
@@ -711,6 +737,9 @@ impl PresenceWalk<'_> {
                 {
                     self.chosen.push(leaf);
                     covered = true;
+                }
+                if !covered && has_default == Some(true) {
+                    self.untracked = self.untracked.or(id);
                 }
                 (covered, best)
             }
@@ -1019,8 +1048,8 @@ mod tests {
     use crate::io::FileIO;
     use crate::scan::{FileScanTask, FileScanTaskStream};
     use crate::spec::{
-        DataFileFormat, Datum, MappedField, NameMapping, NestedField, PrimitiveType, Schema,
-        StructType, Type, VariantType,
+        DataFileFormat, Datum, Literal, MappedField, NameMapping, NestedField, PrimitiveType,
+        Schema, StructType, Type, VariantType,
     };
     use crate::{ErrorKind, Runtime};
 
@@ -1544,6 +1573,36 @@ message schema {
         assert_eq!(
             mask_both,
             ProjectionMask::leaves(&parquet_schema, vec![0, 1, 2])
+        );
+
+        // With a defaulted child, the projected variant still shows where `parent` is present.
+        let defaulted = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(
+                    1,
+                    "parent",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::required(3, "v", Type::Variant(VariantType)).into(),
+                        NestedField::optional(4, "y", Type::Primitive(PrimitiveType::Int))
+                            .with_initial_default(Literal::int(0))
+                            .into(),
+                    ])),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+        let mask_defaulted = ArrowReader::get_arrow_projection_mask(
+            &[1],
+            &defaulted,
+            &parquet_schema,
+            &arrow_schema,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            mask_defaulted,
+            ProjectionMask::leaves(&parquet_schema, vec![1, 2])
         );
     }
 
@@ -4255,6 +4314,32 @@ message schema {
             ProjectionMask::leaves(&parquet_schema, vec![0])
         );
 
+        // An initial-default applies only where `v` is present, which no column of `v` tracks.
+        let defaulted = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(
+                    4,
+                    "v",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(13, "n", Type::Primitive(PrimitiveType::Int))
+                            .with_initial_default(Literal::int(0))
+                            .into(),
+                    ])),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+        let err = ArrowReader::get_arrow_projection_mask(
+            &[4],
+            &defaulted,
+            &parquet_schema,
+            &file_arrow,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
+
         // An `ARROW:schema` hint can wrap leaves in types `filter_leaves` descends through,
         // so the walk must count leaves the same way. Presence for `h` is `d` at leaf 6.
         let parquet_schema = SchemaDescriptor::new(Arc::new(
@@ -4508,6 +4593,153 @@ message schema {
             .await
             .unwrap();
         assert_eq!(result, vec![expected]);
+    }
+
+    /// The spec's `point` example: `y` was added with initial-default 0 after the file was
+    /// written, so it reads as 0 wherever `point` is present. With `x` also dropped, presence
+    /// comes from the file's `x` column. A file without field ids is read through name mapping
+    /// and by position.
+    #[tokio::test]
+    async fn test_nested_initial_default_where_struct_is_present() {
+        use serde_json::{Value, json};
+
+        use crate::arrow::{schema_to_arrow_schema, strip_metadata_from_schema};
+        use crate::expr::BoundPredicate;
+        use crate::spec::NestedFieldRef;
+
+        fn int(id: i32, name: &str) -> NestedField {
+            NestedField::optional(id, name, Type::Primitive(PrimitiveType::Int))
+        }
+        fn schema(point: Vec<NestedFieldRef>) -> Arc<Schema> {
+            Arc::new(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                        NestedField::optional(2, "point", Type::Struct(StructType::new(point)))
+                            .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            )
+        }
+        fn to_batch(fields: &Fields, rows: Value) -> RecordBatch {
+            serde_arrow::to_record_batch(fields, &rows).unwrap()
+        }
+        async fn read(
+            path: &str,
+            schema: Arc<Schema>,
+            name_mapping: Option<Arc<NameMapping>>,
+            project_field_ids: Vec<i32>,
+            predicate: Option<BoundPredicate>,
+        ) -> crate::Result<Vec<RecordBatch>> {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+            let tasks = Box::pin(futures::stream::iter(vec![Ok(FileScanTask::builder()
+                .with_file_size_in_bytes(std::fs::metadata(path).unwrap().len())
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(path.to_string())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(schema)
+                .with_project_field_ids(project_field_ids)
+                .with_name_mapping(name_mapping)
+                .with_predicate(predicate)
+                .with_case_sensitive(false)
+                .build()
+                .unwrap())])) as FileScanTaskStream;
+            reader.read(tasks)?.stream().try_collect().await
+        }
+
+        let y = || int(4, "y").with_initial_default(Literal::int(0)).into();
+        let file_rows = json!([
+            {"id": 1, "point": {"x": 3}},
+            {"id": 2, "point": null},
+            {"id": 3, "point": {"x": null}},
+        ]);
+        // Each case has its rows, and its rows when read by position: struct children without
+        // field ids read as absent, so `x` reads null.
+        let without_x = json!([
+            {"id": 1, "point": {"y": 0}},
+            {"id": 2, "point": null},
+            {"id": 3, "point": {"y": 0}},
+        ]);
+        let cases = [
+            (
+                vec![int(3, "x").into(), y()],
+                json!([
+                    {"id": 1, "point": {"x": 3, "y": 0}},
+                    {"id": 2, "point": null},
+                    {"id": 3, "point": {"x": null, "y": 0}},
+                ]),
+                json!([
+                    {"id": 1, "point": {"x": null, "y": 0}},
+                    {"id": 2, "point": null},
+                    {"id": 3, "point": {"x": null, "y": 0}},
+                ]),
+            ),
+            (vec![y()], without_x.clone(), without_x),
+        ];
+        let name_mapping = Arc::new(NameMapping::new(vec![
+            MappedField::new(Some(1), vec!["id".to_string()], vec![]),
+            MappedField::new(Some(2), vec!["point".to_string()], vec![MappedField::new(
+                Some(3),
+                vec!["x".to_string()],
+                vec![],
+            )]),
+        ]));
+
+        let tmp_dir = TempDir::new().unwrap();
+        let write = |name: &str, with_ids: bool| {
+            let mut file_schema =
+                schema_to_arrow_schema(&schema(vec![int(3, "x").into()])).unwrap();
+            if !with_ids {
+                file_schema = strip_metadata_from_schema(&file_schema).unwrap();
+            }
+            let file_batch = to_batch(file_schema.fields(), file_rows.clone());
+            let path = format!("{}/{name}.parquet", tmp_dir.path().to_str().unwrap());
+            let mut writer =
+                ArrowWriter::try_new(File::create(&path).unwrap(), file_batch.schema(), None)
+                    .unwrap();
+            writer.write(&file_batch).unwrap();
+            writer.close().unwrap();
+            path
+        };
+        let with_ids = write("with_ids", true);
+        let without_ids = write("without_ids", false);
+        let modes = [
+            ("field ids", &with_ids, None),
+            ("name mapping", &without_ids, Some(name_mapping)),
+            ("position", &without_ids, None),
+        ];
+
+        for (mode, path, mapping) in modes {
+            for (point, rows, rows_by_position) in &cases {
+                let table = schema(point.clone());
+                let rows = if mode == "position" {
+                    rows_by_position
+                } else {
+                    rows
+                };
+                let expected = to_batch(
+                    schema_to_arrow_schema(&table).unwrap().fields(),
+                    rows.clone(),
+                );
+                let result = read(path, table.clone(), mapping.clone(), vec![1, 2], None)
+                    .await
+                    .unwrap();
+                let case = format!("{mode}, point={point:?}");
+                assert_eq!(result, vec![expected], "{case}");
+
+                // A filter on `point.y` that treated it as null would drop the rows where it is 0.
+                let predicate = Reference::new("point.y")
+                    .equal_to(Datum::int(0))
+                    .bind(table.clone(), true)
+                    .unwrap();
+                let err = read(path, table, mapping.clone(), vec![1], Some(predicate))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{case}");
+            }
+        }
     }
 
     /// Fixed-size lists and list views become lists at any depth and keep their field IDs, and a

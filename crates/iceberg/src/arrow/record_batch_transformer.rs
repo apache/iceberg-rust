@@ -47,8 +47,8 @@ use crate::metadata_columns::{
     RESERVED_COL_NAME_PARTITION, RESERVED_FIELD_ID_PARTITION, get_metadata_field,
 };
 use crate::spec::{
-    Datum, Literal, PartitionSpec, PrimitiveLiteral, Schema as IcebergSchema, Struct, StructType,
-    Transform,
+    Datum, Literal, NestedField, PartitionSpec, PrimitiveLiteral, Schema as IcebergSchema, Struct,
+    StructType, Transform,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -445,7 +445,7 @@ impl PromotePlan {
                     }),
                     None => {
                         // Identity partition constants apply inside structs too. A missing
-                        // child uses that value before initial-default (#3261) or null.
+                        // child uses that value before initial-default or null.
                         if let Some(ColumnConstant::Scalar(datum)) =
                             field_id.and_then(|id| constant_fields.get(&id))
                         {
@@ -454,28 +454,19 @@ impl PromotePlan {
                                 value: Some(datum.literal().clone()),
                             });
                         }
-                        // Missing nested fields are null-filled. Applying an
-                        // initial-default here is not implemented yet (#3261).
-                        let iceberg_field =
-                            field_id.and_then(|id| snapshot_schema.field_by_id(id));
-                        if iceberg_field.is_some_and(|f| f.initial_default.is_some()) {
-                            return Err(Error::new(
-                                ErrorKind::FeatureUnsupported,
-                                format!(
-                                    "initial-default of nested field {} is not supported, see https://github.com/apache/iceberg-rust/issues/3261",
+                        let value = match field_id.and_then(|id| snapshot_schema.field_by_id(id)) {
+                            Some(iceberg_field) => absent_field_value(iceberg_field)?,
+                            None if !target_field.is_nullable() => {
+                                return Err(invalid_data!(
+                                    "Missing required field: {}",
                                     target_field.name()
-                                ),
-                            ));
-                        }
-                        if iceberg_field.map_or(!target_field.is_nullable(), |f| f.required) {
-                            return Err(invalid_data!(
-                                "required nested field {} is absent from the data file and has no initial-default",
-                                target_field.name()
-                            ));
-                        }
+                                ));
+                            }
+                            None => None,
+                        };
                         Ok(ChildPlan::Add {
                             target_type: target_field.data_type().clone(),
-                            value: None,
+                            value,
                         })
                     }
                 }
@@ -610,6 +601,26 @@ impl PromotePlan {
             columns,
             source.nulls().cloned(),
         )?)
+    }
+}
+
+/// The value of a field that is missing from the data file: its `initial-default`, or null if
+/// it is optional. A required field without one errors, as in iceberg-java's Parquet readers.
+fn absent_field_value(field: &NestedField) -> Result<Option<PrimitiveLiteral>> {
+    match &field.initial_default {
+        Some(Literal::Primitive(value)) => Ok(Some(value.clone())),
+        // iceberg-java rejects a non-null default on a struct, list or map.
+        Some(_) => Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            format!(
+                "Cannot read field {} that is absent from the data file: applying a \
+                 non-primitive initial-default for {} is not yet supported, see \
+                 https://github.com/apache/iceberg-rust/issues/3842",
+                field.name, field.field_type
+            ),
+        )),
+        None if field.required => Err(invalid_data!("Missing required field: {}", field.name)),
+        None => Ok(None),
     }
 }
 
@@ -1317,38 +1328,8 @@ impl RecordBatchTransformer {
                     // Rule #2 (name mapping) was already applied in reader.rs if needed.
                     // If field_id is still not found, the column doesn't exist in the Parquet file.
                     // Fall through to rule #3 (initial_default) or rule #4 (null).
-                    //
-                    // Per the spec's "Default values", null is only a valid default for an
-                    // optional field. A required field that is absent with no initial-default
-                    // therefore has no valid value and must error, rather than producing a null
-                    // column that violates the field's required constraint. This matches
-                    // Iceberg-Java's Parquet readers (BaseParquetReaders / SparkParquetReaders),
-                    // which raise "Missing required field: <name>".
-                    if iceberg_field.initial_default.is_none() && iceberg_field.required {
-                        return Err(invalid_data!("Missing required field: {}", iceberg_field.name));
-                    }
-
-                    // TODO: Support the spec-defined non-null struct initial default `{}` by
-                    // creating a non-null struct and applying each child's initial default.
-                    // Tracked in https://github.com/apache/iceberg-rust/issues/3261.
-                    let default_value = match iceberg_field.initial_default.as_ref() {
-                        None => None,
-                        Some(Literal::Primitive(prim)) => Some(prim.clone()),
-                        Some(_) => {
-                            return Err(Error::new(
-                                ErrorKind::FeatureUnsupported,
-                                format!(
-                                    "Cannot read field {} that is absent from the data file: \
-                                     applying a non-primitive initial-default for {} is not yet \
-                                     supported",
-                                    iceberg_field.name, iceberg_field.field_type
-                                ),
-                            ));
-                        }
-                    };
-
                     ColumnSource::Add {
-                        value: default_value,
+                        value: absent_field_value(iceberg_field)?,
                         target_type: target_type.clone(),
                     }
                 };
@@ -2158,24 +2139,77 @@ mod test {
 
         let err = promote(&source, &evolved_struct_type(), &schema).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(err.to_string().contains("required nested field"));
+        assert!(err.to_string().contains("Missing required field: y"));
     }
 
+    /// A missing child reads as its initial-default wherever its struct is present, including in
+    /// the structs of a list or map. Rows where the struct is null stay null.
     #[test]
-    fn promote_nested_field_with_initial_default_errors() {
-        let schema = Schema::builder()
-            .with_fields(vec![
-                NestedField::optional(6, "y", Type::Primitive(PrimitiveType::Int))
-                    .with_initial_default(Literal::int(42))
-                    .into(),
-            ])
-            .build()
-            .unwrap();
-        let source = unevolved_struct_data(vec![1, 2]) as ArrayRef;
+    fn promote_nested_field_applies_initial_default() {
+        for required in [false, true] {
+            let schema = Schema::builder()
+                .with_fields(vec![
+                    NestedField::new(6, "y", Type::Primitive(PrimitiveType::Int), required)
+                        .with_initial_default(Literal::int(42))
+                        .into(),
+                ])
+                .build()
+                .unwrap();
+            let fields = Fields::from(vec![
+                field_with_id("x", DataType::Int32, true, 5),
+                field_with_id("y", DataType::Int32, !required, 6),
+            ]);
+            let structs = |x: Vec<i32>, nulls: Option<NullBuffer>| {
+                let file_fields = Fields::from(vec![field_with_id("x", DataType::Int32, true, 5)]);
+                let x = Arc::new(Int32Array::from(x)) as ArrayRef;
+                let source = StructArray::new(file_fields, vec![x.clone()], nulls.clone());
+                let y = Arc::new(Int32Array::from(vec![42; x.len()])) as ArrayRef;
+                let expected = StructArray::new(fields.clone(), vec![x, y], nulls);
+                (source, expected)
+            };
 
-        let err = promote(&source, &evolved_struct_type(), &schema).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
-        assert!(err.to_string().contains("initial-default"));
+            let (source, expected) = structs(vec![1, 2], Some(NullBuffer::from(vec![true, false])));
+            let source = Arc::new(source) as ArrayRef;
+            let out = promote(&source, expected.data_type(), &schema).unwrap();
+            assert_eq!(out.as_struct(), &expected, "required={required}");
+
+            let list = |values: StructArray| -> ArrayRef {
+                let element = Arc::new(Field::new("element", values.data_type().clone(), true));
+                Arc::new(ListArray::new(
+                    element,
+                    OffsetBuffer::from_lengths([2, 1]),
+                    Arc::new(values),
+                    None,
+                ))
+            };
+            let map = |values: StructArray| -> ArrayRef {
+                let entries = StructArray::new(
+                    Fields::from(vec![
+                        Field::new("key", DataType::Utf8, false),
+                        Field::new("value", values.data_type().clone(), true),
+                    ]),
+                    vec![
+                        Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                        Arc::new(values),
+                    ],
+                    None,
+                );
+                let entries_field = Field::new("entries", entries.data_type().clone(), false);
+                Arc::new(MapArray::new(
+                    Arc::new(entries_field),
+                    OffsetBuffer::from_lengths([2, 1]),
+                    entries,
+                    None,
+                    false,
+                ))
+            };
+            for wrap in [&list as &dyn Fn(StructArray) -> ArrayRef, &map] {
+                let (values, expected_values) = structs(vec![1, 2, 3], None);
+                let expected = wrap(expected_values);
+                let out = promote(&wrap(values), expected.data_type(), &schema).unwrap();
+                assert_eq!(&out, &expected, "required={required}");
+            }
+        }
     }
 
     #[test]
@@ -3291,7 +3325,8 @@ mod test {
     }
 
     /// `identity(s.region)` with `region` absent from the file struct. The constant
-    /// is stored on field id 5; the struct promote has to read it.
+    /// is stored on field id 5; the struct promote has to read it, ahead of the
+    /// field's initial-default.
     #[test]
     fn identity_partition_fills_missing_nested_field() {
         use crate::spec::{Struct, Transform};
@@ -3309,6 +3344,7 @@ mod test {
                                 "region",
                                 Type::Primitive(PrimitiveType::String),
                             )
+                            .with_initial_default(Literal::string("default"))
                             .into(),
                             NestedField::optional(6, "x", Type::Primitive(PrimitiveType::Int))
                                 .into(),
