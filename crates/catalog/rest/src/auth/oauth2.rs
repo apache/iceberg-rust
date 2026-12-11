@@ -28,7 +28,7 @@ use iceberg_property_macro::Properties;
 use reqwest::header::HeaderMap;
 use tokio::sync::Mutex;
 
-use super::{AuthManager, AuthSession, HttpRequest, UnauthorizedAction};
+use super::{AuthManager, AuthSession, HttpRequest};
 use crate::client::{HttpClient, response_parse_error};
 use crate::properties::{
     REST_CATALOG_PROP_AUDIENCE, REST_CATALOG_PROP_CREDENTIAL, REST_CATALOG_PROP_OAUTH2_SERVER_URI,
@@ -140,7 +140,9 @@ struct OAuth2Params {
 ///
 /// A configured `token` is used directly; otherwise `credential` is exchanged
 /// for a token at the token endpoint and cached. The cached token is shared
-/// across sessions so it survives the config handshake.
+/// across sessions so it survives the config handshake. With a credential, a
+/// request that the catalog answers with `401` or `419` is sent once more with
+/// a token exchanged for the credential.
 pub struct OAuth2Manager {
     token: Arc<Mutex<Option<SensitiveString>>>,
     init_params: OAuth2Params,
@@ -332,9 +334,7 @@ fn attach_bearer(req: &mut HttpRequest, token: &SensitiveString) -> Result<()> {
 /// The token is a configured one (which replaces whatever the cell holds), a
 /// token cached by an earlier session (the cell is shared with the owning
 /// [`OAuth2Manager`]), or — with [`TokenSource::ClientCredentials`] — one
-/// exchanged for the credential on demand. With a credential, a token the
-/// catalog rejects is dropped from the cell, so the retried request exchanges
-/// the credential for a new one.
+/// exchanged for the credential on demand.
 ///
 /// # TODO: Refresh the token before it expires (`expires_in`).
 struct OAuth2Session {
@@ -439,35 +439,26 @@ impl AuthSession for OAuth2Session {
         }
     }
 
-    /// With a credential, drops the cached token if it is the rejected one
-    /// and asks for the request to be sent again. A cached token that differs
-    /// has already replaced the rejected one, so concurrent rejections lead
-    /// to a single exchange. The rejection stands without a credential, or
-    /// for a request that carries no bearer token (e.g. a configured
-    /// `header.authorization: Basic ...` replaced it).
-    async fn on_unauthorized(
-        &self,
-        request: &HttpRequest,
-        _response: &HttpResponse,
-    ) -> Result<UnauthorizedAction> {
+    /// Returns `true` with a credential and `false` without one. With a
+    /// credential, drops the cached token if the request carried it, so
+    /// authenticating again exchanges the credential for a new token. A token
+    /// that another rejection already replaced stays.
+    async fn invalidate(&self, request: &HttpRequest, _response: &HttpResponse) -> bool {
         if matches!(self.token_source, TokenSource::StaticToken) {
-            return Ok(UnauthorizedAction::Fail);
+            return false;
         }
-        let Some(rejected) = request
+        let rejected = request
             .headers()
             .get(http::header::AUTHORIZATION)
-            .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
-        else {
-            return Ok(UnauthorizedAction::Fail);
-        };
+            .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
         let mut token = self.token.lock().await;
         if token
             .as_ref()
-            .is_some_and(|token| token.expose().as_bytes() == rejected)
+            .is_some_and(|token| Some(token.expose().as_bytes()) == rejected)
         {
             *token = None;
         }
-        Ok(UnauthorizedAction::Retry)
+        true
     }
 }
 
@@ -666,7 +657,7 @@ mod tests {
         HttpResponse::new(StatusCode::UNAUTHORIZED, HeaderMap::new(), vec![])
     }
 
-    async fn credential_session(manager: &OAuth2Manager) -> Box<dyn AuthSession> {
+    async fn init_session_of(manager: &OAuth2Manager) -> Box<dyn AuthSession> {
         manager
             .init_session(&test_client(), &HashMap::new())
             .await
@@ -690,66 +681,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_on_unauthorized_drops_only_the_rejected_token() {
+    async fn test_invalidate_drops_only_the_rejected_token() {
         let manager = credential_manager();
-        let session = credential_session(&manager).await;
+        let session = init_session_of(&manager).await;
 
         // Sent with a token another request has already replaced.
-        let action = session
-            .on_unauthorized(&sent_with("Bearer tok-previous"), &unauthorized())
-            .await
-            .unwrap();
-        assert_eq!(action, UnauthorizedAction::Retry);
+        assert!(
+            session
+                .invalidate(&sent_with("Bearer tok-previous"), &unauthorized())
+                .await
+        );
         assert_eq!(
             cached_token(&manager).await,
             Some("tok-current".to_string())
         );
 
-        let action = session
-            .on_unauthorized(&sent_with("Bearer tok-current"), &unauthorized())
-            .await
-            .unwrap();
-        assert_eq!(action, UnauthorizedAction::Retry);
+        assert!(
+            session
+                .invalidate(&sent_with("Bearer tok-current"), &unauthorized())
+                .await
+        );
         assert_eq!(cached_token(&manager).await, None);
     }
 
     #[tokio::test]
-    async fn test_on_unauthorized_keeps_a_token_without_credential() {
+    async fn test_invalidate_keeps_a_token_without_credential() {
         let manager = OAuth2Manager::new("http://localhost/unused").with_token("tok-static");
-        let session = manager
-            .init_session(&test_client(), &HashMap::new())
-            .await
-            .unwrap();
+        let session = init_session_of(&manager).await;
 
-        let action = session
-            .on_unauthorized(&sent_with("Bearer tok-static"), &unauthorized())
-            .await
-            .unwrap();
-
-        assert_eq!(action, UnauthorizedAction::Fail);
+        assert!(
+            !session
+                .invalidate(&sent_with("Bearer tok-static"), &unauthorized())
+                .await
+        );
         assert_eq!(cached_token(&manager).await, Some("tok-static".to_string()));
-    }
-
-    #[tokio::test]
-    async fn test_on_unauthorized_fails_without_a_bearer_token() {
-        // E.g. a signer wrapping this session moved the token aside.
-        let manager = credential_manager();
-        let session = credential_session(&manager).await;
-        let mut request = sent_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/signature");
-        request.headers_mut().insert(
-            "original-authorization",
-            "Bearer tok-current".parse().unwrap(),
-        );
-
-        let action = session
-            .on_unauthorized(&request, &unauthorized())
-            .await
-            .unwrap();
-
-        assert_eq!(action, UnauthorizedAction::Fail);
-        assert_eq!(
-            cached_token(&manager).await,
-            Some("tok-current".to_string())
-        );
     }
 }
