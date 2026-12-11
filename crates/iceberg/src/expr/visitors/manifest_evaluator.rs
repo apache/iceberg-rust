@@ -132,7 +132,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
     }
 
     fn is_null(&mut self, reference: &BoundReference, _predicate: &BoundPredicate) -> Result<bool> {
-        Ok(self.field_summary_for_reference(reference).contains_null)
+        Ok(self.field_summary_for_reference(reference)?.contains_null)
     }
 
     fn not_null(
@@ -140,7 +140,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         reference: &BoundReference,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        let field = self.field_summary_for_reference(reference);
+        let field = self.field_summary_for_reference(reference)?;
 
         // contains_null encodes whether at least one partition value is null,
         // lowerBound is null if all partition values are null
@@ -152,7 +152,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
     }
 
     fn is_nan(&mut self, reference: &BoundReference, _predicate: &BoundPredicate) -> Result<bool> {
-        let field = self.field_summary_for_reference(reference);
+        let field = self.field_summary_for_reference(reference)?;
         if let Some(contains_nan) = field.contains_nan
             && !contains_nan
         {
@@ -167,7 +167,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
     }
 
     fn not_nan(&mut self, reference: &BoundReference, _predicate: &BoundPredicate) -> Result<bool> {
-        let field = self.field_summary_for_reference(reference);
+        let field = self.field_summary_for_reference(reference)?;
         if let Some(contains_nan) = field.contains_nan {
             // check if all values are nan
             if contains_nan && !field.contains_null && field.lower_bound.is_none() {
@@ -183,7 +183,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        let field = self.field_summary_for_reference(reference);
+        let field = self.field_summary_for_reference(reference)?;
 
         match &field.lower_bound {
             Some(bound_bytes) => {
@@ -207,7 +207,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        let field = self.field_summary_for_reference(reference);
+        let field = self.field_summary_for_reference(reference)?;
         match &field.lower_bound {
             Some(bound_bytes) => {
                 let bound = ManifestFilterVisitor::bytes_to_datum(
@@ -230,7 +230,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        let field = self.field_summary_for_reference(reference);
+        let field = self.field_summary_for_reference(reference)?;
         match &field.upper_bound {
             Some(bound_bytes) => {
                 let bound = ManifestFilterVisitor::bytes_to_datum(
@@ -253,7 +253,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        let field = self.field_summary_for_reference(reference);
+        let field = self.field_summary_for_reference(reference)?;
         match &field.upper_bound {
             Some(bound_bytes) => {
                 let bound = ManifestFilterVisitor::bytes_to_datum(
@@ -276,7 +276,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        let field = self.field_summary_for_reference(reference);
+        let field = self.field_summary_for_reference(reference)?;
 
         if field.lower_bound.is_none() || field.upper_bound.is_none() {
             return ROWS_CANNOT_MATCH;
@@ -315,7 +315,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         // them. notEq(col, X) with (X, Y) doesn't guarantee that X is a value in col.
         // However, when lower == upper and the manifest has no nulls or NaN values, we can safely
         // prune if that value equals the literal.
-        if let Some(value) = self.unique_value(reference)
+        if let Some(value) = self.unique_value(reference)?
             && &value == datum
         {
             return ROWS_CANNOT_MATCH;
@@ -330,7 +330,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        let field = self.field_summary_for_reference(reference);
+        let field = self.field_summary_for_reference(reference)?;
 
         if field.lower_bound.is_none() || field.upper_bound.is_none() {
             return ROWS_CANNOT_MATCH;
@@ -365,7 +365,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        let field = self.field_summary_for_reference(reference);
+        let field = self.field_summary_for_reference(reference)?;
 
         if field.contains_null || field.lower_bound.is_none() || field.upper_bound.is_none() {
             return ROWS_MIGHT_MATCH;
@@ -408,7 +408,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         literals: &FnvHashSet<Datum>,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        let field = self.field_summary_for_reference(reference);
+        let field = self.field_summary_for_reference(reference)?;
         // A missing lower_bound covers all-null, all-NaN, and mixed null+NaN
         // summaries (Iceberg spec). Those cases prune here and never reach
         // all_literals_outside_bounds.
@@ -445,7 +445,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         // them. notIn(col, {X, ...}) with (X, Y) doesn't guarantee that X is a value in col.
         // However, when lower == upper and the manifest has no nulls or NaN values, we can safely
         // prune if that value is in the exclusion set.
-        if let Some(value) = self.unique_value(reference)
+        if let Some(value) = self.unique_value(reference)?
             && literals.contains(&value)
         {
             return ROWS_CANNOT_MATCH;
@@ -456,31 +456,44 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
 }
 
 impl ManifestFilterVisitor<'_> {
-    fn field_summary_for_reference(&self, reference: &BoundReference) -> &FieldSummary {
+    fn field_summary_for_reference(&self, reference: &BoundReference) -> Result<&FieldSummary> {
         let pos = reference.accessor().position();
-        &self.partitions[pos]
+        self.partitions.get(pos).ok_or_else(|| {
+            Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "Manifest has {} partition field summaries, but the filter references partition field {} at position {pos}",
+                    self.partitions.len(),
+                    reference.field().name,
+                ),
+            )
+        })
     }
 
     /// Returns the partition field's single value if all partitions contain the same value.
     ///
     /// That is a field with no nulls, no NaNs (for floating-point types, an unknown NaN count
     /// also disqualifies it), and a lower bound equal to its upper bound. Returns `None` otherwise.
-    fn unique_value(&self, reference: &BoundReference) -> Option<Datum> {
-        let field = self.field_summary_for_reference(reference);
+    fn unique_value(&self, reference: &BoundReference) -> Result<Option<Datum>> {
+        let field = self.field_summary_for_reference(reference)?;
         if field.contains_null {
-            return None;
+            return Ok(None);
         }
 
         let field_type = reference.field().field_type.as_ref();
         if field_type.is_floating_type() && field.contains_nan != Some(false) {
-            return None;
+            return Ok(None);
         }
 
-        let (lower_bytes, upper_bytes) = (field.lower_bound.as_ref()?, field.upper_bound.as_ref()?);
+        let (Some(lower_bytes), Some(upper_bytes)) =
+            (field.lower_bound.as_ref(), field.upper_bound.as_ref())
+        else {
+            return Ok(None);
+        };
         let lower = ManifestFilterVisitor::bytes_to_datum(lower_bytes, field_type);
         let upper = ManifestFilterVisitor::bytes_to_datum(upper_bytes, field_type);
 
-        (lower == upper).then_some(lower)
+        Ok((lower == upper).then_some(lower))
     }
 
     fn are_all_null(field: &FieldSummary, r#type: &Type) -> bool {
@@ -1714,5 +1727,59 @@ mod test {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_fewer_partition_summaries_than_fields_is_an_error() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "a", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(2, "b", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        // The partition type has two fields, but the manifest has one summary.
+        let manifest_file = ManifestFile {
+            manifest_path: "m".to_string(),
+            manifest_length: 1,
+            partition_spec_id: 0,
+            content: ManifestContentType::Data,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_snapshot_id: 1,
+            added_files_count: None,
+            existing_files_count: None,
+            deleted_files_count: None,
+            added_rows_count: None,
+            existing_rows_count: None,
+            deleted_rows_count: None,
+            partitions: Some(vec![FieldSummary {
+                contains_null: true,
+                contains_nan: None,
+                lower_bound: None,
+                upper_bound: None,
+            }]),
+            key_metadata: None,
+            first_row_id: None,
+        };
+
+        // `is_null` reads the summary directly; `eq` goes through `unique_value`.
+        for filter in [
+            Reference::new("b").is_null(),
+            Reference::new("b").equal_to(Datum::int(1)),
+        ] {
+            let filter = filter.bind(schema.clone(), true).unwrap();
+            let err = ManifestEvaluator::builder(filter)
+                .build()
+                .eval(&manifest_file)
+                .unwrap_err();
+            assert_eq!(err.kind(), crate::ErrorKind::DataInvalid);
+            assert!(
+                err.message().contains("1 partition field summaries"),
+                "{err}"
+            );
+        }
     }
 }
