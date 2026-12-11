@@ -21,7 +21,6 @@ use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
-use chrono::Datelike;
 use fnv::FnvHashSet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -250,13 +249,13 @@ impl Transform {
 
     /// Formats a day ordinal, the number of days since 1970-01-01, as `yyyy-MM-dd`.
     ///
-    /// Mirrors the output of `TransformUtil.humanDay`. Like the Java `Days`
-    /// transform, whose signature is `toHumanString(Type alwaysDate, Integer
-    /// value)`, this ignores the declared field type rather than relying on it being
-    /// `date`.
+    /// Mirrors the output of `TransformUtil.humanDay`, for every `i32` ordinal. Like
+    /// the Java `Days` transform, whose signature is `toHumanString(Type alwaysDate,
+    /// Integer value)`, this ignores the declared field type rather than relying on
+    /// it being `date`.
     fn human_day(day_ordinal: i32) -> String {
-        let date = date::days_to_date(day_ordinal);
-        format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
+        let (year, month, day) = date::days_to_ymd(day_ordinal);
+        format!("{year:04}-{month:02}-{day:02}")
     }
 
     /// Formats an hour ordinal, the number of hours since 1970-01-01T00:00:00Z,
@@ -1267,6 +1266,25 @@ mod tests {
         assert_eq!(human_int(Transform::Day, 0), "1970-01-01");
         assert_eq!(human_int(Transform::Day, 31), "1970-02-01");
         assert_eq!(human_int(Transform::Day, 17332), "2017-06-15");
+    }
+
+    /// Expected strings are what iceberg-java 1.10.0 prints for the same ordinals.
+    #[test]
+    fn test_to_human_string_day_outside_chrono_range() {
+        for (ordinal, expected) in [
+            // The first and last days chrono can represent, and one past each.
+            (95_026_236, "262142-12-31"),
+            (95_026_237, "262143-01-01"),
+            (-96_465_292, "-262143-01-01"),
+            (-96_465_293, "-262144-12-31"),
+            // The day transform of a timestamp at `i64::MAX` and `i64::MIN` microseconds.
+            (106_751_991, "294247-01-10"),
+            (-106_751_992, "-290308-12-21"),
+            (i32::MAX, "5881580-07-11"),
+            (i32::MIN, "-5877641-06-23"),
+        ] {
+            assert_eq!(human_int(Transform::Day, ordinal), expected);
+        }
     }
 
     #[test]

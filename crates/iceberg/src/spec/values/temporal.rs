@@ -17,7 +17,7 @@
 
 //! Temporal value conversions for dates, times, and timestamps
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
 
 pub(crate) mod date {
     use super::*;
@@ -35,6 +35,60 @@ pub(crate) mod date {
         (DateTime::UNIX_EPOCH + TimeDelta::try_days(days as i64).unwrap())
             .naive_utc()
             .date()
+    }
+
+    /// The Gregorian calendar repeats every 400 years, which is this many days.
+    const DAYS_PER_400_YEARS: i64 = 146_097;
+
+    /// Proleptic Gregorian year, month and day of `days` since the epoch.
+    ///
+    /// Unlike [`days_to_date`] this covers every `i32`: the day is moved into the
+    /// 400-year cycle starting at 1970, which chrono can represent, and the
+    /// skipped years are added back.
+    pub(crate) fn days_to_ymd(days: i32) -> (i32, u32, u32) {
+        let days = i64::from(days);
+        let date = days_to_date(days.rem_euclid(DAYS_PER_400_YEARS) as i32);
+        let year = i64::from(date.year()) + 400 * days.div_euclid(DAYS_PER_400_YEARS);
+        // An `i32` day stays within the years -5877641..=5881580.
+        (year as i32, date.month(), date.day())
+    }
+
+    /// Formats `days` since the epoch as an ISO-8601 date, for every `i32`.
+    ///
+    /// Years outside `0..=9999` carry a sign, as chrono and Java's `ISO_LOCAL_DATE`
+    /// write them.
+    pub(crate) fn days_to_iso_string(days: i32) -> String {
+        let (year, month, day) = days_to_ymd(days);
+        if (0..=9999).contains(&year) {
+            format!("{year:04}-{month:02}-{day:02}")
+        } else {
+            format!("{year:+05}-{month:02}-{day:02}")
+        }
+    }
+
+    /// Parses an ISO-8601 date whose year chrono cannot represent, such as
+    /// `+294247-01-10`. Returns `None` if the string is not a date or the day
+    /// does not fit an `i32`.
+    pub(crate) fn iso_string_to_days(s: &str) -> Option<i32> {
+        fn two_digits(s: &str) -> Option<u32> {
+            if s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()) {
+                s.parse().ok()
+            } else {
+                None
+            }
+        }
+
+        let mut parts = s.rsplitn(3, '-');
+        let day = two_digits(parts.next()?)?;
+        let month = two_digits(parts.next()?)?;
+        let year: i64 = parts.next()?.parse().ok()?;
+        // The same day in the cycle starting at 2000, which has the same leap years.
+        let date = NaiveDate::from_ymd_opt(2000 + year.rem_euclid(400) as i32, month, day)?;
+        let cycles = year.div_euclid(400) - 5;
+        let days = cycles
+            .checked_mul(DAYS_PER_400_YEARS)?
+            .checked_add(i64::from(date_to_days(&date)))?;
+        i32::try_from(days).ok()
     }
 
     /// Returns unix epoch.
@@ -96,6 +150,31 @@ pub(crate) mod timestamp {
 
     pub(crate) fn nanoseconds_to_datetime(nanos: i64) -> NaiveDateTime {
         DateTime::from_timestamp_nanos(nanos).naive_utc()
+    }
+
+    /// Formats `micros` since the epoch as an ISO-8601 date and time, for every
+    /// `i64`. Within chrono's range this is what `%Y-%m-%dT%H:%M:%S%.f` gives.
+    pub(crate) fn microseconds_to_iso_string(micros: i64) -> String {
+        // An `i64` microsecond is at most 106,751,991 days from the epoch.
+        let days = micros.div_euclid(date::MICROSECONDS_PER_DAY) as i32;
+        let time = time::microseconds_to_time(micros.rem_euclid(date::MICROSECONDS_PER_DAY));
+        format!(
+            "{}T{}",
+            date::days_to_iso_string(days),
+            time.format("%H:%M:%S%.f")
+        )
+    }
+
+    /// Parses an ISO-8601 date and time whose year chrono cannot represent.
+    /// Returns `None` if the string is not one or the value does not fit an `i64`
+    /// microsecond.
+    pub(crate) fn iso_string_to_microseconds(s: &str) -> Option<i64> {
+        let (date, time) = s.split_once('T')?;
+        let days = date::iso_string_to_days(date)?;
+        let time = NaiveTime::parse_from_str(time, "%H:%M:%S%.f").ok()?;
+        let micros = i128::from(days) * i128::from(date::MICROSECONDS_PER_DAY)
+            + i128::from(time::time_to_microseconds(&time));
+        i64::try_from(micros).ok()
     }
 
     /// Nanoseconds since the Unix epoch, or `None` if outside the representable `i64` range
