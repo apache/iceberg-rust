@@ -312,6 +312,12 @@ fn parse_bytes_entry(v: Vec<BytesEntry>, schema: &Schema) -> Result<HashMap<i32,
             .or_else(|| metadata_columns::get_metadata_field(entry.key).ok());
 
         if let Some(field) = field {
+            // Variant bounds are Variant-encoded objects keyed by path, not single
+            // primitive values, and nothing reads them yet. Skip them so manifests
+            // that carry them still load; without the bound, nothing gets pruned on it.
+            if field.field_type.is_variant() {
+                continue;
+            }
             let data_type = field
                 .field_type
                 .as_primitive_type()
@@ -730,5 +736,46 @@ mod tests {
             Some(&Datum::long(pos_value)),
             "_pos should be parsed as long with correct value"
         );
+    }
+
+    #[test]
+    fn test_read_data_files_skips_variant_bounds() {
+        use crate::spec::VariantType;
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "v1", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "v2", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(3, "v3", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(4, "v", Type::Variant(VariantType)).into(),
+            ])
+            .build()
+            .unwrap();
+        // A lower bound from a manifest that Iceberg Java 1.12 wrote: `{"$": "etl"}`.
+        let bound = Datum::binary(vec![17, 1, 0, 1, 36, 2, 1, 0, 0, 4, 13, 101, 116, 108]);
+        let mut data_files = data_files();
+        data_files[0].lower_bounds.insert(4, bound.clone());
+        data_files[0].upper_bounds.insert(4, bound);
+
+        let mut buffer = Vec::new();
+        write_data_files_to_avro(
+            &mut buffer,
+            data_files.clone(),
+            &StructType::new(vec![]),
+            FormatVersion::V3,
+        )
+        .unwrap();
+        let actual = read_data_files_from_avro(
+            &mut Cursor::new(buffer),
+            &schema,
+            0,
+            &StructType::new(vec![]),
+            FormatVersion::V3,
+        )
+        .unwrap();
+
+        let mut expected = data_files;
+        expected[0].lower_bounds.remove(&4);
+        expected[0].upper_bounds.remove(&4);
+        assert_eq!(actual, expected);
     }
 }
