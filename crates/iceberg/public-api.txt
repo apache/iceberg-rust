@@ -687,7 +687,9 @@ pub fn iceberg::expr::Reference::not_equal_to(self, datum: iceberg::spec::Datum)
 pub fn iceberg::expr::Reference::not_starts_with(self, datum: iceberg::spec::Datum) -> iceberg::expr::Predicate
 pub fn iceberg::expr::Reference::starts_with(self, datum: iceberg::spec::Datum) -> iceberg::expr::Predicate
 impl iceberg::expr::Reference
-pub fn iceberg::expr::Reference::name(&self) -> &str
+pub fn iceberg::expr::Reference::field_id(&self) -> core::option::Option<i32>
+pub fn iceberg::expr::Reference::from_field_id(field_id: i32) -> Self
+pub fn iceberg::expr::Reference::name(&self) -> core::option::Option<&str>
 pub fn iceberg::expr::Reference::new(name: impl core::convert::Into<alloc::string::String>) -> Self
 impl core::clone::Clone for iceberg::expr::Reference
 pub fn iceberg::expr::Reference::clone(&self) -> iceberg::expr::Reference

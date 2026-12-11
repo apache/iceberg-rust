@@ -24,7 +24,7 @@ use crate::error::invalid_data;
 use crate::expr::{
     BinaryExpression, Predicate, PredicateOperator, Reference, SetExpression, UnaryExpression,
 };
-use crate::spec::{Datum, Literal, PrimitiveType, Schema, Type};
+use crate::spec::{Datum, Literal, Schema, Type};
 use crate::{Error, Result};
 
 type JsonMap = Map<String, JsonValue>;
@@ -100,7 +100,7 @@ pub(crate) enum LiteralJson {
     /// `{"type": "literal", "value": VALUE}`, with an optional `data-type`.
     Object {
         value: JsonValue,
-        data_type: Option<PrimitiveType>,
+        data_type: Option<Type>,
     },
 }
 
@@ -110,7 +110,7 @@ pub(crate) enum LiteralsJson {
     List(Vec<LiteralJson>),
     Typed {
         values: Vec<JsonValue>,
-        data_type: PrimitiveType,
+        data_type: Type,
     },
 }
 
@@ -509,9 +509,8 @@ fn reference_object(mut object: JsonMap) -> Result<ReferenceJson> {
     }
 }
 
-fn data_type(value: JsonValue) -> Result<PrimitiveType> {
-    serde_json::from_value(value.clone())
-        .map_err(|e| invalid_data!("Invalid data type {value}: {e}"))
+fn data_type(value: JsonValue) -> Result<Type> {
+    Type::deserialize(&value).map_err(|e| invalid_data!("Invalid data type {value}: {e}"))
 }
 
 fn operator(name: &str) -> Result<PredicateOperator> {
@@ -597,16 +596,17 @@ impl Predicate {
     /// Parses a predicate from [expression JSON](https://github.com/apache/iceberg/blob/13135ae08148b010276fc9c5eb1cfbf2e6e8289c/format/expressions-spec.md?plain=1#L231-L297),
     /// in the spec form or the deprecated term-based form.
     ///
-    /// Literals are typed from the field they're compared with, or from their `data-type`. ID
-    /// references resolve to field names through `schema`, and `case_sensitive` applies to name
-    /// lookups as in [`Bind::bind`](crate::expr::Bind::bind).
+    /// Literals are typed from the field in `schema` they're compared with, or from their
+    /// `data-type`. ID references stay [field ID references](Reference::from_field_id), so the
+    /// predicate can be bound to a schema in which the field has another name. `case_sensitive`
+    /// applies to name lookups as in [`Bind::bind`](crate::expr::Bind::bind).
     ///
     /// # Errors
     ///
     /// Returns an error for JSON that isn't a predicate, for unknown fields, and for literals
     /// that don't parse as their type. Also returns an error for what a `Predicate` can't hold:
-    /// `apply` and transform terms, null literals, and comparisons that don't have a reference on
-    /// the left and a literal on the right.
+    /// `apply` and transform terms, null literals, literals of a nested type, and comparisons that
+    /// don't have a reference on the left and a literal on the right.
     ///
     /// # Example
     ///
@@ -691,13 +691,10 @@ impl PredicateJson {
                             })
                             .collect::<Result<_>>()?
                     }
-                    LiteralsJson::Typed { values, data_type } => {
-                        let data_type = Type::Primitive(data_type);
-                        values
-                            .into_iter()
-                            .map(|value| datum(value, &data_type))
-                            .collect::<Result<_>>()?
-                    }
+                    LiteralsJson::Typed { values, data_type } => values
+                        .into_iter()
+                        .map(|value| datum(value, &data_type))
+                        .collect::<Result<_>>()?,
                 };
                 Predicate::Set(SetExpression::new(op, reference, literals))
             }
@@ -711,12 +708,12 @@ fn resolve(
     schema: &Schema,
     case_sensitive: bool,
 ) -> Result<(Reference, &Type)> {
-    let (name, field) = match expression {
+    let (reference, field) = match expression {
         ExpressionJson::Reference(ReferenceJson::Id(id)) => {
-            match (schema.name_by_field_id(id), schema.field_by_id(id)) {
-                (Some(name), Some(field)) => (name.to_string(), field),
-                _ => return Err(invalid_data!("Field ID {id} not found in schema")),
-            }
+            let field = schema
+                .field_by_id(id)
+                .ok_or_else(|| invalid_data!("Field ID {id} not found in schema"))?;
+            (Reference::from_field_id(id), field)
         }
         ExpressionJson::Reference(ReferenceJson::Name(name)) => {
             let field = if case_sensitive {
@@ -725,7 +722,7 @@ fn resolve(
                 schema.field_by_name_case_insensitive_checked(&name)?
             };
             let field = field.ok_or_else(|| invalid_data!("Field {name} not found in schema"))?;
-            (name, field)
+            (Reference::new(name), field)
         }
         other => {
             return Err(invalid_data!(
@@ -734,7 +731,7 @@ fn resolve(
             ));
         }
     };
-    Ok((Reference::new(name), &field.field_type))
+    Ok((reference, &field.field_type))
 }
 
 /// Types a literal from its `data-type`, or from `field_type` if it has none.
@@ -748,14 +745,14 @@ fn literal_datum(literal: LiteralJson, field_type: &Type) -> Result<Datum> {
         LiteralJson::Object {
             value,
             data_type: Some(data_type),
-        } => datum(value, &Type::Primitive(data_type)),
+        } => datum(value, &data_type),
     }
 }
 
 fn datum(value: JsonValue, data_type: &Type) -> Result<Datum> {
     let Type::Primitive(primitive_type) = data_type else {
         return Err(invalid_data!(
-            "Cannot compare a field of type {data_type} with a literal"
+            "Predicate literals must have a primitive type, found {data_type}"
         ));
     };
     match Literal::try_from_json(value, data_type)? {
@@ -770,13 +767,15 @@ fn datum(value: JsonValue, data_type: &Type) -> Result<Datum> {
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
+    use std::sync::Arc;
 
     use serde_json::json;
     use uuid::Uuid;
 
     use super::*;
     use crate::ErrorKind;
-    use crate::spec::{NestedField, PrimitiveLiteral, StructType};
+    use crate::expr::Bind;
+    use crate::spec::{NestedField, PrimitiveLiteral, PrimitiveType, StructType};
 
     /// Reads `json` and checks that it writes back unchanged.
     fn assert_writes_back(json: JsonValue) {
@@ -908,6 +907,18 @@ mod tests {
     }
 
     #[test]
+    fn test_bare_boolean_argument_is_predicate() {
+        let apply = json!({"type": "apply", "function": "f", "arguments": [true, false]});
+        let ExpressionJson::Apply(apply) = ExpressionJson::try_from(apply).unwrap() else {
+            panic!("expected apply");
+        };
+        assert_eq!(apply.arguments, vec![
+            FunctionArgument::Predicate(PredicateJson::True),
+            FunctionArgument::Predicate(PredicateJson::False),
+        ]);
+    }
+
+    #[test]
     fn test_apply_arguments_write_back() {
         let a = json!({"type": "reference", "name": "a"});
         let apply = json!({
@@ -929,6 +940,41 @@ mod tests {
             "type": "eq",
             "left": {"type": "apply", "function": "now", "arguments": []},
             "right": 1,
+        }));
+    }
+
+    #[test]
+    fn test_nested_type_literals_write_back() {
+        let list =
+            json!({"type": "list", "element-id": 1, "element": "int", "element-required": true});
+        let map = json!({
+            "type": "map",
+            "key-id": 1,
+            "key": "string",
+            "value-id": 2,
+            "value": "int",
+            "value-required": true,
+        });
+        let r#struct = json!({
+            "type": "struct",
+            "fields": [{"id": 1, "name": "count", "type": "int", "required": true}],
+        });
+        for (value, data_type) in [
+            (json!([1, 2]), list.clone()),
+            (json!({"keys": ["a"], "values": [1]}), map),
+            (json!({"1": 7}), r#struct),
+        ] {
+            let literal = json!({"type": "literal", "value": value, "data-type": data_type});
+            assert_writes_back(json!({"type": "is-null", "child": literal}));
+            assert_writes_back(json!({
+                "type": "is-null",
+                "child": {"type": "apply", "function": "first_or_null", "arguments": [literal]},
+            }));
+        }
+        assert_writes_back(json!({
+            "type": "in",
+            "child": {"type": "reference", "name": "a"},
+            "values": {"type": "literals", "values": [[1, 2]], "data-type": list},
         }));
     }
 
@@ -1368,21 +1414,50 @@ mod tests {
 
     #[test]
     fn test_try_from_json_references() {
-        let expected = Reference::new("s.a").equal_to(Datum::int(1));
-        assert_eq!(parse(eq("s.a", json!(1))).unwrap(), expected);
+        assert_eq!(
+            parse(eq("s.a", json!(1))).unwrap(),
+            Reference::new("s.a").equal_to(Datum::int(1))
+        );
         assert_eq!(
             parse(json!({"type": "eq", "left": {"type": "reference", "id": 18}, "right": 1}))
                 .unwrap(),
-            expected
+            Reference::from_field_id(18).equal_to(Datum::int(1))
         );
         assert_eq!(
             parse(json!({"type": "is-null", "child": {"type": "reference", "id": 2}})).unwrap(),
-            Reference::new("int").is_null()
+            Reference::from_field_id(2).is_null()
         );
         assert_eq!(
             parse(json!({"type": "eq", "term": {"type": "reference", "term": "int"}, "value": 1}))
                 .unwrap(),
             Reference::new("int").equal_to(Datum::int(1))
+        );
+    }
+
+    #[test]
+    fn test_try_from_json_id_reference_binds_by_id() {
+        let int = |id, name| NestedField::optional(id, name, PrimitiveType::Int).into();
+        let parse_schema = Schema::builder()
+            .with_fields(vec![int(1, "a"), int(2, "b")])
+            .build()
+            .unwrap();
+        // An older schema in which `a` and `b` have swapped names.
+        let bind_schema = Schema::builder()
+            .with_fields(vec![int(1, "b"), int(2, "a")])
+            .build()
+            .unwrap();
+        let json = json!({"type": "eq", "left": {"type": "reference", "id": 1}, "right": 5});
+
+        let bind_schema = Arc::new(bind_schema);
+
+        let predicate = Predicate::try_from_json(json, &parse_schema, true).unwrap();
+
+        assert_eq!(
+            predicate.bind(bind_schema.clone(), true).unwrap(),
+            Reference::new("b")
+                .equal_to(Datum::int(5))
+                .bind(bind_schema, true)
+                .unwrap()
         );
     }
 
@@ -1435,6 +1510,11 @@ mod tests {
             json!({"type": "in", "child": reference("missing"), "values": [1]}),
             json!({"type": "eq", "left": {"type": "reference", "id": 100}, "right": 1}),
             // Expressions a `Predicate` can't hold.
+            eq(
+                "int",
+                json!({"type": "literal", "value": [1], "data-type": {"type": "list", "element-id": 1, "element": "int", "element-required": true}}),
+            ),
+            json!({"type": "in", "child": reference("int"), "values": {"type": "literals", "values": [[1]], "data-type": {"type": "list", "element-id": 1, "element": "int", "element-required": true}}}),
             json!({"type": "eq", "left": apply, "right": 1}),
             json!({"type": "eq", "left": reference("int"), "right": apply}),
             json!({"type": "is-null", "child": apply}),
