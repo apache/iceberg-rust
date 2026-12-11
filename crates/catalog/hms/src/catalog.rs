@@ -721,24 +721,6 @@ impl Catalog for HmsCatalog {
         Ok(())
     }
 
-    async fn register_table(
-        &self,
-        _table_ident: &TableIdent,
-        _metadata_location: String,
-    ) -> Result<Table> {
-        Err(Error::new(
-            ErrorKind::FeatureUnsupported,
-            "Registering a table is not supported yet",
-        ))
-    }
-
-    async fn unregister_table(&self, _table_ident: &TableIdent) -> Result<Table> {
-        Err(Error::new(
-            ErrorKind::FeatureUnsupported,
-            "Unregistering a table is not supported yet",
-        ))
-    }
-
     async fn update_table(&self, _commit: TableCommit) -> Result<UpdateTableResult> {
         Err(Error::new(
             ErrorKind::FeatureUnsupported,

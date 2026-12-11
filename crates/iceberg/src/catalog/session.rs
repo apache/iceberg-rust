@@ -29,7 +29,8 @@ use uuid::Uuid;
 use crate::sensitive::SensitiveString;
 use crate::table::Table;
 use crate::{
-    Namespace, NamespaceIdent, Result, TableCommit, TableCreation, TableIdent, UpdateTableResult,
+    Error, ErrorKind, Namespace, NamespaceIdent, Result, TableCommit, TableCreation, TableIdent,
+    UpdateTableResult,
 };
 
 /// Context for a session.
@@ -188,19 +189,35 @@ pub trait SessionCatalog: Debug + Send + Sync {
     ) -> Result<()>;
 
     /// Register an existing table to the catalog.
+    ///
+    /// Returns [`ErrorKind::FeatureUnsupported`] unless the catalog overrides it.
     async fn register_table(
         &self,
-        context: &SessionContext,
-        table: &TableIdent,
-        metadata_location: String,
-    ) -> Result<Table>;
+        _context: &SessionContext,
+        _table: &TableIdent,
+        _metadata_location: String,
+    ) -> Result<Table> {
+        Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            "Registering tables is not supported",
+        ))
+    }
 
     /// Unregister a table without deleting its data or metadata files.
     ///
-    /// Returns the table's last committed metadata and its location, which can
-    /// be passed to [`SessionCatalog::register_table`] to register it again.
-    async fn unregister_table(&self, context: &SessionContext, table: &TableIdent)
-    -> Result<Table>;
+    /// Returns [`ErrorKind::FeatureUnsupported`] unless the catalog overrides it. Otherwise
+    /// returns the table's last committed metadata and its location, which can be passed to
+    /// [`SessionCatalog::register_table`] to register it again.
+    async fn unregister_table(
+        &self,
+        _context: &SessionContext,
+        _table: &TableIdent,
+    ) -> Result<Table> {
+        Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            "Unregistering tables is not supported",
+        ))
+    }
 
     /// Update a table to the catalog, returning its metadata after the commit.
     async fn update_table(

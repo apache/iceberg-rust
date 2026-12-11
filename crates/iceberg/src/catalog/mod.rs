@@ -119,13 +119,31 @@ pub trait Catalog: Debug + Sync + Send {
     async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> Result<()>;
 
     /// Register an existing table to the catalog.
-    async fn register_table(&self, table: &TableIdent, metadata_location: String) -> Result<Table>;
+    ///
+    /// Returns [`ErrorKind::FeatureUnsupported`] unless the catalog overrides it.
+    async fn register_table(
+        &self,
+        _table: &TableIdent,
+        _metadata_location: String,
+    ) -> Result<Table> {
+        Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            "Registering tables is not supported",
+        ))
+    }
 
     /// Unregister a table without deleting its data or metadata files.
     ///
     /// The returned table contains the last committed metadata and its location,
     /// which can be passed to [`Catalog::register_table`] to register it again.
-    async fn unregister_table(&self, table: &TableIdent) -> Result<Table>;
+    ///
+    /// Returns [`ErrorKind::FeatureUnsupported`] unless the catalog overrides it.
+    async fn unregister_table(&self, _table: &TableIdent) -> Result<Table> {
+        Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            "Unregistering tables is not supported",
+        ))
+    }
 
     /// Update a table to the catalog, returning its metadata after the commit.
     async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult>;
