@@ -1,0 +1,5 @@
+error: required property fields cannot have type Option<T>
+  --> tests/compile-fail/derive-properties/required_option.rs:23:10
+   |
+23 |     uri: Option<String>,
+   |          ^^^^^^^^^^^^^^

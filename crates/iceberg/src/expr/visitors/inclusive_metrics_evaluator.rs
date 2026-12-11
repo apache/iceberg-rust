@@ -19,6 +19,7 @@ use std::borrow::Cow;
 
 use fnv::FnvHashSet;
 
+use super::scalar_bound;
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::{BoundPredicate, BoundReference};
 use crate::spec::{DataFile, Datum, PrimitiveLiteral};
@@ -67,11 +68,11 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
     }
 
     fn lower_bound(&self, field_id: i32) -> Option<&Datum> {
-        self.data_file.lower_bounds.get(&field_id)
+        scalar_bound(self.data_file.lower_bounds.get(&field_id))
     }
 
     fn upper_bound(&self, field_id: i32) -> Option<&Datum> {
-        self.data_file.upper_bounds.get(&field_id)
+        scalar_bound(self.data_file.upper_bounds.get(&field_id))
     }
 
     fn contains_nans_only(&self, field_id: i32) -> bool {
@@ -122,7 +123,7 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
         };
 
         if let Some(bound) = bound {
-            let bound = &*Self::promote_bound(bound, reference);
+            let bound = &*Self::promote_bound(bound, reference)?;
             if cmp_fn(bound, datum) {
                 return ROWS_MIGHT_MATCH;
             }
@@ -137,13 +138,19 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
     /// narrower type (e.g. an `int` column later promoted to `long`) compares
     /// against a predicate bound to the wider type. Borrows the bound when nothing
     /// is promoted, so unpromoted bounds (e.g. strings/binaries) are not copied.
-    fn promote_bound<'b>(bound: &'b Datum, reference: &BoundReference) -> Cow<'b, Datum> {
-        reference
-            .field()
-            .field_type
-            .as_primitive_type()
-            .and_then(|primitive_type| bound.promote_to(primitive_type))
-            .map_or(Cow::Borrowed(bound), Cow::Owned)
+    /// A `date` bound read for a column promoted to `timestamp` / `timestamp_ns` is
+    /// converted to midnight of that day; one outside the timestamp range is an error.
+    fn promote_bound<'b>(
+        bound: &'b Datum,
+        reference: &BoundReference,
+    ) -> crate::Result<Cow<'b, Datum>> {
+        let promoted = match reference.field().field_type.as_primitive_type() {
+            Some(primitive_type) => bound
+                .promote_to(primitive_type)
+                .map_err(|err| err.with_context("field", reference.field().name.clone()))?,
+            None => None,
+        };
+        Ok(promoted.map_or(Cow::Borrowed(bound), Cow::Owned))
     }
 }
 
@@ -275,7 +282,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
         }
 
         if let Some(lower_bound) = self.lower_bound(field_id) {
-            let lower_bound = &*Self::promote_bound(lower_bound, reference);
+            let lower_bound = &*Self::promote_bound(lower_bound, reference)?;
             if lower_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -286,7 +293,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
         }
 
         if let Some(upper_bound) = self.upper_bound(field_id) {
-            let upper_bound = &*Self::promote_bound(upper_bound, reference);
+            let upper_bound = &*Self::promote_bound(upper_bound, reference)?;
             if upper_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -455,30 +462,23 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             return ROWS_MIGHT_MATCH;
         }
 
-        if let Some(lower_bound) = self.lower_bound(field_id) {
-            let lower_bound = &*Self::promote_bound(lower_bound, reference);
-            if lower_bound.is_nan() {
-                // NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
-                return ROWS_MIGHT_MATCH;
-            }
+        let lower_bound = self
+            .lower_bound(field_id)
+            .map(|bound| Self::promote_bound(bound, reference))
+            .transpose()?;
+        let upper_bound = self
+            .upper_bound(field_id)
+            .map(|bound| Self::promote_bound(bound, reference))
+            .transpose()?;
 
-            if !literals.iter().any(|datum| datum.ge(lower_bound)) {
-                // if all values are less than lower bound, rows cannot match.
-                return ROWS_CANNOT_MATCH;
-            }
-        }
-
-        if let Some(upper_bound) = self.upper_bound(field_id) {
-            let upper_bound = &*Self::promote_bound(upper_bound, reference);
-            if upper_bound.is_nan() {
-                // NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
-                return ROWS_MIGHT_MATCH;
-            }
-
-            if !literals.iter().any(|datum| datum.le(upper_bound)) {
-                // if all values are greater than upper bound, rows cannot match.
-                return ROWS_CANNOT_MATCH;
-            }
+        // A NaN bound is unreliable on that side only. Drop it to unbounded
+        // so a valid bound can still prune.
+        if super::all_literals_outside_bounds(
+            super::finite_bound(lower_bound.as_deref()),
+            super::finite_bound(upper_bound.as_deref()),
+            literals,
+        ) {
+            return ROWS_CANNOT_MATCH;
         }
 
         ROWS_MIGHT_MATCH
@@ -625,6 +625,132 @@ mod test {
         .unwrap();
 
         assert!(InclusiveMetricsEvaluator::eval(&predicate, &data_file, true).unwrap());
+    }
+
+    // 19_723 days after the epoch is 2024-01-01. Bounds under test: [19_723, 19_730].
+    const MICROS_PER_DAY: i64 = 86_400_000_000;
+    const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+
+    #[test]
+    fn eval_promotes_date_bounds() {
+        // A column promoted date->timestamp keeps date-typed (day count) bounds in
+        // pre-promotion manifests. Compared as raw numbers, a day count is far below
+        // any timestamp in micros/nanos, so inequalities and set predicates would
+        // wrongly prune the file without promotion. Each operator gets a literal
+        // inside the bounds (kept) and one outside (pruned), for both targets.
+        let data_file = data_file_with_bounds(Datum::date(19_723), Datum::date(19_730));
+
+        for primitive in [PrimitiveType::Timestamp, PrimitiveType::TimestampNs] {
+            let schema = promotion_schema(primitive.clone());
+            let ts = |days: i64| match primitive {
+                PrimitiveType::Timestamp => Datum::timestamp_micros(days * MICROS_PER_DAY),
+                PrimitiveType::TimestampNs => Datum::timestamp_nanos(days * NANOS_PER_DAY),
+                _ => unreachable!(),
+            };
+
+            let cases = [
+                (
+                    "less-than inside",
+                    Predicate::Binary(BinaryExpression::new(
+                        LessThan,
+                        Reference::new("a"),
+                        ts(19_725),
+                    )),
+                    true,
+                ),
+                (
+                    "less-than outside",
+                    Predicate::Binary(BinaryExpression::new(
+                        LessThan,
+                        Reference::new("a"),
+                        ts(19_722),
+                    )),
+                    false,
+                ),
+                (
+                    "greater-than inside",
+                    Predicate::Binary(BinaryExpression::new(
+                        GreaterThan,
+                        Reference::new("a"),
+                        ts(19_725),
+                    )),
+                    true,
+                ),
+                (
+                    "greater-than outside",
+                    Predicate::Binary(BinaryExpression::new(
+                        GreaterThan,
+                        Reference::new("a"),
+                        ts(19_731),
+                    )),
+                    false,
+                ),
+                (
+                    "eq inside",
+                    Predicate::Binary(BinaryExpression::new(Eq, Reference::new("a"), ts(19_725))),
+                    true,
+                ),
+                (
+                    "eq outside",
+                    Predicate::Binary(BinaryExpression::new(Eq, Reference::new("a"), ts(19_722))),
+                    false,
+                ),
+                (
+                    "in inside",
+                    Predicate::Set(SetExpression::new(
+                        In,
+                        Reference::new("a"),
+                        FnvHashSet::from_iter([ts(19_700), ts(19_725)]),
+                    )),
+                    true,
+                ),
+                (
+                    "in outside",
+                    Predicate::Set(SetExpression::new(
+                        In,
+                        Reference::new("a"),
+                        FnvHashSet::from_iter([ts(19_700), ts(19_710)]),
+                    )),
+                    false,
+                ),
+            ];
+
+            for (label, predicate, might_match) in cases {
+                let bound = predicate.bind(schema.clone(), true).unwrap();
+                assert_eq!(
+                    InclusiveMetricsEvaluator::eval(&bound, &data_file, true).unwrap(),
+                    might_match,
+                    "{primitive:?}: {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eval_errors_on_date_bound_out_of_timestamp_ns_range() {
+        // A date in year 3000 has no `timestamp_ns` value; evaluating must fail rather
+        // than compare a wrapped bound.
+        let schema = promotion_schema(PrimitiveType::TimestampNs);
+        let data_file = data_file_with_bounds(Datum::date(19_723), Datum::date(376_200));
+        let predicate = Predicate::Binary(BinaryExpression::new(
+            LessThan,
+            Reference::new("a"),
+            Datum::timestamp_nanos(19_725 * NANOS_PER_DAY),
+        ))
+        .bind(schema.clone(), true)
+        .unwrap();
+        // `<` only reads the lower bound, which is in range.
+        assert!(InclusiveMetricsEvaluator::eval(&predicate, &data_file, true).unwrap());
+
+        let predicate = Predicate::Binary(BinaryExpression::new(
+            GreaterThan,
+            Reference::new("a"),
+            Datum::timestamp_nanos(19_725 * NANOS_PER_DAY),
+        ))
+        .bind(schema, true)
+        .unwrap();
+        let err = InclusiveMetricsEvaluator::eval(&predicate, &data_file, true).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::DataInvalid);
     }
 
     #[test]
@@ -1658,6 +1784,59 @@ mod test {
     }
 
     #[test]
+    fn test_integer_in_straddling_bounds() {
+        let result = InclusiveMetricsEvaluator::eval(
+            &r#in_int("id", &[INT_MIN_VALUE - 25, INT_MAX_VALUE + 25]),
+            &get_test_file_1(),
+            true,
+        )
+        .unwrap();
+        assert!(!result, "Should skip: id in (5, 104), bounds are [30, 79]");
+    }
+
+    #[test]
+    fn test_float_in_nan_upper_bound_prunes_below_lower() {
+        let result = InclusiveMetricsEvaluator::eval(
+            &r#in_float("no_nans", &[2.0, 3.0]),
+            &get_test_file_float_nan_upper(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            !result,
+            "Should skip: NaN upper is unbounded, both literals are below lower 4.0"
+        );
+    }
+
+    #[test]
+    fn test_float_in_nan_lower_bound_prunes_above_upper() {
+        let result = InclusiveMetricsEvaluator::eval(
+            &r#in_float("no_nans", &[2.0, 3.0]),
+            &get_test_file_float_nan_lower(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            !result,
+            "Should skip: NaN lower is unbounded, both literals are above upper 1.0"
+        );
+    }
+
+    #[test]
+    fn test_float_in_nan_lower_bound_does_not_prune_when_a_literal_is_inside_upper() {
+        let result = InclusiveMetricsEvaluator::eval(
+            &r#in_float("no_nans", &[2.0, 4.0]),
+            &get_test_file_float_nan_lower_upper_3(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            result,
+            "Should read: NaN lower is unbounded, 2.0 is inside upper 3.0"
+        );
+    }
+
+    #[test]
     fn test_integer_not_in() {
         let result = InclusiveMetricsEvaluator::eval(
             &r#not_in_int("id", &[INT_MIN_VALUE - 25, INT_MIN_VALUE - 24]),
@@ -1987,6 +2166,16 @@ mod test {
         filter.bind(schema.clone(), true).unwrap()
     }
 
+    fn in_float(reference: &str, float_literals: &[f32]) -> BoundPredicate {
+        let schema = create_test_schema();
+        let filter = Predicate::Set(SetExpression::new(
+            In,
+            Reference::new(reference),
+            FnvHashSet::from_iter(float_literals.iter().copied().map(Datum::float)),
+        ));
+        filter.bind(schema.clone(), true).unwrap()
+    }
+
     fn not_in_int(reference: &str, int_literals: &[i32]) -> BoundPredicate {
         let schema = create_test_schema();
         let filter = Predicate::Set(SetExpression::new(
@@ -2200,6 +2389,85 @@ mod test {
             content_size_in_bytes: None,
         }
     }
+
+    fn get_test_file_float_nan_upper() -> DataFile {
+        DataFile {
+            content: DataContentType::Data,
+            file_path: "/test/path".to_string(),
+            file_format: DataFileFormat::Parquet,
+            partition: Struct::empty(),
+            record_count: 10,
+            file_size_in_bytes: 10,
+            column_sizes: Default::default(),
+            value_counts: HashMap::from([(9, 10)]),
+            null_value_counts: HashMap::from([(9, 0)]),
+            nan_value_counts: HashMap::from([(9, 0)]),
+            lower_bounds: HashMap::from([(9, Datum::float(4.0_f32))]),
+            upper_bounds: HashMap::from([(9, Datum::float(f32::NAN))]),
+            key_metadata: None,
+            split_offsets: None,
+            equality_ids: None,
+            sort_order_id: None,
+            partition_spec_id: 0,
+            first_row_id: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        }
+    }
+
+    fn get_test_file_float_nan_lower() -> DataFile {
+        DataFile {
+            content: DataContentType::Data,
+            file_path: "/test/path".to_string(),
+            file_format: DataFileFormat::Parquet,
+            partition: Struct::empty(),
+            record_count: 10,
+            file_size_in_bytes: 10,
+            column_sizes: Default::default(),
+            value_counts: HashMap::from([(9, 10)]),
+            null_value_counts: HashMap::from([(9, 0)]),
+            nan_value_counts: HashMap::from([(9, 0)]),
+            lower_bounds: HashMap::from([(9, Datum::float(f32::NAN))]),
+            upper_bounds: HashMap::from([(9, Datum::float(1.0_f32))]),
+            key_metadata: None,
+            split_offsets: None,
+            equality_ids: None,
+            sort_order_id: None,
+            partition_spec_id: 0,
+            first_row_id: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        }
+    }
+
+    fn get_test_file_float_nan_lower_upper_3() -> DataFile {
+        DataFile {
+            content: DataContentType::Data,
+            file_path: "/test/path".to_string(),
+            file_format: DataFileFormat::Parquet,
+            partition: Struct::empty(),
+            record_count: 10,
+            file_size_in_bytes: 10,
+            column_sizes: Default::default(),
+            value_counts: HashMap::from([(9, 10)]),
+            null_value_counts: HashMap::from([(9, 0)]),
+            nan_value_counts: HashMap::from([(9, 0)]),
+            lower_bounds: HashMap::from([(9, Datum::float(f32::NAN))]),
+            upper_bounds: HashMap::from([(9, Datum::float(3.0_f32))]),
+            key_metadata: None,
+            split_offsets: None,
+            equality_ids: None,
+            sort_order_id: None,
+            partition_spec_id: 0,
+            first_row_id: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        }
+    }
+
     fn get_test_file_2() -> DataFile {
         DataFile {
             content: DataContentType::Data,
