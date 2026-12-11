@@ -36,6 +36,7 @@ pub use sigv4::{PayloadHashMode, SigV4Signer};
 
 use crate::client::HttpClient;
 use crate::request::HttpRequest;
+use crate::response::HttpResponse;
 
 /// `rest.auth.type` value disabling authentication.
 pub const AUTH_TYPE_NONE: &str = "none";
@@ -115,6 +116,28 @@ pub trait AuthManager: Debug + Send + Sync {
 pub trait AuthSession: Debug + Send + Sync {
     /// Applies authentication to the request (adds headers, signs, ...).
     async fn authenticate(&self, request: &mut HttpRequest) -> Result<()>;
+
+    /// Invalidates the token the catalog rejected. Returns `true` to have the
+    /// client send the request once more, authenticated again by this session
+    /// from a copy taken before the first authentication.
+    ///
+    /// Called when the catalog answers `401 Unauthorized` or
+    /// `419 Authentication Timeout` to a request this session authenticated.
+    /// `request` is that request as it was sent. Several requests that carried
+    /// the same token can be rejected at once, so calls can overlap: drop a
+    /// token only while it is still the current one.
+    ///
+    /// The answer to the second attempt is returned as it is, even if the
+    /// catalog rejects it again. If authenticating again fails, that error is
+    /// returned. The default returns `false`.
+    ///
+    /// When wrapping another session, undo your changes to the request, then
+    /// forward this call to the inner session. For example, after signing with
+    /// `SigV4Signer`, move `Original-Authorization` back to `Authorization`.
+    async fn invalidate(&self, request: &HttpRequest, response: &HttpResponse) -> bool {
+        let _ = (request, response);
+        false
+    }
 }
 
 /// [`AuthManager`] that performs no authentication.

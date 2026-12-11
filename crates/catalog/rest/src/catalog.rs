@@ -2811,6 +2811,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_concurrent_unauthorized_requests_exchange_one_new_token() {
+        const REQUESTS: usize = 8;
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        // mockito answers from the first mock that still expects a request.
+        let first_token_mock =
+            create_oauth_mock_with_path(&mut server, "/v1/oauth/tokens", "tok-1", 200).await;
+        let second_token_mock =
+            create_oauth_mock_with_path(&mut server, "/v1/oauth/tokens", "tok-2", 200).await;
+        let rejected_mock = server
+            .mock("GET", "/v1/namespaces")
+            .match_header("authorization", "Bearer tok-1")
+            .with_status(401)
+            .expect(REQUESTS)
+            .create_async()
+            .await;
+        let accepted_mock = server
+            .mock("GET", "/v1/namespaces")
+            .match_header("authorization", "Bearer tok-2")
+            .with_status(200)
+            .with_body(r#"{"namespaces": []}"#)
+            .expect(REQUESTS)
+            .create_async()
+            .await;
+
+        // The handshake caches `tok-1` before the requests start.
+        let catalog = session_catalog(
+            RestCatalogTestFixture::builder()
+                .uri(server.url())
+                .props(HashMap::from([(
+                    "credential".to_string(),
+                    "client1:secret1".to_string(),
+                )]))
+                .build(),
+        )
+        .await;
+        let context = SessionContext::empty();
+        let results = futures::future::join_all(
+            (0..REQUESTS).map(|_| catalog.list_namespaces(&context, None)),
+        )
+        .await;
+
+        let namespaces: Vec<Vec<NamespaceIdent>> =
+            results.into_iter().map(|result| result.unwrap()).collect();
+        assert_eq!(namespaces, vec![Vec::<NamespaceIdent>::new(); REQUESTS]);
+        config_mock.assert_async().await;
+        first_token_mock.assert_async().await;
+        second_token_mock.assert_async().await;
+        rejected_mock.assert_async().await;
+        accepted_mock.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn test_seeded_token_takes_precedence_over_credential() {
         // token + credential: the seeded token is attached without any
         // credential exchange.

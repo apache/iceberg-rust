@@ -35,6 +35,7 @@ use crate::properties::{
     REST_CATALOG_PROP_RESOURCE, REST_CATALOG_PROP_SCOPE, REST_CATALOG_PROP_TOKEN,
     REST_CATALOG_PROP_URI, RestHeaders,
 };
+use crate::response::HttpResponse;
 use crate::types::{ErrorResponse, TokenResponse};
 
 // PartialEq supports whole-configuration assertions in parsing tests.
@@ -139,7 +140,9 @@ struct OAuth2Params {
 ///
 /// A configured `token` is used directly; otherwise `credential` is exchanged
 /// for a token at the token endpoint and cached. The cached token is shared
-/// across sessions so it survives the config handshake.
+/// across sessions so it survives the config handshake. With a credential, a
+/// request that the catalog answers with `401` or `419` is sent once more with
+/// a token exchanged for the credential.
 pub struct OAuth2Manager {
     token: Arc<Mutex<Option<SensitiveString>>>,
     init_params: OAuth2Params,
@@ -333,7 +336,7 @@ fn attach_bearer(req: &mut HttpRequest, token: &SensitiveString) -> Result<()> {
 /// [`OAuth2Manager`]), or — with [`TokenSource::ClientCredentials`] — one
 /// exchanged for the credential on demand.
 ///
-/// # TODO: Support automatic token refreshing.
+/// # TODO: Refresh the token before it expires (`expires_in`).
 struct OAuth2Session {
     token: Arc<Mutex<Option<SensitiveString>>>,
     token_source: TokenSource,
@@ -434,6 +437,28 @@ impl AuthSession for OAuth2Session {
             Some(token) => attach_bearer(req, &token),
             None => Ok(()),
         }
+    }
+
+    /// Returns `true` with a credential and `false` without one. With a
+    /// credential, drops the cached token if the request carried it, so
+    /// authenticating again exchanges the credential for a new token. A token
+    /// that another rejection already replaced stays.
+    async fn invalidate(&self, request: &HttpRequest, _response: &HttpResponse) -> bool {
+        if matches!(self.token_source, TokenSource::StaticToken) {
+            return false;
+        }
+        let rejected = request
+            .headers()
+            .get(http::header::AUTHORIZATION)
+            .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+        let mut token = self.token.lock().await;
+        if token
+            .as_ref()
+            .is_some_and(|token| Some(token.expose().as_bytes()) == rejected)
+        {
+            *token = None;
+        }
+        true
     }
 }
 
@@ -616,5 +641,79 @@ mod tests {
             assert!(!text.contains("tok-leaked"), "{text}");
         }
         mock.assert_async().await;
+    }
+
+    fn sent_with(authorization: &str) -> HttpRequest {
+        HttpRequest::new(
+            Client::new()
+                .get("https://rest.example.com/v1/namespaces")
+                .header(http::header::AUTHORIZATION, authorization)
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn unauthorized() -> HttpResponse {
+        HttpResponse::new(StatusCode::UNAUTHORIZED, HeaderMap::new(), vec![])
+    }
+
+    async fn init_session_of(manager: &OAuth2Manager) -> Box<dyn AuthSession> {
+        manager
+            .init_session(&test_client(), &HashMap::new())
+            .await
+            .unwrap()
+    }
+
+    /// A manager with the cached token `tok-current` and a credential.
+    fn credential_manager() -> OAuth2Manager {
+        OAuth2Manager::new("http://localhost/unused")
+            .with_token("tok-current")
+            .with_credential(Some("client1".to_string()), "secret1".to_string())
+    }
+
+    async fn cached_token(manager: &OAuth2Manager) -> Option<String> {
+        manager
+            .token
+            .lock()
+            .await
+            .as_ref()
+            .map(|token| token.expose().to_string())
+    }
+
+    #[tokio::test]
+    async fn test_invalidate_drops_only_the_rejected_token() {
+        let manager = credential_manager();
+        let session = init_session_of(&manager).await;
+
+        // Sent with a token another request has already replaced.
+        assert!(
+            session
+                .invalidate(&sent_with("Bearer tok-previous"), &unauthorized())
+                .await
+        );
+        assert_eq!(
+            cached_token(&manager).await,
+            Some("tok-current".to_string())
+        );
+
+        assert!(
+            session
+                .invalidate(&sent_with("Bearer tok-current"), &unauthorized())
+                .await
+        );
+        assert_eq!(cached_token(&manager).await, None);
+    }
+
+    #[tokio::test]
+    async fn test_invalidate_keeps_a_token_without_credential() {
+        let manager = OAuth2Manager::new("http://localhost/unused").with_token("tok-static");
+        let session = init_session_of(&manager).await;
+
+        assert!(
+            !session
+                .invalidate(&sent_with("Bearer tok-static"), &unauthorized())
+                .await
+        );
+        assert_eq!(cached_token(&manager).await, Some("tok-static".to_string()));
     }
 }

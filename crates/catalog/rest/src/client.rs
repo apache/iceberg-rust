@@ -85,8 +85,7 @@ impl HttpClient {
             reqwest::header::HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
 
-        let response = self.client.execute(request.into_inner()).await?;
-        HttpResponse::read(response).await
+        self.send(request).await
     }
 
     /// Creates an HTTP client with typed catalog settings.
@@ -136,26 +135,67 @@ impl HttpClient {
             .headers(self.extra_headers.clone())
     }
 
-    /// Sends `request` to the Iceberg REST catalog, authenticated by this
-    /// client's session.
+    /// Sends `request` to the Iceberg REST catalog, authenticated by
+    /// `auth_session`.
+    ///
+    /// When the catalog answers `401` or `419`, the session's
+    /// [`AuthSession::invalidate`] decides whether the request is
+    /// authenticated again and sent once more.
     pub(crate) async fn query_catalog(
         &self,
         auth_session: &dyn AuthSession,
-        mut request: HttpRequest,
+        request: HttpRequest,
     ) -> Result<HttpResponse> {
-        // Authenticate first, then apply extra headers, so a configured
-        // `header.authorization` keeps overriding a token (unchanged behavior).
-        auth_session.authenticate(&mut request).await?;
+        // Sending consumes the request, so keep two copies: one from before
+        // authentication for a retry, and one as sent for `invalidate`. They
+        // share the body's buffer. A streaming body cannot be copied, so such
+        // a request is not retried.
+        let unauthenticated = request.try_clone();
+        let request = self.authenticate(auth_session, request).await?;
+        let sent = request.try_clone();
+        let response = self.send(request).await?;
 
-        let mut request = request.into_inner();
+        let (Some(unauthenticated), Some(sent)) = (unauthenticated, sent) else {
+            return Ok(response);
+        };
+        if !rejects_authentication(response.status())
+            || !auth_session.invalidate(&sent, &response).await
+        {
+            return Ok(response);
+        }
+        let request = self.authenticate(auth_session, unauthenticated).await?;
+        self.send(request).await
+    }
+
+    /// Authenticates `request` with `auth_session` and applies the extra
+    /// headers.
+    async fn authenticate(
+        &self,
+        auth_session: &dyn AuthSession,
+        mut request: HttpRequest,
+    ) -> Result<HttpRequest> {
+        // Apply the extra headers after authentication, so a configured
+        // `header.authorization` replaces the `Authorization` the session set.
+        auth_session.authenticate(&mut request).await?;
         request.headers_mut().extend(self.extra_headers.clone());
-        HttpResponse::read(self.client.execute(request).await?).await
+        Ok(request)
+    }
+
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
+        HttpResponse::read(self.client.execute(request.into_inner()).await?).await
     }
 
     /// Returns whether header redaction is disabled for this client.
     pub(crate) fn disable_header_redaction(&self) -> bool {
         self.disable_header_redaction
     }
+}
+
+/// Whether `status` rejects a request's authentication: `401`, or `419`, which
+/// the Iceberg REST spec allows for an expired token (`http` names no constant
+/// for it).
+fn rejects_authentication(status: http::StatusCode) -> bool {
+    status == http::StatusCode::UNAUTHORIZED || status.as_u16() == 419
 }
 
 /// Deserializes a catalog response into the given [`DeserializeOwned`] type.
@@ -250,8 +290,210 @@ pub(crate) fn deserialize_unexpected_catalog_error(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use rstest::rstest;
+
     use super::*;
     use crate::catalog::RestCatalogTestFixture;
+
+    /// Appends `x-attempt: <n>` on its n-th authentication and asks for a
+    /// retry on each rejection, recording the `x-attempt` values of the
+    /// requests it is handed.
+    #[derive(Debug, Default)]
+    struct RecordingSession {
+        attempts: AtomicUsize,
+        rejected: Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl AuthSession for RecordingSession {
+        async fn authenticate(&self, request: &mut HttpRequest) -> Result<()> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            request.headers_mut().append("x-attempt", attempt.into());
+            Ok(())
+        }
+
+        async fn invalidate(&self, request: &HttpRequest, _response: &HttpResponse) -> bool {
+            self.rejected.lock().unwrap().push(
+                request
+                    .headers()
+                    .get_all("x-attempt")
+                    .iter()
+                    .map(|value| value.to_str().unwrap().to_string())
+                    .collect(),
+            );
+            true
+        }
+    }
+
+    /// Authenticates the first request and fails on every later one, as when
+    /// the credential was revoked in between.
+    #[derive(Debug, Default)]
+    struct RevokedSession {
+        authenticated: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AuthSession for RevokedSession {
+        async fn authenticate(&self, _request: &mut HttpRequest) -> Result<()> {
+            if self.authenticated.swap(true, Ordering::SeqCst) {
+                return Err(Error::new(ErrorKind::Unexpected, "credential revoked"));
+            }
+            Ok(())
+        }
+
+        async fn invalidate(&self, _request: &HttpRequest, _response: &HttpResponse) -> bool {
+            true
+        }
+    }
+
+    fn test_client(server: &mockito::ServerGuard) -> HttpClient {
+        RestCatalogTestFixture::builder()
+            .uri(server.url())
+            .build()
+            .http_client()
+            .unwrap()
+    }
+
+    /// `GET /v1/namespaces` answering with `status`, expecting `hits` requests.
+    async fn rejecting_mock(
+        server: &mut mockito::ServerGuard,
+        status: usize,
+        hits: usize,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", "/v1/namespaces")
+            .with_status(status)
+            .expect(hits)
+            .create_async()
+            .await
+    }
+
+    fn list_namespaces_request(client: &HttpClient, server: &mockito::ServerGuard) -> HttpRequest {
+        HttpRequest::build(client.request(Method::GET, format!("{}/v1/namespaces", server.url())))
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::unauthorized(401)]
+    #[case::authentication_timeout(419)]
+    #[tokio::test]
+    async fn test_rejected_request_is_authenticated_again_and_sent_once_more(
+        #[case] status: usize,
+    ) {
+        let mut server = mockito::Server::new_async().await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_by_server = seen.clone();
+        let mock = server
+            .mock("POST", "/v1/namespaces")
+            .match_body(r#"{"namespace": ["ns"]}"#)
+            .with_status_code_from_request(move |request| {
+                let attempts: Vec<String> = request
+                    .header("x-attempt")
+                    .iter()
+                    .map(|value| value.to_str().unwrap().to_string())
+                    .collect();
+                let status = if attempts == ["2"] { 200 } else { status };
+                seen_by_server.lock().unwrap().push(attempts);
+                status
+            })
+            .expect(2)
+            .create_async()
+            .await;
+        let client = test_client(&server);
+        let session = RecordingSession::default();
+
+        let request = HttpRequest::build(
+            client
+                .request(Method::POST, format!("{}/v1/namespaces", server.url()))
+                .body(r#"{"namespace": ["ns"]}"#),
+        )
+        .unwrap();
+        let response = client.query_catalog(&session, request).await.unwrap();
+
+        assert_eq!(response.status(), http::StatusCode::OK);
+        // The second attempt is authenticated from the request as it was
+        // before the first authentication.
+        assert_eq!(*seen.lock().unwrap(), vec![vec!["1"], vec!["2"]]);
+        assert_eq!(*session.rejected.lock().unwrap(), vec![vec!["1"]]);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_second_rejection_is_returned_without_asking_again() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rejecting_mock(&mut server, 401, 2).await;
+        let client = test_client(&server);
+        let session = RecordingSession::default();
+
+        let response = client
+            .query_catalog(&session, list_namespaces_request(&client, &server))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+        assert_eq!(*session.rejected.lock().unwrap(), vec![vec!["1"]]);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_rejected_request_is_returned_when_invalidate_returns_false() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rejecting_mock(&mut server, 401, 1).await;
+        let client = test_client(&server);
+
+        let response = client
+            .query_catalog(
+                &crate::auth::NoopSession,
+                list_namespaces_request(&client, &server),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_forbidden_request_is_returned_without_invalidating() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rejecting_mock(&mut server, 403, 1).await;
+        let client = test_client(&server);
+        let session = RecordingSession::default();
+
+        let response = client
+            .query_catalog(&session, list_namespaces_request(&client, &server))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+        assert_eq!(*session.rejected.lock().unwrap(), Vec::<Vec<String>>::new());
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_failed_authentication_of_the_retry_is_returned() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rejecting_mock(&mut server, 401, 1).await;
+        let client = test_client(&server);
+
+        let err = client
+            .query_catalog(
+                &RevokedSession::default(),
+                list_namespaces_request(&client, &server),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.message()),
+            (ErrorKind::Unexpected, "credential revoked")
+        );
+        mock.assert_async().await;
+    }
 
     #[tokio::test]
     async fn test_a_truncated_body_error_names_the_url() {
