@@ -36,8 +36,8 @@ pub(crate) enum CachedObjectKey {
     // Keyed by location alone. A location holds one set of immutable bytes, and
     // a cache is bound to one table, so the first access parses those bytes
     // under the table's then-current format version and every later access
-    // shares that entry. The version can still shift under a live cache across
-    // an in-place upgrade (`Table::with_metadata`), which is why the key omits it.
+    // shares that entry. The key omits the format version even if the version
+    // upgrades across table snapshots.
     ManifestList(String),
     // Keyed by the path plus every manifest-list value that `ManifestReader`
     // inherits onto the parsed entries. The same physical manifest can be
@@ -112,6 +112,11 @@ impl ObjectCache {
     /// with caching disabled
     pub(crate) fn with_disabled_cache() -> Self {
         Self::new_with_capacity(0)
+    }
+
+    /// Returns the configured cache capacity in bytes (`0` means caching is disabled).
+    pub(crate) fn cache_size_bytes(&self) -> u64 {
+        self.cache_size_bytes
     }
 
     /// Drops every cached entry, without initializing a cache that was never used.

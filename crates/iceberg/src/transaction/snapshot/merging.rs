@@ -559,7 +559,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let rebased = base.with_metadata(std::sync::Arc::new(metadata)).unwrap();
+        let rebased = base.into_builder().metadata(metadata).build().unwrap();
         let err = producer
             .apply(&rebased)
             .await
@@ -650,7 +650,9 @@ mod tests {
                 .unwrap()
                 .metadata;
             s1.clone()
-                .with_metadata(std::sync::Arc::new(metadata))
+                .into_builder()
+                .metadata(metadata)
+                .build()
                 .unwrap()
         };
 
@@ -818,7 +820,9 @@ mod tests {
             .metadata;
         let evolved = table
             .clone()
-            .with_metadata(std::sync::Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
         assert_ne!(
             evolved.metadata().current_schema_id(),
@@ -944,7 +948,9 @@ mod tests {
             .metadata;
         let promoted = table
             .clone()
-            .with_metadata(std::sync::Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
 
         let mut i = intent(Operation::Delete);
@@ -1340,7 +1346,9 @@ mod tests {
             .metadata;
         let upgraded = table
             .clone()
-            .with_metadata(std::sync::Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
 
         let mut second = producer.apply(&upgraded).await.unwrap();

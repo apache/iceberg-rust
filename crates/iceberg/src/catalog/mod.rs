@@ -443,9 +443,11 @@ impl TableCommit {
             .try_with_new_metadata(&new_metadata)?
             .to_string();
 
-        Ok(table
-            .with_metadata(Arc::new(new_metadata))?
-            .with_metadata_location(new_metadata_location))
+        table
+            .into_builder()
+            .metadata(new_metadata)
+            .metadata_location(new_metadata_location)
+            .build()
     }
 }
 
