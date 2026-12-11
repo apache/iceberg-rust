@@ -275,8 +275,9 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use arrow_array::{
-        ArrayRef, Date32Array, Decimal128Array, Float32Array, Int32Array, Int64Array,
-        LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+        ArrayRef, BinaryArray, Date32Array, Decimal128Array, FixedSizeBinaryArray, Float32Array,
+        Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        TimestampMicrosecondArray,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
@@ -440,6 +441,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_kleene_logic_not_in_behaviour() {
+        // a NOT IN ('foo', 'baz', 'qux')
+        let predicate = Reference::new("a").is_not_in([
+            Datum::string("foo"),
+            Datum::string("baz"),
+            Datum::string("qux"),
+        ]);
+
+        // Table data: [NULL, "foo", "bar"]
+        let data_for_col_a = vec![None, Some("foo".to_string()), Some("bar".to_string())];
+
+        // Expected: ["bar"].
+        let expected = vec![Some("bar".to_string())];
+
+        let (file_io, schema, table_location, _temp_dir) =
+            setup_kleene_logic(data_for_col_a, DataType::Utf8);
+        let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
+
+        let result_data = test_perform_read(predicate, schema, table_location, reader).await;
+
+        assert_eq!(result_data, expected);
+    }
+
+    #[tokio::test]
     async fn test_predicate_cast_literal() {
         let predicates = vec![
             // a == 'foo'
@@ -479,14 +504,22 @@ mod tests {
                 Reference::new("a").greater_than_or_equal_to(Datum::string("foo")),
                 vec![Some("foo".to_string())],
             ),
-            // a IN ('foo', 'bar')
+            // a IN ('foo', 'baz', 'qux')
             (
-                Reference::new("a").is_in([Datum::string("foo"), Datum::string("baz")]),
+                Reference::new("a").is_in([
+                    Datum::string("foo"),
+                    Datum::string("baz"),
+                    Datum::string("qux"),
+                ]),
                 vec![Some("foo".to_string())],
             ),
-            // a NOT IN ('foo', 'bar')
+            // a NOT IN ('foo', 'baz', 'qux')
             (
-                Reference::new("a").is_not_in([Datum::string("foo"), Datum::string("baz")]),
+                Reference::new("a").is_not_in([
+                    Datum::string("foo"),
+                    Datum::string("baz"),
+                    Datum::string("qux"),
+                ]),
                 vec![Some("bar".to_string())],
             ),
         ];
@@ -1912,15 +1945,28 @@ mod tests {
         case: &str,
         file_path: &str,
         schema: Arc<Schema>,
-        present: Datum,
-        absent: Datum,
+        datum: impl Fn(i32) -> Datum,
     ) {
+        let (on, _, _) = assert_pushdown_agrees(
+            &format!("{case}/in"),
+            file_path,
+            schema.clone(),
+            vec![1],
+            Reference::new("v").is_in([
+                datum(PRESENT_INT),
+                datum(ABSENT_INT),
+                datum(ABSENT_INT + 1),
+            ]),
+        )
+        .await;
+        assert_eq!(rows(&on), 1, "{case}/in: expected one matching row");
+
         let (on, bytes_on, bytes_off) = assert_pushdown_agrees(
             &format!("{case}/present"),
             file_path,
             schema.clone(),
             vec![1],
-            Reference::new("v").equal_to(present),
+            Reference::new("v").equal_to(datum(PRESENT_INT)),
         )
         .await;
         assert_eq!(rows(&on), 1, "{case}/present: expected one matching row");
@@ -1934,7 +1980,7 @@ mod tests {
             file_path,
             schema,
             vec![1],
-            Reference::new("v").equal_to(absent),
+            Reference::new("v").equal_to(datum(ABSENT_INT)),
         )
         .await;
         assert_eq!(rows(&on), 0, "{case}/absent: expected no matching rows");
@@ -1969,8 +2015,31 @@ mod tests {
             "int32",
             &path,
             value_schema(Type::Primitive(PrimitiveType::Int)),
-            Datum::int(PRESENT_INT),
-            Datum::int(ABSENT_INT),
+            Datum::int,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_bloom_pushdown_int64_eq() {
+        let tmp = TempDir::new().unwrap();
+        let path = format!("{}/int64.parquet", tmp.path().to_str().unwrap());
+        write_value_fixture(
+            &path,
+            DataType::Int64,
+            |g| {
+                Arc::new(Int64Array::from_iter_values(
+                    (0..ROWS_PER_GROUP).map(|i| i64::from(interleaved(g, i))),
+                ))
+            },
+            true,
+        );
+
+        assert_prunes_and_agrees(
+            "int64",
+            &path,
+            value_schema(Type::Primitive(PrimitiveType::Long)),
+            Datum::long,
         )
         .await;
     }
@@ -2030,8 +2099,58 @@ mod tests {
             "string",
             &path,
             value_schema(Type::Primitive(PrimitiveType::String)),
-            Datum::string(format!("{PRESENT_INT:016}")),
-            Datum::string(format!("{ABSENT_INT:016}")),
+            |v| Datum::string(format!("{v:016}")),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_bloom_pushdown_binary_eq() {
+        let tmp = TempDir::new().unwrap();
+        let path = format!("{}/binary.parquet", tmp.path().to_str().unwrap());
+        write_value_fixture(
+            &path,
+            DataType::Binary,
+            |g| {
+                Arc::new(BinaryArray::from_iter_values(
+                    (0..ROWS_PER_GROUP).map(|i| interleaved(g, i).to_be_bytes()),
+                ))
+            },
+            true,
+        );
+
+        assert_prunes_and_agrees(
+            "binary",
+            &path,
+            value_schema(Type::Primitive(PrimitiveType::Binary)),
+            |v| Datum::binary(v.to_be_bytes()),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_bloom_pushdown_fixed_eq() {
+        let tmp = TempDir::new().unwrap();
+        let path = format!("{}/fixed.parquet", tmp.path().to_str().unwrap());
+        write_value_fixture(
+            &path,
+            DataType::FixedSizeBinary(4),
+            |g| {
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_iter(
+                        (0..ROWS_PER_GROUP).map(|i| interleaved(g, i).to_be_bytes()),
+                    )
+                    .unwrap(),
+                )
+            },
+            true,
+        );
+
+        assert_prunes_and_agrees(
+            "fixed",
+            &path,
+            value_schema(Type::Primitive(PrimitiveType::Fixed(4))),
+            |v| Datum::fixed(v.to_be_bytes()),
         )
         .await;
     }
@@ -2078,8 +2197,7 @@ mod tests {
                 precision,
                 scale: SCALE,
             })),
-            datum(PRESENT_INT),
-            datum(ABSENT_INT),
+            datum,
         )
         .await;
     }
@@ -2142,14 +2260,7 @@ mod tests {
             .unwrap()
         };
 
-        assert_prunes_and_agrees(
-            "decimal_widened",
-            &path,
-            schema,
-            datum(PRESENT_INT),
-            datum(ABSENT_INT),
-        )
-        .await;
+        assert_prunes_and_agrees("decimal_widened", &path, schema, datum).await;
     }
 
     /// `Sbbf` hashes raw IEEE bytes, so `-0.0` and `0.0` are distinct entries. Arrow's
@@ -2195,20 +2306,23 @@ mod tests {
         let zero_rows = ROWS_PER_GROUP as usize - 1;
 
         for (label, probe) in [("positive_zero", 0.0f32), ("negative_zero", -0.0f32)] {
-            let (on, _, _) = assert_pushdown_agrees(
-                label,
-                &path,
-                schema.clone(),
-                vec![1],
+            for predicate in [
                 Reference::new("v").equal_to(Datum::float(probe)),
-            )
-            .await;
-            // Only the group holding this exact zero matches, on both paths.
-            assert_eq!(
-                rows(&on),
-                zero_rows,
-                "{label}: expected only the row group holding this zero to match"
-            );
+                Reference::new("v").is_in([
+                    Datum::float(probe),
+                    Datum::float(1.5_f32),
+                    Datum::float(2.5_f32),
+                ]),
+            ] {
+                let (on, _, _) =
+                    assert_pushdown_agrees(label, &path, schema.clone(), vec![1], predicate).await;
+                // Only the group holding this exact zero matches, on both paths.
+                assert_eq!(
+                    rows(&on),
+                    zero_rows,
+                    "{label}: expected only the row group holding this zero to match"
+                );
+            }
         }
     }
 

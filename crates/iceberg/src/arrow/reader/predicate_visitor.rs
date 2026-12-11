@@ -22,7 +22,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_arith::boolean::{and, and_kleene, is_not_null, is_null, not, or, or_kleene};
+use arrow_arith::boolean::{and_kleene, is_not_null, is_null, not, or_kleene};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type};
 use arrow_array::{Array, ArrayRef, BooleanArray, Datum as ArrowDatum, RecordBatch, Scalar};
@@ -34,6 +34,7 @@ use arrow_string::like::starts_with;
 use fnv::FnvHashSet;
 use parquet::schema::types::SchemaDescriptor;
 
+use super::in_list::InList;
 use crate::arrow::get_arrow_datum;
 use crate::arrow::record_batch_transformer::constants_map;
 use crate::error::{Result, invalid_data};
@@ -829,25 +830,23 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         &mut self,
         reference: &BoundReference,
         literals: &FnvHashSet<Datum>,
-        _predicate: &BoundPredicate,
+        predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
+        if literals.len() <= 2 {
+            let mut result = self.build_always_false()?;
+            for literal in literals {
+                let eq = self.eq(reference, literal, predicate)?;
+                result = self.or(result, eq)?;
+            }
+
+            return Ok(result);
+        }
+
         if let Some(idx) = self.bound_reference(reference)? {
-            let literals: Vec<_> = literals
-                .iter()
-                .map(|lit| get_arrow_datum(lit).unwrap())
-                .collect();
-
+            let in_list = InList::new(literals)?;
             Ok(Box::new(move |batch| {
-                // update this if arrow ever adds a native is_in kernel
                 let left = project_column(&batch, idx)?;
-
-                let mut acc = constant_bool_array(false, batch.num_rows());
-                for literal in &literals {
-                    let literal = try_cast_literal(literal, left.data_type())?;
-                    acc = or(&acc, &eq(&left, literal.as_ref())?)?
-                }
-
-                Ok(acc)
+                in_list.contains(&left)
             }))
         } else {
             // A missing column, treating it as null.
@@ -859,29 +858,10 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         &mut self,
         reference: &BoundReference,
         literals: &FnvHashSet<Datum>,
-        _predicate: &BoundPredicate,
+        predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literals: Vec<_> = literals
-                .iter()
-                .map(|lit| get_arrow_datum(lit).unwrap())
-                .collect();
-
-            Ok(Box::new(move |batch| {
-                // update this if arrow ever adds a native not_in kernel
-                let left = project_column(&batch, idx)?;
-                let mut acc = constant_bool_array(true, batch.num_rows());
-                for literal in &literals {
-                    let literal = try_cast_literal(literal, left.data_type())?;
-                    acc = and(&acc, &neq(&left, literal.as_ref())?)?
-                }
-
-                Ok(acc)
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_true()
-        }
+        let in_list = self.r#in(reference, literals, predicate)?;
+        self.not(in_list)
     }
 }
 
@@ -1361,5 +1341,31 @@ mod tests {
             batch,
         );
         assert!(matches!(result, Err(ArrowError::CastError(_))));
+    }
+
+    #[test]
+    fn test_predicate_converter_boolean_in() {
+        const BAZ: &str = "message schema { optional boolean baz = 3; }";
+        let literals = [Datum::bool(true), Datum::bool(false)];
+        let cases = [
+            (Reference::new("baz").is_in(literals.clone()), [
+                Some(true),
+                Some(true),
+                None,
+            ]),
+            (Reference::new("baz").is_not_in(literals), [
+                Some(false),
+                Some(false),
+                None,
+            ]),
+        ];
+
+        for (predicate, expected) in cases {
+            let column = Arc::new(BooleanArray::from(vec![Some(true), Some(false), None]));
+            let batch = RecordBatch::try_from_iter([("baz", column as ArrayRef)]).unwrap();
+            let result =
+                apply_predicate_to_batch(predicate, table_schema_simple(), BAZ, batch).unwrap();
+            assert_eq!(result, BooleanArray::from(expected.to_vec()));
+        }
     }
 }
