@@ -279,7 +279,8 @@ impl Transaction {
             .table
             .clone()
             .with_metadata(result.metadata_ref())?
-            .with_metadata_location(result.metadata_location().to_string()))
+            .with_metadata_location(result.metadata_location().to_string())
+            .with_labels(refreshed.labels().cloned()))
     }
 }
 
@@ -302,7 +303,7 @@ mod tests {
     use crate::table::{StaticTable, Table};
     use crate::test_utils::{make_encrypted_table, test_runtime};
     use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
-    use crate::{Catalog, Error, ErrorKind, TableCreation, TableIdent, TableRequirement};
+    use crate::{Catalog, Error, ErrorKind, Labels, TableCreation, TableIdent, TableRequirement};
 
     pub fn make_v1_table() -> Table {
         let file = File::open(format!(
@@ -843,6 +844,44 @@ mod tests {
             Some("test.value")
         );
         assert!(updated_table.encryption_manager().is_some());
+    }
+
+    fn labels_with_owner(owner: &str) -> Labels {
+        Labels {
+            object_labels: HashMap::from([("owner".to_string(), owner.to_string())]),
+            fields: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_commit_carries_loaded_labels() {
+        let base_table = make_v2_table().with_labels(Some(labels_with_owner("finance")));
+        let loaded_labels = labels_with_owner("marketing");
+        let loaded_table = base_table.clone().with_labels(Some(loaded_labels.clone()));
+        let updated_table = make_v2_table();
+
+        let mut mock_catalog = MockCatalog::new();
+        mock_catalog
+            .expect_load_table()
+            .times(1)
+            .returning_st(move |_| {
+                let loaded_table = loaded_table.clone();
+                Box::pin(async move { Ok(loaded_table) })
+            });
+        mock_catalog
+            .expect_update_table()
+            .times(1)
+            .returning_st(move |_| {
+                let updated_table = updated_table.clone();
+                Box::pin(async move { UpdateTableResult::from_table(&updated_table) })
+            });
+
+        let table = create_test_transaction(&base_table)
+            .commit(&mock_catalog)
+            .await
+            .unwrap();
+
+        assert_eq!(table.labels(), Some(&loaded_labels));
     }
 
     #[tokio::test]
