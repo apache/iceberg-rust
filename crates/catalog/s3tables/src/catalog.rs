@@ -701,7 +701,9 @@ impl Catalog for S3TablesCatalog {
         let (current_table, version_token) =
             self.load_table_with_version_token(&table_ident).await?;
 
-        let staged_table = commit.apply(current_table)?;
+        let staged_table = commit
+            .apply(current_table)
+            .map_err(|e| e.with_cleanable(true))?;
         let staged_metadata_location_str = staged_table.metadata_location_result()?;
         let staged_metadata_location = MetadataLocation::from_str(staged_metadata_location_str)?;
 
@@ -719,6 +721,12 @@ impl Catalog for S3TablesCatalog {
             .version_token(version_token)
             .metadata_location(staged_metadata_location_str);
 
+        // The SDK retries timeouts and server errors, and a retry of an update
+        // that was applied fails with a conflict, so these errors are not
+        // marked cleanable: the update may have been applied.
+        // TODO: tell an applied update from a real conflict by checking the
+        // table's metadata location, as Iceberg Java's checkCommitStatus does;
+        // until then a conflict stays retryable.
         let _ = builder
             .send()
             .await

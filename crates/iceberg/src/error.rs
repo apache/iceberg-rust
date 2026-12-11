@@ -64,6 +64,15 @@ pub enum ErrorKind {
 
     /// Catalog commit failed due to outdated metadata
     CatalogCommitConflicts,
+
+    /// The catalog may or may not have applied a commit: the request was
+    /// sent, but its outcome could not be determined, for example because
+    /// the catalog failed with a server error or the response was lost.
+    ///
+    /// Do not retry such a commit, and do not delete the files it wrote:
+    /// either may corrupt the table if the commit was applied. Reload the
+    /// table to learn whether it was.
+    CommitStateUnknown,
 }
 
 impl ErrorKind {
@@ -85,6 +94,7 @@ impl From<ErrorKind> for &'static str {
             ErrorKind::NamespaceNotFound => "NamespaceNotFound",
             ErrorKind::PreconditionFailed => "PreconditionFailed",
             ErrorKind::CatalogCommitConflicts => "CatalogCommitConflicts",
+            ErrorKind::CommitStateUnknown => "CommitStateUnknown",
         }
     }
 }
@@ -141,6 +151,7 @@ pub struct Error {
     backtrace: Backtrace,
 
     retryable: bool,
+    cleanable: bool,
 }
 
 impl Display for Error {
@@ -234,12 +245,30 @@ impl Error {
             backtrace: Backtrace::capture(),
 
             retryable: false,
+            cleanable: false,
         }
     }
 
-    /// Set retryable of the error.
+    /// Set retryable of the error. An error of kind
+    /// [`ErrorKind::CommitStateUnknown`] is never retryable.
     pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.retryable = retryable;
+        self
+    }
+
+    /// Set whether the failed operation is known to have had no effect, so
+    /// the files written for it can be deleted. Errors are not cleanable by
+    /// default.
+    ///
+    /// A catalog sets this on an error from a commit it definitely did not
+    /// apply, such as a conflict it rejected. Leave it unset whenever the
+    /// commit may have been applied. An error of kind
+    /// [`ErrorKind::CommitStateUnknown`] is never cleanable.
+    ///
+    /// The flag describes only the call that returned this error. When a
+    /// commit was retried, an earlier attempt may still have been applied.
+    pub fn with_cleanable(mut self, cleanable: bool) -> Self {
+        self.cleanable = cleanable;
         self
     }
 
@@ -323,7 +352,13 @@ impl Error {
 
     /// Return error's retryable status
     pub fn retryable(&self) -> bool {
-        self.retryable
+        self.retryable && self.kind != ErrorKind::CommitStateUnknown
+    }
+
+    /// Whether the failed operation is known to have had no effect.
+    /// See [`Error::with_cleanable`].
+    pub fn cleanable(&self) -> bool {
+        self.cleanable && self.kind != ErrorKind::CommitStateUnknown
     }
 
     /// Return error's message.
@@ -619,5 +654,20 @@ Source: networking error
 Backtrace:
    0:"#;
         assert_eq!(&s[..expected.len()], expected,);
+    }
+
+    #[test]
+    fn test_error_is_not_cleanable_by_default() {
+        let error = Error::new(ErrorKind::CatalogCommitConflicts, "conflict");
+        assert!(!error.cleanable());
+        assert!(error.with_cleanable(true).cleanable());
+    }
+
+    #[test]
+    fn test_commit_state_unknown_is_never_retryable_or_cleanable() {
+        let error = Error::new(ErrorKind::CommitStateUnknown, "unknown")
+            .with_retryable(true)
+            .with_cleanable(true);
+        assert_eq!((error.retryable(), error.cleanable()), (false, false));
     }
 }

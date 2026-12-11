@@ -1276,7 +1276,9 @@ impl Catalog for SqlCatalog {
         let current_metadata_location = current_table.metadata_location_result()?.to_string();
         let base_metadata = current_table.metadata_ref();
 
-        let staged_table = commit.apply(current_table)?;
+        let staged_table = commit
+            .apply(current_table)
+            .map_err(|e| e.with_cleanable(true))?;
         let staged_metadata_location_str = staged_table.metadata_location_result()?;
         let staged_metadata_location = MetadataLocation::from_str(staged_metadata_location_str)?;
 
@@ -1315,7 +1317,8 @@ impl Catalog for SqlCatalog {
                 ErrorKind::CatalogCommitConflicts,
                 format!("Commit conflicted for table: {table_ident}"),
             )
-            .with_retryable(true));
+            .with_retryable(true)
+            .with_cleanable(true));
         }
 
         delete_removed_metadata_files(
@@ -1339,8 +1342,11 @@ mod tests {
     use std::sync::Arc;
 
     use iceberg::io::LocalFsStorageFactory;
-    use iceberg::spec::{NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder, Type};
+    use iceberg::spec::{
+        NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder, TableProperties, Type,
+    };
     use iceberg::table::Table;
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
     use iceberg::{
         Catalog, CatalogBuilder, ErrorKind, Namespace, NamespaceIdent, TableCreation, TableIdent,
     };
@@ -1752,6 +1758,78 @@ mod tests {
                 .namespace_exists(&committed_namespace)
                 .await
                 .unwrap()
+        );
+    }
+
+    /// Creates `ns.t`, which commits without retries, in `catalog`.
+    async fn create_table_without_retries(catalog: &SqlCatalog) -> Table {
+        let namespace_ident = NamespaceIdent::new("ns".into());
+        create_namespace(catalog, &namespace_ident).await;
+        catalog
+            .create_table(
+                &namespace_ident,
+                TableCreation::builder()
+                    .name("t".into())
+                    .schema(simple_table_schema())
+                    .location(temp_path())
+                    .properties(HashMap::from([(
+                        TableProperties::PROPERTY_COMMIT_NUM_RETRIES.to_string(),
+                        "0".to_string(),
+                    )]))
+                    .build(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn commit_property_update(catalog: &SqlCatalog, table: &Table) -> iceberg::Result<Table> {
+        let tx = Transaction::new(table);
+        tx.update_table_properties()
+            .set("key".to_string(), "value".to_string())
+            .apply(tx)
+            .unwrap()
+            .commit(catalog)
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_update_table_matching_no_row_is_cleanable_conflict() {
+        let catalog = new_commit_error_catalog().await;
+        let table = create_table_without_retries(&catalog).await;
+        // Skipping the row makes the UPDATE affect no row, as when another
+        // writer changed the metadata location first.
+        let trigger = format!(
+            "CREATE TRIGGER skip_table_update
+             BEFORE UPDATE ON {CATALOG_TABLE_NAME}
+             BEGIN SELECT RAISE(IGNORE); END"
+        );
+        catalog.connection.execute(trigger.as_str()).await.unwrap();
+
+        let err = commit_property_update(&catalog, &table).await.unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.retryable(), err.cleanable()),
+            (ErrorKind::CatalogCommitConflicts, true, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_table_failed_update_transaction_is_not_cleanable() {
+        let catalog = new_commit_error_catalog().await;
+        let table = create_table_without_retries(&catalog).await;
+        // The UPDATE runs, and its transaction fails at COMMIT.
+        let trigger = format!(
+            "CREATE TRIGGER fail_table_commit
+             AFTER UPDATE ON {CATALOG_TABLE_NAME}
+             BEGIN INSERT INTO child VALUES (1); END"
+        );
+        catalog.connection.execute(trigger.as_str()).await.unwrap();
+
+        let err = commit_property_update(&catalog, &table).await.unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.cleanable()),
+            (ErrorKind::Unexpected, false)
         );
     }
 
