@@ -357,15 +357,21 @@ enum ArrayProjection {
 }
 
 impl ArrayProjection {
-    /// Return the projection and its output field. The field keeps the target's identity
-    /// but describes the actual Arrow layout passed to Parquet.
+    /// Return the projection and its output field. Keep the target's identity but use the
+    /// source's Arrow layout and nullability. The Parquet writer enforces the target's
+    /// requiredness only where a value is reachable.
     fn plan(
         source: &FieldRef,
         target: &FieldRef,
         match_mode: FieldMatchMode,
     ) -> Result<(Self, FieldRef)> {
         if source.data_type() == target.data_type() {
-            return Ok((Self::Identity, target.clone()));
+            let field = if source.is_nullable() == target.is_nullable() {
+                target.clone()
+            } else {
+                Arc::new(target.as_ref().clone().with_nullable(source.is_nullable()))
+            };
+            return Ok((Self::Identity, field));
         }
 
         let (projection, data_type) = match (source.data_type(), target.data_type()) {
@@ -418,7 +424,13 @@ impl ArrayProjection {
         };
         Ok((
             projection,
-            Arc::new(target.as_ref().clone().with_data_type(data_type)),
+            Arc::new(
+                target
+                    .as_ref()
+                    .clone()
+                    .with_data_type(data_type)
+                    .with_nullable(source.is_nullable()),
+            ),
         ))
     }
 
@@ -1305,6 +1317,7 @@ mod tests {
         Float64Array, Int8Array, Int32Array, Int64Array, ListArray, MapArray, NullArray,
         RecordBatch, StringArray, StringViewArray, StructArray,
     };
+    use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field, Fields, SchemaRef as ArrowSchemaRef};
     use arrow_select::concat::concat_batches;
     use futures::TryStreamExt;
@@ -1445,6 +1458,73 @@ mod tests {
         assert_eq!(
             written.column(1).as_any().downcast_ref::<Int32Array>(),
             Some(&Int32Array::from(vec![42, 42])),
+        );
+        assert!(reader.next().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_parquet_writer_ignores_unused_nulls_in_required_list_elements() -> Result<()> {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(
+                        1,
+                        "list",
+                        Type::List(ListType::new(
+                            NestedField::list_element(2, PrimitiveType::Int, true).into(),
+                        )),
+                    )
+                    .into(),
+                ])
+                .build()?,
+        );
+        let logical_schema = schema_to_arrow_schema(&schema)?;
+        let DataType::List(element) = logical_schema.field(0).data_type() else {
+            panic!("expected list field");
+        };
+        let source_element = Arc::new(element.as_ref().clone().with_nullable(true));
+        let array = ListArray::try_new(
+            source_element,
+            OffsetBuffer::new(vec![1_i32, 2].into()),
+            Arc::new(Int32Array::from(vec![None, Some(9), None])),
+            None,
+        )?;
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                logical_schema
+                    .field(0)
+                    .clone()
+                    .with_data_type(array.data_type().clone()),
+            ])),
+            vec![Arc::new(array)],
+        )?;
+        let temp_dir = TempDir::new()?;
+        let path = temp_dir.path().join("data.parquet");
+        let output_file = FileIO::new_with_fs().new_output(path.to_str().unwrap())?;
+        let mut writer = ParquetWriterBuilder::new(WriterProperties::default(), schema)
+            .build(output_file)
+            .await?;
+        writer.write(&batch).await?;
+        assert_eq!(writer.close().await?.len(), 1);
+
+        let raw = Bytes::from(std::fs::read(path)?);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(raw)?;
+        let DataType::List(written_element) = reader.schema().field(0).data_type() else {
+            panic!("expected written list field");
+        };
+        assert!(!written_element.is_nullable());
+        let mut reader = reader.build()?;
+        let written = reader.next().expect("expected one batch")?;
+        let list = written
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list.value(0).as_any().downcast_ref::<Int32Array>(),
+            Some(&Int32Array::from(vec![9])),
         );
         assert!(reader.next().is_none());
         Ok(())
