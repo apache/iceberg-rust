@@ -211,7 +211,7 @@ mod tests {
     use super::*;
     use crate::ErrorKind;
     use crate::io::FileIO;
-    use crate::spec::{Literal, NestedField, PrimitiveType, Struct, Transform, Type};
+    use crate::spec::{Literal, ManifestFile, NestedField, PrimitiveType, Struct, Transform, Type};
 
     #[tokio::test]
     async fn test_parse_manifest_v2_unpartition() {
@@ -2010,6 +2010,27 @@ mod tests {
         let manifest = Manifest::parse_avro(&bs).unwrap();
         expected.snapshot_id = None;
         assert_eq!(manifest, Manifest::new(metadata, vec![expected]));
+
+        let (_, mut entries) = Manifest::try_from_avro_bytes(&bs, None).unwrap();
+        entries[0].inherit_data(&ManifestFile {
+            manifest_path: "s3://bucket/table/metadata/m.avro".to_string(),
+            manifest_length: 0,
+            partition_spec_id: 0,
+            content: ManifestContentType::Data,
+            sequence_number: 0,
+            min_sequence_number: 0,
+            added_snapshot_id: 42,
+            added_files_count: None,
+            existing_files_count: None,
+            deleted_files_count: None,
+            added_rows_count: None,
+            existing_rows_count: None,
+            deleted_rows_count: None,
+            partitions: None,
+            key_metadata: None,
+            first_row_id: None,
+        });
+        assert_eq!(entries[0].snapshot_id(), Some(42));
     }
 
     #[test]

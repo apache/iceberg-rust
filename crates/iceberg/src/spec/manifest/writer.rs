@@ -580,6 +580,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::ErrorKind;
     use crate::avro::define_named_types_repeatedly;
     use crate::io::FileIO;
     use crate::spec::{
@@ -920,5 +921,46 @@ mod tests {
             Literal::fixed(vec![5, 6, 7, 8]),
         ])
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_write_v1_manifest_without_snapshot_id() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![Arc::new(NestedField::optional(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .build()
+            .unwrap();
+        let io = FileIO::new_with_memory();
+        let mut writer = ManifestWriterBuilder::new(
+            io.new_output("memory:///table/metadata/v1.avro").unwrap(),
+            None,
+            schema,
+            partition_spec,
+        )
+        .build_v1();
+        let data_file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("s3://bucket/table/data/a.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .partition(Struct::empty())
+            .record_count(1)
+            .file_size_in_bytes(1)
+            .partition_spec_id(0)
+            .build()
+            .unwrap();
+        writer.add_file(data_file, 0).unwrap();
+
+        let err = writer.write_manifest_file().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(err.to_string().contains("snapshot_id"), "{err}");
     }
 }

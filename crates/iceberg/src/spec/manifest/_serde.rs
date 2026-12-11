@@ -76,24 +76,13 @@ impl ManifestEntryV2 {
 #[derive(Serialize, Deserialize)]
 pub(super) struct ManifestEntryV1 {
     status: i32,
-    // Required in v1 by the spec, so it's always written and must be present
-    // when read. Java declares it optional and writes null when a v1 table
-    // enables `compatibility.snapshot-id-inheritance.enabled`, and fills it in
-    // from the manifest list on read, so a null reads as `None` here and
-    // `ManifestEntry::inherit_data` does the same.
-    #[serde(
-        serialize_with = "serialize_v1_snapshot_id",
-        deserialize_with = "deserialize_v1_snapshot_id"
-    )]
+    // Required in v1 by the spec, but Java writes null when a v1 table enables
+    // `compatibility.snapshot-id-inheritance.enabled`, and
+    // `ManifestEntry::inherit_data` fills it in from the manifest list.
+    // `deserialize_with` keeps serde from reading a missing field as `None`.
+    #[serde(deserialize_with = "deserialize_v1_snapshot_id")]
     pub snapshot_id: Option<i64>,
     data_file: DataFileSerde,
-}
-
-fn serialize_v1_snapshot_id<S: serde::Serializer>(
-    snapshot_id: &Option<i64>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_i64(snapshot_id.unwrap_or_default())
 }
 
 fn deserialize_v1_snapshot_id<'de, D: serde::Deserializer<'de>>(
@@ -104,6 +93,11 @@ fn deserialize_v1_snapshot_id<'de, D: serde::Deserializer<'de>>(
 
 impl ManifestEntryV1 {
     pub fn try_from(value: ManifestEntry, partition_type: &Type) -> Result<Self, Error> {
+        if value.snapshot_id.is_none() {
+            return Err(invalid_data!(
+                "snapshot_id is required in a v1 manifest entry"
+            ));
+        }
         Ok(Self {
             status: value.status as i32,
             snapshot_id: value.snapshot_id,
