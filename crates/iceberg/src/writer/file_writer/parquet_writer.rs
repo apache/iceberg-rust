@@ -324,6 +324,30 @@ fn validate_source_fields_for_parquet_write(
     Ok(())
 }
 
+// Parquet accepts these physical representations for the same logical leaf.
+fn logical_leaf_type(data_type: &DataType) -> &DataType {
+    match data_type {
+        DataType::Dictionary(_, values) => logical_leaf_type(values),
+        DataType::RunEndEncoded(_, values) => logical_leaf_type(values.data_type()),
+        _ => data_type,
+    }
+}
+
+fn compatible_leaf_types(source: &DataType, target: &DataType) -> bool {
+    let source = logical_leaf_type(source);
+    source == target
+        || matches!(
+            (source, target),
+            (
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) | (
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+            )
+        )
+}
+
 /// Array operations chosen once for a particular incoming Arrow schema.
 enum ArrayProjection {
     Identity,
@@ -333,48 +357,69 @@ enum ArrayProjection {
 }
 
 impl ArrayProjection {
-    fn new(source: &FieldRef, target: &FieldRef, match_mode: FieldMatchMode) -> Result<Self> {
+    /// Return the projection and its output field. The field keeps the target's identity
+    /// but describes the actual Arrow layout passed to Parquet.
+    fn plan(
+        source: &FieldRef,
+        target: &FieldRef,
+        match_mode: FieldMatchMode,
+    ) -> Result<(Self, FieldRef)> {
         if source.data_type() == target.data_type() {
-            return Ok(Self::Identity);
+            return Ok((Self::Identity, target.clone()));
         }
 
-        match (source.data_type(), target.data_type()) {
+        let (projection, data_type) = match (source.data_type(), target.data_type()) {
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
-                let columns = target_fields
-                    .iter()
-                    .map(|target_field| {
-                        let index = find_field_index(source_fields, target_field, match_mode)?
-                            .ok_or_else(|| {
-                                Error::new(
-                                    ErrorKind::DataInvalid,
-                                    format!(
-                                        "Field {} is missing from struct array for Parquet write",
-                                        target_field.name()
-                                    ),
-                                )
-                            })?;
-                        Ok((
-                            index,
-                            Self::new(&source_fields[index], target_field, match_mode)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(Self::Struct(columns))
+                let mut columns = Vec::with_capacity(target_fields.len());
+                let mut fields = Vec::with_capacity(target_fields.len());
+                for target_field in target_fields {
+                    let index = find_field_index(source_fields, target_field, match_mode)?
+                        .ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::DataInvalid,
+                                format!(
+                                    "Field {} is missing from struct array for Parquet write",
+                                    target_field.name()
+                                ),
+                            )
+                        })?;
+                    let (projection, field) =
+                        Self::plan(&source_fields[index], target_field, match_mode)?;
+                    columns.push((index, projection));
+                    fields.push(field);
+                }
+                (Self::Struct(columns), DataType::Struct(fields.into()))
             }
-            (DataType::List(source_element), DataType::List(target_element)) => Ok(Self::List(
-                Box::new(Self::new(source_element, target_element, match_mode)?),
-            )),
-            (DataType::Map(source_entries, _), DataType::Map(target_entries, _)) => Ok(Self::Map(
-                Box::new(Self::new(source_entries, target_entries, match_mode)?),
-            )),
-            (source_type, target_type) => Err(Error::new(
-                ErrorKind::DataInvalid,
-                format!(
-                    "Cannot project Arrow type {source_type} to {target_type} for Parquet field {}",
-                    target.name()
-                ),
-            )),
-        }
+            (DataType::List(source_element), DataType::List(target_element)) => {
+                let (projection, element) = Self::plan(source_element, target_element, match_mode)?;
+                (Self::List(Box::new(projection)), DataType::List(element))
+            }
+            (DataType::Map(source_entries, _), DataType::Map(target_entries, ordered)) => {
+                let (projection, entries) = Self::plan(source_entries, target_entries, match_mode)?;
+                (
+                    Self::Map(Box::new(projection)),
+                    DataType::Map(entries, *ordered),
+                )
+            }
+            (source_type, target_type)
+                if !target_type.is_nested() && compatible_leaf_types(source_type, target_type) =>
+            {
+                (Self::Identity, source_type.clone())
+            }
+            (source_type, target_type) => {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "Cannot project Arrow type {source_type} to {target_type} for Parquet field {}",
+                        target.name()
+                    ),
+                ));
+            }
+        };
+        Ok((
+            projection,
+            Arc::new(target.as_ref().clone().with_data_type(data_type)),
+        ))
     }
 
     fn project(&self, array: &ArrayRef, target: &FieldRef) -> Result<ArrayRef> {
@@ -461,6 +506,7 @@ impl ArrayProjection {
 
 struct BatchProjection {
     source_schema: ArrowSchemaRef,
+    projected_schema: ArrowSchemaRef,
     columns: Vec<(usize, ArrayProjection)>,
 }
 
@@ -476,41 +522,45 @@ impl BatchProjection {
             logical_schema.fields(),
             match_mode,
         )?;
-        let columns = target_schema
-            .fields()
-            .iter()
-            .map(|target_field| {
-                let index = find_field_index(source_schema.fields(), target_field, match_mode)?
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::DataInvalid,
-                            format!(
-                                "Field {} is missing from record batch for Parquet write",
-                                target_field.name()
-                            ),
-                        )
-                    })?;
-                Ok((
-                    index,
-                    ArrayProjection::new(&source_schema.fields()[index], target_field, match_mode)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut columns = Vec::with_capacity(target_schema.fields().len());
+        let mut fields = Vec::with_capacity(target_schema.fields().len());
+        for target_field in target_schema.fields() {
+            let index = find_field_index(source_schema.fields(), target_field, match_mode)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::DataInvalid,
+                        format!(
+                            "Field {} is missing from record batch for Parquet write",
+                            target_field.name()
+                        ),
+                    )
+                })?;
+            let (projection, field) =
+                ArrayProjection::plan(&source_schema.fields()[index], target_field, match_mode)?;
+            columns.push((index, projection));
+            fields.push(field);
+        }
+        let projected_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            target_schema.metadata().clone(),
+        ));
         Ok(Self {
             source_schema,
+            projected_schema,
             columns,
         })
     }
 
-    fn project(&self, batch: &RecordBatch, target_schema: ArrowSchemaRef) -> Result<RecordBatch> {
+    fn project(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         let columns = self
             .columns
             .iter()
-            .zip(target_schema.fields().iter())
+            .zip(self.projected_schema.fields().iter())
             .map(|((index, projection), field)| projection.project(batch.column(*index), field))
             .collect::<Result<Vec<_>>>()?;
         let options = RecordBatchOptions::default().with_row_count(Some(batch.num_rows()));
-        RecordBatch::try_new_with_options(target_schema, columns, &options).map_err(Into::into)
+        RecordBatch::try_new_with_options(self.projected_schema.clone(), columns, &options)
+            .map_err(Into::into)
     }
 }
 
@@ -525,7 +575,7 @@ fn project_batch_for_parquet_write(
         return Ok(batch.clone());
     }
     BatchProjection::new(batch.schema(), &logical_schema, &target_schema, match_mode)?
-        .project(batch, target_schema)
+        .project(batch)
 }
 
 /// A mapping from Parquet column path names to internal field id
@@ -1113,7 +1163,7 @@ impl FileWriter for ParquetWriter {
             self.cached_projection
                 .as_ref()
                 .expect("projection initialized above")
-                .project(batch, self.parquet_arrow_schema.clone())?
+                .project(batch)?
         };
         self.nan_value_count_visitor.compute(&batch)?;
 
@@ -1249,10 +1299,11 @@ mod tests {
 
     use anyhow::Result;
     use arrow_array::builder::{Float32Builder, Int32Builder, MapBuilder};
-    use arrow_array::types::{Float32Type, Int32Type, Int64Type};
+    use arrow_array::types::{Float32Type, Int8Type, Int32Type, Int64Type};
     use arrow_array::{
-        Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int32Array,
-        Int64Array, ListArray, MapArray, NullArray, RecordBatch, StructArray,
+        Array, ArrayRef, BooleanArray, Decimal128Array, DictionaryArray, Float32Array,
+        Float64Array, Int8Array, Int32Array, Int64Array, ListArray, MapArray, NullArray,
+        RecordBatch, StringArray, StringViewArray, StructArray,
     };
     use arrow_schema::{DataType, Field, Fields, SchemaRef as ArrowSchemaRef};
     use arrow_select::concat::concat_batches;
@@ -1344,8 +1395,63 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn test_project_batch_for_parquet_omits_unknown_fields() {
+    #[tokio::test]
+    async fn test_parquet_writer_accepts_compatible_arrow_layouts() -> Result<()> {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "name", PrimitiveType::String).into(),
+                    NestedField::optional(2, "value", PrimitiveType::Int).into(),
+                ])
+                .build()?,
+        );
+        let logical_schema = schema_to_arrow_schema(&schema)?;
+        let value = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![0_i8, 0]),
+            Arc::new(Int32Array::from(vec![42])),
+        )?;
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                logical_schema
+                    .field(0)
+                    .clone()
+                    .with_data_type(DataType::Utf8View),
+                logical_schema
+                    .field(1)
+                    .clone()
+                    .with_data_type(value.data_type().clone()),
+            ])),
+            vec![
+                Arc::new(StringViewArray::from(vec!["first", "second"])),
+                Arc::new(value),
+            ],
+        )?;
+        let temp_dir = TempDir::new()?;
+        let path = temp_dir.path().join("data.parquet");
+        let output_file = FileIO::new_with_fs().new_output(path.to_str().unwrap())?;
+        let mut writer = ParquetWriterBuilder::new(WriterProperties::default(), schema)
+            .build(output_file)
+            .await?;
+        writer.write(&batch).await?;
+        assert_eq!(writer.close().await?.len(), 1);
+
+        let raw = Bytes::from(std::fs::read(path)?);
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(raw)?.build()?;
+        let written = reader.next().expect("expected one batch")?;
+        assert_eq!(
+            written.column(0).as_any().downcast_ref::<StringArray>(),
+            Some(&StringArray::from(vec!["first", "second"])),
+        );
+        assert_eq!(
+            written.column(1).as_any().downcast_ref::<Int32Array>(),
+            Some(&Int32Array::from(vec![42, 42])),
+        );
+        assert!(reader.next().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_project_batch_for_parquet_omits_unknown_fields() -> Result<()> {
         let schema = Schema::builder()
             .with_fields(vec![
                 NestedField::optional(1, "unknown", PrimitiveType::Unknown).into(),
@@ -1354,22 +1460,38 @@ mod tests {
                     "struct",
                     Type::Struct(StructType::new(vec![
                         NestedField::optional(3, "unknown", PrimitiveType::Unknown).into(),
-                        NestedField::optional(4, "known", PrimitiveType::Int).into(),
+                        NestedField::optional(4, "known", PrimitiveType::String).into(),
                     ])),
                 )
                 .into(),
             ])
             .build()
             .unwrap();
-        let source_schema = Arc::new(schema_to_arrow_schema(&schema).unwrap());
-        let DataType::Struct(struct_fields) = source_schema.field(1).data_type() else {
+        let logical_schema = Arc::new(schema_to_arrow_schema(&schema)?);
+        let DataType::Struct(struct_fields) = logical_schema.field(1).data_type() else {
             panic!("expected struct field");
         };
+        let struct_fields = Fields::from(vec![
+            struct_fields[0].clone(),
+            Arc::new(
+                struct_fields[1]
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::Utf8View),
+            ),
+        ]);
+        let source_schema = Arc::new(arrow_schema::Schema::new(vec![
+            logical_schema.field(0).clone(),
+            logical_schema
+                .field(1)
+                .clone()
+                .with_data_type(DataType::Struct(struct_fields.clone())),
+        ]));
         let struct_array = Arc::new(StructArray::new(
             struct_fields.clone(),
             vec![
                 Arc::new(NullArray::new(2)),
-                Arc::new(Int32Array::from(vec![Some(1), Some(2)])),
+                Arc::new(StringViewArray::from(vec!["first", "second"])),
             ],
             None,
         ));
@@ -1378,7 +1500,6 @@ mod tests {
             struct_array,
         ])
         .unwrap();
-        let logical_schema = source_schema.clone();
         let target_schema = Arc::new(schema_to_arrow_schema_for_parquet_write(&schema).unwrap());
 
         let projected = project_batch_for_parquet_write(
@@ -1398,10 +1519,33 @@ mod tests {
             .unwrap();
         assert_eq!(projected_struct.num_columns(), 1);
         assert_eq!(projected_struct.fields()[0].name(), "known");
+        assert_eq!(
+            projected_struct.fields()[0].data_type(),
+            &DataType::Utf8View
+        );
 
         let mut nan_visitor = NanValueCountVisitor::new();
         nan_visitor.compute(&projected).unwrap();
         assert!(nan_visitor.nan_value_counts.is_empty());
+
+        let temp_dir = TempDir::new()?;
+        let path = temp_dir.path().join("data.parquet");
+        let output_file = FileIO::new_with_fs().new_output(path.to_str().unwrap())?;
+        let mut writer = ParquetWriterBuilder::new(WriterProperties::default(), Arc::new(schema))
+            .build(output_file)
+            .await?;
+        writer.write(&batch).await?;
+        assert_eq!(writer.close().await?.len(), 1);
+
+        let raw = Bytes::from(std::fs::read(path)?);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(raw)?;
+        let footer = reader.metadata().file_metadata();
+        assert_eq!(footer.num_rows(), 2);
+        assert_eq!(footer.schema_descr().num_columns(), 1);
+        assert_eq!(footer.schema_descr().column(0).path().parts(), &[
+            "struct", "known"
+        ],);
+        Ok(())
     }
 
     #[test]
