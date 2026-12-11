@@ -926,7 +926,9 @@ mod tests {
     };
     use crate::arrow::reader::projection::build_field_id_map;
     use crate::expr::visitors::bound_predicate_visitor::visit;
-    use crate::expr::{Bind, BoundPredicate, Predicate, Reference};
+    use crate::expr::{
+        Bind, BoundPredicate, Predicate, PredicateOperator, Reference, SetExpression,
+    };
     use crate::spec::{
         Datum, Literal, NestedField, PartitionSpec, PrimitiveType, Schema, SchemaRef, Struct,
         StructType, Transform, Type,
@@ -1029,6 +1031,14 @@ mod tests {
         batch: RecordBatch,
     ) -> Result<BooleanArray, ArrowError> {
         let bound = predicate.bind(schema, true).unwrap();
+        apply_bound_predicate_to_batch(&bound, message_type, batch)
+    }
+
+    fn apply_bound_predicate_to_batch(
+        bound: &BoundPredicate,
+        message_type: &str,
+        batch: RecordBatch,
+    ) -> Result<BooleanArray, ArrowError> {
         let parquet_type = parse_message_type(message_type).expect("parse schema");
         let parquet_schema = SchemaDescriptor::new(Arc::new(parquet_type));
         let column_map = build_field_id_map(&parquet_schema).unwrap().unwrap();
@@ -1040,8 +1050,32 @@ mod tests {
             column_indices: &column_indices,
         };
 
-        let mut predicate_fn = visit(&mut converter, &bound).unwrap();
+        let mut predicate_fn = visit(&mut converter, bound).unwrap();
         predicate_fn(batch)
+    }
+
+    #[test]
+    fn test_missing_column_not_in_empty_set() {
+        let schema = table_schema_simple();
+        let reference = Reference::new("foo").bind(schema, true).unwrap();
+        // Binding a Predicate simplifies the empty set before it reaches the converter.
+        let bound = BoundPredicate::Set(SetExpression::new(
+            PredicateOperator::NotIn,
+            reference,
+            Default::default(),
+        ));
+        let batch = RecordBatch::try_from_iter([(
+            "bar",
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+        )])
+        .unwrap();
+        let result = apply_bound_predicate_to_batch(
+            &bound,
+            "message schema { required int32 bar = 2; }",
+            batch,
+        )
+        .unwrap();
+        assert_eq!(result, constant_bool_array(true, 2));
     }
 
     #[test]
