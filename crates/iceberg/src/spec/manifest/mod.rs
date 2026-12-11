@@ -122,9 +122,18 @@ impl Manifest {
                     )
                 })
                 .collect::<Result<Vec<_>>>()?,
-            // Manifest Schema & Manifest Entry did not change between V2 and V3
-            FormatVersion::V2 | FormatVersion::V3 => reader
+            FormatVersion::V2 => reader
                 .into_deser_iter::<Resolved<_serde::ManifestEntryV2>>()
+                .map(|entry| {
+                    entry?.0.try_into(
+                        metadata.partition_spec.spec_id(),
+                        &partition_struct_type,
+                        &metadata.schema,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?,
+            FormatVersion::V3 => reader
+                .into_deser_iter::<Resolved<_serde::ManifestEntryV3>>()
                 .map(|entry| {
                     entry?.0.try_into(
                         metadata.partition_spec.spec_id(),
@@ -1409,9 +1418,9 @@ mod tests {
         assert_eq!(deserialized_data_file2, original_data_file2);
     }
 
-    /// Metadata for the writer schema tests: a V2 data manifest whose spec has
-    /// identity partitions on a long, a string, and a double column.
-    fn writer_schema_test_metadata() -> ManifestMetadata {
+    /// Metadata for the writer schema tests: a data manifest of `format_version`
+    /// whose spec has identity partitions on a long, a string, and a double column.
+    fn writer_schema_test_metadata(format_version: FormatVersion) -> ManifestMetadata {
         let schema = Arc::new(
             Schema::builder()
                 .with_fields(vec![
@@ -1438,7 +1447,7 @@ mod tests {
             schema,
             partition_spec,
             content: ManifestContentType::Data,
-            format_version: FormatVersion::V2,
+            format_version,
         }
     }
 
@@ -1653,16 +1662,16 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_manifest_without_each_field() {
+    fn test_parse_manifest_v3_without_each_field() {
         // Fields that the spec doesn't require in every version must read as
         // their default when the writer omits them.
-        let metadata = writer_schema_test_metadata();
+        let metadata = writer_schema_test_metadata(FormatVersion::V3);
         let partition_type = metadata
             .partition_spec
             .partition_type(&metadata.schema)
             .unwrap();
         let full_schema =
-            serde_json::to_value(manifest_schema_v2(&partition_type).unwrap()).unwrap();
+            serde_json::to_value(manifest_schema_v3(&partition_type).unwrap()).unwrap();
         let mut full_entry = expected_entry(Struct::from_iter([
             Some(Literal::long(5)),
             Some(Literal::string("a")),
@@ -1687,7 +1696,7 @@ mod tests {
         data_file.content_offset = Some(4);
         data_file.content_size_in_bytes = Some(8);
         let full_value = to_value(
-            _serde::ManifestEntryV2::try_from(
+            _serde::ManifestEntryV3::try_from(
                 full_entry.clone(),
                 &Type::Struct(partition_type.clone()),
             )
@@ -1766,8 +1775,7 @@ mod tests {
 
     #[test]
     fn test_parse_v1_manifest_without_each_field() {
-        let mut metadata = writer_schema_test_metadata();
-        metadata.format_version = FormatVersion::V1;
+        let metadata = writer_schema_test_metadata(FormatVersion::V1);
         let partition_type = metadata
             .partition_spec
             .partition_type(&metadata.schema)
@@ -1856,7 +1864,7 @@ mod tests {
     fn test_parse_manifest_matches_partition_fields_by_name() {
         // The writer orders the partition fields differently from the spec, omits
         // `name`, and adds a field the spec doesn't have.
-        let metadata = writer_schema_test_metadata();
+        let metadata = writer_schema_test_metadata(FormatVersion::V2);
         let writer_schema = v2_writer_schema(serde_json::json!([
             {"name": "score", "type": ["null", "double"], "default": null, "field-id": 1002},
             {"name": "extra", "type": ["null", "int"], "default": null, "field-id": 1003},
@@ -1879,7 +1887,7 @@ mod tests {
     #[test]
     fn test_parse_manifest_promotes_writer_types() {
         // Avro promotes int to long and float to double.
-        let metadata = writer_schema_test_metadata();
+        let metadata = writer_schema_test_metadata(FormatVersion::V2);
         let mut writer_schema = v2_writer_schema(serde_json::json!([
             {"name": "id", "type": ["null", "int"], "default": null, "field-id": 1000},
             {"name": "name", "type": ["null", "string"], "default": null, "field-id": 1001},
@@ -1907,10 +1915,102 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_manifest_promotes_date_bounds_under_timestamp_schema() {
+        // Under a timestamp / timestamp_ns schema, a 4-byte bound is a date. Promotion
+        // does not rewrite bounds, so a merged manifest can carry date bytes that must
+        // decode to midnight of that day rather than failing to load.
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "ts", Type::Primitive(PrimitiveType::Timestamp))
+                        .into(),
+                    NestedField::optional(2, "ns", Type::Primitive(PrimitiveType::TimestampNs))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .build()
+            .unwrap();
+        let metadata = ManifestMetadata {
+            schema_id: 0,
+            schema,
+            partition_spec,
+            content: ManifestContentType::Data,
+            format_version: FormatVersion::V2,
+        };
+        let days = 19_723_i32;
+        let mut entry = expected_entry(Struct::empty());
+        entry.data_file.lower_bounds =
+            HashMap::from([(1, Datum::date(days)), (2, Datum::date(days))]);
+        entry.data_file.upper_bounds =
+            HashMap::from([(1, Datum::date(days)), (2, Datum::date(days))]);
+
+        let partition_type = metadata
+            .partition_spec
+            .partition_type(&metadata.schema)
+            .unwrap();
+        let avro_schema = manifest_schema_v2(&partition_type).unwrap();
+        let mut writer = Writer::with_codec(&avro_schema, Vec::new(), Codec::Snappy).unwrap();
+        for (key, value) in [
+            ("schema", to_vec(&metadata.schema).unwrap()),
+            ("schema-id", metadata.schema_id.to_string().into_bytes()),
+            (
+                "partition-spec",
+                to_vec(&metadata.partition_spec.fields()).unwrap(),
+            ),
+            (
+                "partition-spec-id",
+                metadata.partition_spec.spec_id().to_string().into_bytes(),
+            ),
+            (
+                "format-version",
+                (metadata.format_version as u8).to_string().into_bytes(),
+            ),
+            ("content", metadata.content.to_string().into_bytes()),
+        ] {
+            writer.add_user_metadata(key.to_string(), value).unwrap();
+        }
+        let value = to_value(
+            _serde::ManifestEntryV2::try_from(entry, &Type::Struct(partition_type)).unwrap(),
+        )
+        .unwrap()
+        .resolve(&avro_schema)
+        .unwrap();
+        writer.append_value(value).unwrap();
+        let bs = writer.into_inner().unwrap();
+
+        let manifest = Manifest::parse_avro(&bs).unwrap();
+        let file = &manifest.entries()[0].data_file;
+        assert_eq!(
+            file.lower_bounds.get(&1),
+            Some(&Datum::timestamp_micros(i64::from(days) * 86_400_000_000))
+        );
+        assert_eq!(
+            file.lower_bounds.get(&2),
+            Some(&Datum::timestamp_nanos(
+                i64::from(days) * 86_400_000_000_000
+            ))
+        );
+        assert_eq!(
+            file.upper_bounds.get(&1),
+            Some(&Datum::timestamp_micros(i64::from(days) * 86_400_000_000))
+        );
+        assert_eq!(
+            file.upper_bounds.get(&2),
+            Some(&Datum::timestamp_nanos(
+                i64::from(days) * 86_400_000_000_000
+            ))
+        );
+    }
+
+    #[test]
     fn test_parse_manifest_reads_required_writer_fields_as_optional() {
         // Fields that are optional in the reader schema are written without a
         // union.
-        let metadata = writer_schema_test_metadata();
+        let metadata = writer_schema_test_metadata(FormatVersion::V2);
         let mut writer_schema = v2_writer_schema(serde_json::json!([
             {"name": "id", "type": "long", "field-id": 1000},
             {"name": "name", "type": "string", "field-id": 1001},
@@ -1941,7 +2041,7 @@ mod tests {
     fn test_parse_manifest_reads_union_writer_fields_as_required() {
         // A field that is required in the reader schema is written as a union with
         // null.
-        let metadata = writer_schema_test_metadata();
+        let metadata = writer_schema_test_metadata(FormatVersion::V2);
         let mut writer_schema = v2_writer_schema(serde_json::json!([
             {"name": "id", "type": ["null", "long"], "default": null, "field-id": 1000},
             {"name": "name", "type": ["null", "string"], "default": null, "field-id": 1001},
@@ -1975,8 +2075,7 @@ mod tests {
     fn test_parse_v1_manifest_with_null_snapshot_id() {
         // Java writes a V1 `snapshot_id` as a union with null, and writes null
         // when the table enables snapshot ID inheritance.
-        let mut metadata = writer_schema_test_metadata();
-        metadata.format_version = FormatVersion::V1;
+        let metadata = writer_schema_test_metadata(FormatVersion::V1);
         let mut writer_schema = v2_writer_schema(serde_json::json!([
             {"name": "id", "type": ["null", "long"], "default": null, "field-id": 1000},
             {"name": "name", "type": ["null", "string"], "default": null, "field-id": 1001},
@@ -2088,7 +2187,7 @@ mod tests {
     fn test_parse_manifest_ignores_record_names_and_unknown_fields() {
         // Record names differ from the ones Java writes, and the writer has fields
         // the reader schema doesn't.
-        let metadata = writer_schema_test_metadata();
+        let metadata = writer_schema_test_metadata(FormatVersion::V2);
         let mut writer_schema = v2_writer_schema(serde_json::json!([
             {"name": "id", "type": ["null", "long"], "default": null, "field-id": 1000},
             {"name": "name", "type": ["null", "string"], "default": null, "field-id": 1001},
@@ -2144,7 +2243,7 @@ mod tests {
     fn test_parse_manifest_equality_ids_written_as_long() {
         // PyIceberg wrote `equality_ids` as `array<long>` before
         // apache/iceberg-python#3842.
-        let metadata = writer_schema_test_metadata();
+        let metadata = writer_schema_test_metadata(FormatVersion::V2);
         let mut writer_schema = v2_writer_schema(serde_json::json!([
             {"name": "id", "type": ["null", "long"], "default": null, "field-id": 1000},
             {"name": "name", "type": ["null", "string"], "default": null, "field-id": 1001},
@@ -2176,7 +2275,7 @@ mod tests {
 
     #[test]
     fn test_parse_manifest_rejects_equality_id_above_int_range() {
-        let metadata = writer_schema_test_metadata();
+        let metadata = writer_schema_test_metadata(FormatVersion::V2);
         let mut writer_schema = v2_writer_schema(serde_json::json!([
             {"name": "id", "type": ["null", "long"], "default": null, "field-id": 1000},
             {"name": "name", "type": ["null", "string"], "default": null, "field-id": 1001},

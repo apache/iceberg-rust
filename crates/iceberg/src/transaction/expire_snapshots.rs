@@ -376,7 +376,7 @@ mod tests {
     use crate::transaction::Transaction;
     use crate::transaction::action::ApplyTransactionAction;
     use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
-    use crate::transaction::tests::{make_v2_minimal_table, make_v2_table};
+    use crate::transaction::tests::{make_v1_table, make_v2_minimal_table, make_v2_table};
     use crate::{TableRequirement, TableUpdate};
 
     // `make_v2_table` carries an older snapshot (ts 1515100955770) and a current
@@ -494,6 +494,7 @@ mod tests {
             builder = builder.set_ref(name, reference).unwrap();
         }
         base.with_metadata(Arc::new(builder.build().unwrap().metadata))
+            .unwrap()
     }
 
     /// Like [`table_with`], but also attaches statistics and partition-statistics files. Reuses
@@ -512,7 +513,9 @@ mod tests {
         for stats in partition_statistics {
             builder = builder.set_partition_statistics(stats);
         }
-        table.with_metadata(Arc::new(builder.build().unwrap().metadata))
+        table
+            .with_metadata(Arc::new(builder.build().unwrap().metadata))
+            .unwrap()
     }
 
     fn stats_file(snapshot_id: i64) -> StatisticsFile {
@@ -604,7 +607,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        table.with_metadata(Arc::new(metadata))
+        table.with_metadata(Arc::new(metadata)).unwrap()
     }
 
     #[tokio::test]
@@ -765,7 +768,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = table.with_metadata(Arc::new(metadata));
+        let table = table.with_metadata(Arc::new(metadata)).unwrap();
 
         let action = action().expire_snapshot_ids(vec![OLD_SNAPSHOT]);
         assert!(commit_with_fresh_state(action, &table).await.is_err());
@@ -961,6 +964,25 @@ mod tests {
 
         let removed = expired(&table, action().expire_older_than_ms(now - 5 * day_ms)).await;
         assert!(removed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_v1_refs_protect_their_snapshots() {
+        // Written by Spark: `main` has three snapshots, and the tag `t1` (max-ref-age-ms of 7 days)
+        // and the branch `b1` point at the oldest one, from 2026-10-26.
+        let json = std::fs::read_to_string(format!(
+            "{}/testdata/table_metadata/TableMetadataV1WithRefs.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let metadata = serde_json::from_str(&json).unwrap();
+        let table = make_v1_table().with_metadata(Arc::new(metadata)).unwrap();
+
+        // With the table defaults, `main` keeps only its head and `t1` has aged out,
+        // but `b1` keeps the oldest snapshot.
+        assert_eq!(expired(&table, action()).await, vec![2148504332539494603]);
+        let updates = updates_of(&table, action()).await;
+        assert_eq!(removed_refs(&updates), vec!["t1"]);
     }
 
     #[tokio::test]

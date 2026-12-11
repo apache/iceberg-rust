@@ -23,15 +23,14 @@ use futures::{SinkExt, TryFutureExt};
 
 use crate::delete_file_index::DeleteFileIndex;
 use crate::expr::{Bind, BoundPredicate, Predicate};
-use crate::io::object_cache::ObjectCache;
 use crate::scan::{
-    BoundPredicates, ExpressionEvaluatorCache, FileScanTask, ManifestEvaluatorCache,
-    PartitionFilterCache,
+    BoundPredicates, ColumnStatsColumns, ExpressionEvaluatorCache, FileScanTask,
+    FileScanTaskColumnStats, ManifestEvaluatorCache, PartitionFilterCache,
 };
 use crate::spec::{
-    ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList, NameMapping,
-    PartitionSpecRef, PrimitiveType, SchemaRef, SnapshotRef, SortOrderRef, StructType,
-    TableMetadataRef,
+    ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList, ManifestListReader,
+    ManifestReader, NameMapping, PartitionSpecRef, PrimitiveType, SchemaRef, SnapshotRef,
+    SortOrderRef, StructType, TableMetadataRef,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -44,7 +43,7 @@ pub(crate) struct ManifestFileContext {
 
     field_ids: Arc<Vec<i32>>,
     bound_predicates: Option<Arc<BoundPredicates>>,
-    object_cache: Arc<ObjectCache>,
+    manifest_reader: Arc<ManifestReader>,
     snapshot_schema: SchemaRef,
     expression_evaluator_cache: Arc<ExpressionEvaluatorCache>,
     delete_file_index: DeleteFileIndex,
@@ -53,6 +52,7 @@ pub(crate) struct ManifestFileContext {
     partition_spec: Option<PartitionSpecRef>,
     unified_partition_type: Option<Arc<StructType>>,
     sort_orders: Arc<HashMap<i64, SortOrderRef>>,
+    column_stats_columns: Option<ColumnStatsColumns>,
 }
 
 /// Wraps a [`ManifestEntryRef`] alongside the objects that are needed
@@ -72,6 +72,7 @@ pub(crate) struct ManifestEntryContext {
     pub unified_partition_type: Option<Arc<StructType>>,
     pub sort_order_id: Option<i32>,
     pub sort_order: Option<SortOrderRef>,
+    pub column_stats_columns: Option<ColumnStatsColumns>,
 }
 
 /// Returns whether any `int` or `float` field of `written` is widened in `current`, to
@@ -100,7 +101,7 @@ impl ManifestFileContext {
     /// Fetches the manifest and streams its live entries to the context's channel.
     pub(crate) async fn fetch_manifest_and_stream_manifest_entries(self) -> Result<()> {
         let ManifestFileContext {
-            object_cache,
+            manifest_reader,
             manifest_file,
             bound_predicates,
             snapshot_schema,
@@ -113,9 +114,10 @@ impl ManifestFileContext {
             partition_spec,
             unified_partition_type,
             sort_orders,
+            column_stats_columns,
         } = self;
 
-        let manifest = object_cache.get_manifest(&manifest_file).await?;
+        let manifest = manifest_reader.read(&manifest_file).await?;
 
         // A manifest written under an older schema stores partition values in that
         // schema's (narrower) types. When the current partition type widens the one the
@@ -173,6 +175,7 @@ impl ManifestFileContext {
                 unified_partition_type: unified_partition_type.clone(),
                 sort_order_id,
                 sort_order,
+                column_stats_columns: column_stats_columns.clone(),
             };
 
             sender
@@ -221,6 +224,9 @@ impl ManifestEntryContext {
             .with_key_metadata(self.manifest_entry.data_file.key_metadata().map(Box::from))
             .with_sort_order_id(self.sort_order_id)
             .with_sort_order(self.sort_order)
+            .with_column_stats(self.column_stats_columns.as_deref().map(|columns| {
+                FileScanTaskColumnStats::from_data_file(self.manifest_entry.data_file(), columns)
+            }))
             .build()
     }
 
@@ -256,7 +262,8 @@ pub(crate) struct PlanContext {
     pub case_sensitive: bool,
     pub predicate: Option<Arc<Predicate>>,
     pub snapshot_bound_predicate: Option<Arc<BoundPredicate>>,
-    pub object_cache: Arc<ObjectCache>,
+    pub manifest_list_reader: ManifestListReader,
+    pub manifest_reader: Arc<ManifestReader>,
     pub field_ids: Arc<Vec<i32>>,
     pub name_mapping: Option<Arc<NameMapping>>,
 
@@ -270,14 +277,14 @@ pub(crate) struct PlanContext {
     /// [`ManifestFileContext`] carries only this narrow map rather than the full table
     /// metadata. Mirrors how `unified_partition_type` carries a precomputed value.
     pub sort_orders: Arc<HashMap<i64, SortOrderRef>>,
+
+    /// Field ids whose column statistics each [`FileScanTask`] retains, or `None` to retain none.
+    pub column_stats_columns: Option<ColumnStatsColumns>,
 }
 
 impl PlanContext {
     pub(crate) async fn get_manifest_list(&self) -> Result<Arc<ManifestList>> {
-        self.object_cache
-            .as_ref()
-            .get_manifest_list(&self.snapshot, &self.table_metadata)
-            .await
+        self.manifest_list_reader.load().await
     }
 
     /// Returns the partition filter for a manifest. See [`PartitionFilterCache::get`] for the
@@ -325,7 +332,13 @@ impl PlanContext {
         // TODO: Ideally we could ditch this intermediate Vec as we return an iterator.
         let mut filtered_mfcs = vec![];
         for manifest_file in manifest_files {
-            let tx = if manifest_file.content == ManifestContentType::Deletes {
+            let is_delete = manifest_file.content == ManifestContentType::Deletes;
+            let has_live_files =
+                manifest_file.has_added_files() || manifest_file.has_existing_files();
+            if is_delete && !has_live_files {
+                continue;
+            }
+            let tx = if is_delete {
                 delete_file_tx.clone()
             } else {
                 tx_data.clone()
@@ -352,6 +365,9 @@ impl PlanContext {
                 None
             };
 
+            if !has_live_files {
+                continue;
+            }
             let mfc = self.create_manifest_file_context(
                 manifest_file,
                 partition_bound_predicate,
@@ -388,7 +404,7 @@ impl PlanContext {
             manifest_file: manifest_file.clone(),
             bound_predicates,
             sender,
-            object_cache: self.object_cache.clone(),
+            manifest_reader: self.manifest_reader.clone(),
             snapshot_schema: self.snapshot_schema.clone(),
             field_ids: self.field_ids.clone(),
             expression_evaluator_cache: self.expression_evaluator_cache.clone(),
@@ -401,6 +417,7 @@ impl PlanContext {
                 .cloned(),
             unified_partition_type: self.unified_partition_type.clone(),
             sort_orders: self.sort_orders.clone(),
+            column_stats_columns: self.column_stats_columns.clone(),
         }
     }
 }

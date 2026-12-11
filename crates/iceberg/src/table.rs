@@ -163,21 +163,11 @@ impl TableBuilder {
             EncryptionManager::from_table_metadata(kms_client.as_ref(), &metadata)?;
 
         let object_cache = if disable_cache {
-            Arc::new(ObjectCache::with_disabled_cache(
-                file_io.clone(),
-                encryption_manager.clone(),
-            ))
+            Arc::new(ObjectCache::with_disabled_cache())
         } else if let Some(cache_size_bytes) = cache_size_bytes {
-            Arc::new(ObjectCache::new_with_capacity(
-                file_io.clone(),
-                cache_size_bytes,
-                encryption_manager.clone(),
-            ))
+            Arc::new(ObjectCache::new_with_capacity(cache_size_bytes))
         } else {
-            Arc::new(ObjectCache::new(
-                file_io.clone(),
-                encryption_manager.clone(),
-            ))
+            Arc::new(ObjectCache::new())
         };
 
         Ok(Table {
@@ -208,9 +198,16 @@ pub struct Table {
 
 impl Table {
     /// Sets the [`Table`] metadata and returns an updated instance with the new metadata applied.
-    pub(crate) fn with_metadata(mut self, metadata: TableMetadataRef) -> Self {
+    pub(crate) fn with_metadata(mut self, metadata: TableMetadataRef) -> Result<Self> {
+        // The new metadata may hold keys the old manager doesn't, such as keys
+        // another writer committed.
+        let encryption_manager = EncryptionManager::from_table_metadata(
+            self.encryption_manager.as_ref().map(|em| em.kms_client()),
+            &metadata,
+        )?;
+        self.encryption_manager = encryption_manager;
         self.metadata = metadata;
-        self
+        Ok(self)
     }
 
     /// Sets the [`Table`] metadata location and returns an updated instance.
@@ -265,9 +262,9 @@ impl Table {
         &self.file_io
     }
 
-    /// Returns this table's object cache
-    pub(crate) fn object_cache(&self) -> Arc<ObjectCache> {
-        self.object_cache.clone()
+    /// Drops every manifest and manifest list cached for this table and its clones.
+    pub(crate) fn invalidate_object_cache(&self) {
+        self.object_cache.invalidate_all();
     }
 
     /// Returns the [`EncryptionManager`] for this table, if encryption is
@@ -306,19 +303,30 @@ impl Table {
         self.metadata.current_schema().clone()
     }
 
-    /// Creates a [`ManifestListReader`] for the given snapshot.
+    /// Creates a [`ManifestListReader`] for the given snapshot that shares this table's cache.
     pub fn manifest_list_reader(&self, snapshot: &SnapshotRef) -> ManifestListReader {
         ManifestListReader::new(
             snapshot.clone(),
             self.file_io.clone(),
             self.metadata.clone(),
             self.encryption_manager.clone(),
+            self.object_cache.clone(),
         )
     }
 
-    /// Creates a [`ManifestReader`] for loading manifests referenced by this table.
+    /// Creates a [`ManifestReader`] for loading manifests referenced by this table that shares
+    /// this table's cache.
+    ///
+    /// The reader parses manifests on this table's [`Runtime::cpu`] handle, so
+    /// [`ManifestReader::read`] returns an
+    /// [`ErrorKind::Unexpected`](crate::ErrorKind::Unexpected) error once that
+    /// runtime has shut down.
     pub fn manifest_reader(&self) -> ManifestReader {
-        ManifestReader::new(self.file_io.clone())
+        ManifestReader::new(
+            self.file_io.clone(),
+            self.runtime.clone(),
+            self.object_cache.clone(),
+        )
     }
 
     /// Create a reader for the table.
@@ -422,6 +430,7 @@ mod tests {
     use crate::encryption::SensitiveBytes;
     use crate::encryption::kms::MemoryKeyManagementClient;
     use crate::spec::TableProperties;
+    use crate::test_utils::scan::TableTestFixture;
 
     fn load_test_metadata(filename: &str) -> TableMetadata {
         let path = format!(
@@ -506,29 +515,113 @@ mod tests {
         assert_eq!(table.identifier.name(), "table");
     }
 
+    /// `with_runtime` must move both the table's own spawns and its manifest
+    /// parses onto the new runtime, while the rebound table keeps serving what
+    /// the original already cached.
     #[tokio::test]
     async fn test_table_with_runtime_moves_work_and_keeps_object_cache() {
-        let old = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
+        let old = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        // Built on `old` from the start, so its manifest readers parse on `old`
+        // too; `with_runtime` on a table built elsewhere would not show that.
         let table = Table::builder()
-            .metadata(load_test_metadata("TableMetadataV2Valid.json"))
-            .identifier(TableIdent::from_strs(["ns", "table"]).unwrap())
-            .file_io(FileIO::new_with_memory())
+            .metadata(fixture.table.metadata().clone())
+            .identifier(fixture.table.identifier().clone())
+            .file_io(fixture.table.file_io().clone())
             .runtime(Runtime::new(&old))
             .build()
             .unwrap();
-        // With the old runtime shut down, the spawn below succeeds only if
+
+        // Load the manifest list through the original table so it is cached.
+        let snapshot = table.metadata().current_snapshot().unwrap().clone();
+        let manifest_list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+        // With the old runtime shut down, every spawn below succeeds only if
         // `rebound` uses the new one.
         old.shutdown_background();
 
         let rebound = table.clone().with_runtime(Runtime::try_current().unwrap());
-
-        assert!(Arc::ptr_eq(&table.object_cache(), &rebound.object_cache()));
         assert_eq!(
             rebound.runtime().io().spawn(async { 42 }).await.unwrap(),
             42
         );
+
+        // The rebound table parses a manifest it has not seen on the new runtime.
+        let manifest_file = manifest_list.entries()[0].clone();
+        rebound
+            .manifest_reader()
+            .read(&manifest_file)
+            .await
+            .unwrap();
+
+        // And it still holds the manifest list the original table loaded: with
+        // the file gone, only a cache hit can answer.
+        fs::remove_file(snapshot.manifest_list()).unwrap();
+        let from_cache = rebound
+            .manifest_list_reader(&snapshot)
+            .load()
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&manifest_list, &from_cache));
+    }
+
+    #[tokio::test]
+    async fn test_table_readers_serve_repeat_reads_from_object_cache() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let table = &fixture.table;
+        let snapshot = table.metadata().current_snapshot().unwrap();
+
+        let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        let manifest_file = &manifest_list.entries()[0];
+        let manifest = table.manifest_reader().read(manifest_file).await.unwrap();
+
+        // With both files gone, only a cache hit can answer the readers below.
+        fs::remove_file(snapshot.manifest_list()).unwrap();
+        fs::remove_file(&manifest_file.manifest_path).unwrap();
+
+        let list_reader = table.manifest_list_reader(snapshot);
+        let manifest_reader = table.manifest_reader();
+        assert!(Arc::ptr_eq(
+            &manifest_list,
+            &list_reader.load().await.unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &manifest,
+            &manifest_reader.read(manifest_file).await.unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_table_readers_keep_error_kind_of_failed_loads() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let table = &fixture.table;
+        let snapshot = table.metadata().current_snapshot().unwrap();
+
+        let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        let manifest_file = &manifest_list.entries()[0];
+        fs::remove_file(&manifest_file.manifest_path).unwrap();
+        let err = table
+            .manifest_reader()
+            .read(manifest_file)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(
+            err.to_string().contains(&manifest_file.manifest_path),
+            "{err}"
+        );
+
+        // The fixture never writes the parent snapshot's manifest list.
+        let parent = snapshot.parent_snapshot(table.metadata()).unwrap();
+        let err = table
+            .manifest_list_reader(&parent)
+            .load()
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(err.to_string().contains(parent.manifest_list()), "{err}");
     }
 
     fn make_kms() -> Arc<dyn KeyManagementClient> {
@@ -578,11 +671,33 @@ mod tests {
 
         let snapshot_ref = table.metadata().current_snapshot().unwrap();
         let manifest_list = table
-            .object_cache()
-            .get_manifest_list(snapshot_ref, &table.metadata_ref())
+            .manifest_list_reader(snapshot_ref)
+            .load()
             .await
             .unwrap();
         assert_eq!(manifest_list.entries().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn with_metadata_rebuilds_the_encryption_manager() {
+        let metadata = load_test_metadata("TableMetadataV3ValidEncryption.json");
+        let mut loaded = metadata.clone();
+        loaded.encryption_keys.clear();
+        let table = Table::builder()
+            .file_io(FileIO::new_with_memory())
+            .metadata(loaded)
+            .identifier(TableIdent::from_strs(["ns", "enc"]).unwrap())
+            .kms_client(make_kms())
+            .runtime(Runtime::try_current().unwrap())
+            .build()
+            .unwrap();
+
+        let table = table.with_metadata(Arc::new(metadata.clone())).unwrap();
+
+        table
+            .encryption_manager()
+            .unwrap()
+            .with_encryption_keys(|keys| assert_eq!(*keys, metadata.encryption_keys));
     }
 
     #[tokio::test]
