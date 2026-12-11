@@ -2394,4 +2394,87 @@ mod tests {
         ])
         .await;
     }
+
+    /// With the row filter disabled, the predicate still prunes row groups but rows in the
+    /// remaining groups are returned unfiltered, while equality deletes are still applied.
+    #[tokio::test]
+    async fn test_row_filter_disabled_prunes_but_keeps_rows() {
+        let tmp_dir = TempDir::new().unwrap();
+        let dir = tmp_dir.path().to_str().unwrap();
+        let file_path = format!("{dir}/1.parquet");
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
+            "a",
+            DataType::Int64,
+            1,
+        )]));
+        let row_groups = [vec![1, 2, 3], vec![10, 11, 12]]
+            .into_iter()
+            .map(|values| {
+                RecordBatch::try_new(arrow_schema.clone(), vec![
+                    Arc::new(Int64Array::from(values)) as ArrayRef,
+                ])
+                .unwrap()
+            })
+            .collect();
+        write_row_groups(&file_path, arrow_schema, row_groups, false);
+
+        let delete_path = format!("{dir}/eq-del.parquet");
+        let delete_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
+            "a",
+            DataType::Int64,
+            1,
+        )]));
+        let delete_batch = RecordBatch::try_new(delete_schema.clone(), vec![Arc::new(
+            Int64Array::from(vec![12]),
+        )])
+        .unwrap();
+        write_row_groups(&delete_path, delete_schema, vec![delete_batch], false);
+        let delete = FileScanTaskDeleteFile::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&delete_path).unwrap().len())
+            .with_file_path(delete_path)
+            .with_file_type(DataContentType::EqualityDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .with_equality_ids(Some(vec![1]))
+            .build()
+            .unwrap();
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "a", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let read = async |row_filter_enabled, deletes| {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_row_filter_enabled(row_filter_enabled)
+                        .build(),
+                )
+                .build();
+            let (batches, _) = read_once(
+                reader,
+                &file_path,
+                schema.clone(),
+                vec![1],
+                Reference::new("a").greater_than(Datum::long(10)),
+                None,
+                deletes,
+            )
+            .await;
+            batches
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(read(true, vec![]).await, vec![11, 12]);
+        assert_eq!(read(false, vec![]).await, vec![10, 11, 12]);
+        assert_eq!(read(true, vec![delete.clone()]).await, vec![11]);
+        assert_eq!(read(false, vec![delete]).await, vec![10, 11]);
+    }
 }
