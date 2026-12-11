@@ -1393,18 +1393,29 @@ mod test {
         let lower = Some(Datum::int(INT_MIN_VALUE).to_bytes()?);
         let upper = Some(Datum::int(INT_MAX_VALUE).to_bytes()?);
         let cases = [
-            // (lower bound, upper bound, operators that read the malformed bound)
-            (malformed.clone(), upper, [
-                PredicateOperator::LessThan,
-                PredicateOperator::LessThanOrEq,
-            ]),
-            (lower, malformed, [
-                PredicateOperator::GreaterThan,
-                PredicateOperator::GreaterThanOrEq,
-            ]),
+            // (lower bound, upper bound, operators that read the malformed bound,
+            // operators that read only the valid bound)
+            (
+                malformed.clone(),
+                upper,
+                [PredicateOperator::LessThan, PredicateOperator::LessThanOrEq],
+                [
+                    PredicateOperator::GreaterThan,
+                    PredicateOperator::GreaterThanOrEq,
+                ],
+            ),
+            (
+                lower,
+                malformed,
+                [
+                    PredicateOperator::GreaterThan,
+                    PredicateOperator::GreaterThanOrEq,
+                ],
+                [PredicateOperator::LessThan, PredicateOperator::LessThanOrEq],
+            ),
         ];
 
-        for (lower_bound, upper_bound, ops) in cases {
+        for (lower_bound, upper_bound, ops, valid_bound_ops) in cases {
             let manifest_file = create_manifest_file(vec![FieldSummary {
                 contains_null: false,
                 contains_nan: None,
@@ -1439,6 +1450,19 @@ mod test {
                     .eval(&manifest_file)
                     .expect_err(&format!("{bound} should fail on a malformed bound"));
                 assert_eq!(err.kind(), ErrorKind::DataInvalid, "{bound}: {err}");
+            }
+
+            for op in valid_bound_ops {
+                let bound = Predicate::Binary(BinaryExpression::new(
+                    op,
+                    Reference::new("id"),
+                    Datum::int(INT_MIN_VALUE + 1),
+                ))
+                .bind(schema.clone(), case_sensitive)?;
+                let result = ManifestEvaluator::builder(bound.clone())
+                    .build()
+                    .eval(&manifest_file)?;
+                assert!(result, "{bound}");
             }
         }
 
