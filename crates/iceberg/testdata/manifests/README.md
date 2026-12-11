@@ -98,8 +98,9 @@ if __name__ == "__main__":
     main(sys.argv[1])
 ```
 
-`java-v1-nested-bucket.avro` and `java-v2-nested-bucket.avro` are V1 and V2 data
-manifests written by iceberg-java 1.12.0. Their table schema has optional columns
+`java-v1-nested-bucket.avro`, `java-v2-nested-bucket.avro` and
+`java-v3-nested-bucket.avro` are V1, V2 and V3 data manifests written by
+iceberg-java 1.12.0. Their table schema has optional columns
 `event` (string, id 1) and `user` (struct, id 2) with an optional `id` (long,
 id 3), and their partition spec is `bucket(16, user.id)`. Java names the
 partition field `user.id_bucket`, which isn't a valid Avro name, so the Avro
@@ -122,7 +123,7 @@ public class WriteManifests {
         Types.NestedField.optional(2, "user", Types.StructType.of(
             Types.NestedField.optional(3, "id", Types.LongType.get()))));
     PartitionSpec spec = PartitionSpec.builderFor(schema).bucket("user.id", 16).build();
-    for (int version : new int[] {1, 2}) {
+    for (int version : new int[] {1, 2, 3}) {
       File out = new File(args[0], "java-v" + version + "-nested-bucket.avro");
       PartitionData partition = new PartitionData(spec.partitionType());
       partition.set(0, 3);
