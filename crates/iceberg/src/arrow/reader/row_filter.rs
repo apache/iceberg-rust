@@ -2261,6 +2261,111 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn test_predicates_on_missing_nullable_column() {
+        let schema = schema_with_b(NestedField::optional(
+            2,
+            "b",
+            Type::Primitive(PrimitiveType::String),
+        ));
+        let (missing_path, tmp_dir) = write_file_without_b();
+        let null_path = format!("{}/null-b.parquet", tmp_dir.path().display());
+        let null_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("a", DataType::Int64, 1),
+            field_with_id("b", DataType::Utf8, 2).with_nullable(true),
+        ]));
+        let null_batch = RecordBatch::try_new(null_schema.clone(), vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::new_null(3)),
+        ])
+        .unwrap();
+        write_row_groups(&null_path, null_schema, vec![null_batch], false);
+        let spec = Arc::new(
+            PartitionSpec::builder(schema.clone())
+                .with_spec_id(7)
+                .add_partition_field("b", "b", Transform::Identity)
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let partition = Struct::from_iter([Some(Literal::string("m"))]);
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(false)
+                    .build(),
+            )
+            .build();
+        for predicate in [
+            Reference::new("b").less_than(Datum::string("z")),
+            Reference::new("b").less_than_or_equal_to(Datum::string("z")),
+            Reference::new("b").is_not_in([Datum::string("x"), Datum::string("y")]),
+            Reference::new("b").not_starts_with(Datum::string("x")),
+        ] {
+            for projected in [vec![1], vec![1, 2]] {
+                for (path, partition, expected) in [
+                    (&null_path, None, 0),
+                    (&missing_path, None, 0),
+                    (&missing_path, Some((spec.clone(), partition.clone())), 3),
+                ] {
+                    let (batches, _) = read_once(
+                        reader.clone(),
+                        path,
+                        schema.clone(),
+                        projected.clone(),
+                        predicate.clone(),
+                        partition,
+                        vec![],
+                    )
+                    .await;
+                    assert_eq!(
+                        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                        expected,
+                        "{predicate} on {path}, projection {projected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_missing_required_filter_only_column_comparisons() {
+        let schema = schema_with_b(NestedField::required(
+            2,
+            "b",
+            Type::Primitive(PrimitiveType::String),
+        ));
+        let (path, _tmp_dir) = write_file_without_b();
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(false)
+                    .build(),
+            )
+            .build();
+        for predicate in [
+            Reference::new("b").less_than(Datum::string("z")),
+            Reference::new("b").less_than_or_equal_to(Datum::string("z")),
+        ] {
+            let (batches, _) = read_once(
+                reader.clone(),
+                &path,
+                schema.clone(),
+                vec![1],
+                predicate.clone(),
+                None,
+                vec![],
+            )
+            .await;
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                0,
+                "{predicate}"
+            );
+        }
+    }
+
     /// Reads the file from [`write_file_without_b`], in which `b` reads as 7 on every row through
     /// `schema` or `partition`, and asserts the rows each predicate keeps. Each predicate, and each
     /// equality delete on `b`, must keep or drop all three rows as if `b` were stored as 7.
