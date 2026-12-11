@@ -26,7 +26,7 @@ use crate::error::invalid_data;
 use crate::expr::BoundPredicate;
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, Datum, ManifestEntryRef, NameMapping, PartitionSpec,
-    PrimitiveType, Schema, SchemaRef, SortOrderRef, Struct, StructType,
+    PartitionSpecRef, PrimitiveType, Schema, SchemaRef, SortOrderRef, Struct, StructType,
 };
 use crate::{Error, Result};
 
@@ -318,6 +318,9 @@ impl From<FileScanTask> for Result<FileScanTask> {
 pub(crate) struct DeleteFileContext {
     pub(crate) manifest_entry: ManifestEntryRef,
     pub(crate) partition_spec_id: i32,
+    /// The delete file's partition spec, or `None` if the table metadata does not have it.
+    /// Building the delete file index fails for an equality delete without one.
+    pub(crate) partition_spec: Option<PartitionSpecRef>,
 }
 
 impl TryFrom<&DeleteFileContext> for FileScanTaskDeleteFile {
@@ -882,7 +885,9 @@ fn bound_as_column_type(bound: &Datum, column_type: &PrimitiveType) -> Option<Da
     if bound.data_type() == column_type {
         return Some(bound.clone());
     }
-    if let Some(promoted) = bound.promote_to(column_type) {
+    // A date bound that overflows the promoted timestamp type is dropped, which
+    // only loses pruning for that column.
+    if let Ok(Some(promoted)) = bound.promote_to(column_type) {
         return Some(promoted);
     }
     match (bound.data_type(), column_type) {
@@ -1311,6 +1316,7 @@ mod tests {
                     .build(),
             ),
             partition_spec_id: 0,
+            partition_spec: None,
         }
     }
 

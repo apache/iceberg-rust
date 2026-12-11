@@ -416,7 +416,11 @@ mod tests {
         metadata["default-spec-id"] = serde_json::json!(1);
 
         let metadata: TableMetadata = serde_json::from_value(metadata).unwrap();
-        let table = fixture.table.clone().with_metadata(Arc::new(metadata));
+        let table = fixture
+            .table
+            .clone()
+            .with_metadata(Arc::new(metadata))
+            .unwrap();
 
         let batches: Vec<_> = table
             .inspect()
