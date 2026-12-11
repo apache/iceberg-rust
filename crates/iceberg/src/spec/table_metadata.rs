@@ -3077,7 +3077,7 @@ mod tests {
             .map(|sequence_number| {
                 serde_json::json!({
                     "snapshot-id": 1000 - sequence_number,
-                    "timestamp-ms": 1515100955770_i64 + sequence_number,
+                    "timestamp-ms": 1515100955770_i64,
                     "sequence-number": sequence_number,
                     "summary": {"operation": "append"},
                     "manifest-list": format!("s3://a/b/{sequence_number}.avro")
