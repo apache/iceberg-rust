@@ -40,6 +40,8 @@ pub struct HttpClient {
     extra_headers: HeaderMap,
     /// Whether to disable header redaction in error logs (defaults to false for security).
     disable_header_redaction: bool,
+    /// Whether sessions sign requests.
+    signs_requests: bool,
 }
 
 impl Debug for HttpClient {
@@ -95,7 +97,14 @@ impl HttpClient {
             client,
             extra_headers: cfg.extra_headers().clone(),
             disable_header_redaction: cfg.disable_header_redaction(),
+            signs_requests: false,
         }
+    }
+
+    /// Sets whether sessions sign requests.
+    pub(crate) fn with_signed_requests(mut self, signs_requests: bool) -> Self {
+        self.signs_requests = signs_requests;
+        self
     }
 
     /// Applies resolved catalog settings to the shared HTTP transport.
@@ -104,6 +113,7 @@ impl HttpClient {
             client: self.client,
             extra_headers: cfg.extra_headers().clone(),
             disable_header_redaction: cfg.disable_header_redaction(),
+            signs_requests: self.signs_requests,
         }
     }
 
@@ -143,12 +153,12 @@ impl HttpClient {
         auth_session: &dyn AuthSession,
         mut request: HttpRequest,
     ) -> Result<HttpResponse> {
-        // Authenticate first, then apply extra headers, so a configured
-        // `header.authorization` keeps overriding a token (unchanged behavior).
+        // Configured headers are set in `request()`, before authentication.
         auth_session.authenticate(&mut request).await?;
-
         let mut request = request.into_inner();
-        request.headers_mut().extend(self.extra_headers.clone());
+        if !self.signs_requests {
+            request.headers_mut().extend(self.extra_headers.clone());
+        }
         HttpResponse::read(self.client.execute(request).await?).await
     }
 
