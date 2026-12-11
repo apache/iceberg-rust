@@ -1918,7 +1918,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_manifest_matches_partition_fields_by_name() {
+    fn test_parse_manifest_reorders_and_fills_partition_fields() {
         // The writer orders the partition fields differently from the spec, omits
         // `name`, and adds a field the spec doesn't have.
         let metadata = writer_schema_test_metadata(FormatVersion::V2);
@@ -1947,6 +1947,7 @@ mod tests {
         for (file, format_version) in [
             ("java-v1-nested-bucket.avro", FormatVersion::V1),
             ("java-v2-nested-bucket.avro", FormatVersion::V2),
+            ("java-v3-nested-bucket.avro", FormatVersion::V3),
         ] {
             let bs = fs::read(format!(
                 "{}/testdata/manifests/{file}",
@@ -1970,7 +1971,7 @@ mod tests {
 
     #[test]
     fn test_parse_manifest_matches_partition_fields_by_field_id() {
-        let metadata = writer_schema_test_metadata();
+        let metadata = writer_schema_test_metadata(FormatVersion::V2);
         let cases = [
             // In spec order, but `name` and `score` have each other's field IDs.
             (
