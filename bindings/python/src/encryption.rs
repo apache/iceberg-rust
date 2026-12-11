@@ -26,6 +26,7 @@ use iceberg::encryption::{
 use iceberg::io::{FileMetadata, FileRead, FileWrite};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use crate::error::to_py_err;
@@ -168,7 +169,7 @@ impl PyAesGcmCipher {
 #[pyo3(signature = (plaintext, encryption_key, *, aad_prefix=None))]
 pub fn encrypt_ags1<'py>(
     py: Python<'py>,
-    plaintext: &[u8],
+    plaintext: PyBackedBytes,
     encryption_key: &[u8],
     aad_prefix: Option<&[u8]>,
 ) -> PyResult<Bound<'py, PyBytes>> {
@@ -179,10 +180,12 @@ pub fn encrypt_ags1<'py>(
         cipher,
         aad_prefix.unwrap_or_default(),
     );
+    let plaintext = Bytes::from_owner(plaintext);
     py.detach(|| {
         block_on(async {
-            for chunk in plaintext.chunks(1 << 20) {
-                writer.write(Bytes::copy_from_slice(chunk)).await?;
+            for start in (0..plaintext.len()).step_by(1 << 20) {
+                let end = plaintext.len().min(start + (1 << 20));
+                writer.write(plaintext.slice(start..end)).await?;
             }
             writer.close().await
         })
@@ -205,7 +208,7 @@ pub fn encrypt_ags1<'py>(
 #[pyo3(signature = (data, encryption_key, *, file_length, aad_prefix=None))]
 pub fn decrypt_ags1<'py>(
     py: Python<'py>,
-    data: &[u8],
+    data: PyBackedBytes,
     encryption_key: &[u8],
     file_length: u64,
     aad_prefix: Option<&[u8]>,
@@ -219,7 +222,7 @@ pub fn decrypt_ags1<'py>(
 
     let cipher = Arc::new(new_cipher(encryption_key)?);
     let reader = AesGcmFileRead::new(
-        Box::new(BufferRead(Bytes::copy_from_slice(data))),
+        Box::new(BufferRead(Bytes::from_owner(data))),
         cipher,
         aad_prefix.unwrap_or_default().into(),
         file_length,
@@ -299,13 +302,14 @@ struct BufferRead(Bytes);
 #[async_trait::async_trait]
 impl FileRead for BufferRead {
     async fn read(&self, range: Range<u64>) -> iceberg::Result<Bytes> {
-        if range.end > self.0.len() as u64 {
-            return Err(iceberg::Error::new(
+        let offset = |offset: u64| usize::try_from(offset).ok().filter(|&o| o <= self.0.len());
+        match (offset(range.start), offset(range.end)) {
+            (Some(start), Some(end)) if start <= end => Ok(self.0.slice(start..end)),
+            _ => Err(iceberg::Error::new(
                 iceberg::ErrorKind::DataInvalid,
-                format!("Read range {range:?} exceeds {} bytes", self.0.len()),
-            ));
+                format!("Read range {range:?} is outside {} bytes", self.0.len()),
+            )),
         }
-        Ok(self.0.slice(range.start as usize..range.end as usize))
     }
 }
 

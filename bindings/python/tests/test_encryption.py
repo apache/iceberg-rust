@@ -349,3 +349,13 @@ def test_file_reader_reraises_stream_errors():
 
     with pytest.raises(OSError, match="stream closed"):
         reader.read(0, 1)
+
+
+def test_ags1_accepts_bytearray():
+    stream = encryption.encrypt_ags1(bytearray(PLAINTEXT), AES128_KEY, aad_prefix=b"ad")
+
+    plaintext = encryption.decrypt_ags1(
+        bytearray(stream), AES128_KEY, file_length=len(stream), aad_prefix=b"ad"
+    )
+
+    assert plaintext == PLAINTEXT
