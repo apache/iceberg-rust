@@ -28,6 +28,7 @@ use aws_sdk_glue::error::BoxError;
 use aws_sdk_glue::types::{Database, DatabaseInput, StorageDescriptor, TableInput};
 use iceberg::spec::TableMetadata;
 use iceberg::table::Table;
+use iceberg::util::location::strip_trailing_slash;
 use iceberg::{Error, ErrorKind, Namespace, NamespaceIdent, Result};
 
 use crate::error::from_aws_build_error;
@@ -279,9 +280,9 @@ pub(crate) fn get_default_table_location(
     let properties = namespace.properties();
 
     match properties.get(LOCATION) {
-        Some(location) => format!("{}/{}", location, table_name.as_ref()),
+        Some(location) => format!("{}/{}", strip_trailing_slash(location), table_name.as_ref()),
         None => {
-            let warehouse_location = warehouse.as_ref().trim_end_matches('/');
+            let warehouse_location = strip_trailing_slash(warehouse.as_ref());
 
             format!(
                 "{}/{}.db/{}",
@@ -499,6 +500,19 @@ mod tests {
         assert_eq!(expected, result);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_get_default_table_location_ignores_trailing_slashes_of_namespace_location() {
+        let namespace = Namespace::with_properties(
+            NamespaceIdent::new("default".into()),
+            HashMap::from([(LOCATION.to_string(), "db_location//".to_string())]),
+        );
+
+        assert_eq!(
+            get_default_table_location(&namespace, "default", "my_table", "warehouse_location/"),
+            "db_location/my_table"
+        );
     }
 
     #[test]

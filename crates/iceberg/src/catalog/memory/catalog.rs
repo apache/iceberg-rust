@@ -33,6 +33,7 @@ use crate::io::{FileIO, FileIOBuilder, MemoryStorageFactory, StorageFactory};
 use crate::runtime::Runtime;
 use crate::spec::{TableMetadata, TableMetadataBuilder};
 use crate::table::Table;
+use crate::util::location::strip_trailing_slash;
 use crate::{
     Catalog, CatalogBuilder, MetadataLocation, Namespace, NamespaceIdent, Result, TableCommit,
     TableCreation, TableIdent, UpdateTableResult, delete_removed_metadata_files,
@@ -295,12 +296,16 @@ impl Catalog for MemoryCatalog {
                 Some(namespace_location) => namespace_location.clone(),
                 None => format!(
                     "{}/{}",
-                    self.properties.warehouse,
+                    strip_trailing_slash(&self.properties.warehouse),
                     namespace_ident.join("/")
                 ),
             };
 
-            let location = format!("{}/{}", location_prefix, table_ident.name());
+            let location = format!(
+                "{}/{}",
+                strip_trailing_slash(&location_prefix),
+                table_ident.name()
+            );
 
             TableCreation {
                 location: Some(location),
@@ -1273,6 +1278,54 @@ pub(crate) mod tests {
                 .to_string()
                 .starts_with(&location)
         )
+    }
+
+    #[tokio::test]
+    async fn test_create_table_default_location_ignores_trailing_slashes() {
+        let warehouse_location = temp_path();
+        let catalog = MemoryCatalogBuilder::default()
+            .load(
+                "memory",
+                HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_string(),
+                    format!("{warehouse_location}/"),
+                )]),
+            )
+            .await
+            .unwrap();
+        let ns_a = NamespaceIdent::new("a".into());
+        catalog
+            .create_namespace(&ns_a, HashMap::new())
+            .await
+            .unwrap();
+        let ns_b = NamespaceIdent::new("b".into());
+        catalog
+            .create_namespace(
+                &ns_b,
+                HashMap::from([(
+                    LOCATION.to_string(),
+                    format!("{warehouse_location}/custom//"),
+                )]),
+            )
+            .await
+            .unwrap();
+
+        for (ns, expected) in [
+            (&ns_a, format!("{warehouse_location}/a/tbl1")),
+            (&ns_b, format!("{warehouse_location}/custom/tbl1")),
+        ] {
+            let table = catalog
+                .create_table(
+                    ns,
+                    TableCreation::builder()
+                        .name("tbl1".into())
+                        .schema(simple_table_schema())
+                        .build(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(table.metadata().location(), expected);
+        }
     }
 
     #[tokio::test]

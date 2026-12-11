@@ -25,6 +25,7 @@ use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
 use iceberg::io::{FileIO, FileIOBuilder, StorageFactory};
 use iceberg::spec::{TableMetadata, TableMetadataBuilder};
 use iceberg::table::Table;
+use iceberg::util::location::strip_trailing_slash;
 use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, Result,
     Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
@@ -1090,13 +1091,17 @@ impl Catalog for SqlCatalog {
                 None => {
                     format!(
                         "{}/{}",
-                        &self.properties.warehouse_location,
+                        strip_trailing_slash(&self.properties.warehouse_location),
                         namespace.join("/")
                     )
                 }
             };
 
-            let tbl_location = format!("{}/{}", nsp_location, tbl_ident.name());
+            let tbl_location = format!(
+                "{}/{}",
+                strip_trailing_slash(&nsp_location),
+                tbl_ident.name()
+            );
 
             TableCreation {
                 location: Some(tbl_location),
@@ -3249,5 +3254,41 @@ mod tests {
             to_set(catalog.list_namespaces(Some(&a)).await.unwrap()),
             to_set(vec![a_b])
         );
+    }
+
+    #[tokio::test]
+    async fn test_create_table_default_location_ignores_trailing_slashes() {
+        let warehouse_loc = temp_path();
+        let catalog = new_sql_catalog(format!("{warehouse_loc}/"), Some("iceberg")).await;
+        let ns_a = NamespaceIdent::new("a".into());
+        create_namespace(&catalog, &ns_a).await;
+        let ns_b = NamespaceIdent::new("b".into());
+        catalog
+            .create_namespace(
+                &ns_b,
+                HashMap::from([(
+                    NAMESPACE_LOCATION_PROPERTY_KEY.to_string(),
+                    format!("{warehouse_loc}/custom//"),
+                )]),
+            )
+            .await
+            .unwrap();
+
+        for (ns, expected) in [
+            (&ns_a, format!("{warehouse_loc}/a/t1")),
+            (&ns_b, format!("{warehouse_loc}/custom/t1")),
+        ] {
+            let table = catalog
+                .create_table(
+                    ns,
+                    TableCreation::builder()
+                        .name("t1".into())
+                        .schema(simple_table_schema())
+                        .build(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(table.metadata().location(), expected);
+        }
     }
 }

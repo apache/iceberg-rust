@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::Utc;
 use hive_metastore::model::{Database, PrincipalType, SerDeInfo, StorageDescriptor, Table};
 use iceberg::spec::Schema;
+use iceberg::util::location::strip_trailing_slash;
 use iceberg::{Error, ErrorKind, Namespace, NamespaceIdent, Result};
 
 use crate::schema::HiveSchemaBuilder;
@@ -245,7 +246,7 @@ pub(crate) fn get_default_table_location(
         None => warehouse.as_ref(),
     };
 
-    format!("{}/{}", location, table_name.as_ref())
+    format!("{}/{}", strip_trailing_slash(location), table_name.as_ref())
 }
 
 /// Get metadata location from `Table` parameters
@@ -432,6 +433,18 @@ mod tests {
         assert_eq!(expected, result);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_get_default_table_location_ignores_trailing_slashes() {
+        let namespace = Namespace::with_properties(
+            NamespaceIdent::new("default".into()),
+            HashMap::from([(LOCATION.to_string(), "db_location//".to_string())]),
+        );
+        assert_eq!(
+            get_default_table_location(&namespace, "my_table", "warehouse_location/"),
+            "db_location/my_table"
+        );
     }
 
     #[test]
