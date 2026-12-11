@@ -480,7 +480,7 @@ impl ManifestFilterVisitor<'_> {
         let lower = ManifestFilterVisitor::bytes_to_datum(lower_bytes, field_type);
         let upper = ManifestFilterVisitor::bytes_to_datum(upper_bytes, field_type);
 
-        (lower.partial_cmp(&upper) == Some(std::cmp::Ordering::Equal)).then_some(lower)
+        (lower == upper).then_some(lower)
     }
 
     fn are_all_null(field: &FieldSummary, r#type: &Type) -> bool {
