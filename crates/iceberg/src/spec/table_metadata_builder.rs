@@ -545,11 +545,11 @@ impl TableMetadataBuilder {
 
         if !removed_snapshots.is_empty() {
             self.changes.push(TableUpdate::RemoveSnapshots {
-                snapshot_ids: removed_snapshots.clone(),
+                snapshot_ids: removed_snapshots,
             });
         }
 
-        for snapshot_id in removed_snapshots {
+        for &snapshot_id in snapshot_ids {
             self = self
                 .remove_statistics(snapshot_id)
                 .remove_partition_statistics(snapshot_id);
@@ -2767,19 +2767,22 @@ mod tests {
             statistics_path: format!("s3://a/b/partition-stats-{snapshot_id}.parquet"),
             file_size_in_bytes: 43,
         };
-        let metadata = metadata_with_snapshots_and_refs(&[1, 2], &[(MAIN_BRANCH, branch_ref(2))])
-            .into_builder(None)
-            .set_statistics(statistics_for(1))
-            .set_statistics(statistics_for(2))
-            .set_partition_statistics(partition_statistics_for(1))
-            .set_partition_statistics(partition_statistics_for(2))
-            .build()
-            .unwrap()
-            .metadata;
+        let metadata =
+            metadata_with_snapshots_and_refs(&[1, 2, 3], &[(MAIN_BRANCH, branch_ref(2))])
+                .into_builder(None)
+                .set_statistics(statistics_for(1))
+                .set_statistics(statistics_for(2))
+                .set_statistics(statistics_for(3))
+                .set_partition_statistics(partition_statistics_for(1))
+                .set_partition_statistics(partition_statistics_for(2))
+                // no partition statistics for snapshot 3
+                .build()
+                .unwrap()
+                .metadata;
 
         let result = metadata
             .into_builder(None)
-            .remove_snapshots(&[1])
+            .remove_snapshots(&[1, 3])
             .build()
             .unwrap();
 
@@ -2793,10 +2796,11 @@ mod tests {
         );
         assert_eq!(result.changes, vec![
             TableUpdate::RemoveSnapshots {
-                snapshot_ids: vec![1]
+                snapshot_ids: vec![1, 3]
             },
             TableUpdate::RemoveStatistics { snapshot_id: 1 },
             TableUpdate::RemovePartitionStatistics { snapshot_id: 1 },
+            TableUpdate::RemoveStatistics { snapshot_id: 3 },
         ]);
     }
 
