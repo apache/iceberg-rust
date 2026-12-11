@@ -549,6 +549,12 @@ impl TableMetadataBuilder {
             });
         }
 
+        for &snapshot_id in snapshot_ids {
+            self = self
+                .remove_statistics(snapshot_id)
+                .remove_partition_statistics(snapshot_id);
+        }
+
         // Remove refs that are no longer valid
         let mut dangling_refs: Vec<String> = self
             .metadata
@@ -2744,6 +2750,58 @@ mod tests {
             ])
         );
         assert_eq!(result.metadata.current_snapshot_id, Some(2));
+    }
+
+    #[test]
+    fn test_remove_snapshots_removes_statistics() {
+        let statistics_for = |snapshot_id: i64| StatisticsFile {
+            snapshot_id,
+            statistics_path: format!("s3://a/b/stats-{snapshot_id}.puffin"),
+            file_size_in_bytes: 413,
+            file_footer_size_in_bytes: 42,
+            key_metadata: None,
+            blob_metadata: vec![],
+        };
+        let partition_statistics_for = |snapshot_id: i64| PartitionStatisticsFile {
+            snapshot_id,
+            statistics_path: format!("s3://a/b/partition-stats-{snapshot_id}.parquet"),
+            file_size_in_bytes: 43,
+        };
+        let metadata =
+            metadata_with_snapshots_and_refs(&[1, 2, 3], &[(MAIN_BRANCH, branch_ref(2))])
+                .into_builder(None)
+                .set_statistics(statistics_for(1))
+                .set_statistics(statistics_for(2))
+                .set_statistics(statistics_for(3))
+                .set_partition_statistics(partition_statistics_for(1))
+                .set_partition_statistics(partition_statistics_for(2))
+                // no partition statistics for snapshot 3
+                .build()
+                .unwrap()
+                .metadata;
+
+        let result = metadata
+            .into_builder(None)
+            .remove_snapshots(&[1, 3])
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            result.metadata.statistics,
+            HashMap::from([(2, statistics_for(2))])
+        );
+        assert_eq!(
+            result.metadata.partition_statistics,
+            HashMap::from([(2, partition_statistics_for(2))])
+        );
+        assert_eq!(result.changes, vec![
+            TableUpdate::RemoveSnapshots {
+                snapshot_ids: vec![1, 3]
+            },
+            TableUpdate::RemoveStatistics { snapshot_id: 1 },
+            TableUpdate::RemovePartitionStatistics { snapshot_id: 1 },
+            TableUpdate::RemoveStatistics { snapshot_id: 3 },
+        ]);
     }
 
     #[test]
