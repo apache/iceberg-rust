@@ -1303,13 +1303,15 @@ mod tests {
         }
     }
 
-    /// Returns the fixture table with a branch `audit` on the tagged snapshot, which is
-    /// written with schema 0 while the current schema is 1.
+    /// Returns the fixture table with every snapshot written with schema 0 while the current
+    /// schema is 1, and a branch `audit` on the tagged snapshot.
     fn table_with_refs_on_older_schema() -> Table {
         let table = TableTestFixture::new().table;
         let mut metadata = table.metadata().clone();
+        for snapshot in metadata.snapshots.values_mut() {
+            Arc::make_mut(snapshot).schema_id = Some(0);
+        }
         let tagged_snapshot_id = metadata.refs["test"].snapshot_id;
-        Arc::make_mut(metadata.snapshots.get_mut(&tagged_snapshot_id).unwrap()).schema_id = Some(0);
         metadata.refs.insert(
             "audit".to_string(),
             SnapshotReference::new(
