@@ -61,8 +61,9 @@ impl ArrowReader {
             Some(map) => map,
             // No embedded field IDs and no name mapping: position-based fallback
             None if use_position_fallback => build_fallback_field_id_map(parquet_schema),
-            // No embedded field IDs, but a name mapping assigned them to the Arrow
-            // schema: resolve columns through the mapped Arrow field-id metadata
+            // No complete set of embedded field IDs: resolve columns through the
+            // field-id metadata on the Arrow schema, which a name mapping or the
+            // file itself provides
             None => build_field_id_map_from_arrow_schema(arrow_schema),
         };
 
@@ -1956,6 +1957,73 @@ message schema {
         assert_eq!(age_array.value(0), 30);
         assert_eq!(age_array.value(1), 25);
         assert_eq!(age_array.value(2), 35);
+    }
+
+    /// A file has field ids when any field carries one, not only the first. A leading column
+    /// without an id must not switch the whole file to position-based ids: `c` has id 4 but
+    /// sits at position 2.
+    #[tokio::test]
+    async fn test_read_parquet_with_field_ids_after_leading_column_without_id() {
+        use arrow_array::Int32Array;
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(4, "c", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("junk", DataType::Int32, true),
+            Field::new("c", DataType::Int32, true).with_metadata(field_id_meta(4)),
+        ]));
+        let to_write = RecordBatch::try_new(arrow_schema, vec![
+            Arc::new(Int32Array::from(vec![100, 200])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![7, 8])) as ArrayRef,
+        ])
+        .unwrap();
+
+        let tmp_dir = TempDir::new().unwrap();
+        let path = tmp_dir.path().join("1.parquet");
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), to_write.schema(), None).unwrap();
+        writer.write(&to_write).unwrap();
+        writer.close().unwrap();
+        let file_len = std::fs::metadata(&path).unwrap().len();
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let tasks = Box::pin(futures::stream::iter(
+            vec![Ok(FileScanTask::builder()
+                .with_file_size_in_bytes(file_len)
+                .with_start(0)
+                .with_length(file_len)
+                .with_data_file_path(path.to_string_lossy().to_string())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(schema)
+                .with_project_field_ids(vec![4])
+                .with_case_sensitive(false)
+                .build()
+                .unwrap())]
+            .into_iter(),
+        )) as FileScanTaskStream;
+
+        let result = reader
+            .read(tasks)
+            .unwrap()
+            .stream()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap();
+
+        assert_eq!(result.len(), 1);
+        let c = result[0]
+            .column(0)
+            .as_primitive::<arrow_array::types::Int32Type>();
+        assert_eq!(c.values().as_ref(), &[7, 8]);
+        assert_eq!(c.null_count(), 0);
     }
 
     /// Regression test for #2403: when a Parquet file lacks embedded field IDs but a
