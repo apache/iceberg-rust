@@ -197,7 +197,7 @@ impl<'a> ManifestsTable<'a> {
                     &mut partition_summaries,
                     manifest.partitions.as_deref().unwrap_or(&[]),
                     spec_struct,
-                );
+                )?;
             }
         }
 
@@ -247,7 +247,7 @@ impl<'a> ManifestsTable<'a> {
         builder: &mut GenericListBuilder<i32, StructBuilder>,
         partitions: &[FieldSummary],
         partition_struct: StructType,
-    ) {
+    ) -> Result<()> {
         let partition_summaries_builder = builder.values();
         for (summary, field) in partitions.iter().zip(partition_struct.fields()) {
             partition_summaries_builder
@@ -265,11 +265,8 @@ impl<'a> ManifestsTable<'a> {
                 let bound = bound
                     .as_ref()
                     .filter(|_| *field_type != PrimitiveType::Unknown)
-                    .map(|v| {
-                        Datum::try_from_bytes(v, field_type.clone())
-                            .unwrap()
-                            .to_string()
-                    });
+                    .map(|v| Datum::try_from_bytes(v, field_type.clone()).map(|d| d.to_string()))
+                    .transpose()?;
                 partition_summaries_builder
                     .field_builder::<StringBuilder>(index)
                     .unwrap()
@@ -278,6 +275,7 @@ impl<'a> ManifestsTable<'a> {
             partition_summaries_builder.append(true);
         }
         builder.append(true);
+        Ok(())
     }
 }
 
@@ -446,5 +444,37 @@ mod tests {
         assert!(summary.column_by_name("contains_nan").unwrap().is_valid(0));
         assert!(summary.column_by_name("lower_bound").unwrap().is_null(0));
         assert!(summary.column_by_name("upper_bound").unwrap().is_null(0));
+    }
+
+    #[test]
+    fn test_append_partition_summaries_rejects_malformed_bound() {
+        let fixture = TableTestFixture::new();
+        let table = &fixture.table;
+        let inspect = table.inspect();
+        let manifests = inspect.manifests();
+        let partition_type = table.metadata().default_partition_type().clone();
+        let mut builder = manifests.partition_summary_builder().unwrap();
+
+        // The partition field `x` is a long, so a valid bound has 8 bytes.
+        let valid = crate::spec::FieldSummary {
+            contains_null: false,
+            contains_nan: None,
+            lower_bound: Some(1i64.to_le_bytes().to_vec().into()),
+            upper_bound: None,
+        };
+        manifests
+            .append_partition_summaries(&mut builder, &[valid], partition_type.clone())
+            .unwrap();
+
+        let malformed = crate::spec::FieldSummary {
+            contains_null: false,
+            contains_nan: None,
+            lower_bound: Some(vec![1, 2, 3].into()),
+            upper_bound: None,
+        };
+        let err = manifests
+            .append_partition_summaries(&mut builder, &[malformed], partition_type)
+            .unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::DataInvalid);
     }
 }
