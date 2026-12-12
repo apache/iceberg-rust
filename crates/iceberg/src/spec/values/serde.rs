@@ -533,7 +533,10 @@ pub(crate) mod _serde {
                     Type::Primitive(PrimitiveType::Decimal { precision, .. }) => {
                         let required_bytes = Type::decimal_required_bytes(*precision)? as usize;
 
-                        if v.len() == required_bytes {
+                        // Avro stores the minimal length for the precision. Serializing
+                        // writes all 16 bytes of the unscaled `i128`, which formats with
+                        // a bytes type, such as MessagePack, keep.
+                        if v.len() == required_bytes || v.len() == 16 {
                             // Pad the bytes to 16 bytes (i128 size) with sign extension
                             let mut padded_bytes = [0u8; 16];
                             let start_idx = 16 - v.len();
@@ -556,7 +559,8 @@ pub(crate) mod _serde {
                             Err(invalid_err_with_reason(
                                 "bytes",
                                 &format!(
-                                    "Decimal with precision {} must be exactly {} bytes, got {}",
+                                    "Decimal with precision {} must be {} bytes, or 16 as \
+                                     serialized, got {}",
                                     precision,
                                     required_bytes,
                                     v.len()
