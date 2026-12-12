@@ -545,6 +545,17 @@ impl MinMaxColAggregator {
 }
 
 impl ParquetWriter {
+    /// Returns the estimated memory, in bytes, that the writer holds for the row group in
+    /// progress, including encoder state and Bloom filters.
+    ///
+    /// Bytes already passed to the [`FileWrite`] are not counted. See
+    /// [`AsyncArrowWriter::memory_size`].
+    pub fn memory_size(&self) -> usize {
+        self.inner_writer
+            .as_ref()
+            .map_or(0, |writer| writer.memory_size())
+    }
+
     /// Converts parquet files to data files
     #[allow(dead_code)]
     pub(crate) async fn parquet_files_to_data_files(
@@ -900,8 +911,8 @@ mod tests {
     use arrow_schema::{DataType, Field, Fields, SchemaRef as ArrowSchemaRef};
     use arrow_select::concat::concat_batches;
     use futures::TryStreamExt;
-    use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use parquet::basic::{
         BrotliLevel, Compression, EdgeInterpolationAlgorithm, GzipLevel, LogicalType, ZstdLevel,
     };
@@ -2014,6 +2025,44 @@ mod tests {
         .await?;
         pw.close().await.unwrap();
         assert!(!file_io.exists(&file_path).await.unwrap());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_memory_size_counts_only_the_row_group_in_progress() -> Result<()> {
+        let temp_dir = TempDir::new().unwrap();
+        let output_file = FileIO::new_with_fs()
+            .new_output(temp_dir.path().join("test.parquet").to_str().unwrap())?;
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("col", DataType::Int64, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "0".to_string(),
+            )])),
+        ]));
+        let half_row_group =
+            RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(Int64Array::from_iter_values(0..512)) as ArrayRef,
+            ])?;
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1024))
+            .set_bloom_filter_enabled(true)
+            .build();
+        let mut pw =
+            ParquetWriterBuilder::new(props.clone(), Arc::new(schema.as_ref().try_into()?))
+                .build(output_file)
+                .await?;
+        assert_eq!(pw.memory_size(), 0);
+
+        pw.write(&half_row_group).await?;
+        let mut expected = ArrowWriter::try_new(Vec::new(), schema, Some(props))?;
+        expected.write(&half_row_group)?;
+        assert_eq!(pw.memory_size(), expected.memory_size());
+
+        pw.write(&half_row_group).await?;
+        assert_eq!(pw.memory_size(), 0);
+        pw.close().await?;
 
         Ok(())
     }
