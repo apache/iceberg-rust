@@ -2582,8 +2582,8 @@ mod tests {
         ] {
             let (file_page_index, row_group_metadata) = get_test_metadata(metadata);
             let mut builder = PageIndexBuilder::new(1, 1);
-            builder.put_column_index(column_index.clone(), 0, 0);
-            builder.put_offset_index(file_page_index.offset_index(0).unwrap().clone(), 0, 0);
+            builder.try_put_column_index(column_index.clone(), 0, 0)?;
+            builder.try_put_offset_index(file_page_index.offset_index(0).unwrap().clone(), 0, 0)?;
             let page_index = RowGroupPageIndex::new(0, Some(Arc::new(builder.build())));
             let (iceberg_schema, field_id_map) =
                 build_single_field_schema_and_field_map(field_type)?;
