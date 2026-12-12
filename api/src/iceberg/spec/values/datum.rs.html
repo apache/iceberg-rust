@@ -1152,10 +1152,10 @@
 <a href=#1152 id=1152 data-nosnippet>1152</a>        <span class="kw">match </span>target_type {
 <a href=#1153 id=1153 data-nosnippet>1153</a>            Type::Primitive(target_primitive_type) =&gt; {
 <a href=#1154 id=1154 data-nosnippet>1154</a>                <span class="kw">match </span>(<span class="kw-2">&amp;</span><span class="self">self</span>.literal, <span class="kw-2">&amp;</span><span class="self">self</span>.r#type, target_primitive_type) {
-<a href=#1155 id=1155 data-nosnippet>1155</a>                    (PrimitiveLiteral::Int(val), <span class="kw">_</span>, PrimitiveType::Int) =&gt; <span class="prelude-val">Ok</span>(Datum::int(<span class="kw-2">*</span>val)),
-<a href=#1156 id=1156 data-nosnippet>1156</a>                    (PrimitiveLiteral::Int(val), <span class="kw">_</span>, PrimitiveType::Date) =&gt; <span class="prelude-val">Ok</span>(Datum::date(<span class="kw-2">*</span>val)),
-<a href=#1157 id=1157 data-nosnippet>1157</a>                    (PrimitiveLiteral::Int(val), <span class="kw">_</span>, PrimitiveType::Long) =&gt; <span class="prelude-val">Ok</span>(Datum::long(<span class="kw-2">*</span>val)),
-<a href=#1158 id=1158 data-nosnippet>1158</a>                    (PrimitiveLiteral::Long(val), <span class="kw">_</span>, PrimitiveType::Int) =&gt; {
+<a href=#1155 id=1155 data-nosnippet>1155</a>                    (PrimitiveLiteral::Int(val), PrimitiveType::Int, PrimitiveType::Long) =&gt; {
+<a href=#1156 id=1156 data-nosnippet>1156</a>                        <span class="prelude-val">Ok</span>(Datum::long(<span class="kw-2">*</span>val))
+<a href=#1157 id=1157 data-nosnippet>1157</a>                    }
+<a href=#1158 id=1158 data-nosnippet>1158</a>                    (PrimitiveLiteral::Long(val), PrimitiveType::Long, PrimitiveType::Int) =&gt; {
 <a href=#1159 id=1159 data-nosnippet>1159</a>                        <span class="prelude-val">Ok</span>(Datum::i64_to_i32(<span class="kw-2">*</span>val))
 <a href=#1160 id=1160 data-nosnippet>1160</a>                    }
 <a href=#1161 id=1161 data-nosnippet>1161</a>                    (PrimitiveLiteral::Double(val), <span class="kw">_</span>, PrimitiveType::Float) =&gt; {
