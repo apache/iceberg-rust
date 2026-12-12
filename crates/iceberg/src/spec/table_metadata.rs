@@ -4400,6 +4400,59 @@ mod tests {
     }
 
     #[test]
+    fn test_v3_metadata_reads_snapshots_written_before_the_upgrade() {
+        // A table created as v1 and upgraded to v3 keeps its pre-upgrade snapshots, which carry
+        // no `sequence-number` (nor row lineage fields); they read as sequence number 0.
+        let metadata = r#"
+        {
+            "format-version": 3,
+            "table-uuid": "5a210cd0-51d9-479b-91ed-9c4886625501",
+            "location": "s3://bucket/test/location",
+            "last-sequence-number": 1,
+            "last-updated-ms": 1796942979310,
+            "last-column-id": 1,
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]}],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "next-row-id": 2,
+            "current-snapshot-id": 2,
+            "refs": {"main": {"snapshot-id": 2, "type": "branch"}},
+            "snapshots": [
+                {
+                    "snapshot-id": 1,
+                    "timestamp-ms": 1796942979014,
+                    "summary": {"operation": "append"},
+                    "manifest-list": "s3://bucket/test/metadata/snap-1.avro",
+                    "schema-id": 0
+                },
+                {
+                    "sequence-number": 1,
+                    "snapshot-id": 2,
+                    "parent-snapshot-id": 1,
+                    "timestamp-ms": 1796942979310,
+                    "summary": {"operation": "append"},
+                    "manifest-list": "s3://bucket/test/metadata/snap-2.avro",
+                    "schema-id": 0,
+                    "first-row-id": 0,
+                    "added-rows": 2
+                }
+            ]
+        }
+        "#;
+
+        let metadata = serde_json::from_str::<TableMetadata>(metadata).unwrap();
+
+        assert_eq!(metadata.snapshot_by_id(1).unwrap().sequence_number(), 0);
+        assert!(metadata.snapshot_by_id(1).unwrap().row_range().is_none());
+        assert_eq!(metadata.snapshot_by_id(2).unwrap().sequence_number(), 1);
+        assert!(metadata.snapshot_by_id(2).unwrap().row_range().is_some());
+    }
+
+    #[test]
     fn test_v2_to_v3_upgrade_preserves_existing_snapshots_without_row_lineage() {
         // Create a v2 table metadata
         let schema = Schema::builder()
