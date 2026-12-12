@@ -2241,7 +2241,7 @@ mod tests {
             ],
             None,
         ));
-        let col2 = Arc::new(arrow_array::StringArray::from_iter_values(
+        let col2 = Arc::new(StringArray::from_iter_values(
             (0..1024).map(|n| n.to_string()),
         )) as ArrayRef;
         let col3 = Arc::new({
@@ -2470,7 +2470,7 @@ mod tests {
             None,
             Some(3.5),
         ])) as ArrayRef;
-        let col5 = Arc::new(arrow_array::StringArray::from(vec![
+        let col5 = Arc::new(StringArray::from(vec![
             Some("a"),
             Some("b"),
             None,
