@@ -255,6 +255,14 @@ impl<'a> PageIndexEvaluator<'a> {
     where
         F: Fn(Option<Datum>, Option<Datum>, PageNullCount) -> Result<bool>,
     {
+        let predicate = |min: Option<Datum>, max: Option<Datum>, null_count| {
+            predicate(
+                min.map(|min| super::widen_zero_bound(min, -0.0)),
+                max.map(|max| super::widen_zero_bound(max, 0.0)),
+                null_count,
+            )
+        };
+
         let result: Result<Vec<bool>> = match column_index {
             ColumnIndexMetaData::BOOLEAN(idx) => idx
                 .min_values_iter()
@@ -975,8 +983,8 @@ mod tests {
     use parquet::arrow::arrow_reader::{
         ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelector,
     };
-    use parquet::file::metadata::page_index::{PageIndex, RowGroupPageIndex};
-    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
+    use parquet::file::metadata::page_index::{PageIndex, PageIndexBuilder, RowGroupPageIndex};
+    use parquet::file::metadata::{ColumnIndexBuilder, PageIndexPolicy, ParquetMetaData};
     use parquet::file::properties::WriterProperties;
     use rand::Rng;
     use tempfile::NamedTempFile;
@@ -1462,6 +1470,60 @@ mod tests {
         let expected = vec![RowSelector::skip(2048), RowSelector::select(2048)];
 
         assert_eq!(result, expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn eval_keeps_pages_whose_zero_bound_may_stand_for_the_other_zero() -> Result<()> {
+        // A writer that keeps bounds with `<` and `>` can record a `0.0` minimum for a page
+        // that holds `-0.0`, and a `-0.0` maximum for a page that holds `0.0`.
+        let mut column_index = ColumnIndexBuilder::new(parquet::basic::Type::FLOAT);
+        column_index.append(
+            false,
+            0.0_f32.to_le_bytes().to_vec(),
+            1.0_f32.to_le_bytes().to_vec(),
+            0,
+            None,
+        );
+        column_index.append(
+            false,
+            (-1.0_f32).to_le_bytes().to_vec(),
+            (-0.0_f32).to_le_bytes().to_vec(),
+            0,
+            None,
+        );
+        let (metadata, _temp_file) =
+            create_parquet_file_from_values(&[1.0_f32, 2.0], |v| Arc::new(Float32Array::from(v)))?;
+        let (file_page_index, row_group_metadata) = get_test_metadata(&metadata);
+        let mut builder = PageIndexBuilder::new(1, 1);
+        builder.try_put_column_index(column_index.build().unwrap(), 0, 0)?;
+        builder.try_put_offset_index(file_page_index.offset_index(0).unwrap().clone(), 0, 0)?;
+        let page_index = RowGroupPageIndex::new(0, Some(Arc::new(builder.build())));
+        let (iceberg_schema, field_id_map) =
+            build_single_field_schema_and_field_map(PrimitiveType::Float)?;
+
+        let col = || Reference::new("col");
+        for filter in [
+            col().equal_to(Datum::float(-0.0_f32)),
+            col().less_than(Datum::float(0.0_f32)),
+            col().is_in([Datum::float(-0.0_f32), Datum::float(-5.0_f32)]),
+            col().equal_to(Datum::float(0.0_f32)),
+            col().greater_than(Datum::float(-0.0_f32)),
+            col().is_in([Datum::float(0.0_f32), Datum::float(5.0_f32)]),
+        ] {
+            let filter = filter.bind(iceberg_schema.clone(), false)?;
+
+            let result = PageIndexEvaluator::eval(
+                &filter,
+                &page_index,
+                row_group_metadata,
+                &field_id_map,
+                iceberg_schema.as_ref(),
+            )?;
+
+            assert_eq!(result, vec![RowSelector::select(2048)], "{filter}");
+        }
 
         Ok(())
     }

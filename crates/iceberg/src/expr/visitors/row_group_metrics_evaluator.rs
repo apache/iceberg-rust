@@ -140,7 +140,8 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
             return Ok(None);
         };
 
-        get_parquet_stat_min_as_datum(&primitive_type, stats)
+        let min = get_parquet_stat_min_as_datum(&primitive_type, stats)?;
+        Ok(min.map(|min| super::widen_zero_bound(min, -0.0)))
     }
 
     fn max_value(&self, field_id: i32) -> Result<Option<Datum>> {
@@ -148,7 +149,8 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
             return Ok(None);
         };
 
-        get_parquet_stat_max_as_datum(&primitive_type, stats)
+        let max = get_parquet_stat_max_as_datum(&primitive_type, stats)?;
+        Ok(max.map(|max| super::widen_zero_bound(max, 0.0)))
     }
 
     fn visit_inequality(
@@ -310,11 +312,7 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             return ROW_GROUP_CANT_MATCH;
         }
 
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
-            return ROW_GROUP_MIGHT_MATCH;
-        };
-
-        if let Some(lower_bound) = get_parquet_stat_min_as_datum(&primitive_type, stats)? {
+        if let Some(lower_bound) = self.min_value(field_id)? {
             if lower_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -324,7 +322,7 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             }
         }
 
-        if let Some(upper_bound) = get_parquet_stat_max_as_datum(&primitive_type, stats)? {
+        if let Some(upper_bound) = self.max_value(field_id)? {
             if upper_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -497,11 +495,8 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             return ROW_GROUP_MIGHT_MATCH;
         }
 
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
-            return ROW_GROUP_MIGHT_MATCH;
-        };
-        let lower_bound = get_parquet_stat_min_as_datum(&primitive_type, stats)?;
-        let upper_bound = get_parquet_stat_max_as_datum(&primitive_type, stats)?;
+        let lower_bound = self.min_value(field_id)?;
+        let upper_bound = self.max_value(field_id)?;
 
         // A NaN bound is unreliable on that side only. Drop it to unbounded
         // so a valid bound can still prune. See InclusiveMetricsEvaluator.
@@ -1353,6 +1348,57 @@ mod tests {
         )?;
 
         assert!(result);
+        Ok(())
+    }
+
+    #[test]
+    fn eval_true_for_zero_bound_that_may_stand_for_the_other_zero() -> Result<()> {
+        // A writer that keeps bounds with `<` and `>` can record a `0.0` minimum for a row
+        // group that holds `-0.0`, and a `-0.0` maximum for one that holds `0.0`.
+        let (iceberg_schema_ref, field_id_map) = build_iceberg_schema_and_field_map()?;
+        let col = || Reference::new("col_float");
+
+        for (min, max, filter) in [
+            (0.0_f32, 1.0_f32, col().equal_to(Datum::float(-0.0_f32))),
+            (0.0, 1.0, col().less_than(Datum::float(0.0_f32))),
+            (
+                0.0,
+                1.0,
+                col().is_in([Datum::float(-0.0_f32), Datum::float(-5.0_f32)]),
+            ),
+            (-1.0, -0.0, col().equal_to(Datum::float(0.0_f32))),
+            (-1.0, -0.0, col().greater_than(Datum::float(-0.0_f32))),
+            (
+                -1.0,
+                -0.0,
+                col().is_in([Datum::float(0.0_f32), Datum::float(5.0_f32)]),
+            ),
+        ] {
+            let row_group_metadata = create_row_group_metadata(
+                3,
+                3,
+                Some(Statistics::float(
+                    Some(min),
+                    Some(max),
+                    None,
+                    Some(0),
+                    false,
+                )),
+                3,
+                None,
+            )?;
+            let filter = filter.bind(iceberg_schema_ref.clone(), false)?;
+
+            let result = RowGroupMetricsEvaluator::eval(
+                &filter,
+                &row_group_metadata,
+                &field_id_map,
+                iceberg_schema_ref.as_ref(),
+            )?;
+
+            assert!(result, "{filter}");
+        }
+
         Ok(())
     }
 
