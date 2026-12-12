@@ -21,10 +21,11 @@ use std::sync::Arc;
 
 use iceberg::io::{
     CLIENT_REGION, S3_ACCESS_KEY_ID, S3_ALLOW_ANONYMOUS, S3_ASSUME_ROLE_ARN,
-    S3_ASSUME_ROLE_EXTERNAL_ID, S3_ASSUME_ROLE_SESSION_NAME, S3_DISABLE_CONFIG_LOAD,
-    S3_DISABLE_EC2_METADATA, S3_ENDPOINT, S3_MULTIPART_PART_SIZE_BYTES, S3_PATH_STYLE_ACCESS,
-    S3_REGION, S3_RETRY_MAX_WAIT_MS, S3_RETRY_MIN_WAIT_MS, S3_RETRY_NUM_RETRIES,
-    S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN, S3_SSE_KEY, S3_SSE_MD5, S3_SSE_TYPE,
+    S3_ASSUME_ROLE_EXTERNAL_ID, S3_ASSUME_ROLE_SESSION_NAME, S3_DELETE_BATCH_SIZE,
+    S3_DISABLE_CONFIG_LOAD, S3_DISABLE_EC2_METADATA, S3_ENDPOINT, S3_MULTIPART_PART_SIZE_BYTES,
+    S3_PATH_STYLE_ACCESS, S3_REGION, S3_RETRY_MAX_WAIT_MS, S3_RETRY_MIN_WAIT_MS,
+    S3_RETRY_NUM_RETRIES, S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN, S3_SSE_KEY, S3_SSE_MD5,
+    S3_SSE_TYPE,
 };
 use iceberg::{Error, ErrorKind, Result};
 use iceberg_property_macro::Properties;
@@ -38,7 +39,7 @@ use reqsign_core::{ProvideCredentialChain, ProvideCredentialDyn};
 use url::Url;
 
 use crate::utils::{from_opendal_error, is_truthy};
-use crate::{OpenDalClientConfig, parse_positive_ms};
+use crate::{OpenDalClientConfig, parse_delete_batch_size, parse_positive_ms};
 
 #[derive(Properties)]
 struct S3RetryConfig {
@@ -107,6 +108,15 @@ pub(crate) fn s3_multipart_part_size_parse(m: &HashMap<String, String>) -> Resul
         ));
     }
     Ok(part_size)
+}
+
+/// Matches Java `S3FileIOProperties.DELETE_BATCH_SIZE_MAX`, the most keys one `DeleteObjects`
+/// request takes.
+const DELETE_BATCH_SIZE_MAX: usize = 1000;
+
+/// Parse iceberg props to the most paths one S3 bulk delete carries.
+pub(crate) fn s3_delete_batch_size_parse(m: &HashMap<String, String>) -> Result<usize> {
+    parse_delete_batch_size(m, S3_DELETE_BATCH_SIZE, DELETE_BATCH_SIZE_MAX)
 }
 
 /// Parse iceberg props to s3 config.
@@ -260,14 +270,15 @@ mod tests {
 
     use iceberg::Result;
     use iceberg::io::{
-        S3_MULTIPART_PART_SIZE_BYTES, S3_PATH_STYLE_ACCESS, S3_RETRY_MAX_WAIT_MS,
-        S3_RETRY_MIN_WAIT_MS, S3_RETRY_NUM_RETRIES,
+        S3_DELETE_BATCH_SIZE, S3_MULTIPART_PART_SIZE_BYTES, S3_PATH_STYLE_ACCESS,
+        S3_RETRY_MAX_WAIT_MS, S3_RETRY_MIN_WAIT_MS, S3_RETRY_NUM_RETRIES,
     };
     use opendal::layers::RetryLayer;
 
     use super::{
         MULTIPART_PART_SIZE_DEFAULT, MULTIPART_PART_SIZE_MAX, MULTIPART_PART_SIZE_MIN,
-        s3_client_config, s3_config_parse, s3_multipart_part_size_parse,
+        s3_client_config, s3_config_parse, s3_delete_batch_size_parse,
+        s3_multipart_part_size_parse,
     };
     use crate::{
         OPENDAL_RETRY_MAX_WAIT_MS, OPENDAL_RETRY_MIN_WAIT_MS, OPENDAL_RETRY_NUM_RETRIES,
@@ -315,6 +326,39 @@ mod tests {
         assert!(parse_part_size(Some(&MULTIPART_PART_SIZE_MAX.to_string())).is_ok());
         assert!(parse_part_size(Some(&(MULTIPART_PART_SIZE_MAX + 1).to_string())).is_err());
         assert!(parse_part_size(Some("not-a-number")).is_err());
+    }
+
+    fn parse_delete_batch_size(prop: Option<&str>) -> Result<usize> {
+        let mut props = HashMap::new();
+        if let Some(v) = prop {
+            props.insert(S3_DELETE_BATCH_SIZE.to_string(), v.to_string());
+        }
+        s3_delete_batch_size_parse(&props)
+    }
+
+    #[test]
+    fn s3_delete_batch_size_parse_defaults_and_overrides() {
+        assert_eq!(parse_delete_batch_size(None).unwrap(), 1000);
+        for size in [1, 700, 1000] {
+            assert_eq!(
+                parse_delete_batch_size(Some(&size.to_string())).unwrap(),
+                size
+            );
+        }
+    }
+
+    #[test]
+    fn s3_delete_batch_size_parse_rejects_invalid() {
+        // Match Iceberg S3FileIOProperties, which rejects sizes outside 1 to 1000.
+        for invalid in ["0", "1001", "-1", "12.5", "abc", ""] {
+            let err = parse_delete_batch_size(Some(invalid))
+                .unwrap_err()
+                .to_string();
+            let expected = format!(
+                "Invalid {S3_DELETE_BATCH_SIZE}: {invalid}, expected an integer from 1 to 1000"
+            );
+            assert!(err.contains(&expected), "{err}");
+        }
     }
 
     fn s3_retry_layer(props: &[(&str, &str)]) -> Result<String> {

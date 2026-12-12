@@ -82,6 +82,11 @@ pub const S3_RETRY_NUM_RETRIES: &str = "s3.retry.num-retries";
 pub const S3_RETRY_MIN_WAIT_MS: &str = "s3.retry.min-wait-ms";
 /// Maximum wait in milliseconds between two retries of an S3 operation.
 pub const S3_RETRY_MAX_WAIT_MS: &str = "s3.retry.max-wait-ms";
+/// Most files deleted in one request to an S3 bucket, from 1 to 1000. Defaults to 1000.
+/// Lower it for an S3-compatible store that takes fewer keys per `DeleteObjects` request.
+///
+/// Only `iceberg-storage-opendal` reads this property, so [`S3Config`] has no matching field.
+pub const S3_DELETE_BATCH_SIZE: &str = "s3.delete.batch-size";
 
 /// Amazon S3 storage configuration.
 ///
