@@ -2715,8 +2715,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Writes `rows` as an equality delete file on `equality_ids` with `EqualityDeleteWriter`,
-    /// which writes a nested field as a top-level column, and returns its path.
+    /// Writes `rows` as an equality delete file on `equality_ids` with `EqualityDeleteWriter`
+    /// and returns its path.
     async fn write_eq_delete_with_writer(
         dir: &TempDir,
         schema: SchemaRef,
@@ -2764,7 +2764,36 @@ mod tests {
         assert_keeps_rows_unless_nested_f_is_7(predicate, schema);
     }
 
-    /// A delete file from `EqualityDeleteWriter`, which writes `s.f` as a top-level column.
+    /// A delete file in the layout earlier versions of `EqualityDeleteWriter` wrote: `s.f` as
+    /// a top-level column.
+    #[tokio::test]
+    async fn test_nested_field_equality_delete_in_top_level_layout() {
+        let tmp_dir = TempDir::new().unwrap();
+        let schema = nested_eq_delete_table_schema();
+        let path = format!("{}/eq-delete.parquet", tmp_dir.path().to_str().unwrap());
+        let delete_schema = Arc::new(arrow_schema::Schema::new(vec![simple_field(
+            "f",
+            DataType::Int64,
+            true,
+            "3",
+        )]));
+        let batch =
+            RecordBatch::try_new(delete_schema.clone(), vec![
+                Arc::new(Int64Array::from(vec![7])) as ArrayRef,
+            ])
+            .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), delete_schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let predicate = load_eq_delete_predicate(&path, vec![3], schema.clone())
+            .await
+            .unwrap();
+        assert_keeps_rows_unless_nested_f_is_7(predicate, schema);
+    }
+
+    /// A delete file from `EqualityDeleteWriter`, which writes `s.f` under `s`.
     #[tokio::test]
     async fn test_nested_field_equality_delete_from_equality_delete_writer() {
         let tmp_dir = TempDir::new().unwrap();
