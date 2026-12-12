@@ -21,6 +21,7 @@ mod cache;
 use cache::*;
 mod context;
 use context::*;
+mod incremental;
 mod task;
 
 use std::collections::HashMap;
@@ -31,6 +32,7 @@ use arrow_array::RecordBatch;
 use futures::channel::mpsc::{Sender, channel};
 use futures::stream::BoxStream;
 use futures::{SinkExt, StreamExt, TryStreamExt};
+pub use incremental::{IncrementalAppendScan, IncrementalAppendScanBuilder};
 pub use task::*;
 
 use crate::arrow::{ArrowReaderBuilder, ArrowReaderOptions};
@@ -353,17 +355,19 @@ impl<'a> TableScanBuilder<'a> {
                 .ok_or_else(|| invalid_data!(not_found_message))?
                 .clone(),
             None => {
-                let Some(current_snapshot_id) = self.table.metadata().current_snapshot() else {
+                let Some(current_snapshot) = self.table.metadata().current_snapshot() else {
                     return Ok(TableScan {
                         column_names: self.column_names,
                         file_io: self.table.file_io().clone(),
+                        snapshot: None,
                         plan_context: None,
+                        manifest_selection: None,
                         concurrency_limit_manifest_entries: self.concurrency_limit_manifest_entries,
                         concurrency_limit_manifest_files: self.concurrency_limit_manifest_files,
                         runtime: self.table.runtime().clone(),
                     });
                 };
-                current_snapshot_id.clone()
+                current_snapshot.clone()
             }
         };
 
@@ -381,7 +385,7 @@ impl<'a> TableScanBuilder<'a> {
             self.column_stats_names.as_deref(),
             self.case_sensitive,
         )?;
-        let snapshot_bound_predicate =
+        let scan_bound_predicate =
             bind_scan_predicate(&schema, self.filter.as_ref(), self.case_sensitive)?;
         let name_mapping = self
             .table
@@ -401,14 +405,14 @@ impl<'a> TableScanBuilder<'a> {
                 .collect::<HashMap<i64, SortOrderRef>>(),
         );
 
+        let manifest_selection =
+            ManifestSelection::from_manifest_list(self.table.manifest_list_reader(&snapshot));
         let plan_context = PlanContext {
-            manifest_list_reader: self.table.manifest_list_reader(&snapshot),
-            snapshot,
             table_metadata: self.table.metadata_ref(),
-            snapshot_schema: schema,
+            scan_schema: schema,
             case_sensitive: self.case_sensitive,
             predicate: self.filter.map(Arc::new),
-            snapshot_bound_predicate,
+            scan_bound_predicate,
             manifest_reader: Arc::new(self.table.manifest_reader()),
             field_ids: Arc::new(field_ids),
             name_mapping,
@@ -423,7 +427,9 @@ impl<'a> TableScanBuilder<'a> {
         Ok(TableScan {
             column_names: self.column_names,
             file_io: self.table.file_io().clone(),
+            snapshot: Some(snapshot),
             plan_context: Some(plan_context),
+            manifest_selection: Some(manifest_selection),
             concurrency_limit_manifest_entries: self.concurrency_limit_manifest_entries,
             concurrency_limit_manifest_files: self.concurrency_limit_manifest_files,
             runtime: self.table.runtime().clone(),
@@ -434,10 +440,9 @@ impl<'a> TableScanBuilder<'a> {
 /// Table scan.
 #[derive(Debug)]
 pub struct TableScan {
-    /// A [PlanContext], if this table has at least one snapshot, otherwise None.
-    ///
-    /// If this is None, then the scan contains no rows.
+    snapshot: Option<SnapshotRef>,
     plan_context: Option<PlanContext>,
+    manifest_selection: Option<ManifestSelection>,
     file_io: FileIO,
     column_names: Option<Vec<String>>,
     /// The maximum number of manifest files that will be
@@ -449,6 +454,120 @@ pub struct TableScan {
     concurrency_limit_manifest_entries: usize,
 
     runtime: Runtime,
+}
+
+pub(crate) async fn plan_scan_files<T, F, Fut>(
+    plan_context: &PlanContext,
+    selection: &ManifestSelection,
+    runtime: &Runtime,
+    concurrency_limit_manifest_files: usize,
+    concurrency_limit_manifest_entries: usize,
+    build_result: F,
+) -> Result<BoxStream<'static, Result<T>>>
+where
+    T: Send + 'static,
+    F: Fn(ManifestEntryContext) -> Fut + Copy + Send + Sync + 'static,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+{
+    let (manifest_entry_data_ctx_tx, manifest_entry_data_ctx_rx) =
+        channel(concurrency_limit_manifest_files);
+    let (manifest_entry_delete_ctx_tx, manifest_entry_delete_ctx_rx) =
+        channel(concurrency_limit_manifest_files);
+    let (planned_file_tx, planned_file_rx) = channel(concurrency_limit_manifest_entries);
+
+    let (delete_file_idx, delete_file_tx) = DeleteFileIndex::new(runtime.clone());
+
+    let manifest_file_contexts = plan_context
+        .build_manifest_file_contexts(
+            selection,
+            concurrency_limit_manifest_files,
+            manifest_entry_data_ctx_tx,
+            delete_file_idx.clone(),
+            manifest_entry_delete_ctx_tx,
+        )
+        .await?;
+
+    let mut channel_for_manifest_error = planned_file_tx.clone();
+    let mut channel_for_data_manifest_entry_error = planned_file_tx.clone();
+    let mut channel_for_delete_manifest_entry_error = planned_file_tx.clone();
+
+    let rt = runtime.clone();
+
+    rt.io().spawn(async move {
+        let result = futures::stream::iter(manifest_file_contexts)
+            .try_for_each_concurrent(concurrency_limit_manifest_files, |ctx| async move {
+                ctx.fetch_manifest_and_stream_manifest_entries().await
+            })
+            .await;
+
+        if let Err(error) = result {
+            let _ = channel_for_manifest_error.send(Err(error)).await;
+        }
+    });
+
+    {
+        let rt = rt.clone();
+        let rt_inner = rt.clone();
+        rt.cpu().spawn(async move {
+            let result = manifest_entry_delete_ctx_rx
+                .map(|me_ctx| Ok((me_ctx, delete_file_tx.clone())))
+                .try_for_each_concurrent(
+                    concurrency_limit_manifest_entries,
+                    |(manifest_entry_context, tx)| {
+                        let rt_inner = rt_inner.clone();
+                        async move {
+                            rt_inner
+                                .cpu()
+                                .spawn(async move {
+                                    process_delete_manifest_entry(manifest_entry_context, tx).await
+                                })
+                                .await?
+                        }
+                    },
+                )
+                .await;
+
+            if let Err(error) = result {
+                let _ = channel_for_delete_manifest_entry_error
+                    .send(Err(error))
+                    .await;
+            }
+        });
+    }
+
+    {
+        let rt_inner = rt.clone();
+        rt.cpu().spawn(async move {
+            let result = manifest_entry_data_ctx_rx
+                .map(|me_ctx| Ok((me_ctx, planned_file_tx.clone())))
+                .try_for_each_concurrent(
+                    concurrency_limit_manifest_entries,
+                    |(manifest_entry_context, tx)| {
+                        let rt_inner = rt_inner.clone();
+                        async move {
+                            rt_inner
+                                .cpu()
+                                .spawn(async move {
+                                    process_data_manifest_entry(
+                                        manifest_entry_context,
+                                        tx,
+                                        build_result,
+                                    )
+                                    .await
+                                })
+                                .await?
+                        }
+                    },
+                )
+                .await;
+
+            if let Err(error) = result {
+                let _ = channel_for_data_manifest_entry_error.send(Err(error)).await;
+            }
+        });
+    }
+
+    Ok(planned_file_rx.boxed())
 }
 
 impl TableScan {
@@ -473,124 +592,20 @@ impl TableScan {
         F: Fn(ManifestEntryContext) -> Fut + Copy + Send + Sync + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
-        let Some(plan_context) = self.plan_context.as_ref() else {
+        let (Some(plan_context), Some(manifest_selection)) =
+            (self.plan_context.as_ref(), self.manifest_selection.as_ref())
+        else {
             return Ok(Box::pin(futures::stream::empty()));
         };
-
-        let concurrency_limit_manifest_files = self.concurrency_limit_manifest_files;
-        let concurrency_limit_manifest_entries = self.concurrency_limit_manifest_entries;
-
-        // used to stream ManifestEntryContexts between stages of the file plan operation
-        let (manifest_entry_data_ctx_tx, manifest_entry_data_ctx_rx) =
-            channel(concurrency_limit_manifest_files);
-        let (manifest_entry_delete_ctx_tx, manifest_entry_delete_ctx_rx) =
-            channel(concurrency_limit_manifest_files);
-
-        // used to stream the planned data file results back to the caller
-        let (planned_file_tx, planned_file_rx) = channel(concurrency_limit_manifest_entries);
-
-        let (delete_file_idx, delete_file_tx) = DeleteFileIndex::new(self.runtime.clone());
-
-        let manifest_list = plan_context.get_manifest_list().await?;
-
-        // get the [`ManifestFile`]s from the [`ManifestList`], filtering out any
-        // whose partitions cannot match this
-        // scan's filter
-        let manifest_file_contexts = plan_context.build_manifest_file_contexts(
-            manifest_list,
-            manifest_entry_data_ctx_tx,
-            delete_file_idx.clone(),
-            manifest_entry_delete_ctx_tx,
-        )?;
-
-        let mut channel_for_manifest_error = planned_file_tx.clone();
-        let mut channel_for_data_manifest_entry_error = planned_file_tx.clone();
-        let mut channel_for_delete_manifest_entry_error = planned_file_tx.clone();
-
-        let rt = self.runtime.clone();
-
-        // Concurrently load all [`Manifest`]s and stream their [`ManifestEntry`]s
-        rt.io().spawn(async move {
-            let result = futures::stream::iter(manifest_file_contexts)
-                .try_for_each_concurrent(concurrency_limit_manifest_files, |ctx| async move {
-                    ctx.fetch_manifest_and_stream_manifest_entries().await
-                })
-                .await;
-
-            if let Err(error) = result {
-                let _ = channel_for_manifest_error.send(Err(error)).await;
-            }
-        });
-
-        // Process the delete file [`ManifestEntry`] stream in parallel
-        {
-            let rt = rt.clone();
-            let rt_inner = rt.clone();
-            rt.cpu().spawn(async move {
-                let result = manifest_entry_delete_ctx_rx
-                    .map(|me_ctx| Ok((me_ctx, delete_file_tx.clone())))
-                    .try_for_each_concurrent(
-                        concurrency_limit_manifest_entries,
-                        |(manifest_entry_context, tx)| {
-                            let rt_inner = rt_inner.clone();
-                            async move {
-                                rt_inner
-                                    .cpu()
-                                    .spawn(async move {
-                                        Self::process_delete_manifest_entry(
-                                            manifest_entry_context,
-                                            tx,
-                                        )
-                                        .await
-                                    })
-                                    .await?
-                            }
-                        },
-                    )
-                    .await;
-
-                if let Err(error) = result {
-                    let _ = channel_for_delete_manifest_entry_error
-                        .send(Err(error))
-                        .await;
-                }
-            });
-        }
-
-        // Process the data file [`ManifestEntry`] stream in parallel
-        {
-            let rt_inner = rt.clone();
-            rt.cpu().spawn(async move {
-                let result = manifest_entry_data_ctx_rx
-                    .map(|me_ctx| Ok((me_ctx, planned_file_tx.clone())))
-                    .try_for_each_concurrent(
-                        concurrency_limit_manifest_entries,
-                        |(manifest_entry_context, tx)| {
-                            let rt_inner = rt_inner.clone();
-                            async move {
-                                rt_inner
-                                    .cpu()
-                                    .spawn(async move {
-                                        Self::process_data_manifest_entry(
-                                            manifest_entry_context,
-                                            tx,
-                                            build_result,
-                                        )
-                                        .await
-                                    })
-                                    .await?
-                            }
-                        },
-                    )
-                    .await;
-
-                if let Err(error) = result {
-                    let _ = channel_for_data_manifest_entry_error.send(Err(error)).await;
-                }
-            });
-        }
-
-        Ok(planned_file_rx.boxed())
+        plan_scan_files(
+            plan_context,
+            manifest_selection,
+            &self.runtime,
+            self.concurrency_limit_manifest_files,
+            self.concurrency_limit_manifest_entries,
+            build_result,
+        )
+        .await
     }
 
     /// Returns an [`ArrowRecordBatchStream`] using the supplied reader settings.
@@ -643,109 +658,107 @@ impl TableScan {
 
     /// Returns a reference to the snapshot of the table scan.
     pub fn snapshot(&self) -> Option<&SnapshotRef> {
-        self.plan_context.as_ref().map(|x| &x.snapshot)
+        self.snapshot.as_ref()
+    }
+}
+
+async fn process_data_manifest_entry<T, F, Fut>(
+    manifest_entry_context: ManifestEntryContext,
+    mut planned_file_tx: Sender<Result<T>>,
+    build_result: F,
+) -> Result<()>
+where
+    F: Fn(ManifestEntryContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+{
+    // abort the plan if we encounter a manifest entry for a delete file
+    if manifest_entry_context.manifest_entry.content_type() != DataContentType::Data {
+        return Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            "Encountered an entry for a delete file in a data file manifest",
+        ));
     }
 
-    async fn process_data_manifest_entry<T, F, Fut>(
-        manifest_entry_context: ManifestEntryContext,
-        mut planned_file_tx: Sender<Result<T>>,
-        build_result: F,
-    ) -> Result<()>
-    where
-        F: Fn(ManifestEntryContext) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T>> + Send + 'static,
-    {
-        // abort the plan if we encounter a manifest entry for a delete file
-        if manifest_entry_context.manifest_entry.content_type() != DataContentType::Data {
-            return Err(Error::new(
-                ErrorKind::FeatureUnsupported,
-                "Encountered an entry for a delete file in a data file manifest",
-            ));
+    if let Some(ref bound_predicates) = manifest_entry_context.bound_predicates {
+        let BoundPredicates {
+            scan_bound_predicate,
+            partition_bound_predicate,
+        } = bound_predicates.as_ref();
+
+        let expression_evaluator_cache = manifest_entry_context.expression_evaluator_cache.as_ref();
+
+        let expression_evaluator = expression_evaluator_cache.get(
+            manifest_entry_context.partition_spec_id,
+            partition_bound_predicate,
+        )?;
+
+        // skip any data file whose partition data indicates that it can't contain
+        // any data that matches this scan's filter
+        if !expression_evaluator.eval(manifest_entry_context.manifest_entry.data_file())? {
+            return Ok(());
         }
 
-        if let Some(ref bound_predicates) = manifest_entry_context.bound_predicates {
-            let BoundPredicates {
-                snapshot_bound_predicate,
-                partition_bound_predicate,
-            } = bound_predicates.as_ref();
-
-            let expression_evaluator_cache =
-                manifest_entry_context.expression_evaluator_cache.as_ref();
-
-            let expression_evaluator = expression_evaluator_cache.get(
-                manifest_entry_context.partition_spec_id,
-                partition_bound_predicate,
-            )?;
-
-            // skip any data file whose partition data indicates that it can't contain
-            // any data that matches this scan's filter
-            if !expression_evaluator.eval(manifest_entry_context.manifest_entry.data_file())? {
-                return Ok(());
-            }
-
-            // skip any data file whose metrics don't match this scan's filter
-            if !InclusiveMetricsEvaluator::eval(
-                snapshot_bound_predicate,
-                manifest_entry_context.manifest_entry.data_file(),
-                false,
-            )? {
-                return Ok(());
-            }
+        // skip any data file whose metrics don't match this scan's filter
+        if !InclusiveMetricsEvaluator::eval(
+            scan_bound_predicate,
+            manifest_entry_context.manifest_entry.data_file(),
+            false,
+        )? {
+            return Ok(());
         }
-
-        // congratulations! the manifest entry has made its way through the
-        // entire plan without getting filtered out. Build the planned file before
-        // sending so delete-file lookup preserves the original scan timing.
-        planned_file_tx
-            .send(Ok(build_result(manifest_entry_context).await?))
-            .await?;
-
-        Ok(())
     }
 
-    async fn process_delete_manifest_entry(
-        manifest_entry_context: ManifestEntryContext,
-        mut delete_file_ctx_tx: Sender<DeleteFileContext>,
-    ) -> Result<()> {
-        // abort the plan if we encounter a manifest entry that is not for a delete file
-        if manifest_entry_context.manifest_entry.content_type() == DataContentType::Data {
-            return Err(Error::new(
-                ErrorKind::FeatureUnsupported,
-                "Encountered an entry for a data file in a delete manifest",
-            ));
-        }
+    // congratulations! the manifest entry has made its way through the
+    // entire plan without getting filtered out. Build the planned file before
+    // sending so delete-file lookup preserves the original scan timing.
+    planned_file_tx
+        .send(Ok(build_result(manifest_entry_context).await?))
+        .await?;
 
-        if let Some(ref bound_predicates) = manifest_entry_context.bound_predicates {
-            let expression_evaluator_cache =
-                manifest_entry_context.expression_evaluator_cache.as_ref();
+    Ok(())
+}
 
-            let expression_evaluator = expression_evaluator_cache.get(
-                manifest_entry_context.partition_spec_id,
-                &bound_predicates.partition_bound_predicate,
-            )?;
-
-            // skip any data file whose partition data indicates that it can't contain
-            // any data that matches this scan's filter
-            if !expression_evaluator.eval(manifest_entry_context.manifest_entry.data_file())? {
-                return Ok(());
-            }
-        }
-
-        delete_file_ctx_tx
-            .send(DeleteFileContext {
-                manifest_entry: manifest_entry_context.manifest_entry.clone(),
-                partition_spec_id: manifest_entry_context.partition_spec_id,
-                partition_spec: manifest_entry_context.partition_spec.clone(),
-            })
-            .await?;
-
-        Ok(())
+async fn process_delete_manifest_entry(
+    manifest_entry_context: ManifestEntryContext,
+    mut delete_file_ctx_tx: Sender<DeleteFileContext>,
+) -> Result<()> {
+    // abort the plan if we encounter a manifest entry that is not for a delete file
+    if manifest_entry_context.manifest_entry.content_type() == DataContentType::Data {
+        return Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            "Encountered an entry for a data file in a delete manifest",
+        ));
     }
+
+    if let Some(ref bound_predicates) = manifest_entry_context.bound_predicates {
+        let expression_evaluator_cache = manifest_entry_context.expression_evaluator_cache.as_ref();
+
+        let expression_evaluator = expression_evaluator_cache.get(
+            manifest_entry_context.partition_spec_id,
+            &bound_predicates.partition_bound_predicate,
+        )?;
+
+        // skip any data file whose partition data indicates that it can't contain
+        // any data that matches this scan's filter
+        if !expression_evaluator.eval(manifest_entry_context.manifest_entry.data_file())? {
+            return Ok(());
+        }
+    }
+
+    delete_file_ctx_tx
+        .send(DeleteFileContext {
+            manifest_entry: manifest_entry_context.manifest_entry.clone(),
+            partition_spec_id: manifest_entry_context.partition_spec_id,
+            partition_spec: manifest_entry_context.partition_spec.clone(),
+        })
+        .await?;
+
+    Ok(())
 }
 
 pub(crate) struct BoundPredicates {
     partition_bound_predicate: BoundPredicate,
-    snapshot_bound_predicate: BoundPredicate,
+    scan_bound_predicate: BoundPredicate,
 }
 
 #[cfg(test)]
@@ -836,6 +849,12 @@ mod tests {
 
         let table_scan = table.scan().select(["x", "y", "z", "a", "b"]).build();
         assert!(table_scan.is_err());
+    }
+
+    fn resolved_snapshot_id(scan: &TableScan) -> i64 {
+        scan.snapshot()
+            .expect("scan should have a snapshot")
+            .snapshot_id()
     }
 
     #[test]
@@ -1037,7 +1056,7 @@ mod tests {
         let table_scan = table.scan().build().unwrap();
         assert_eq!(
             table.metadata().current_snapshot().unwrap().snapshot_id(),
-            table_scan.snapshot().unwrap().snapshot_id()
+            resolved_snapshot_id(&table_scan)
         );
     }
 
@@ -1058,10 +1077,7 @@ mod tests {
             .snapshot_id(3051729675574597004)
             .build()
             .unwrap();
-        assert_eq!(
-            table_scan.snapshot().unwrap().snapshot_id(),
-            3051729675574597004
-        );
+        assert_eq!(resolved_snapshot_id(&table_scan), 3051729675574597004);
     }
 
     #[test]
@@ -1241,8 +1257,8 @@ mod tests {
                 .build()
                 .unwrap();
             let context = scan.plan_context.as_ref().unwrap();
-            assert_eq!(context.snapshot_schema.schema_id(), 0);
-            assert!(context.snapshot_bound_predicate.is_some());
+            assert_eq!(context.scan_schema.schema_id(), 0);
+            assert!(context.scan_bound_predicate.is_some());
             assert!(
                 table
                     .scan()
@@ -1277,7 +1293,7 @@ mod tests {
         );
         let scan = table.scan().as_of_time(entry.timestamp_ms).build().unwrap();
         assert_eq!(
-            scan.plan_context.as_ref().unwrap().snapshot_schema,
+            scan.plan_context.as_ref().unwrap().scan_schema,
             *table.metadata().current_schema()
         );
 
@@ -1442,7 +1458,7 @@ mod tests {
         let table_scan = table.scan().build().unwrap();
         assert_eq!(table_scan.snapshot(), table.metadata().current_snapshot());
         assert_eq!(
-            table_scan.plan_context.as_ref().unwrap().snapshot_schema,
+            table_scan.plan_context.as_ref().unwrap().scan_schema,
             *table.metadata().current_schema()
         );
     }
@@ -1461,7 +1477,7 @@ mod tests {
             .unwrap();
         assert_eq!(table_scan.snapshot(), Some(snapshot));
         assert_eq!(
-            table_scan.plan_context.as_ref().unwrap().snapshot_schema,
+            table_scan.plan_context.as_ref().unwrap().scan_schema,
             snapshot.schema(table.metadata()).unwrap()
         );
     }
@@ -4521,7 +4537,10 @@ mod tests {
                 tasks.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
             }
             let context = scan.plan_context.as_ref().unwrap();
-            let list = context.get_manifest_list().await.unwrap();
+            let list = scan.manifest_selection.as_ref().unwrap().manifest_lists[0]
+                .load()
+                .await
+                .unwrap();
             let source = list
                 .entries()
                 .iter()
@@ -4639,7 +4658,10 @@ mod tests {
             let snapshot = fixture.table.metadata().current_snapshot().unwrap();
             let scan = fixture.table.scan().build().unwrap();
             let context = scan.plan_context.as_ref().unwrap();
-            let list = context.get_manifest_list().await.unwrap();
+            let list = scan.manifest_selection.as_ref().unwrap().manifest_lists[0]
+                .load()
+                .await
+                .unwrap();
             let manifest = context
                 .manifest_reader
                 .read(&list.entries()[0])
@@ -4704,11 +4726,8 @@ mod tests {
                 .unwrap();
             for cow in [false, true] {
                 let scan = table.scan().build().unwrap();
-                let counts = scan
-                    .plan_context
-                    .as_ref()
-                    .unwrap()
-                    .get_manifest_list()
+                let counts = scan.manifest_selection.as_ref().unwrap().manifest_lists[0]
+                    .load()
                     .await
                     .unwrap();
                 assert_eq!(
