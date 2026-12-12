@@ -101,9 +101,15 @@ pub trait Catalog: Debug + Sync + Send {
     ) -> Result<Table>;
 
     /// Load table from the catalog.
+    ///
+    /// Returns an error of kind [`ErrorKind::TableNotFound`] if the table does
+    /// not exist.
     async fn load_table(&self, table: &TableIdent) -> Result<Table>;
 
-    /// Drop a table from the catalog, or returns error if it doesn't exist.
+    /// Drop a table from the catalog.
+    ///
+    /// Returns an error of kind [`ErrorKind::TableNotFound`] if the table does
+    /// not exist.
     async fn drop_table(&self, table: &TableIdent) -> Result<()>;
 
     /// Drop a table from the catalog and delete the underlying table data.

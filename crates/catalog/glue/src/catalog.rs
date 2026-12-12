@@ -40,7 +40,7 @@ use iceberg::{
 use iceberg_property_macro::Properties;
 use iceberg_storage_opendal::OpenDalStorageFactory;
 
-use crate::error::{from_aws_build_error, from_aws_sdk_error};
+use crate::error::{from_aws_build_error, from_aws_sdk_error, table_not_found};
 use crate::utils::{
     convert_to_database, convert_to_glue_table, convert_to_namespace, create_sdk_config,
     get_default_table_location, get_metadata_location, is_iceberg_table, validate_namespace,
@@ -245,16 +245,20 @@ impl GlueCatalog {
             .name(table_name);
         let builder = with_catalog_id!(builder, self.properties);
 
-        let glue_table_output = builder.send().await.map_err(from_aws_sdk_error)?;
-
-        let glue_table = glue_table_output.table().ok_or_else(|| {
-            Error::new(
-                ErrorKind::TableNotFound,
-                format!(
-                    "Table object for database: {db_name} and table: {table_name} does not exist"
-                ),
-            )
+        let glue_table_output = builder.send().await.map_err(|err| {
+            if err
+                .as_service_error()
+                .map(|e| e.is_entity_not_found_exception())
+                == Some(true)
+            {
+                return table_not_found(&db_name, table_name);
+            }
+            from_aws_sdk_error(err)
         })?;
+
+        let glue_table = glue_table_output
+            .table()
+            .ok_or_else(|| table_not_found(&db_name, table_name))?;
 
         let version_id = glue_table.version_id.clone();
         let metadata_location = get_metadata_location(&glue_table.parameters)?;
@@ -641,6 +645,7 @@ impl Catalog for GlueCatalog {
     /// # Errors
     /// This function may return an error in several scenarios, including:
     /// - Failure to validate the namespace.
+    /// - The table or its namespace does not exist (`TableNotFound`).
     /// - Failure to retrieve the table from the Glue Catalog.
     /// - Absence of metadata location information in the table's properties.
     /// - Issues reading or deserializing the table's metadata file.
@@ -653,11 +658,10 @@ impl Catalog for GlueCatalog {
     ///
     /// # Errors
     /// Returns an error if:
-    /// - The namespace provided in `table` cannot be validated
-    /// or does not exist.
+    /// - The namespace provided in `table` cannot be validated.
+    /// - The table or its namespace does not exist (`TableNotFound`).
     /// - The underlying database client encounters an error while
-    /// attempting to drop the table. This includes scenarios where
-    /// the table does not exist.
+    /// attempting to drop the table.
     /// - Any network or communication error occurs with the database backend.
     async fn drop_table(&self, table: &TableIdent) -> Result<()> {
         let db_name = validate_namespace(table.namespace())?;
@@ -671,7 +675,16 @@ impl Catalog for GlueCatalog {
             .name(table_name);
         let builder = with_catalog_id!(builder, self.properties);
 
-        builder.send().await.map_err(from_aws_sdk_error)?;
+        builder.send().await.map_err(|err| {
+            if err
+                .as_service_error()
+                .map(|e| e.is_entity_not_found_exception())
+                == Some(true)
+            {
+                return table_not_found(&db_name, table_name);
+            }
+            from_aws_sdk_error(err)
+        })?;
 
         Ok(())
     }

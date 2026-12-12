@@ -30,6 +30,15 @@ where T: Debug {
     .with_source(anyhow!("aws sdk error: {error:?}"))
 }
 
+/// The error for a table Glue doesn't have, including one whose database it
+/// doesn't have: Glue reports both as `EntityNotFoundException`.
+pub(crate) fn table_not_found(db_name: &str, table_name: &str) -> Error {
+    Error::new(
+        ErrorKind::TableNotFound,
+        format!("Table object for database: {db_name} and table: {table_name} does not exist"),
+    )
+}
+
 /// Format AWS Build error into iceberg error
 pub(crate) fn from_aws_build_error(error: aws_sdk_glue::error::BuildError) -> Error {
     Error::new(
