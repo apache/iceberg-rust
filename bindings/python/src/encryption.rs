@@ -15,7 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use iceberg::encryption::StandardKeyMetadata;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use bytes::Bytes;
+use futures::executor::block_on;
+use iceberg::encryption::{
+    AesGcmCipher, AesGcmFileRead, AesGcmFileWrite, SecureKey, StandardKeyMetadata,
+};
+use iceberg::io::{FileMetadata, FileRead, FileWrite};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -107,12 +116,258 @@ pub fn encode_standard_key_metadata<'py>(
     Ok(PyBytes::new(py, &metadata.encode().map_err(to_py_err)?))
 }
 
+/// AES-GCM with a 128, 192 or 256-bit key, laid out as `nonce || ciphertext || tag`.
+#[pyclass(frozen, name = "AesGcmCipher", module = "pyiceberg_core.encryption")]
+pub struct PyAesGcmCipher {
+    cipher: AesGcmCipher,
+}
+
+#[pymethods]
+impl PyAesGcmCipher {
+    #[classattr]
+    const NONCE_LENGTH: usize = AesGcmCipher::NONCE_LEN;
+    #[classattr]
+    const TAG_LENGTH: usize = AesGcmCipher::TAG_LEN;
+
+    #[new]
+    fn new(key: &[u8]) -> PyResult<Self> {
+        Ok(Self {
+            cipher: new_cipher(key)?,
+        })
+    }
+
+    /// Encrypt `plaintext` under a random nonce, authenticating `aad` alongside it.
+    #[pyo3(signature = (plaintext, aad=None))]
+    fn encrypt<'py>(
+        &self,
+        py: Python<'py>,
+        plaintext: &[u8],
+        aad: Option<&[u8]>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let ciphertext = self.cipher.encrypt(plaintext, aad).map_err(to_py_err)?;
+        Ok(PyBytes::new(py, &ciphertext))
+    }
+
+    /// Decrypt `ciphertext`, verifying the `aad` it was encrypted with.
+    #[pyo3(signature = (ciphertext, aad=None))]
+    fn decrypt<'py>(
+        &self,
+        py: Python<'py>,
+        ciphertext: &[u8],
+        aad: Option<&[u8]>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let plaintext = self.cipher.decrypt(ciphertext, aad).map_err(to_py_err)?;
+        Ok(PyBytes::new(py, &plaintext))
+    }
+}
+
+/// Encrypt a whole file into an AGS1 stream.
+///
+/// The length of the returned stream is the `file_length` to record in the file's key metadata.
+#[pyfunction]
+#[pyo3(signature = (plaintext, encryption_key, *, aad_prefix=None))]
+pub fn encrypt_ags1<'py>(
+    py: Python<'py>,
+    plaintext: &[u8],
+    encryption_key: &[u8],
+    aad_prefix: Option<&[u8]>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let cipher = Arc::new(new_cipher(encryption_key)?);
+    let stream = BufferWrite::default();
+    let mut writer = AesGcmFileWrite::new(
+        Box::new(stream.clone()),
+        cipher,
+        aad_prefix.unwrap_or_default(),
+    );
+    py.detach(|| {
+        block_on(async {
+            for chunk in plaintext.chunks(1 << 20) {
+                writer.write(Bytes::copy_from_slice(chunk)).await?;
+            }
+            writer.close().await
+        })
+    })
+    .map_err(to_py_err)?;
+
+    Ok(PyBytes::new(py, &stream.take()))
+}
+
+/// Decrypt a whole AGS1 stream, authenticating every block.
+///
+/// `file_length` must come from the file's key metadata: a stream truncated at a block boundary
+/// still authenticates, so only the trusted length exposes it.
+///
+/// # Errors
+///
+/// Raises `ValueError` if `data` is not `file_length` bytes, is not a valid AGS1 stream, or
+/// fails authentication under `encryption_key` and `aad_prefix`.
+#[pyfunction]
+#[pyo3(signature = (data, encryption_key, *, file_length, aad_prefix=None))]
+pub fn decrypt_ags1<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    encryption_key: &[u8],
+    file_length: u64,
+    aad_prefix: Option<&[u8]>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    if data.len() as u64 != file_length {
+        return Err(PyValueError::new_err(format!(
+            "Invalid AGS1 stream: key metadata expects {file_length} bytes, got {}",
+            data.len()
+        )));
+    }
+
+    let cipher = Arc::new(new_cipher(encryption_key)?);
+    let reader = AesGcmFileRead::new(
+        Box::new(BufferRead(Bytes::copy_from_slice(data))),
+        cipher,
+        aad_prefix.unwrap_or_default().into(),
+        file_length,
+    )
+    .map_err(to_py_err)?;
+
+    let plaintext = py
+        .detach(|| block_on(reader.read(0..reader.plaintext_length())))
+        .map_err(to_py_err)?;
+
+    Ok(PyBytes::new(py, &plaintext))
+}
+
+/// Reads plaintext ranges of an AGS1 stream, authenticating only the blocks each read covers.
+#[pyclass(
+    frozen,
+    name = "AesGcmFileReader",
+    module = "pyiceberg_core.encryption"
+)]
+pub struct PyAesGcmFileReader {
+    reader: AesGcmFileRead,
+}
+
+#[pymethods]
+impl PyAesGcmFileReader {
+    /// Reader over `stream`, a seekable binary stream of the encrypted file.
+    ///
+    /// `file_length` must come from the file's key metadata, so a truncated file fails on read.
+    #[new]
+    #[pyo3(signature = (stream, encryption_key, *, file_length, aad_prefix=None))]
+    fn new(
+        stream: Py<PyAny>,
+        encryption_key: &[u8],
+        file_length: u64,
+        aad_prefix: Option<&[u8]>,
+    ) -> PyResult<Self> {
+        let reader = AesGcmFileRead::new(
+            Box::new(StreamRead(Mutex::new(stream))),
+            Arc::new(new_cipher(encryption_key)?),
+            aad_prefix.unwrap_or_default().into(),
+            file_length,
+        )
+        .map_err(to_py_err)?;
+        Ok(Self { reader })
+    }
+
+    #[getter]
+    fn plaintext_length(&self) -> u64 {
+        self.reader.plaintext_length()
+    }
+
+    /// Read and decrypt plaintext bytes `start..end`.
+    ///
+    /// # Errors
+    ///
+    /// Re-raises any exception from `stream`, and raises `ValueError` if the covered blocks are
+    /// missing or fail authentication.
+    fn read<'py>(&self, py: Python<'py>, start: u64, end: u64) -> PyResult<Bound<'py, PyBytes>> {
+        let plaintext = py
+            .detach(|| block_on(self.reader.read(start..end)))
+            .map_err(|e| {
+                match std::error::Error::source(&e).and_then(|s| s.downcast_ref::<PyErr>()) {
+                    Some(stream_err) => stream_err.clone_ref(py),
+                    None => to_py_err(e),
+                }
+            })?;
+        Ok(PyBytes::new(py, &plaintext))
+    }
+}
+
+fn new_cipher(key: &[u8]) -> PyResult<AesGcmCipher> {
+    Ok(AesGcmCipher::new(SecureKey::new(key).map_err(to_py_err)?))
+}
+
+struct BufferRead(Bytes);
+
+#[async_trait::async_trait]
+impl FileRead for BufferRead {
+    async fn read(&self, range: Range<u64>) -> iceberg::Result<Bytes> {
+        if range.end > self.0.len() as u64 {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::DataInvalid,
+                format!("Read range {range:?} exceeds {} bytes", self.0.len()),
+            ));
+        }
+        Ok(self.0.slice(range.start as usize..range.end as usize))
+    }
+}
+
+/// Seeks and reads a Python stream; the lock keeps each seek and read together.
+struct StreamRead(Mutex<Py<PyAny>>);
+
+#[async_trait::async_trait]
+impl FileRead for StreamRead {
+    async fn read(&self, range: Range<u64>) -> iceberg::Result<Bytes> {
+        let stream = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Python::attach(|py| -> PyResult<Bytes> {
+            let stream = stream.bind(py);
+            stream.call_method1("seek", (range.start,))?;
+            let data = stream.call_method1("read", (range.end - range.start,))?;
+            Ok(Bytes::copy_from_slice(data.cast::<PyBytes>()?.as_bytes()))
+        })
+        .map_err(|e| {
+            iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                "Failed to read the encrypted stream",
+            )
+            .with_source(e)
+        })
+    }
+}
+
+/// Collects what `AesGcmFileWrite` writes, which owns the writer it is given.
+#[derive(Clone, Default)]
+struct BufferWrite(Arc<Mutex<Vec<u8>>>);
+
+impl BufferWrite {
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+#[async_trait::async_trait]
+impl FileWrite for BufferWrite {
+    async fn write(&mut self, bs: Bytes) -> iceberg::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(&bs);
+        Ok(())
+    }
+
+    async fn close(&mut self) -> iceberg::Result<FileMetadata> {
+        let size = self.0.lock().unwrap_or_else(PoisonError::into_inner).len();
+        Ok(FileMetadata { size: size as u64 })
+    }
+}
+
 pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let this = PyModule::new(py, "encryption")?;
 
     this.add_class::<PyStandardKeyMetadata>()?;
+    this.add_class::<PyAesGcmCipher>()?;
+    this.add_class::<PyAesGcmFileReader>()?;
     this.add_function(wrap_pyfunction!(decode_standard_key_metadata, &this)?)?;
     this.add_function(wrap_pyfunction!(encode_standard_key_metadata, &this)?)?;
+    this.add_function(wrap_pyfunction!(encrypt_ags1, &this)?)?;
+    this.add_function(wrap_pyfunction!(decrypt_ags1, &this)?)?;
 
     m.add_submodule(&this)?;
     py.import("sys")?
