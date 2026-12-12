@@ -227,6 +227,7 @@ impl GlueCatalog {
     /// # Errors
     /// This function may return an error in several scenarios, including:
     /// - Failure to validate the namespace.
+    /// - The table or its namespace does not exist (`TableNotFound`).
     /// - Failure to retrieve the table from the Glue Catalog.
     /// - Absence of metadata location information in the table's properties.
     /// - Issues reading or deserializing the table's metadata file.

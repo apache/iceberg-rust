@@ -30,8 +30,9 @@ where T: Debug {
     .with_source(anyhow!("aws sdk error: {error:?}"))
 }
 
-/// The error for a table Glue doesn't have, including one whose database it
-/// doesn't have: Glue reports both as `EntityNotFoundException`.
+/// The `TableNotFound` error for a table that Glue doesn't have. Glue reports a
+/// missing database with the same `EntityNotFoundException` as a missing table,
+/// so this covers a missing database too.
 pub(crate) fn table_not_found(db_name: &str, table_name: &str) -> Error {
     Error::new(
         ErrorKind::TableNotFound,

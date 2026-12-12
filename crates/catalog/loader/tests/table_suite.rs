@@ -334,7 +334,7 @@ async fn test_catalog_load_table_missing_errors(#[case] kind: CatalogKind) -> Re
     cleanup_namespace_dyn(catalog.as_ref(), &namespace).await;
     catalog.create_namespace(&namespace, HashMap::new()).await?;
 
-    let table_ident = TableIdent::new(namespace.clone(), "missing".to_string());
+    let table_ident = TableIdent::new(namespace, "missing".to_string());
     let err = catalog.load_table(&table_ident).await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::TableNotFound);
     Ok(())
