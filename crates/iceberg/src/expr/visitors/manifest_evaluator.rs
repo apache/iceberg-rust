@@ -84,7 +84,9 @@ impl ManifestEvaluator {
         match &manifest_file.partitions {
             Some(p) if !p.is_empty() => {
                 let mut evaluator = ManifestFilterVisitor::new(p);
-                visit(&mut evaluator, &self.partition_filter)
+                visit(&mut evaluator, &self.partition_filter).map_err(|e| {
+                    e.with_context("manifest_path", manifest_file.manifest_path.clone())
+                })
             }
             _ => Ok(true),
         }
@@ -1765,10 +1767,13 @@ mod test {
             first_row_id: None,
         };
 
-        // `is_null` reads the summary directly; `eq` goes through `unique_value`.
+        // `is_null` and `eq` read the summary directly; `not_eq` and `not_in` go
+        // through `unique_value`.
         for filter in [
             Reference::new("b").is_null(),
             Reference::new("b").equal_to(Datum::int(1)),
+            Reference::new("b").not_equal_to(Datum::int(1)),
+            Reference::new("b").is_not_in([Datum::int(1), Datum::int(2)]),
         ] {
             let filter = filter.bind(schema.clone(), true).unwrap();
             let err = ManifestEvaluator::builder(filter)
@@ -1780,6 +1785,7 @@ mod test {
                 err.message().contains("1 partition field summaries"),
                 "{err}"
             );
+            assert!(err.to_string().contains("manifest_path: m"), "{err}");
         }
     }
 }
