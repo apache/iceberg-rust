@@ -23,6 +23,8 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use async_trait::async_trait;
 use aws_sdk_glue::operation::create_table::CreateTableError;
+use aws_sdk_glue::operation::delete_table::DeleteTableError;
+use aws_sdk_glue::operation::get_table::GetTableError;
 use aws_sdk_glue::operation::update_table::UpdateTableError;
 use aws_sdk_glue::types::TableInput;
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
@@ -249,12 +251,12 @@ impl GlueCatalog {
         let glue_table_output = builder.send().await.map_err(|err| {
             if err
                 .as_service_error()
-                .map(|e| e.is_entity_not_found_exception())
-                == Some(true)
+                .is_some_and(GetTableError::is_entity_not_found_exception)
             {
-                return table_not_found(&db_name, table_name);
+                table_not_found(&db_name, table_name)
+            } else {
+                from_aws_sdk_error(err)
             }
-            from_aws_sdk_error(err)
         })?;
 
         let glue_table = glue_table_output
@@ -679,12 +681,12 @@ impl Catalog for GlueCatalog {
         builder.send().await.map_err(|err| {
             if err
                 .as_service_error()
-                .map(|e| e.is_entity_not_found_exception())
-                == Some(true)
+                .is_some_and(DeleteTableError::is_entity_not_found_exception)
             {
-                return table_not_found(&db_name, table_name);
+                table_not_found(&db_name, table_name)
+            } else {
+                from_aws_sdk_error(err)
             }
-            from_aws_sdk_error(err)
         })?;
 
         Ok(())
