@@ -499,6 +499,7 @@ impl FileScanTaskReader {
         }
 
         let mut record_batch_transformer = record_batch_transformer_builder.build();
+        record_batch_transformer.validate_schema(record_batch_stream_builder.schema())?;
 
         if let Some(batch_size) = self.batch_size {
             record_batch_stream_builder = record_batch_stream_builder.with_batch_size(batch_size);
