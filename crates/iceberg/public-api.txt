@@ -3542,6 +3542,17 @@ pub fn iceberg::table::TableBuilder::metadata_location<T: core::convert::Into<al
 pub fn iceberg::table::TableBuilder::readonly(self, readonly: bool) -> Self
 pub fn iceberg::table::TableBuilder::runtime(self, runtime: iceberg::Runtime) -> Self
 pub mod iceberg::transaction
+#[non_exhaustive] pub enum iceberg::transaction::SnapshotTarget
+pub iceberg::transaction::SnapshotTarget::Ref(alloc::string::String)
+pub iceberg::transaction::SnapshotTarget::Snapshot(i64)
+impl core::clone::Clone for iceberg::transaction::SnapshotTarget
+pub fn iceberg::transaction::SnapshotTarget::clone(&self) -> iceberg::transaction::SnapshotTarget
+impl core::cmp::Eq for iceberg::transaction::SnapshotTarget
+impl core::cmp::PartialEq for iceberg::transaction::SnapshotTarget
+pub fn iceberg::transaction::SnapshotTarget::eq(&self, other: &iceberg::transaction::SnapshotTarget) -> bool
+impl core::fmt::Debug for iceberg::transaction::SnapshotTarget
+pub fn iceberg::transaction::SnapshotTarget::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for iceberg::transaction::SnapshotTarget
 pub struct iceberg::transaction::ActionCommit
 impl iceberg::transaction::ActionCommit
 pub fn iceberg::transaction::ActionCommit::new(updates: alloc::vec::Vec<iceberg::TableUpdate>, requirements: alloc::vec::Vec<iceberg::TableRequirement>) -> Self
@@ -3570,6 +3581,16 @@ pub fn iceberg::transaction::FastAppendAction::set_snapshot_properties(self, sna
 pub fn iceberg::transaction::FastAppendAction::with_check_duplicate(self, v: bool) -> Self
 impl core::clone::Clone for iceberg::transaction::FastAppendAction
 pub fn iceberg::transaction::FastAppendAction::clone(&self) -> iceberg::transaction::FastAppendAction
+pub struct iceberg::transaction::ManageSnapshotsAction
+impl iceberg::transaction::ManageSnapshotsAction
+pub fn iceberg::transaction::ManageSnapshotsAction::create_tag(self, name: impl core::convert::Into<alloc::string::String>, target: iceberg::transaction::SnapshotTarget) -> Self
+pub fn iceberg::transaction::ManageSnapshotsAction::remove_tag(self, name: impl core::convert::Into<alloc::string::String>) -> Self
+pub fn iceberg::transaction::ManageSnapshotsAction::replace_tag(self, name: impl core::convert::Into<alloc::string::String>, target: iceberg::transaction::SnapshotTarget) -> Self
+pub fn iceberg::transaction::ManageSnapshotsAction::set_max_ref_age_ms(self, name: impl core::convert::Into<alloc::string::String>, max_ref_age_ms: i64) -> Self
+impl core::clone::Clone for iceberg::transaction::ManageSnapshotsAction
+pub fn iceberg::transaction::ManageSnapshotsAction::clone(&self) -> iceberg::transaction::ManageSnapshotsAction
+impl core::fmt::Debug for iceberg::transaction::ManageSnapshotsAction
+pub fn iceberg::transaction::ManageSnapshotsAction::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct iceberg::transaction::ReplaceSortOrderAction
 impl iceberg::transaction::ReplaceSortOrderAction
 pub fn iceberg::transaction::ReplaceSortOrderAction::asc(self, name: &str, null_order: iceberg::spec::NullOrder) -> Self
@@ -3583,6 +3604,7 @@ impl iceberg::transaction::Transaction
 pub async fn iceberg::transaction::Transaction::commit(self, catalog: &dyn iceberg::Catalog) -> iceberg::Result<iceberg::table::Table>
 pub fn iceberg::transaction::Transaction::expire_snapshots(&self) -> iceberg::transaction::ExpireSnapshotsAction
 pub fn iceberg::transaction::Transaction::fast_append(&self) -> iceberg::transaction::FastAppendAction
+pub fn iceberg::transaction::Transaction::manage_snapshots(&self) -> iceberg::transaction::ManageSnapshotsAction
 pub fn iceberg::transaction::Transaction::new(table: &iceberg::table::Table) -> Self
 pub fn iceberg::transaction::Transaction::replace_sort_order(&self) -> iceberg::transaction::ReplaceSortOrderAction
 pub fn iceberg::transaction::Transaction::update_location(&self) -> iceberg::transaction::UpdateLocationAction
