@@ -338,6 +338,12 @@ impl TableMetadata {
         })
     }
 
+    /// Returns all snapshot references (branches and tags) of the table.
+    #[inline]
+    pub fn refs(&self) -> &HashMap<String, SnapshotReference> {
+        &self.refs
+    }
+
     /// Return all sort orders.
     #[inline]
     pub fn sort_orders_iter(&self) -> impl ExactSizeIterator<Item = &SortOrderRef> {
