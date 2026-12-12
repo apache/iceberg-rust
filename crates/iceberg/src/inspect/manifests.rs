@@ -30,7 +30,10 @@ use crate::Result;
 use crate::arrow::schema_to_arrow_schema;
 use crate::error::invalid_data;
 use crate::scan::ArrowRecordBatchStream;
-use crate::spec::{Datum, FieldSummary, ListType, NestedField, PrimitiveType, StructType, Type};
+use crate::spec::{
+    Datum, FieldSummary, ListType, Literal, NestedField, PartitionField, PrimitiveType, StructType,
+    Transform, Type,
+};
 use crate::table::Table;
 
 /// Manifests table.
@@ -197,7 +200,8 @@ impl<'a> ManifestsTable<'a> {
                     &mut partition_summaries,
                     manifest.partitions.as_deref().unwrap_or(&[]),
                     spec_struct,
-                );
+                    spec.fields(),
+                )?;
             }
         }
 
@@ -247,9 +251,14 @@ impl<'a> ManifestsTable<'a> {
         builder: &mut GenericListBuilder<i32, StructBuilder>,
         partitions: &[FieldSummary],
         partition_struct: StructType,
-    ) {
+        spec_fields: &[PartitionField],
+    ) -> Result<()> {
         let partition_summaries_builder = builder.values();
-        for (summary, field) in partitions.iter().zip(partition_struct.fields()) {
+        for ((summary, field), spec_field) in partitions
+            .iter()
+            .zip(partition_struct.fields())
+            .zip(spec_fields)
+        {
             partition_summaries_builder
                 .field_builder::<BooleanBuilder>(0)
                 .unwrap()
@@ -265,11 +274,18 @@ impl<'a> ManifestsTable<'a> {
                 let bound = bound
                     .as_ref()
                     .filter(|_| *field_type != PrimitiveType::Unknown)
-                    .map(|v| {
-                        Datum::try_from_bytes(v, field_type.clone())
-                            .unwrap()
-                            .to_string()
-                    });
+                    .map(|bytes| -> Result<String> {
+                        let datum = Datum::try_from_bytes(bytes, field_type.clone())?;
+                        Ok(match spec_field.transform {
+                            transform @ (Transform::Year
+                            | Transform::Month
+                            | Transform::Day
+                            | Transform::Hour) => transform
+                                .to_human_string(&field.field_type, Some(&Literal::from(datum))),
+                            _ => datum.to_string(),
+                        })
+                    })
+                    .transpose()?;
                 partition_summaries_builder
                     .field_builder::<StringBuilder>(index)
                     .unwrap()
@@ -278,6 +294,7 @@ impl<'a> ManifestsTable<'a> {
             partition_summaries_builder.append(true);
         }
         builder.append(true);
+        Ok(())
     }
 }
 
@@ -289,7 +306,7 @@ mod tests {
     use expect_test::expect;
     use futures::TryStreamExt;
 
-    use crate::spec::TableMetadata;
+    use crate::spec::{Literal, TableMetadata};
     use crate::test_utils::check_record_batches;
     use crate::test_utils::scan::TableTestFixture;
 
@@ -387,6 +404,116 @@ mod tests {
             &["path", "length"],
             Some("path"),
         );
+    }
+
+    #[tokio::test]
+    async fn test_manifests_table_monthly_partition_bounds() {
+        use crate::spec::{
+            FormatVersion, NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder, Struct,
+            TableMetadataBuilder, Transform,
+        };
+        use crate::test_utils::{append_to, data_file};
+
+        let fixture = TableTestFixture::new_empty();
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::required(1, "event_date", PrimitiveType::Date).into(),
+                NestedField::required(2, "region", PrimitiveType::String).into(),
+            ])
+            .build()
+            .unwrap();
+        let spec = PartitionSpec::builder(schema.clone())
+            .add_partition_field("event_date", "event_month", Transform::Month)
+            .unwrap()
+            .add_partition_field("region", "region", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            schema,
+            spec.into_unbound(),
+            SortOrder::unsorted_order(),
+            fixture.table_location,
+            FormatVersion::V2,
+            Default::default(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = fixture.table.with_metadata(Arc::new(metadata)).unwrap();
+        let files = [(360, "east"), (362, "west")].map(|(month, region)| {
+            let mut file = data_file(&table, &format!("{month}.parquet"), 1);
+            file.partition =
+                Struct::from_iter([Some(Literal::int(month)), Some(Literal::string(region))]);
+            file
+        });
+        let table = append_to(&table, files.into()).await;
+        let batches: Vec<_> = table
+            .inspect()
+            .manifests()
+            .scan()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let summaries = batches[0]
+            .column_by_name("partition_summaries")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap()
+            .value(0);
+        let summary = summaries.as_any().downcast_ref::<StructArray>().unwrap();
+        let bounds = ["lower_bound", "upper_bound"].map(|name| {
+            summary
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(bounds, [vec![Some("2000-01"), Some(r#""east""#)], vec![
+            Some("2000-03"),
+            Some(r#""west""#)
+        ],]);
+    }
+
+    #[tokio::test]
+    async fn test_truncated_month_bound_returns_data_invalid() {
+        use crate::ErrorKind;
+        use crate::spec::{
+            FieldSummary, NestedField, PartitionSpec, PrimitiveType, Schema, Transform,
+        };
+
+        let schema = Schema::builder()
+            .with_fields([NestedField::required(1, "event_date", PrimitiveType::Date).into()])
+            .build()
+            .unwrap();
+        let spec = PartitionSpec::builder(schema.clone())
+            .add_partition_field("event_date", "event_month", Transform::Month)
+            .unwrap()
+            .build()
+            .unwrap();
+        let summary = FieldSummary {
+            lower_bound: Some(vec![0x68, 0x01, 0x00].into()),
+            ..Default::default()
+        };
+        let fixture = TableTestFixture::new_empty();
+        let manifests = super::ManifestsTable::new(&fixture.table);
+        let mut builder = manifests.partition_summary_builder().unwrap();
+        let err = manifests
+            .append_partition_summaries(
+                &mut builder,
+                &[summary],
+                spec.partition_type(&schema).unwrap(),
+                spec.fields(),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
     #[tokio::test]
