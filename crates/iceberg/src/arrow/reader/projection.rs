@@ -82,8 +82,10 @@ impl ArrowReader {
         ) -> bool {
             match (file_type, projected_type) {
                 (Some(lhs), Some(rhs)) if lhs == rhs => true,
+                (Some(PrimitiveType::Unknown), Some(_)) => true,
                 (Some(PrimitiveType::Int), Some(PrimitiveType::Long)) => true,
                 (Some(PrimitiveType::Float), Some(PrimitiveType::Double)) => true,
+                (Some(PrimitiveType::Date), Some(PrimitiveType::Timestamp)) => true,
                 // Not a spec type promotion. Migrated files (for example from `add_files`) can
                 // store `TIMESTAMP(NANOS)` under a microsecond field, and `RecordBatchTransformer`
                 // casts them to microseconds.
@@ -221,7 +223,13 @@ impl ArrowReader {
         );
         let iceberg_schema = arrow_schema_to_schema(&projected_arrow_schema)?;
 
+        let mut type_error: Option<Error> = None;
+
         tagged_fields.filter_leaves(|idx, field| {
+            if type_error.is_some() {
+                return false;
+            }
+
             // Variant sub-fields: the parent group carries the field id, not the leaf, and
             // `Type::Variant` is not a primitive, so skip the type-promotion check (matching
             // iceberg-java, which projects the variant group whole with no type check).
@@ -234,26 +242,37 @@ impl ArrowReader {
                 return false;
             };
 
-            let iceberg_field = iceberg_schema_of_task.field_by_id(field_id);
-            let parquet_iceberg_field = iceberg_schema.field_by_id(field_id);
-
-            if iceberg_field.is_none() || parquet_iceberg_field.is_none() {
+            if !leaf_field_id_set.contains(&field_id) {
                 return false;
             }
 
+            let (Some(iceberg_field), Some(parquet_iceberg_field)) = (
+                iceberg_schema_of_task.field_by_id(field_id),
+                iceberg_schema.field_by_id(field_id),
+            ) else {
+                return false;
+            };
+
             if !type_promotion_is_valid(
-                parquet_iceberg_field
-                    .unwrap()
-                    .field_type
-                    .as_primitive_type(),
-                iceberg_field.unwrap().field_type.as_primitive_type(),
+                parquet_iceberg_field.field_type.as_primitive_type(),
+                iceberg_field.field_type.as_primitive_type(),
             ) {
+                type_error = Some(invalid_data!(
+                    "Cannot read column '{}' (field id {field_id}) as {}: incompatible file type {}",
+                    iceberg_field.name,
+                    iceberg_field.field_type,
+                    parquet_iceberg_field.field_type
+                ));
                 return false;
             }
 
             column_map.entry(field_id).or_default().push(idx);
             true
         });
+
+        if let Some(err) = type_error {
+            return Err(err);
+        }
 
         // Schema evolution: New columns may not exist in old Parquet files.
         // We only project existing columns; RecordBatchTransformer adds default/NULL values.
@@ -5554,6 +5573,251 @@ message schema {
                 StructArray::new(table_nested_fields, vec![child], Some(nested_nulls.clone()));
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].columns(), [Arc::new(expected) as ArrayRef]);
+        }
+    }
+
+    #[test]
+    fn test_arrow_projection_mask_rejects_invalid_primitive_type_mismatches() {
+        let parquet = SchemaDescriptor::new(Arc::new(
+            parse_message_type("message schema { required int32 id = 1; optional int64 col = 2; }")
+                .unwrap(),
+        ));
+        let cases = [
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                PrimitiveType::TimestampNs,
+            ),
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                PrimitiveType::TimestamptzNs,
+            ),
+            (DataType::Int64, PrimitiveType::Int),
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                PrimitiveType::Timestamp,
+            ),
+            (DataType::Date32, PrimitiveType::Timestamptz),
+            (DataType::Date32, PrimitiveType::TimestamptzNs),
+            (DataType::Int32, PrimitiveType::Unknown),
+        ];
+
+        for (file_ty, table_ty) in cases {
+            let schema = Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(2, "col", Type::Primitive(table_ty)).into(),
+                ])
+                .build()
+                .unwrap();
+            let arrow = Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int32, false).with_metadata(field_id_meta(1)),
+                Field::new("col", file_ty, true).with_metadata(field_id_meta(2)),
+            ]));
+            for projected in [&[1, 2][..], &[2][..]] {
+                let err = ArrowReader::get_arrow_projection_mask(
+                    projected, &schema, &parquet, &arrow, false,
+                )
+                .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::DataInvalid);
+                let msg = err.to_string();
+                assert!(msg.contains("col") && msg.contains("field id 2"), "{msg}");
+            }
+            let mask =
+                ArrowReader::get_arrow_projection_mask(&[1], &schema, &parquet, &arrow, false)
+                    .unwrap();
+            assert_eq!(mask, ProjectionMask::leaves(&parquet, vec![0]));
+        }
+
+        let nested_schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(
+                    1,
+                    "s",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(2, "ts", Type::Primitive(PrimitiveType::TimestampNs))
+                            .into(),
+                    ])),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+        let nested_parquet = SchemaDescriptor::new(Arc::new(
+            parse_message_type(
+                "message schema { optional group s = 1 { optional int64 ts (TIMESTAMP(MICROS, false)) = 2; } }",
+            )
+            .unwrap(),
+        ));
+        let nested_arrow = Arc::new(parquet_to_arrow_schema(&nested_parquet, None).unwrap());
+        let err = ArrowReader::get_arrow_projection_mask(
+            &[1],
+            &nested_schema,
+            &nested_parquet,
+            &nested_arrow,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(err.to_string().contains("ts") && err.to_string().contains("field id 2"));
+    }
+
+    #[test]
+    fn test_arrow_projection_mask_allows_v3_promotions() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "u", Type::Primitive(PrimitiveType::Unknown)).into(),
+                NestedField::optional(2, "u_i", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(3, "d_ts", Type::Primitive(PrimitiveType::Timestamp)).into(),
+            ])
+            .build()
+            .unwrap();
+        let arrow = Arc::new(ArrowSchema::new(vec![
+            Field::new("u", DataType::Null, true).with_metadata(field_id_meta(1)),
+            Field::new("u_i", DataType::Null, true).with_metadata(field_id_meta(2)),
+            Field::new("d_ts", DataType::Date32, true).with_metadata(field_id_meta(3)),
+        ]));
+        let parquet = SchemaDescriptor::new(Arc::new(
+            parse_message_type(
+                "message schema { optional int32 u = 1; optional int32 u_i = 2; optional int32 d_ts (DATE) = 3; }",
+            )
+            .unwrap(),
+        ));
+        let mask =
+            ArrowReader::get_arrow_projection_mask(&[1, 2, 3], &schema, &parquet, &arrow, false)
+                .unwrap();
+        assert_eq!(mask, ProjectionMask::leaves(&parquet, vec![0, 1, 2]));
+    }
+
+    #[tokio::test]
+    async fn test_read_parquet_preserves_nested_unknown_and_promotes_unknown() {
+        use arrow_array::{Int32Array, NullArray, StructArray};
+        use arrow_buffer::NullBuffer;
+
+        let tmp = TempDir::new().unwrap();
+        let s_fields = Fields::from(vec![
+            Field::new("u", DataType::Null, true).with_metadata(field_id_meta(3)),
+        ]);
+        let file_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(field_id_meta(1)),
+            Field::new("s", DataType::Struct(s_fields.clone()), true)
+                .with_metadata(field_id_meta(2)),
+            Field::new("p", DataType::Null, true).with_metadata(field_id_meta(4)),
+        ]));
+        let s_col = StructArray::new(
+            s_fields,
+            vec![Arc::new(NullArray::new(3)) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let path = write_variant_parquet(
+            file_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20, 30])),
+                Arc::new(s_col),
+                Arc::new(NullArray::new(3)),
+            ],
+            tmp.path().to_str().unwrap(),
+        );
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(
+                        2,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(3, "u", Type::Primitive(PrimitiveType::Unknown))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                    NestedField::optional(4, "p", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let batches = try_read_variant(table_schema, &path, vec![1, 2, 4], None)
+            .await
+            .unwrap();
+        let out_s = batches[0].column(1).as_struct();
+        assert_eq!(
+            (0..out_s.len())
+                .map(|i| out_s.is_valid(i))
+                .collect::<Vec<_>>(),
+            vec![true, false, true]
+        );
+        assert_eq!(out_s.column(0).data_type(), &DataType::Null);
+        assert_eq!(out_s.column(0).logical_null_count(), 3);
+        assert_eq!(batches[0].column(2).data_type(), &DataType::Int32);
+        assert_eq!(batches[0].column(2).null_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_read_parquet_rejects_micros_under_timestamp_ns() {
+        use arrow_array::{Int32Array, TimestampMicrosecondArray};
+
+        for (table_ts, file_tz) in [
+            (PrimitiveType::TimestampNs, None),
+            (PrimitiveType::TimestamptzNs, Some("UTC")),
+        ] {
+            for with_ids in [true, false] {
+                let tmp = TempDir::new().unwrap();
+                let mut id_f = Field::new("id", DataType::Int32, false);
+                let mut ts_f = Field::new(
+                    "ts",
+                    DataType::Timestamp(TimeUnit::Microsecond, file_tz.map(Into::into)),
+                    true,
+                );
+                if with_ids {
+                    id_f = id_f.with_metadata(field_id_meta(1));
+                    ts_f = ts_f.with_metadata(field_id_meta(2));
+                }
+                let file_schema = Arc::new(ArrowSchema::new(vec![id_f, ts_f]));
+                let ts_col =
+                    TimestampMicrosecondArray::from(vec![Some(1_000_000), Some(2_000_000)])
+                        .with_timezone_opt(file_tz);
+                let path = write_variant_parquet(
+                    file_schema,
+                    vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(ts_col)],
+                    tmp.path().to_str().unwrap(),
+                );
+
+                let table_schema = Arc::new(
+                    Schema::builder()
+                        .with_fields(vec![
+                            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
+                                .into(),
+                            NestedField::optional(2, "ts", Type::Primitive(table_ts.clone()))
+                                .into(),
+                        ])
+                        .build()
+                        .unwrap(),
+                );
+                let mapping = (!with_ids).then(|| {
+                    Arc::new(NameMapping::new(vec![
+                        MappedField::new(Some(1), vec!["id".to_string()], vec![]),
+                        MappedField::new(Some(2), vec!["ts".to_string()], vec![]),
+                    ]))
+                });
+
+                for projected in [vec![1, 2], vec![2]] {
+                    let err =
+                        try_read_variant(table_schema.clone(), &path, projected, mapping.clone())
+                            .await
+                            .unwrap_err();
+                    assert_eq!(err.kind(), ErrorKind::DataInvalid);
+                }
+                let batches = try_read_variant(table_schema, &path, vec![1], mapping)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    batches[0]
+                        .column(0)
+                        .as_primitive::<arrow_array::types::Int32Type>()
+                        .values(),
+                    &[1, 2]
+                );
+            }
         }
     }
 }
