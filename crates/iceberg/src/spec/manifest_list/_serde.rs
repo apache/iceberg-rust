@@ -126,14 +126,20 @@ impl TryFrom<super::ManifestList> for ManifestListV1 {
     }
 }
 
+// The count fields are read under both names: the `*_data_files_count` names that older
+// writers and this crate use for V1, and the `*_files_count` names of the spec, which Java
+// writes since Iceberg 1.5.0 (see the note on `ManifestFileV2` below).
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct ManifestFileV1 {
     pub manifest_path: String,
     pub manifest_length: i64,
     pub partition_spec_id: i32,
     pub added_snapshot_id: i64,
+    #[serde(alias = "added_files_count")]
     pub added_data_files_count: Option<i32>,
+    #[serde(alias = "existing_files_count")]
     pub existing_data_files_count: Option<i32>,
+    #[serde(alias = "deleted_files_count")]
     pub deleted_data_files_count: Option<i32>,
     pub added_rows_count: Option<i64>,
     pub existing_rows_count: Option<i64>,
