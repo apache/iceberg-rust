@@ -22,7 +22,7 @@ use crate::Result;
 use crate::error::invalid_data;
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::{BoundPredicate, BoundReference};
-use crate::spec::{DataFile, Datum, PrimitiveType, Type};
+use crate::spec::{DataFile, Datum};
 
 #[allow(dead_code)]
 const ROWS_MUST_MATCH: Result<bool> = Ok(true);
@@ -113,10 +113,7 @@ impl<'a> StrictMetricsEvaluator<'a> {
         let field = reference.field();
         match self.nan_count(field.id) {
             Some(&nan_count) => nan_count > 0,
-            None => matches!(
-                *field.field_type,
-                Type::Primitive(PrimitiveType::Float | PrimitiveType::Double)
-            ),
+            None => field.field_type.is_floating_type(),
         }
     }
 
