@@ -61,8 +61,9 @@ impl ArrowReader {
             Some(map) => map,
             // No embedded field IDs and no name mapping: position-based fallback
             None if use_position_fallback => build_fallback_field_id_map(parquet_schema),
-            // No embedded field IDs, but a name mapping assigned them to the Arrow
-            // schema: resolve columns through the mapped Arrow field-id metadata
+            // No complete set of embedded field IDs: resolve columns through the
+            // field-id metadata on the Arrow schema, which a name mapping or the
+            // file itself provides
             None => build_field_id_map_from_arrow_schema(arrow_schema),
         };
 

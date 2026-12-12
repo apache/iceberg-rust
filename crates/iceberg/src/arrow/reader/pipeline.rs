@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use arrow_schema::{DataType, Field};
+use arrow_schema::{DataType, Field, Fields};
 use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::{
@@ -63,7 +63,7 @@ use crate::spec::{Datum, PartitionSpec, Struct};
 use crate::{Error, ErrorKind};
 
 /// Returns true if any field, at any depth, carries a Parquet field id.
-fn fields_have_field_ids(fields: &arrow_schema::Fields) -> bool {
+fn fields_have_field_ids(fields: &Fields) -> bool {
     fields.iter().any(|field| field_has_field_id(field))
 }
 
@@ -222,7 +222,7 @@ impl FileScanTaskReader {
         // Check if Parquet file has embedded field IDs. The file has none only when no field
         // at any depth carries one.
         // Corresponds to Java's ParquetSchemaUtil.hasIds()
-        // Reference: parquet/src/main/java/org/apache/iceberg/parquet/ParquetSchemaUtil.java:118
+        // https://github.com/apache/iceberg/blob/9203eaff9eb97fef9d1f5a3ef4460e8453adaed9/parquet/src/main/java/org/apache/iceberg/parquet/ParquetSchemaUtil.java#L281-L283
         let missing_field_ids = !arrow_metadata.schema().fields().is_empty()
             && !fields_have_field_ids(arrow_metadata.schema().fields());
 
@@ -5152,6 +5152,65 @@ mod tests {
                 0,
                 "a read was left in flight where the scan stopped polling"
             );
+        }
+    }
+
+    #[test]
+    fn test_fields_have_field_ids_at_any_depth() {
+        use super::fields_have_field_ids;
+
+        let with_id = |name: &str, data_type: DataType| {
+            Field::new(name, data_type, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )]))
+        };
+        let without_id = |name: &str, data_type: DataType| Field::new(name, data_type, true);
+        let entries = DataType::Struct(
+            vec![
+                Field::new("key", DataType::Utf8, false),
+                with_id("value", DataType::Int32),
+            ]
+            .into(),
+        );
+
+        let cases = [
+            ("no ids", vec![without_id("a", DataType::Int32)], false),
+            (
+                "id after a field without one",
+                vec![
+                    without_id("a", DataType::Int32),
+                    with_id("b", DataType::Int32),
+                ],
+                true,
+            ),
+            (
+                "id on a struct child",
+                vec![without_id(
+                    "s",
+                    DataType::Struct(vec![with_id("x", DataType::Int32)].into()),
+                )],
+                true,
+            ),
+            (
+                "id on a list element",
+                vec![without_id(
+                    "l",
+                    DataType::List(Arc::new(with_id("element", DataType::Int32))),
+                )],
+                true,
+            ),
+            (
+                "id on a map value",
+                vec![without_id(
+                    "m",
+                    DataType::Map(Arc::new(Field::new("key_value", entries, false)), false),
+                )],
+                true,
+            ),
+        ];
+        for (case, fields, expected) in cases {
+            assert_eq!(fields_have_field_ids(&fields.into()), expected, "{case}");
         }
     }
 }
