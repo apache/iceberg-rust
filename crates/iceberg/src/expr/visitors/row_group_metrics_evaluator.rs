@@ -20,10 +20,13 @@
 use std::collections::HashMap;
 
 use fnv::FnvHashSet;
-use parquet::file::metadata::RowGroupMetaData;
+use parquet::basic::TimeUnit;
+use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 
-use crate::arrow::{get_parquet_stat_max_as_datum, get_parquet_stat_min_as_datum};
+use crate::arrow::{
+    get_parquet_stat_max_as_datum, get_parquet_stat_min_as_datum, parquet_timestamp_unit,
+};
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::{BoundPredicate, BoundReference};
 use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType, Schema};
@@ -71,13 +74,15 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         visit(&mut evaluator, filter)
     }
 
-    fn stats_for_field_id(&self, field_id: i32) -> Option<&Statistics> {
+    fn column_for_field_id(&self, field_id: i32) -> Option<&ColumnChunkMetaData> {
         let parquet_column_index = *self
             .iceberg_field_id_to_parquet_column_index
             .get(&field_id)?;
-        self.row_group_metadata
-            .column(parquet_column_index)
-            .statistics()
+        Some(self.row_group_metadata.column(parquet_column_index))
+    }
+
+    fn stats_for_field_id(&self, field_id: i32) -> Option<&Statistics> {
+        self.column_for_field_id(field_id)?.statistics()
     }
 
     fn null_count(&self, field_id: i32) -> Option<u64> {
@@ -106,8 +111,11 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
     fn stats_and_type_for_field_id(
         &self,
         field_id: i32,
-    ) -> Result<Option<(&Statistics, PrimitiveType)>> {
-        let Some(stats) = self.stats_for_field_id(field_id) else {
+    ) -> Result<Option<(&Statistics, PrimitiveType, Option<TimeUnit>)>> {
+        let Some(column) = self.column_for_field_id(field_id) else {
+            return Ok(None);
+        };
+        let Some(stats) = column.statistics() else {
             // No statistics for column
             return Ok(None);
         };
@@ -132,23 +140,31 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
             ));
         };
 
-        Ok(Some((stats, primitive_type.clone())))
+        Ok(Some((
+            stats,
+            primitive_type.clone(),
+            parquet_timestamp_unit(column.column_descr()),
+        )))
     }
 
     fn min_value(&self, field_id: i32) -> Result<Option<Datum>> {
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
+        let Some((stats, primitive_type, timestamp_unit)) =
+            self.stats_and_type_for_field_id(field_id)?
+        else {
             return Ok(None);
         };
 
-        get_parquet_stat_min_as_datum(&primitive_type, stats)
+        get_parquet_stat_min_as_datum(&primitive_type, stats, timestamp_unit)
     }
 
     fn max_value(&self, field_id: i32) -> Result<Option<Datum>> {
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
+        let Some((stats, primitive_type, timestamp_unit)) =
+            self.stats_and_type_for_field_id(field_id)?
+        else {
             return Ok(None);
         };
 
-        get_parquet_stat_max_as_datum(&primitive_type, stats)
+        get_parquet_stat_max_as_datum(&primitive_type, stats, timestamp_unit)
     }
 
     fn visit_inequality(
@@ -310,11 +326,7 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             return ROW_GROUP_CANT_MATCH;
         }
 
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
-            return ROW_GROUP_MIGHT_MATCH;
-        };
-
-        if let Some(lower_bound) = get_parquet_stat_min_as_datum(&primitive_type, stats)? {
+        if let Some(lower_bound) = self.min_value(field_id)? {
             if lower_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -324,7 +336,7 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             }
         }
 
-        if let Some(upper_bound) = get_parquet_stat_max_as_datum(&primitive_type, stats)? {
+        if let Some(upper_bound) = self.max_value(field_id)? {
             if upper_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -368,11 +380,7 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             ));
         };
 
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
-            return ROW_GROUP_MIGHT_MATCH;
-        };
-
-        if let Some(lower_bound) = get_parquet_stat_min_as_datum(&primitive_type, stats)? {
+        if let Some(lower_bound) = self.min_value(field_id)? {
             let PrimitiveLiteral::String(lower_bound) = lower_bound.literal() else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -390,7 +398,7 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             }
         }
 
-        if let Some(upper_bound) = get_parquet_stat_max_as_datum(&primitive_type, stats)? {
+        if let Some(upper_bound) = self.max_value(field_id)? {
             let PrimitiveLiteral::String(upper_bound) = upper_bound.literal() else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -497,11 +505,8 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             return ROW_GROUP_MIGHT_MATCH;
         }
 
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
-            return ROW_GROUP_MIGHT_MATCH;
-        };
-        let lower_bound = get_parquet_stat_min_as_datum(&primitive_type, stats)?;
-        let upper_bound = get_parquet_stat_max_as_datum(&primitive_type, stats)?;
+        let lower_bound = self.min_value(field_id)?;
+        let upper_bound = self.max_value(field_id)?;
 
         // A NaN bound is unreliable on that side only. Drop it to unbounded
         // so a valid bound can still prune. See InclusiveMetricsEvaluator.
@@ -2094,6 +2099,165 @@ mod tests {
         )?;
 
         assert!(result);
+        Ok(())
+    }
+
+    #[test]
+    fn eval_timestamp_bounds_across_parquet_units() -> Result<()> {
+        use parquet::basic::{TimeUnit as ParquetTimeUnit, TimestampType};
+
+        use crate::spec::PrimitiveLiteral;
+
+        let eval_ts = |primitive_type: PrimitiveType,
+                       parquet_unit: ParquetTimeUnit,
+                       min: i64,
+                       max: i64,
+                       predicate: Predicate|
+         -> Result<bool> {
+            let is_adjusted_to_u_t_c = matches!(
+                primitive_type,
+                PrimitiveType::Timestamptz | PrimitiveType::TimestamptzNs
+            );
+            let field = Arc::new(
+                parquetSchemaType::primitive_type_builder("ts", ParquetPhysicalType::INT64)
+                    .with_id(Some(1))
+                    .with_logical_type(Some(ParquetLogicalType::Timestamp(TimestampType {
+                        is_adjusted_to_u_t_c,
+                        unit: parquet_unit,
+                    })))
+                    .build()?,
+            );
+            let group_type = Arc::new(
+                parquetSchemaType::group_type_builder("all")
+                    .with_fields(vec![field])
+                    .build()?,
+            );
+            let schema_descriptor = Arc::new(SchemaDescriptor::new(group_type));
+            let col_meta = ColumnChunkMetaData::builder(schema_descriptor.column(0))
+                .set_num_values(10)
+                .set_statistics(Statistics::int64(
+                    Some(min),
+                    Some(max),
+                    None,
+                    Some(0),
+                    false,
+                ))
+                .build()?;
+            let row_group_metadata = RowGroupMetaData::builder(schema_descriptor)
+                .set_num_rows(10)
+                .set_column_metadata(vec![col_meta])
+                .build()?;
+
+            let iceberg_schema = Arc::new(
+                Schema::builder()
+                    .with_fields([Arc::new(NestedField::required(
+                        1,
+                        "ts",
+                        Type::Primitive(primitive_type),
+                    ))])
+                    .build()?,
+            );
+            let field_id_map = HashMap::from([(1, 0)]);
+            let bound = predicate.bind(iceberg_schema.clone(), true)?;
+            RowGroupMetricsEvaluator::eval(
+                &bound,
+                &row_group_metadata,
+                &field_id_map,
+                iceberg_schema.as_ref(),
+            )
+        };
+
+        for ns_type in [PrimitiveType::TimestampNs, PrimitiveType::TimestamptzNs] {
+            let ns = |v| Datum::new(ns_type.clone(), PrimitiveLiteral::Long(v));
+            // MILLIS -> ns (×1_000_000)
+            assert!(eval_ts(
+                ns_type.clone(),
+                ParquetTimeUnit::MILLIS,
+                -1_500,
+                2_000,
+                Reference::new("ts").equal_to(ns(2_000_000_000))
+            )?);
+            assert!(!eval_ts(
+                ns_type.clone(),
+                ParquetTimeUnit::MILLIS,
+                -1_500,
+                2_000,
+                Reference::new("ts").greater_than(ns(2_000_000_000))
+            )?);
+            assert!(!eval_ts(
+                ns_type.clone(),
+                ParquetTimeUnit::MILLIS,
+                -1_500,
+                2_000,
+                Reference::new("ts").less_than(ns(-1_500_000_000))
+            )?);
+            // One-sided overflow on max (9_223_372_036_855 ms overflows i64 ns):
+            // max bound is dropped (keeps > i64::MAX - 1), min bound (0) still prunes < 0.
+            assert!(eval_ts(
+                ns_type.clone(),
+                ParquetTimeUnit::MILLIS,
+                0,
+                9_223_372_036_855,
+                Reference::new("ts").greater_than(ns(i64::MAX - 1))
+            )?);
+            assert!(!eval_ts(
+                ns_type.clone(),
+                ParquetTimeUnit::MILLIS,
+                0,
+                9_223_372_036_855,
+                Reference::new("ts").less_than(ns(0))
+            )?);
+
+            // MICROS -> ns (×1_000)
+            assert!(eval_ts(
+                ns_type.clone(),
+                ParquetTimeUnit::MICROS,
+                -1_500,
+                2_000,
+                Reference::new("ts").equal_to(ns(2_000_000))
+            )?);
+            assert!(!eval_ts(
+                ns_type.clone(),
+                ParquetTimeUnit::MICROS,
+                -1_500,
+                2_000,
+                Reference::new("ts").greater_than(ns(2_000_000))
+            )?);
+            assert!(!eval_ts(
+                ns_type.clone(),
+                ParquetTimeUnit::MICROS,
+                -1_500,
+                2_000,
+                Reference::new("ts").less_than(ns(-1_500_000))
+            )?);
+            assert!(eval_ts(
+                ns_type.clone(),
+                ParquetTimeUnit::MICROS,
+                0,
+                i64::MAX,
+                Reference::new("ts").greater_than(ns(i64::MAX - 1))
+            )?);
+        }
+
+        // NANOS under Timestamp / Timestamptz: narrowing drops bounds, never prunes.
+        for us_type in [PrimitiveType::Timestamp, PrimitiveType::Timestamptz] {
+            let us = |v| Datum::new(us_type.clone(), PrimitiveLiteral::Long(v));
+            assert!(eval_ts(
+                us_type.clone(),
+                ParquetTimeUnit::NANOS,
+                1_000_000,
+                2_000_000,
+                Reference::new("ts").equal_to(us(9_999_999))
+            )?);
+            assert!(eval_ts(
+                us_type.clone(),
+                ParquetTimeUnit::NANOS,
+                1_000_000,
+                2_000_000,
+                Reference::new("ts").less_than(us(-9_999_999))
+            )?);
+        }
+
         Ok(())
     }
 
