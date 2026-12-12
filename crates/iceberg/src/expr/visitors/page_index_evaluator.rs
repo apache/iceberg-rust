@@ -528,21 +528,24 @@ impl<'a> PageIndexEvaluator<'a> {
                 field_type.clone(),
                 PrimitiveLiteral::Int128(i128::from(val)),
             ),
-            _ => Datum::int(val)
-                .promote_to(field_type)
-                .unwrap_or_else(|| Datum::new(field_type.clone(), PrimitiveLiteral::Int(val))),
+            _ => {
+                let literal = PrimitiveLiteral::Int(val);
+                Datum::new(
+                    field_type.clone(),
+                    literal.promote_to(field_type).unwrap_or(literal),
+                )
+            }
         }
     }
 
     /// Converts a `FLOAT` page bound into a [`Datum`] according to the field's
     /// primitive type, widening it for a `float` -> `double` promotion.
     fn float_bound_to_datum(field_type: &PrimitiveType, val: f32) -> Datum {
-        Datum::float(val).promote_to(field_type).unwrap_or_else(|| {
-            Datum::new(
-                field_type.clone(),
-                PrimitiveLiteral::Float(OrderedFloat::from(val)),
-            )
-        })
+        let literal = PrimitiveLiteral::Float(OrderedFloat::from(val));
+        Datum::new(
+            field_type.clone(),
+            literal.promote_to(field_type).unwrap_or(literal),
+        )
     }
 
     /// Drops both bounds of a page if either is NaN. Legacy writers may store
