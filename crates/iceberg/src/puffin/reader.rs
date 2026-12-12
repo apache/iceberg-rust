@@ -20,6 +20,7 @@ use tokio::sync::OnceCell;
 use super::validate_puffin_compression;
 use crate::Result;
 use crate::encryption::EncryptedInputFile;
+use crate::error::invalid_data;
 use crate::io::{FileRead, InputFile};
 use crate::puffin::blob::Blob;
 use crate::puffin::metadata::{BlobMetadata, FileMetadata};
@@ -70,7 +71,18 @@ impl PuffinReader {
         validate_puffin_compression(blob_metadata.compression_codec)?;
 
         let start = blob_metadata.offset;
-        let end = start + blob_metadata.length;
+        let end = start.checked_add(blob_metadata.length).ok_or_else(|| {
+            invalid_data!(
+                "Blob range overflows u64: offset {start}, length {}",
+                blob_metadata.length
+            )
+        })?;
+        if end > self.file_length {
+            return Err(invalid_data!(
+                "Blob range {start}..{end} exceeds file length {}",
+                self.file_length
+            ));
+        }
         let bytes = self.file_read.read(start..end).await?;
         let data = blob_metadata.compression_codec.decompress(bytes.to_vec())?;
 
@@ -176,6 +188,85 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("is not supported for Puffin files")
+        );
+    }
+
+    fn test_blob_metadata(offset: u64, length: u64) -> BlobMetadata {
+        BlobMetadata {
+            r#type: "test-type".to_string(),
+            fields: vec![1],
+            snapshot_id: 1,
+            sequence_number: 1,
+            offset,
+            length,
+            compression_codec: CompressionCodec::None,
+            properties: HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_blob_offset_length_overflow_returns_error() {
+        let reader = PuffinReader::new(java_uncompressed_metric_input_file())
+            .await
+            .unwrap();
+
+        for (offset, length) in [(u64::MAX, 1), (10, u64::MAX - 5)] {
+            let err = reader
+                .blob(&test_blob_metadata(offset, length))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+            assert_eq!(
+                err.message(),
+                format!("Blob range overflows u64: offset {offset}, length {length}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_blob_range_at_file_length_boundary() {
+        let input_file = java_uncompressed_metric_input_file();
+        let file_length = input_file.metadata().await.unwrap().size;
+        let reader = PuffinReader::new(input_file).await.unwrap();
+
+        let exact_length = file_length - 4;
+        let blob = reader
+            .blob(&test_blob_metadata(4, exact_length))
+            .await
+            .unwrap();
+        assert_eq!(blob.data.len() as u64, exact_length);
+
+        let err = reader
+            .blob(&test_blob_metadata(4, exact_length + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            format!(
+                "Blob range 4..{} exceeds file length {file_length}",
+                file_length + 1
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_blob_range_exceeding_file_length_returns_error() {
+        let input_file = java_uncompressed_metric_input_file();
+        let file_length = input_file.metadata().await.unwrap().size;
+        let reader = PuffinReader::new(input_file).await.unwrap();
+
+        let err = reader
+            .blob(&test_blob_metadata(4, file_length))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            format!(
+                "Blob range 4..{} exceeds file length {file_length}",
+                4 + file_length
+            )
         );
     }
 }
