@@ -40,7 +40,6 @@ use crate::spec::{
     LIST_FIELD_NAME, MAP_KEY_FIELD_NAME, MAP_VALUE_FIELD_NAME, MappedField, NameMapping,
     NestedField, PrimitiveType, Schema, Type,
 };
-use crate::{Error, ErrorKind};
 
 impl ArrowReader {
     pub(super) fn build_field_id_set_and_map(
@@ -110,18 +109,6 @@ impl ArrowReader {
         }
 
         if use_fallback {
-            // Position-based projection selects whole top-level columns without checking a
-            // variant's storage layout.
-            for field_id in field_ids {
-                if let Some(field) = iceberg_schema_of_task.field_by_id(*field_id)
-                    && type_contains_variant(&field.field_type)
-                {
-                    return Err(Error::new(
-                        ErrorKind::FeatureUnsupported,
-                        "Reading variant columns from Parquet files without field ids is not supported yet",
-                    ));
-                }
-            }
             // Position-based projection necessary because file lacks embedded field IDs
             Self::get_arrow_projection_mask_fallback(field_ids, parquet_schema)
         } else {
@@ -462,23 +449,6 @@ impl ArrowReader {
         } else {
             Ok(ProjectionMask::roots(parquet_schema, root_indices))
         }
-    }
-}
-
-/// Whether `field_type` is, or transitively contains, a variant type.
-fn type_contains_variant(field_type: &Type) -> bool {
-    match field_type {
-        Type::Variant(_) => true,
-        Type::Struct(s) => s
-            .fields()
-            .iter()
-            .any(|f| type_contains_variant(&f.field_type)),
-        Type::List(l) => type_contains_variant(&l.element_field.field_type),
-        Type::Map(m) => {
-            type_contains_variant(&m.key_field.field_type)
-                || type_contains_variant(&m.value_field.field_type)
-        }
-        Type::Primitive(_) => false,
     }
 }
 
@@ -3911,7 +3881,7 @@ message schema {
     }
 
     #[tokio::test]
-    async fn test_read_variant_without_field_ids_is_rejected() {
+    async fn test_read_variant_without_field_ids() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap();
         let path = write_top_level_variant_as(
@@ -3920,14 +3890,234 @@ message schema {
             Field::new("v", DataType::Struct(variant_arrow_fields()), false),
         );
 
+        for project_field_ids in [vec![1, 2], vec![2, 1]] {
+            let batches = read_variant(top_level_variant_schema(), &path, project_field_ids).await;
+            assert_id_values(batches[0].column_by_name("id").unwrap());
+            assert_top_level_variant(&batches[0]);
+        }
+    }
+
+    /// List elements and map values are matched by position, not field id, so a variant inside
+    /// a top-level list or map reads its values on this path.
+    #[tokio::test]
+    async fn test_read_variant_in_list_without_field_ids() {
+        use arrow_array::{Int32Array, ListArray};
+        use arrow_buffer::OffsetBuffer;
+
+        use crate::spec::ListType;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(
+                        2,
+                        "l",
+                        Type::List(ListType::new(
+                            NestedField::list_element(3, Type::Variant(VariantType), true).into(),
+                        )),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let element_field = Arc::new(Field::new(
+            "element",
+            DataType::Struct(variant_arrow_fields()),
+            false,
+        ));
+        let list = Arc::new(ListArray::new(
+            element_field.clone(),
+            OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+            variant_struct_array(),
+            None,
+        )) as ArrayRef;
+        let path = write_variant_parquet(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("l", DataType::List(element_field), false),
+            ])),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef, list],
+            dir,
+        );
+
+        for project_field_ids in [vec![1, 2], vec![2, 1]] {
+            let batches = read_variant(schema.clone(), &path, project_field_ids).await;
+            assert_id_values(batches[0].column_by_name("id").unwrap());
+            let list = batches[0].column_by_name("l").unwrap().as_list::<i32>();
+            let DataType::List(element_field) = list.data_type() else {
+                unreachable!()
+            };
+            assert_variant(element_field, list.values());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_variant_in_map_without_field_ids() {
+        use arrow_array::{Int32Array, MapArray, StructArray};
+        use arrow_buffer::OffsetBuffer;
+
+        use crate::spec::MapType;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(
+                        2,
+                        "m",
+                        Type::Map(MapType::new(
+                            NestedField::map_key_element(3, Type::Primitive(PrimitiveType::String))
+                                .into(),
+                            NestedField::map_value_element(4, Type::Variant(VariantType), true)
+                                .into(),
+                        )),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let entry_fields = Fields::from(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Struct(variant_arrow_fields()), false),
+        ]);
+        let entries_field = Arc::new(Field::new(
+            "key_value",
+            DataType::Struct(entry_fields.clone()),
+            false,
+        ));
+        let entries = StructArray::new(
+            entry_fields,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef,
+                variant_struct_array(),
+            ],
+            None,
+        );
+        let map = Arc::new(MapArray::new(
+            entries_field.clone(),
+            OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+            entries,
+            None,
+            false,
+        )) as ArrayRef;
+        let path = write_variant_parquet(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("m", DataType::Map(entries_field, false), false),
+            ])),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef, map],
+            dir,
+        );
+
+        for project_field_ids in [vec![1, 2], vec![2, 1]] {
+            let batches = read_variant(schema.clone(), &path, project_field_ids).await;
+            assert_id_values(batches[0].column_by_name("id").unwrap());
+            let map = batches[0].column_by_name("m").unwrap().as_map();
+            let DataType::Struct(entry_fields) = map.entries().data_type() else {
+                unreachable!()
+            };
+            assert_variant(&entry_fields[1], map.values());
+        }
+    }
+
+    /// Only top-level columns get fallback ids, so a variant inside a struct reads as null, as
+    /// every other struct field does on this path.
+    #[tokio::test]
+    async fn test_read_variant_nested_in_struct_without_field_ids_reads_null() {
+        use arrow_array::{StructArray, new_null_array};
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "nested",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(2, "payload", Type::Variant(VariantType)).into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let file_fields = Fields::from(vec![Field::new(
+            "payload",
+            DataType::Struct(variant_arrow_fields()),
+            false,
+        )]);
+        let nested = Arc::new(StructArray::new(
+            file_fields.clone(),
+            vec![variant_struct_array()],
+            None,
+        )) as ArrayRef;
+        let path = write_variant_parquet(
+            Arc::new(ArrowSchema::new(vec![Field::new(
+                "nested",
+                DataType::Struct(file_fields),
+                false,
+            )])),
+            vec![nested],
+            dir,
+        );
+
+        let batches = read_variant(schema.clone(), &path, vec![1]).await;
+        let table = crate::arrow::schema_to_arrow_schema(&schema).unwrap();
+        let DataType::Struct(table_fields) = table.field(0).data_type() else {
+            unreachable!()
+        };
+        let expected = Arc::new(StructArray::new(
+            table_fields.clone(),
+            vec![new_null_array(table_fields[0].data_type(), 3)],
+            None,
+        )) as ArrayRef;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].columns(), [expected]);
+    }
+
+    #[tokio::test]
+    async fn test_read_variant_without_field_ids_rejects_invalid_storage() {
+        use arrow_array::{BinaryArray, Int32Array, StructArray};
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let storage = Fields::from(vec![
+            Field::new("metadata", DataType::Int32, false),
+            Field::new("value", DataType::Binary, false),
+        ]);
+        let variant = Arc::new(StructArray::new(
+            storage.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(BinaryArray::from(VARIANT_VALUE.to_vec())) as ArrayRef,
+            ],
+            None,
+        )) as ArrayRef;
+        let path = write_variant_parquet(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("v", DataType::Struct(storage), false),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+                variant,
+            ],
+            dir,
+        );
+
         let err = try_read_variant(top_level_variant_schema(), &path, vec![1, 2], None)
             .await
             .unwrap_err();
         assert_eq!(
             (err.kind(), err.message()),
             (
-                ErrorKind::FeatureUnsupported,
-                "Reading variant columns from Parquet files without field ids is not supported yet"
+                ErrorKind::DataInvalid,
+                "Variant column `v` (field id 2) has a non-binary `metadata` field: Int32"
             )
         );
     }
