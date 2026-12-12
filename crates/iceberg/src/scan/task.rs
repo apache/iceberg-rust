@@ -381,7 +381,9 @@ pub struct FileScanTaskDeleteFile {
     file_path: String,
 
     /// The total size of the delete file in bytes. Tasks planned from manifest entries carry
-    /// the recorded size. An externally constructed task may pass `None` when the size is
+    /// the recorded size, unless the scan was built with
+    /// [`TableScanBuilder::with_ignore_delete_file_sizes`](crate::scan::TableScanBuilder::with_ignore_delete_file_sizes).
+    /// An externally constructed task may pass `None` when the size is
     /// unavailable or the recorded size can't be trusted, such as position delete files
     /// rewritten by `rewrite_table_path` before Iceberg Java 1.12.0
     /// (<https://github.com/apache/iceberg/issues/12554>). The Parquet delete-file loader then
@@ -781,6 +783,10 @@ impl FileScanTaskDeleteFile {
     /// Returns the key metadata for the encrypted delete file.
     pub fn key_metadata(&self) -> Option<&[u8]> {
         self.key_metadata.as_deref()
+    }
+
+    pub(crate) fn clear_file_size_in_bytes(&mut self) {
+        self.file_size_in_bytes = None;
     }
 
     fn is_deletion_vector(&self) -> bool {

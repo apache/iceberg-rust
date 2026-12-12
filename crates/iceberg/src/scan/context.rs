@@ -280,6 +280,9 @@ pub(crate) struct PlanContext {
 
     /// Field ids whose column statistics each [`FileScanTask`] retains, or `None` to retain none.
     pub column_stats_columns: Option<ColumnStatsColumns>,
+
+    /// Whether planned delete files omit the file size recorded in their manifest entry.
+    pub ignore_delete_file_sizes: bool,
 }
 
 impl PlanContext {

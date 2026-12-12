@@ -34,6 +34,7 @@ use crate::{Error, Result};
 #[derive(Debug, Clone)]
 pub(crate) struct DeleteFileIndex {
     state: Arc<RwLock<DeleteFileIndexState>>,
+    ignore_file_sizes: bool,
 }
 
 #[derive(Debug)]
@@ -103,7 +104,12 @@ fn clone_failed_index_error(err: &Error) -> Error {
 
 impl DeleteFileIndex {
     /// create a new `DeleteFileIndex` along with the sender that populates it with delete files
-    pub(crate) fn new(runtime: Runtime) -> (DeleteFileIndex, Sender<DeleteFileContext>) {
+    ///
+    /// With `ignore_file_sizes`, the delete files it returns carry no file size.
+    pub(crate) fn new(
+        runtime: Runtime,
+        ignore_file_sizes: bool,
+    ) -> (DeleteFileIndex, Sender<DeleteFileContext>) {
         // TODO: what should the channel limit be?
         let (tx, rx) = channel(10);
         let notify = Arc::new(Notify::new());
@@ -131,7 +137,13 @@ impl DeleteFileIndex {
             }
         });
 
-        (DeleteFileIndex { state }, tx)
+        (
+            DeleteFileIndex {
+                state,
+                ignore_file_sizes,
+            },
+            tx,
+        )
     }
 
     /// Gets all the delete files that apply to the specified data file.
@@ -154,7 +166,7 @@ impl DeleteFileIndex {
             match &*guard {
                 DeleteFileIndexState::Populating(notifier) => notifier.clone().notified_owned(),
                 DeleteFileIndexState::Populated(index) => {
-                    return index.get_deletes_for_data_file(data_file, seq_num);
+                    return self.deletes_from(index, data_file, seq_num);
                 }
                 DeleteFileIndexState::Failed(err) => {
                     return Err(clone_failed_index_error(err));
@@ -166,14 +178,27 @@ impl DeleteFileIndex {
 
         let guard = self.state.read().unwrap();
         match guard.deref() {
-            DeleteFileIndexState::Populated(index) => {
-                index.get_deletes_for_data_file(data_file, seq_num)
-            }
+            DeleteFileIndexState::Populated(index) => self.deletes_from(index, data_file, seq_num),
             DeleteFileIndexState::Failed(err) => Err(clone_failed_index_error(err)),
             DeleteFileIndexState::Populating(_) => {
                 unreachable!("Cannot still be Populating after being notified")
             }
         }
+    }
+
+    fn deletes_from(
+        &self,
+        index: &PopulatedDeleteFileIndex,
+        data_file: &DataFile,
+        seq_num: Option<i64>,
+    ) -> Result<Vec<FileScanTaskDeleteFile>> {
+        let mut deletes = index.get_deletes_for_data_file(data_file, seq_num)?;
+        if self.ignore_file_sizes {
+            deletes
+                .iter_mut()
+                .for_each(FileScanTaskDeleteFile::clear_file_size_in_bytes);
+        }
+        Ok(deletes)
     }
 }
 
@@ -1387,7 +1412,7 @@ mod tests {
         let dv_1 = build_deletion_vector(data_file.file_path(), &partition, spec_id);
         let dv_2 = build_deletion_vector(data_file.file_path(), &partition, spec_id);
 
-        let (index, mut tx) = DeleteFileIndex::new(Runtime::current());
+        let (index, mut tx) = DeleteFileIndex::new(Runtime::current(), false);
         tx.try_send(DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &dv_1).into(),
             partition_spec_id: spec_id,
@@ -1416,6 +1441,39 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[tokio::test]
+    async fn test_delete_file_index_drops_file_sizes_only_when_ignoring_them() {
+        let data_file = build_unpartitioned_data_file();
+        let deletes = [
+            build_unpartitioned_eq_delete(),
+            build_unpartitioned_pos_delete(),
+        ];
+
+        for (ignore_file_sizes, expected) in [(false, Some(100)), (true, None)] {
+            let (index, mut tx) = DeleteFileIndex::new(Runtime::current(), ignore_file_sizes);
+            for delete in &deletes {
+                tx.try_send(DeleteFileContext {
+                    manifest_entry: build_added_manifest_entry(1, delete).into(),
+                    partition_spec_id: 0,
+                })
+                .unwrap();
+            }
+            drop(tx);
+
+            // Once before and once after the index settles into the Populated state.
+            for _ in 0..2 {
+                let file_sizes: Vec<Option<u64>> = index
+                    .get_deletes_for_data_file(&data_file, Some(0))
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(FileScanTaskDeleteFile::file_size_in_bytes)
+                    .collect();
+                assert_eq!(file_sizes, vec![expected; 2]);
+            }
+        }
     }
 
     // A V3 deletion vector: a PositionDeletes entry stored as a Puffin blob, scoped to a single
