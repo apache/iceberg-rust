@@ -1070,10 +1070,11 @@ impl RecordBatchTransformer {
     ///  1. If the schemas have different numbers of fields, they are
     ///     `Different`: we must rebuild both the schema AND the columns.
     ///  2. If every field matches positionally in field ID, name, data type, and
-    ///     nullability, with no missing field IDs, they are `Equivalent`: the
-    ///     original RecordBatch can be passed through unmodified.
-    ///  3. If any field ID is missing or differs positionally, they are
-    ///     `Different`: the columns must be rebuilt in the target order.
+    ///     nullability, they are `Equivalent`: the original RecordBatch can be
+    ///     passed through unmodified.
+    ///  3. If any field ID differs positionally, they are `Different`: the
+    ///     columns must be rebuilt in the target order. Every target field has
+    ///     a field ID, so a source field without one differs.
     ///  4. Otherwise, the fields align positionally: if any differs in data
     ///     type or nullability the schemas are `Different` (rebuild schema AND
     ///     columns); if they differ only in names, it is `NameChangesOnly` and
@@ -1090,8 +1091,8 @@ impl RecordBatchTransformer {
         for (source, target) in source_schema.fields().iter().zip(target_schema.fields()) {
             let source_id = try_get_field_id_from_metadata(source)?;
             let target_id = try_get_field_id_from_metadata(target)?;
-            if source_id.is_none()
-                || source_id != target_id
+            // Every target field carries its field id, so a source field without one differs.
+            if source_id != target_id
                 || source.data_type() != target.data_type()
                 || source.is_nullable() != target.is_nullable()
             {
@@ -2413,49 +2414,62 @@ mod test {
     }
 
     #[test]
-    fn renamed_reverse_projection_preserves_values_and_cached_plan() {
-        for (name_a, name_b, target_type) in [
-            ("renamed_a", "renamed_b", PrimitiveType::Int),
-            ("b", "a", PrimitiveType::Int),
-            ("renamed_a", "renamed_b", PrimitiveType::Long),
-        ] {
-            let snapshot_schema = Arc::new(
-                Schema::builder()
-                    .with_fields(vec![
-                        NestedField::optional(1, name_a, Type::Primitive(target_type.clone()))
-                            .into(),
-                        NestedField::optional(2, name_b, Type::Primitive(target_type)).into(),
-                    ])
-                    .build()
-                    .unwrap(),
-            );
-            let target_schema = Arc::new(
-                schema_to_arrow_schema(&snapshot_schema)
-                    .unwrap()
-                    .project(&[1, 0])
-                    .unwrap(),
-            );
-            let source_schema = Arc::new(ArrowSchema::new(vec![
-                field_with_id("a", DataType::Int32, true, 1),
-                field_with_id("b", DataType::Int32, true, 2),
-            ]));
-            let mut transformer =
-                RecordBatchTransformerBuilder::new(snapshot_schema, &[2, 1]).build();
-            for (a, b) in [
-                (vec![Some(1), None, Some(3)], vec![Some(10), Some(20), None]),
-                (vec![None, Some(4)], vec![Some(40), None]),
+    fn renamed_projection_preserves_values_and_cached_plan() {
+        // [2, 1] reorders the columns; [1, 2] only relabels them, so the batch must still
+        // carry the target names rather than the file's.
+        for projection in [[2, 1], [1, 2]] {
+            for (name_a, name_b, target_type) in [
+                ("renamed_a", "renamed_b", PrimitiveType::Int),
+                ("b", "a", PrimitiveType::Int),
+                ("renamed_a", "renamed_b", PrimitiveType::Long),
             ] {
-                let a = Arc::new(Int32Array::from(a)) as ArrayRef;
-                let b = Arc::new(Int32Array::from(b)) as ArrayRef;
-                let source =
-                    RecordBatch::try_new(source_schema.clone(), vec![a.clone(), b.clone()])
-                        .unwrap();
-                let expected = RecordBatch::try_new(target_schema.clone(), vec![
-                    cast(&b, target_schema.field(0).data_type()).unwrap(),
-                    cast(&a, target_schema.field(1).data_type()).unwrap(),
-                ])
-                .unwrap();
-                assert_eq!(transformer.process_record_batch(source).unwrap(), expected);
+                let snapshot_schema = Arc::new(
+                    Schema::builder()
+                        .with_fields(vec![
+                            NestedField::optional(1, name_a, Type::Primitive(target_type.clone()))
+                                .into(),
+                            NestedField::optional(2, name_b, Type::Primitive(target_type)).into(),
+                        ])
+                        .build()
+                        .unwrap(),
+                );
+                let indices = projection.map(|id| id as usize - 1);
+                let target_schema = Arc::new(
+                    schema_to_arrow_schema(&snapshot_schema)
+                        .unwrap()
+                        .project(&indices)
+                        .unwrap(),
+                );
+                let source_schema = Arc::new(ArrowSchema::new(vec![
+                    field_with_id("a", DataType::Int32, true, 1),
+                    field_with_id("b", DataType::Int32, true, 2),
+                ]));
+                let mut transformer =
+                    RecordBatchTransformerBuilder::new(snapshot_schema, &projection).build();
+                for (a, b) in [
+                    (vec![Some(1), None, Some(3)], vec![Some(10), Some(20), None]),
+                    (vec![None, Some(4)], vec![Some(40), None]),
+                ] {
+                    let a = Arc::new(Int32Array::from(a)) as ArrayRef;
+                    let b = Arc::new(Int32Array::from(b)) as ArrayRef;
+                    let source =
+                        RecordBatch::try_new(source_schema.clone(), vec![a.clone(), b.clone()])
+                            .unwrap();
+                    let columns = [a, b];
+                    let expected = RecordBatch::try_new(
+                        target_schema.clone(),
+                        indices
+                            .iter()
+                            .enumerate()
+                            .map(|(position, &index)| {
+                                cast(&columns[index], target_schema.field(position).data_type())
+                                    .unwrap()
+                            })
+                            .collect(),
+                    )
+                    .unwrap();
+                    assert_eq!(transformer.process_record_batch(source).unwrap(), expected);
+                }
             }
         }
     }

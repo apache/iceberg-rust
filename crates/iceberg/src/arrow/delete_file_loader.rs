@@ -183,6 +183,7 @@ pub(crate) fn evolve_equality_delete_stream(
             .build()?,
     );
     let mut transformer = RecordBatchTransformerBuilder::new(pruned.clone(), &projection).build();
+    let equality_ids = equality_ids.to_vec();
     // The batches of a file share its schema, so the nesting is worked out once and only
     // rebuilt if a batch comes with a different schema.
     let mut nesting: Option<EqualityColumnNesting> = None;
@@ -190,7 +191,11 @@ pub(crate) fn evolve_equality_delete_stream(
         let batch = batch?;
         let nesting = match &mut nesting {
             Some(nesting) if nesting.input_schema == batch.schema() => nesting,
-            slot => slot.insert(EqualityColumnNesting::try_new(batch.schema(), &pruned)?),
+            slot => slot.insert(EqualityColumnNesting::try_new(
+                batch.schema(),
+                &pruned,
+                &equality_ids,
+            )?),
         };
         transformer.process_record_batch(nesting.apply(batch)?)
     })) as ArrowRecordBatchStream)
@@ -223,8 +228,54 @@ impl NestedColumn {
     }
 }
 
+/// Collects the field ids of `fields` and of the fields nested in their structs.
+fn collect_field_ids(fields: &Fields, ids: &mut HashSet<i32>) -> Result<()> {
+    for field in fields {
+        if let Some(id) = try_get_field_id_from_metadata(field)? {
+            ids.insert(id);
+        }
+        if let arrow_schema::DataType::Struct(children) = field.data_type() {
+            collect_field_ids(children, ids)?;
+        }
+    }
+    Ok(())
+}
+
 impl EqualityColumnNesting {
-    fn try_new(input_schema: ArrowSchemaRef, schema: &Schema) -> Result<Self> {
+    /// Fails if a column holding one of `equality_ids` is missing from the file, or has no field
+    /// id in its metadata. The transformer reads such a column as all nulls, which would turn the
+    /// delete into a predicate on `IS NOT NULL` instead of an error.
+    fn try_new(
+        input_schema: ArrowSchemaRef,
+        schema: &Schema,
+        equality_ids: &[i32],
+    ) -> Result<Self> {
+        let nesting = Self::nest_columns(input_schema, schema)?;
+        let arrow_schema = match &nesting.output {
+            Some((arrow_schema, _)) => arrow_schema,
+            None => &nesting.input_schema,
+        };
+        let mut present = HashSet::new();
+        collect_field_ids(arrow_schema.fields(), &mut present)?;
+        for id in equality_ids {
+            if !present.contains(id) {
+                let name = schema
+                    .field_by_id(*id)
+                    .map(|field| field.name.as_str())
+                    .unwrap_or("?");
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "Equality delete file has no column with field id {id} (field `{name}`); \
+                         its columns must carry the PARQUET:field_id metadata"
+                    ),
+                ));
+            }
+        }
+        Ok(nesting)
+    }
+
+    fn nest_columns(input_schema: ArrowSchemaRef, schema: &Schema) -> Result<Self> {
         let top_level_ids: HashSet<i32> = schema
             .as_struct()
             .fields()

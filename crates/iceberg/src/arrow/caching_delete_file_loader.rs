@@ -3134,6 +3134,109 @@ mod tests {
         }
     }
 
+    /// Writes an equality delete file of Int64 columns. A column carries its field id in the
+    /// metadata, or has none when the id is `None`.
+    fn write_eq_delete_with_optional_ids(path: &str, columns: &[(&str, Option<&str>, Vec<i64>)]) {
+        let fields: Vec<Field> = columns
+            .iter()
+            .map(|(name, id, _)| match id {
+                Some(id) => simple_field(name, DataType::Int64, true, id),
+                None => Field::new(*name, DataType::Int64, true),
+            })
+            .collect();
+        let schema = Arc::new(arrow_schema::Schema::new(fields));
+        let arrays = columns
+            .iter()
+            .map(|(_, _, values)| Arc::new(Int64Array::from(values.clone())) as ArrayRef)
+            .collect();
+        let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
+        let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    /// An equality delete file whose columns have no field ids is an error, whether the table
+    /// column is optional or required. The transformer reads a column without an id as nulls,
+    /// so an optional `x` used to load as `x IS NOT NULL` and a required one failed with an
+    /// unrelated message.
+    #[tokio::test]
+    async fn test_equality_delete_columns_without_field_ids_fail() {
+        for required in [false, true] {
+            let tmp_dir = TempDir::new().unwrap();
+            let path = format!("{}/eq-delete.parquet", tmp_dir.path().to_str().unwrap());
+            write_eq_delete_with_optional_ids(&path, &[("x", None, vec![7, 8])]);
+            let field = if required {
+                NestedField::required(1, "x", Type::Primitive(PrimitiveType::Long))
+            } else {
+                NestedField::optional(1, "x", Type::Primitive(PrimitiveType::Long))
+            };
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_fields(vec![field.into()])
+                    .build()
+                    .unwrap(),
+            );
+            let loader =
+                CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
+            let loaded = loader
+                .load_deletes(&[eq_delete_task(&path, vec![1])], schema)
+                .await
+                .unwrap();
+            let Err(err) = loaded else {
+                panic!("expected an error, required = {required}");
+            };
+            assert_eq!(err.kind(), ErrorKind::DataInvalid, "{err}");
+            assert!(err.message().contains("field id 1"), "{err}");
+            assert!(err.message().contains("`x`"), "{err}");
+        }
+    }
+
+    /// A file with one of two equality columns lacking its id fails, while a column that is not an
+    /// equality field is free to have no id.
+    #[tokio::test]
+    async fn test_equality_delete_checks_only_equality_columns_for_field_ids() {
+        let tmp_dir = TempDir::new().unwrap();
+        let dir = tmp_dir.path().to_str().unwrap();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "x", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "y", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
+
+        // `y` has no id and is an equality field.
+        let path = format!("{dir}/y-without-id.parquet");
+        write_eq_delete_with_optional_ids(&path, &[
+            ("x", Some("1"), vec![7]),
+            ("y", None, vec![8]),
+        ]);
+        let Err(err) = loader
+            .load_deletes(&[eq_delete_task(&path, vec![1, 2])], schema.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("expected an error for field id 2");
+        };
+        assert_eq!(err.kind(), ErrorKind::DataInvalid, "{err}");
+        assert!(err.message().contains("field id 2"), "{err}");
+
+        // `y` has no id but is not an equality field.
+        let path = format!("{dir}/extra-without-id.parquet");
+        write_eq_delete_with_optional_ids(&path, &[
+            ("x", Some("1"), vec![7]),
+            ("y", None, vec![8]),
+        ]);
+        loader
+            .load_deletes(&[eq_delete_task(&path, vec![1])], schema)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     /// `s.f = 7` matches only the first row: the second has a top-level `f` of 7 and the third
     /// a null `s`.
     const NESTED_ROWS: &[NestedRow] = &[
