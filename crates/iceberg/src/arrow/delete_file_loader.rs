@@ -228,12 +228,14 @@ impl NestedColumn {
     }
 }
 
-/// Collects the field ids of `fields` and of the fields nested in their structs.
+/// Collects the field ids of `fields` and of the fields nested in the structs among them that
+/// carry an id themselves; the transformer can only find a struct by its own id.
 fn collect_field_ids(fields: &Fields, ids: &mut HashSet<i32>) -> Result<()> {
     for field in fields {
-        if let Some(id) = try_get_field_id_from_metadata(field)? {
-            ids.insert(id);
-        }
+        let Some(id) = try_get_field_id_from_metadata(field)? else {
+            continue;
+        };
+        ids.insert(id);
         if let arrow_schema::DataType::Struct(children) = field.data_type() {
             collect_field_ids(children, ids)?;
         }
@@ -242,9 +244,10 @@ fn collect_field_ids(fields: &Fields, ids: &mut HashSet<i32>) -> Result<()> {
 }
 
 impl EqualityColumnNesting {
-    /// Fails if a column holding one of `equality_ids` is missing from the file, or has no field
-    /// id in its metadata. The transformer reads such a column as all nulls, which would turn the
-    /// delete into a predicate on `IS NOT NULL` instead of an error.
+    /// Fails if a column holding one of `equality_ids` is missing from the file, has no field id
+    /// in its metadata, or is nested in a struct without one. The transformer reads such a column
+    /// as all nulls, which would turn the delete into a predicate on `IS NOT NULL` instead of an
+    /// error.
     fn try_new(
         input_schema: ArrowSchemaRef,
         schema: &Schema,

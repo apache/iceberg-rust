@@ -2657,8 +2657,8 @@ mod tests {
     }
 
     /// Writes an equality delete file with `s.<name>` (field `id`) under its parent struct `s`,
-    /// the way Java writes a nested equality field. `s_valid` marks the rows whose `s` is not
-    /// null.
+    /// the way Java writes a nested equality field. `s_id` is the field id of `s`, or `None` when
+    /// `s` carries no id. `s_valid` marks the rows whose `s` is not null.
     fn write_struct_layout_eq_delete(
         path: &str,
         name: &str,
@@ -2666,10 +2666,14 @@ mod tests {
         nullable: bool,
         values: Vec<i64>,
         s_valid: Option<Vec<bool>>,
+        s_id: Option<&str>,
     ) {
         let child = Arc::new(simple_field(name, DataType::Int64, nullable, id));
         let fields = Fields::from(vec![child]);
-        let s_field = simple_field("s", DataType::Struct(fields.clone()), true, "2");
+        let s_field = match s_id {
+            Some(id) => simple_field("s", DataType::Struct(fields.clone()), true, id),
+            None => Field::new("s", DataType::Struct(fields.clone()), true),
+        };
         let delete_schema = Arc::new(arrow_schema::Schema::new(vec![s_field]));
         let s = StructArray::new(
             fields,
@@ -2756,7 +2760,7 @@ mod tests {
         let tmp_dir = TempDir::new().unwrap();
         let schema = nested_eq_delete_table_schema();
         let path = format!("{}/eq-delete.parquet", tmp_dir.path().to_str().unwrap());
-        write_struct_layout_eq_delete(&path, "f", "3", true, vec![7], None);
+        write_struct_layout_eq_delete(&path, "f", "3", true, vec![7], None, Some("2"));
 
         let predicate = load_eq_delete_predicate(&path, vec![3], schema.clone())
             .await
@@ -2787,7 +2791,15 @@ mod tests {
         let tmp_dir = TempDir::new().unwrap();
         let schema = nested_eq_delete_table_schema();
         let path = format!("{}/eq-delete.parquet", tmp_dir.path().to_str().unwrap());
-        write_struct_layout_eq_delete(&path, "g", "4", false, vec![0], Some(vec![false]));
+        write_struct_layout_eq_delete(
+            &path,
+            "g",
+            "4",
+            false,
+            vec![0],
+            Some(vec![false]),
+            Some("2"),
+        );
 
         let predicate = load_eq_delete_predicate(&path, vec![4], schema.clone())
             .await
@@ -3191,6 +3203,38 @@ mod tests {
         }
     }
 
+    /// A struct-layout equality delete file whose parent struct carries no field id fails like a
+    /// column without one: the transformer cannot find `s` by id and reads the equality column
+    /// as nulls, which would load an optional `s.f` as `s.f IS NOT NULL` and a required `s.g` as
+    /// an always-true predicate instead of an error.
+    #[tokio::test]
+    async fn test_equality_delete_struct_without_field_id_fails() {
+        let schema = nested_eq_delete_table_schema();
+        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
+        for (name, id, nullable) in [("f", 3, true), ("g", 4, false)] {
+            let tmp_dir = TempDir::new().unwrap();
+            let path = format!("{}/eq-delete.parquet", tmp_dir.path().to_str().unwrap());
+            write_struct_layout_eq_delete(
+                &path,
+                name,
+                &id.to_string(),
+                nullable,
+                vec![7],
+                None,
+                None,
+            );
+            let Err(err) = loader
+                .load_deletes(&[eq_delete_task(&path, vec![id])], schema.clone())
+                .await
+                .unwrap()
+            else {
+                panic!("expected an error for field id {id}");
+            };
+            assert_eq!(err.kind(), ErrorKind::DataInvalid, "{err}");
+            assert!(err.message().contains(&format!("field id {id}")), "{err}");
+        }
+    }
+
     /// A file with one of two equality columns lacking its id fails, while a column that is not an
     /// equality field is free to have no id.
     #[tokio::test]
@@ -3302,7 +3346,7 @@ mod tests {
     async fn test_scan_applies_nested_equality_delete_in_struct_layout() {
         let tmp_dir = TempDir::new().unwrap();
         let path = format!("{}/eq-delete.parquet", tmp_dir.path().to_str().unwrap());
-        write_struct_layout_eq_delete(&path, "f", "3", true, vec![7], None);
+        write_struct_layout_eq_delete(&path, "f", "3", true, vec![7], None, Some("2"));
 
         let left = scan_nested_rows(&tmp_dir, vec![eq_delete_task(&path, vec![3])]).await;
         assert_eq!(left, vec![Some(7), Some(2), Some(3)]);
@@ -3328,7 +3372,15 @@ mod tests {
     async fn test_scan_applies_null_parent_equality_delete_on_required_nested_field() {
         let tmp_dir = TempDir::new().unwrap();
         let path = format!("{}/eq-delete.parquet", tmp_dir.path().to_str().unwrap());
-        write_struct_layout_eq_delete(&path, "g", "4", false, vec![0], Some(vec![false]));
+        write_struct_layout_eq_delete(
+            &path,
+            "g",
+            "4",
+            false,
+            vec![0],
+            Some(vec![false]),
+            Some("2"),
+        );
 
         let left = scan_nested_rows(&tmp_dir, vec![eq_delete_task(&path, vec![4])]).await;
         assert_eq!(left, vec![Some(1), Some(7), Some(3)]);
