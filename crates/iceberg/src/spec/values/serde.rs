@@ -556,13 +556,16 @@ pub(crate) mod _serde {
                                 i128::from_be_bytes(padded_bytes),
                             ))))
                         } else {
+                            let lengths = if required_bytes == 16 {
+                                "16".to_string()
+                            } else {
+                                format!("{required_bytes} or 16")
+                            };
                             Err(invalid_err_with_reason(
                                 "bytes",
                                 &format!(
-                                    "Decimal with precision {} must be {} bytes, or 16 as \
-                                     serialized, got {}",
-                                    precision,
-                                    required_bytes,
+                                    "Decimal with precision {precision} must be {lengths} \
+                                     bytes, got {}",
                                     v.len()
                                 ),
                             ))
