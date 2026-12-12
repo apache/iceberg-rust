@@ -220,7 +220,7 @@ mod tests {
     use super::*;
     use crate::ErrorKind;
     use crate::io::FileIO;
-    use crate::spec::{Literal, NestedField, PrimitiveType, Struct, Transform, Type};
+    use crate::spec::{Literal, ManifestFile, NestedField, PrimitiveType, Struct, Transform, Type};
 
     #[tokio::test]
     async fn test_parse_manifest_v2_unpartition() {
@@ -2069,6 +2069,67 @@ mod tests {
         let err = Manifest::parse_avro(&bs).unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[test]
+    fn test_parse_v1_manifest_with_null_snapshot_id() {
+        // Java writes a V1 `snapshot_id` as a union with null, and writes null
+        // when the table enables snapshot ID inheritance.
+        let metadata = writer_schema_test_metadata(FormatVersion::V1);
+        let mut writer_schema = v2_writer_schema(serde_json::json!([
+            {"name": "id", "type": ["null", "long"], "default": null, "field-id": 1000},
+            {"name": "name", "type": ["null", "string"], "default": null, "field-id": 1001},
+            {"name": "score", "type": ["null", "double"], "default": null, "field-id": 1002},
+        ]));
+        writer_schema["fields"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|field| !field["name"].as_str().unwrap().ends_with("sequence_number"));
+        let mut entry = v2_entry(serde_json::json!({"id": 5, "name": "a", "score": 2.5}));
+        let entry_fields = entry.as_object_mut().unwrap();
+        entry_fields.remove("sequence_number");
+        entry_fields.remove("file_sequence_number");
+        let mut expected = expected_entry(Struct::from_iter([
+            Some(Literal::long(5)),
+            Some(Literal::string("a")),
+            Some(Literal::double(2.5)),
+        ]));
+        expected.sequence_number = Some(0);
+        expected.file_sequence_number = Some(0);
+
+        let bs = write_with_writer_schema(&metadata, &writer_schema, vec![entry.clone()]);
+        let manifest = Manifest::parse_avro(&bs).unwrap();
+        assert_eq!(
+            manifest,
+            Manifest::new(metadata.clone(), vec![expected.clone()])
+        );
+
+        entry["snapshot_id"] = Value::Null;
+        let bs = write_with_writer_schema(&metadata, &writer_schema, vec![entry]);
+        let manifest = Manifest::parse_avro(&bs).unwrap();
+        expected.snapshot_id = None;
+        assert_eq!(manifest, Manifest::new(metadata, vec![expected]));
+
+        let (_, mut entries) = Manifest::try_from_avro_bytes(&bs, None).unwrap();
+        entries[0].inherit_data(&ManifestFile {
+            manifest_path: "s3://bucket/table/metadata/m.avro".to_string(),
+            manifest_length: 0,
+            partition_spec_id: 0,
+            content: ManifestContentType::Data,
+            sequence_number: 0,
+            min_sequence_number: 0,
+            added_snapshot_id: 42,
+            added_files_count: None,
+            existing_files_count: None,
+            deleted_files_count: None,
+            added_rows_count: None,
+            existing_rows_count: None,
+            deleted_rows_count: None,
+            partitions: None,
+            key_metadata: None,
+            first_row_id: None,
+        });
+        assert_eq!(entries[0].snapshot_id(), Some(42));
     }
 
     #[test]
