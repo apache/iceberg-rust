@@ -1821,25 +1821,46 @@ fn test_json_16_byte_array_converts_to_datum_16_binary() {
 }
 
 #[test]
-fn test_datum_date_convert_to_int() {
-    let datum_date = Datum::date(12345);
+fn test_datum_int_convert_to_long() {
+    let datum = Datum::int(12345);
 
-    let result = datum_date.to(&Primitive(PrimitiveType::Int)).unwrap();
+    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
 
-    let expected = Datum::int(12345);
+    let expected = Datum::long(12345);
 
     assert_eq!(result, expected);
 }
 
 #[test]
-fn test_datum_int_convert_to_date() {
-    let datum_int = Datum::int(12345);
+fn test_datum_date_convert_to_date() {
+    let datum = Datum::date(12345);
 
-    let result = datum_int.to(&Primitive(PrimitiveType::Date)).unwrap();
+    let result = datum.to(&Primitive(PrimitiveType::Date)).unwrap();
 
     let expected = Datum::date(12345);
 
     assert_eq!(result, expected);
+}
+
+#[test]
+fn test_datum_convert_between_integer_and_temporal_types_fails() {
+    for (datum, target) in [
+        (Datum::date(5), PrimitiveType::Int),
+        (Datum::date(5), PrimitiveType::Long),
+        (Datum::int(5), PrimitiveType::Date),
+        (Datum::time_micros(5).unwrap(), PrimitiveType::Int),
+        (Datum::timestamp_micros(5), PrimitiveType::Int),
+        (Datum::timestamptz_micros(5), PrimitiveType::Int),
+        (Datum::timestamp_nanos(5), PrimitiveType::Int),
+        (Datum::timestamptz_nanos(5), PrimitiveType::Int),
+    ] {
+        let source = datum.data_type().clone();
+        assert_eq!(
+            datum.to(&Primitive(target.clone())).unwrap_err().kind(),
+            ErrorKind::DataInvalid,
+            "{source} to {target}"
+        );
+    }
 }
 
 #[test]
