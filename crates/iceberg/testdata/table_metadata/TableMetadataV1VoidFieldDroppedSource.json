@@ -1,0 +1,135 @@
+{
+  "format-version": 1,
+  "table-uuid": "eb5314a0-c9b2-4bf2-89a6-1739c6cf0285",
+  "location": "/ns/t",
+  "last-updated-ms": 1797058218780,
+  "last-column-id": 3,
+  "schema": {
+    "type": "struct",
+    "schema-id": 1,
+    "fields": [
+      {
+        "id": 1,
+        "name": "id",
+        "required": true,
+        "type": "long"
+      },
+      {
+        "id": 3,
+        "name": "data",
+        "required": false,
+        "type": "string"
+      }
+    ]
+  },
+  "current-schema-id": 1,
+  "schemas": [
+    {
+      "type": "struct",
+      "schema-id": 0,
+      "fields": [
+        {
+          "id": 1,
+          "name": "id",
+          "required": true,
+          "type": "long"
+        },
+        {
+          "id": 2,
+          "name": "cat",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "id": 3,
+          "name": "data",
+          "required": false,
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "type": "struct",
+      "schema-id": 1,
+      "fields": [
+        {
+          "id": 1,
+          "name": "id",
+          "required": true,
+          "type": "long"
+        },
+        {
+          "id": 3,
+          "name": "data",
+          "required": false,
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "partition-spec": [
+    {
+      "name": "cat",
+      "transform": "void",
+      "source-id": 2,
+      "field-id": 1000
+    }
+  ],
+  "default-spec-id": 1,
+  "partition-specs": [
+    {
+      "spec-id": 0,
+      "fields": [
+        {
+          "name": "cat",
+          "transform": "identity",
+          "source-id": 2,
+          "field-id": 1000
+        }
+      ]
+    },
+    {
+      "spec-id": 1,
+      "fields": [
+        {
+          "name": "cat",
+          "transform": "void",
+          "source-id": 2,
+          "field-id": 1000
+        }
+      ]
+    }
+  ],
+  "last-partition-id": 1000,
+  "default-sort-order-id": 0,
+  "sort-orders": [
+    {
+      "order-id": 0,
+      "fields": []
+    }
+  ],
+  "properties": {
+    "write.parquet.compression-codec": "zstd",
+    "k": "v"
+  },
+  "current-snapshot-id": -1,
+  "refs": {},
+  "snapshots": [],
+  "statistics": [],
+  "partition-statistics": [],
+  "snapshot-log": [],
+  "metadata-log": [
+    {
+      "timestamp-ms": 1797058218583,
+      "metadata-file": "/ns/t/metadata/00000-26d22257-4985-4c90-899c-e2b75119f7e6.metadata.json"
+    },
+    {
+      "timestamp-ms": 1797058218762,
+      "metadata-file": "/ns/t/metadata/00001-e16d6872-b34a-44ab-bdbd-fb63f1425a8a.metadata.json"
+    },
+    {
+      "timestamp-ms": 1797058218775,
+      "metadata-file": "/ns/t/metadata/00002-eeeb3afe-3e52-4123-a272-03081e6d0a33.metadata.json"
+    }
+  ]
+}

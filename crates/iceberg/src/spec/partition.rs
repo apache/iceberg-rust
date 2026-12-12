@@ -778,33 +778,38 @@ impl PartitionSpecBuilder {
 
     /// Ensure that the transformation of the field is compatible with type of the field
     /// in the schema. Implicitly also checks if the source field exists in the schema.
+    ///
+    /// A void field is not checked, as in Java's `PartitionSpec.checkCompatibility`: it reads
+    /// nothing from its source column, which may have been dropped since.
     fn check_transform_compatibility(field: &UnboundPartitionField, schema: &Schema) -> Result<()> {
         // A multi-argument field is rejected here on purpose: a bound `PartitionField` has
         // no place for more than one source id yet.
         let source_id = field.source_id()?;
+        if field.transform == Transform::Void {
+            return Ok(());
+        }
+
         let schema_field = schema.field_by_id(source_id).ok_or_else(|| {
             invalid_data!("Cannot find partition source field with id `{source_id}` in schema")
         })?;
 
-        if field.transform != Transform::Void {
-            if !schema_field.field_type.is_primitive() {
-                return Err(invalid_data!(
-                    "Cannot partition by non-primitive source field: '{}'.",
-                    schema_field.field_type
-                ));
-            }
+        if !schema_field.field_type.is_primitive() {
+            return Err(invalid_data!(
+                "Cannot partition by non-primitive source field: '{}'.",
+                schema_field.field_type
+            ));
+        }
 
-            if field
-                .transform
-                .result_type(&schema_field.field_type)
-                .is_err()
-            {
-                return Err(invalid_data!(
-                    "Invalid source type: '{}' for transform: '{}'.",
-                    schema_field.field_type,
-                    field.transform.dedup_name()
-                ));
-            }
+        if field
+            .transform
+            .result_type(&schema_field.field_type)
+            .is_err()
+        {
+            return Err(invalid_data!(
+                "Invalid source type: '{}' for transform: '{}'.",
+                schema_field.field_type,
+                field.transform.dedup_name()
+            ));
         }
 
         Ok(())
@@ -1659,6 +1664,48 @@ mod tests {
                 .collect(),
         };
         assert_eq!(spec, expected);
+    }
+
+    #[test]
+    fn test_bind_accepts_void_field_whose_source_is_dropped() {
+        let dropped_source = |name: &str, transform| UnboundPartitionSpec {
+            spec_id: Some(1),
+            fields: vec![UnboundPartitionField {
+                source_ids: vec![99],
+                field_id: Some(1000),
+                name: name.to_string(),
+                transform,
+            }],
+        };
+
+        let spec = dropped_source("gone", Transform::Void)
+            .bind(ts_schema())
+            .unwrap();
+
+        assert_eq!(spec.fields(), &[PartitionField {
+            source_id: 99,
+            field_id: 1000,
+            name: "gone".to_string(),
+            transform: Transform::Void,
+        }]);
+        // Java gives `struct<1000: gone: optional unknown>` for the same spec.
+        assert_eq!(
+            spec.partition_type(&ts_schema()).unwrap(),
+            StructType::new(vec![
+                NestedField::optional(1000, "gone", PrimitiveType::Unknown).into()
+            ])
+        );
+
+        // Any other transform still needs its source column.
+        let err = dropped_source("gone", Transform::Identity)
+            .bind(ts_schema())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(
+            err.message()
+                .contains("Cannot find partition source field with id `99`"),
+            "{err}"
+        );
     }
 
     #[test]
