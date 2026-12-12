@@ -2274,6 +2274,59 @@ fn test_decimal_from_json_rejects_non_finite_values() {
 }
 
 #[test]
+fn test_decimal_from_json_rejects_values_that_round_to_scale() {
+    for (input, decimal_type) in [
+        ("14.205", Type::decimal(9, 2).unwrap()),
+        ("-14.205", Type::decimal(9, 2).unwrap()),
+        ("14.2051", Type::decimal(9, 2).unwrap()),
+        ("0.001", Type::decimal(9, 2).unwrap()),
+        ("-0.001", Type::decimal(9, 2).unwrap()),
+        ("14.5", Type::decimal(9, 0).unwrap()),
+        ("1.4205E1", Type::decimal(9, 2).unwrap()),
+        ("1E-3", Type::decimal(9, 2).unwrap()),
+        (
+            "1234567890123456789012345678.12345678901",
+            Type::decimal(38, 10).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            Literal::try_from_json(JsonValue::String(input.to_string()), &decimal_type)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DataInvalid,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn test_decimal_from_json_rescales_without_changing_value() {
+    for (input, decimal_type, mantissa) in [
+        ("14.20", Type::decimal(9, 2).unwrap(), 1420),
+        ("14.2", Type::decimal(9, 2).unwrap(), 1420),
+        ("14", Type::decimal(9, 2).unwrap(), 1400),
+        ("14.2000", Type::decimal(9, 2).unwrap(), 1420),
+        ("-14.200", Type::decimal(9, 2).unwrap(), -1420),
+        ("-0", Type::decimal(9, 2).unwrap(), 0),
+        ("0.000", Type::decimal(9, 2).unwrap(), 0),
+        ("14.0", Type::decimal(9, 0).unwrap(), 14),
+        ("1.42E1", Type::decimal(9, 2).unwrap(), 1420),
+        ("2E+2", Type::decimal(9, 2).unwrap(), 20000),
+        (
+            "1234567890123456789012345678.1234567890",
+            Type::decimal(38, 10).unwrap(),
+            12345678901234567890123456781234567890,
+        ),
+    ] {
+        assert_eq!(
+            Literal::try_from_json(JsonValue::String(input.to_string()), &decimal_type).unwrap(),
+            Some(Literal::Primitive(PrimitiveLiteral::Int128(mantissa))),
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn test_decimal_constructors_accept_finite_values() {
     for (input, mantissa, scale) in [
         ("0", 0, 0),

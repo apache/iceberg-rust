@@ -40,7 +40,7 @@ use crate::auth::{AUTH_TYPE_OAUTH2, AuthManager, AuthSession, NoopAuthManager, O
 use crate::client::{
     HttpClient, deserialize_catalog_response, deserialize_unexpected_catalog_error,
 };
-use crate::endpoint::{Endpoint, V1_NAMESPACE_EXISTS, V1_TABLE_EXISTS};
+use crate::endpoint::{Endpoint, V1_NAMESPACE_EXISTS, V1_TABLE_EXISTS, V1_UNREGISTER_TABLE};
 use crate::properties::{
     AuthType, REST_CATALOG_PROP_AUTH_TYPE, REST_CATALOG_PROP_URI, RestCatalogProperties,
 };
@@ -49,7 +49,7 @@ use crate::response::HttpResponse;
 use crate::types::{
     CatalogConfig, CommitTableRequest, CommitTableResponse, CreateNamespaceRequest,
     CreateTableRequest, ListNamespaceResponse, ListTablesResponse, LoadTableResult,
-    NamespaceResponse, RegisterTableRequest, RenameTableRequest,
+    NamespaceResponse, RegisterTableRequest, RenameTableRequest, UnregisterTableResult,
 };
 
 /// Tables loaded with an `ETag`, keyed by session id and identifier. Loads that
@@ -246,6 +246,16 @@ impl RestCatalogClient {
 
     fn register_table_endpoint(&self, ns: &NamespaceIdent) -> String {
         self.url_prefixed(&["namespaces", &ns.to_url_string(), "register"])
+    }
+
+    fn unregister_table_endpoint(&self, table: &TableIdent) -> String {
+        self.url_prefixed(&[
+            "namespaces",
+            &table.namespace.to_url_string(),
+            "tables",
+            &table.name,
+            "unregister",
+        ])
     }
 
     fn table_endpoint(&self, table: &TableIdent) -> String {
@@ -504,6 +514,12 @@ impl Catalog for RestCatalog {
     ) -> Result<Table> {
         self.inner
             .register_table(&self.session_context, table_ident, metadata_location)
+            .await
+    }
+
+    async fn unregister_table(&self, table_ident: &TableIdent) -> Result<Table> {
+        self.inner
+            .unregister_table(&self.session_context, table_ident)
             .await
     }
 
@@ -999,6 +1015,9 @@ impl SessionCatalog for RestSessionCatalog {
         if let Some(kms_client) = self.kms_client.clone() {
             table_builder = table_builder.kms_client(kms_client);
         }
+        if let Some(labels) = response.labels {
+            table_builder = table_builder.labels(labels);
+        }
 
         if let Some(metadata_location) = response.metadata_location {
             table_builder.metadata_location(metadata_location).build()
@@ -1091,6 +1110,9 @@ impl SessionCatalog for RestSessionCatalog {
             .runtime(self.runtime.clone());
         if let Some(kms_client) = self.kms_client.clone() {
             table_builder = table_builder.kms_client(kms_client);
+        }
+        if let Some(labels) = response.labels {
+            table_builder = table_builder.labels(labels);
         }
 
         let table = if let Some(metadata_location) = response.metadata_location {
@@ -1247,7 +1269,67 @@ impl SessionCatalog for RestSessionCatalog {
         if let Some(kms_client) = self.kms_client.clone() {
             table_builder = table_builder.kms_client(kms_client);
         }
+        if let Some(labels) = response.labels {
+            table_builder = table_builder.labels(labels);
+        }
         table_builder.build()
+    }
+
+    async fn unregister_table(
+        &self,
+        context: &SessionContext,
+        table_ident: &TableIdent,
+    ) -> Result<Table> {
+        if !self.supports_endpoint(&V1_UNREGISTER_TABLE).await? {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "The catalog does not support unregistering tables",
+            ));
+        }
+
+        let client = &self.client;
+        let request = HttpRequest::build(
+            client
+                .http_client
+                .request(Method::POST, client.unregister_table_endpoint(table_ident)),
+        )?;
+
+        client.invalidate_table(context, table_ident);
+        let http_response = client.query_catalog(context, request).await?;
+
+        let response: UnregisterTableResult = match http_response.status() {
+            StatusCode::OK => deserialize_catalog_response(http_response).map_err(|error| {
+                Error::new(ErrorKind::DataInvalid, "Invalid unregister table response")
+                    .with_source(error)
+            })?,
+            StatusCode::NOT_FOUND => {
+                return Err(Error::new(
+                    ErrorKind::TableNotFound,
+                    "Tried to unregister a table that does not exist",
+                ));
+            }
+            _ => {
+                return Err(deserialize_unexpected_catalog_error(
+                    http_response,
+                    client.http_client.disable_header_redaction(),
+                ));
+            }
+        };
+
+        let file_io = self
+            .load_file_io(Some(&response.metadata_location), None, None)
+            .await?;
+        let mut builder = Table::builder()
+            .identifier(table_ident.clone())
+            .metadata(response.metadata)
+            .metadata_location(response.metadata_location)
+            .file_io(file_io)
+            .runtime(self.runtime.clone())
+            .readonly(true);
+        if let Some(kms_client) = self.kms_client.clone() {
+            builder = builder.kms_client(kms_client);
+        }
+        builder.build()
     }
 
     async fn update_table(
@@ -1473,11 +1555,13 @@ pub(crate) use tests::RestCatalogTestFixture;
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::io::BufReader;
+    use std::io::{BufReader, Write};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use chrono::{TimeZone, Utc};
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
     use iceberg::io::LocalFsStorageFactory;
     use iceberg::spec::{
         FormatVersion, NestedField, NullOrder, Operation, PrimitiveType, Schema, Snapshot,
@@ -1485,6 +1569,7 @@ mod tests {
         UnboundPartitionField, UnboundPartitionSpec,
     };
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
+    use iceberg::{FieldLabels, Labels};
     use iceberg_test_utils::test_runtime;
     use mockito::{Matcher, Mock, Server, ServerGuard};
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -2223,6 +2308,21 @@ mod tests {
             .await
     }
 
+    async fn create_unregister_config_mock(server: &mut ServerGuard) -> Mock {
+        server
+            .mock("GET", "/v1/config")
+            .with_status(200)
+            .with_body(
+                r#"{
+                "overrides": { "warehouse": "s3://iceberg-catalog" },
+                "defaults": {},
+                "endpoints": ["POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister"]
+            }"#,
+            )
+            .create_async()
+            .await
+    }
+
     /// Config mock that advertises the HEAD table/namespace-exists endpoints, so
     /// `{table,namespace}_exists` take the HEAD path rather than the GET fallback.
     async fn create_config_mock_with_exists_endpoints(server: &mut ServerGuard) -> Mock {
@@ -2566,6 +2666,70 @@ mod tests {
 
         config_mock.assert_async().await;
         list_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_list_namespace_with_gzip_response() {
+        let mut server = Server::new_async().await;
+
+        let config_mock = create_config_mock(&mut server).await;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(br#"{"namespaces": [["ns1", "ns11"], ["ns2"]]}"#)
+            .unwrap();
+        let list_ns_mock = server
+            .mock("GET", "/v1/namespaces")
+            .match_header("accept-encoding", Matcher::Regex("gzip".to_string()))
+            .with_header("content-encoding", "gzip")
+            .with_body(encoder.finish().unwrap())
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let namespaces = catalog
+            .list_namespaces(&SessionContext::empty(), None)
+            .await
+            .unwrap();
+
+        let expected_ns = vec![
+            NamespaceIdent::from_vec(vec!["ns1".to_string(), "ns11".to_string()]).unwrap(),
+            NamespaceIdent::from_vec(vec!["ns2".to_string()]).unwrap(),
+        ];
+
+        assert_eq!(expected_ns, namespaces);
+
+        config_mock.assert_async().await;
+        list_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_namespace_exists_with_gzip_header_and_empty_body() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock_with_exists_endpoints(&mut server).await;
+        let exists_mock = server
+            .mock("HEAD", "/v1/namespaces/ns1")
+            .with_header("content-encoding", "gzip")
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        assert!(
+            catalog
+                .namespace_exists(
+                    &SessionContext::empty(),
+                    &NamespaceIdent::new("ns1".to_string())
+                )
+                .await
+                .unwrap()
+        );
+
+        config_mock.assert_async().await;
+        exists_mock.assert_async().await;
     }
 
     #[tokio::test]
@@ -4689,6 +4853,45 @@ mod tests {
         load.assert_async().await;
     }
 
+    #[tokio::test]
+    async fn test_load_table_parse_error_does_not_expose_vended_credentials() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let mut body = load_table_body("v1");
+        body["metadata"]["format-version"] = json!(4);
+        body["config"] = json!({"s3.secret-access-key": "vended-secret-key"});
+        body["storage-credentials"] = json!([{
+            "prefix": "s3://warehouse/database/table",
+            "config": {"s3.session-token": "vended-session-token"}
+        }]);
+        let load = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body(body.to_string())
+            .create_async()
+            .await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let err = catalog
+            .load_table(&SessionContext::empty(), &test_table_ident())
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::Unexpected,
+                "Failed to parse response from rest catalog server; the body is omitted because it may contain credentials"
+            )
+        );
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("vended-secret-key"), "{text}");
+            assert!(!text.contains("vended-session-token"), "{text}");
+        }
+        load.assert_async().await;
+    }
+
     #[test]
     fn test_is_short_lived_credential() {
         for key in [
@@ -5249,8 +5452,112 @@ mod tests {
             table.metadata_location().unwrap()
         );
 
+        assert_eq!(table.labels(), None);
+
         config_mock.assert_async().await;
         register_table_mock.assert_async().await;
+    }
+
+    fn testdata_with_labels(file_name: &str) -> String {
+        let file = File::open(format!(
+            "{}/testdata/{file_name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let mut body: serde_json::Value = serde_json::from_reader(BufReader::new(file)).unwrap();
+        body["labels"] = json!({
+            "object-labels": {"owner": "finance"},
+            "fields": [{"field-id": 1, "labels": {"classification": "pii"}}]
+        });
+        body.to_string()
+    }
+
+    fn expected_labels() -> Labels {
+        Labels {
+            object_labels: HashMap::from([("owner".to_string(), "finance".to_string())]),
+            fields: vec![FieldLabels {
+                field_id: 1,
+                labels: HashMap::from([("classification".to_string(), "pii".to_string())]),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_load_table_with_labels() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let load = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body(testdata_with_labels("load_table_response.json"))
+            .create_async()
+            .await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let table = catalog
+            .load_table(&SessionContext::empty(), &test_table_ident())
+            .await
+            .unwrap();
+
+        assert_eq!(table.labels(), Some(&expected_labels()));
+        load.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_create_table_with_labels() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let create = server
+            .mock("POST", "/v1/namespaces/ns1/tables")
+            .with_status(200)
+            .with_body(testdata_with_labels("create_table_response.json"))
+            .create_async()
+            .await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+        let creation = TableCreation::builder()
+            .name("test1".to_string())
+            .schema(Schema::builder().build().unwrap())
+            .build();
+
+        let table = catalog
+            .create_table(
+                &SessionContext::empty(),
+                &NamespaceIdent::from_strs(["ns1"]).unwrap(),
+                creation,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(table.labels(), Some(&expected_labels()));
+        create.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_register_table_with_labels() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let register = server
+            .mock("POST", "/v1/namespaces/ns1/register")
+            .with_status(200)
+            .with_body(testdata_with_labels("load_table_response.json"))
+            .create_async()
+            .await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let table = catalog
+            .register_table(
+                &SessionContext::empty(),
+                &test_table_ident(),
+                "s3://warehouse/database/table/metadata/00001-5f2f8166-244c-4eae-ac36-384ecdec81fc.gz.metadata.json".to_string(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(table.labels(), Some(&expected_labels()));
+        register.assert_async().await;
     }
 
     #[tokio::test]
@@ -5280,6 +5587,55 @@ mod tests {
         assert_eq!(config.get("region").map(String::as_str), Some("us-west-2"));
         assert_eq!(config.storage_credentials(), [credential]);
         register.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_table_keeps_labels() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let load = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .expect(2)
+            .with_status(200)
+            .with_body(testdata_with_labels("load_table_response.json"))
+            .create_async()
+            .await;
+        let update = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body_from_file(format!(
+                "{}/testdata/{}",
+                env!("CARGO_MANIFEST_DIR"),
+                "update_table_response.json"
+            ))
+            .create_async()
+            .await;
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogTestFixture::builder().uri(server.url()).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        )
+        .await
+        .unwrap();
+        let table = catalog.load_table(&test_table_ident()).await.unwrap();
+
+        let tx = Transaction::new(&table);
+        let table = tx
+            .update_table_properties()
+            .set("test.key".to_string(), "test.value".to_string())
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+
+        assert_eq!(table.labels(), Some(&expected_labels()));
+
+        load.assert_async().await;
+        update.assert_async().await;
     }
 
     #[tokio::test]
@@ -5322,6 +5678,109 @@ mod tests {
 
         config_mock.assert_async().await;
         register_table_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_unregister_table() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_unregister_config_mock(&mut server).await;
+        let loaded: LoadTableResult =
+            serde_json::from_str(include_str!("../testdata/load_table_response.json")).unwrap();
+        let response = UnregisterTableResult {
+            metadata_location: loaded.metadata_location.unwrap(),
+            metadata: loaded.metadata,
+        };
+        let unregister_mock = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1/unregister")
+            .with_status(200)
+            .with_body(serde_json::to_string(&response).unwrap())
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+        let ident = TableIdent::from_strs(["ns1", "test1"]).unwrap();
+        let table = catalog
+            .unregister_table(&SessionContext::empty(), &ident)
+            .await
+            .unwrap();
+        assert_eq!(table.identifier(), &ident);
+        assert_eq!(
+            table.metadata_location(),
+            Some(response.metadata_location.as_str())
+        );
+        assert_eq!(table.metadata(), &response.metadata);
+        assert!(table.readonly());
+
+        config_mock.assert_async().await;
+        unregister_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_unregister_table_404() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_unregister_config_mock(&mut server).await;
+        let unregister_mock = server
+            .mock("POST", "/v1/namespaces/ns1/tables/missing/unregister")
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+        let ident = TableIdent::from_strs(["ns1", "missing"]).unwrap();
+        let err = catalog
+            .unregister_table(&SessionContext::empty(), &ident)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TableNotFound);
+
+        config_mock.assert_async().await;
+        unregister_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_unregister_table_requires_metadata_location() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_unregister_config_mock(&mut server).await;
+        let loaded: LoadTableResult =
+            serde_json::from_str(include_str!("../testdata/load_table_response.json")).unwrap();
+        let unregister_mock = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1/unregister")
+            .with_status(200)
+            .with_body(
+                serde_json::to_string(&serde_json::json!({ "metadata": loaded.metadata })).unwrap(),
+            )
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+        let ident = TableIdent::from_strs(["ns1", "test1"]).unwrap();
+        let err = catalog
+            .unregister_table(&SessionContext::empty(), &ident)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+
+        config_mock.assert_async().await;
+        unregister_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_unregister_table_unsupported_without_advertised_endpoint() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+        let ident = TableIdent::from_strs(["ns1", "test1"]).unwrap();
+
+        let err = catalog
+            .unregister_table(&SessionContext::empty(), &ident)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
+        config_mock.assert_async().await;
     }
 
     #[tokio::test]
@@ -5383,7 +5842,7 @@ mod tests {
     #[case(
         200,
         "invalid json",
-        "Failed to parse response from rest catalog server"
+        "Failed to parse response from rest catalog server; the body is omitted because it may contain credentials"
     )]
     #[tokio::test]
     async fn test_load_reports_handshake_failure(
