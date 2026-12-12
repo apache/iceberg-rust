@@ -42,8 +42,9 @@ use iceberg_storage_opendal::OpenDalStorageFactory;
 
 use crate::error::{from_aws_build_error, from_aws_sdk_error};
 use crate::utils::{
-    convert_to_database, convert_to_glue_table, convert_to_namespace, create_sdk_config,
-    get_default_table_location, get_metadata_location, is_iceberg_table, validate_namespace,
+    AttemptTracker, convert_to_database, convert_to_glue_table, convert_to_namespace,
+    create_sdk_config, get_default_table_location, get_metadata_location, has_metadata_location,
+    is_iceberg_table, validate_namespace,
 };
 use crate::{
     AWS_ACCESS_KEY_ID, AWS_REGION_NAME, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, with_catalog_id,
@@ -922,25 +923,53 @@ impl Catalog for GlueCatalog {
         }
 
         let builder = with_catalog_id!(builder, self.properties);
-        let _ = builder.send().await.map_err(|e| {
+        let attempts = AttemptTracker::default();
+        if let Err(e) = builder
+            .customize()
+            .interceptor(attempts.clone())
+            .send()
+            .await
+        {
             let error = e.into_service_error();
-            match error {
-                UpdateTableError::EntityNotFoundException(_) => Error::new(
-                    ErrorKind::TableNotFound,
-                    format!("Table {table_ident} is not found"),
-                ),
-                UpdateTableError::ConcurrentModificationException(_) => Error::new(
-                    ErrorKind::CatalogCommitConflicts,
-                    format!("Commit failed for table: {table_ident}"),
-                )
-                .with_retryable(true),
-                _ => Error::new(
-                    ErrorKind::Unexpected,
-                    format!("Operation failed for table: {table_ident} for hitting aws sdk error"),
-                ),
+            if attempts.all_rejected() {
+                return Err(match error {
+                    UpdateTableError::EntityNotFoundException(_) => Error::new(
+                        ErrorKind::TableNotFound,
+                        format!("Table {table_ident} is not found"),
+                    ),
+                    UpdateTableError::ConcurrentModificationException(_) => Error::new(
+                        ErrorKind::CatalogCommitConflicts,
+                        format!("Commit failed for table: {table_ident}"),
+                    )
+                    .with_retryable(true),
+                    _ => Error::new(
+                        ErrorKind::Unexpected,
+                        format!(
+                            "Operation failed for table: {table_ident} for hitting aws sdk error"
+                        ),
+                    ),
+                }
+                .with_source(anyhow!("aws sdk error: {error:?}")));
             }
-            .with_source(anyhow!("aws sdk error: {error:?}"))
-        })?;
+
+            // Glue may have applied an attempt it did not reject. The SDK's
+            // retry of an applied update fails as a concurrent modification,
+            // so the error does not say whether the commit went through.
+            let committed = self
+                .load_table(&table_ident)
+                .await
+                .is_ok_and(|table| has_metadata_location(&table, staged_metadata_location_str));
+            if !committed {
+                return Err(Error::new(
+                    ErrorKind::Unexpected,
+                    format!(
+                        "Commit to table {table_ident} failed and could not be confirmed; the \
+                         commit state is unknown"
+                    ),
+                )
+                .with_source(anyhow!("aws sdk error: {error:?}")));
+            }
+        }
 
         delete_removed_metadata_files(
             staged_table.file_io(),
@@ -959,8 +988,176 @@ impl Catalog for GlueCatalog {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::time::Duration;
+
+    use aws_sdk_glue::config::retry::RetryConfig;
+    use aws_sdk_glue::config::{BehaviorVersion, Credentials, Region};
+    use iceberg::spec::{Schema, TableProperties};
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
     use super::*;
+
+    const CONFLICT: (usize, &str) = (400, "ConcurrentModificationException");
+    const THROTTLED: (usize, &str) = (400, "ThrottlingException");
+    const SERVER_ERROR: (usize, &str) = (500, "InternalServiceException");
+
+    /// Commits a property update to a table in a Glue that answers
+    /// `UpdateTable` with each of `responses` in turn. With `applies_first`,
+    /// Glue applies the first request whatever it answers.
+    async fn commit_with_update_responses(
+        responses: &[(usize, &str)],
+        applies_first: bool,
+    ) -> Result<Table> {
+        let file_io = FileIO::new_with_memory();
+        let creation = TableCreation::builder()
+            .name("t".to_string())
+            .location("memory://warehouse/db/t".to_string())
+            .schema(Schema::builder().build()?)
+            .properties(HashMap::from([(
+                TableProperties::PROPERTY_COMMIT_NUM_RETRIES.to_string(),
+                "0".to_string(),
+            )]))
+            .build();
+        let metadata = TableMetadataBuilder::from_table_creation(creation)?
+            .build()?
+            .metadata;
+        let metadata_location = MetadataLocation::try_new_with_metadata(&metadata)?;
+        metadata.write_to(&file_io, &metadata_location).await?;
+
+        let mut server = mockito::Server::new_async().await;
+        let current_location = Arc::new(Mutex::new(metadata_location.to_string()));
+        let get_table_location = current_location.clone();
+        server
+            .mock("POST", "/")
+            .match_header("x-amz-target", "AWSGlue.GetTable")
+            .with_body_from_request(move |_| {
+                serde_json::json!({"Table": {
+                    "Name": "t",
+                    "DatabaseName": "db",
+                    "VersionId": "1",
+                    "Parameters": {
+                        "table_type": "ICEBERG",
+                        "metadata_location": *get_table_location.lock().unwrap(),
+                    },
+                }})
+                .to_string()
+                .into()
+            })
+            .create_async()
+            .await;
+        for (attempt, (status, error_type)) in responses.iter().enumerate() {
+            let error = format!(r#"{{"__type": "{error_type}"}}"#);
+            let applied_location =
+                (applies_first && attempt == 0).then(|| current_location.clone());
+            server
+                .mock("POST", "/")
+                .match_header("x-amz-target", "AWSGlue.UpdateTable")
+                .with_status(*status)
+                .with_body_from_request(move |request| {
+                    if let Some(location) = &applied_location {
+                        let input: serde_json::Value =
+                            serde_json::from_slice(request.body().unwrap()).unwrap();
+                        *location.lock().unwrap() =
+                            input["TableInput"]["Parameters"]["metadata_location"]
+                                .as_str()
+                                .unwrap()
+                                .to_string();
+                    }
+                    error.clone().into()
+                })
+                .expect(1)
+                .create_async()
+                .await;
+        }
+
+        let config = aws_sdk_glue::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
+            .endpoint_url(server.url())
+            .retry_config(RetryConfig::standard().with_initial_backoff(Duration::from_millis(1)))
+            .build();
+        let catalog = GlueCatalog {
+            name: "glue".to_string(),
+            properties: GlueCatalogProperties {
+                uri: None,
+                catalog_id: None,
+                warehouse: "memory://warehouse".to_string(),
+            },
+            client: GlueClient(aws_sdk_glue::Client::from_conf(config)),
+            file_io,
+            runtime: Runtime::current(),
+            kms_client: None,
+        };
+
+        let table = catalog
+            .load_table(&TableIdent::from_strs(["db", "t"])?)
+            .await?;
+        let tx = Transaction::new(&table);
+        tx.update_table_properties()
+            .set("key".to_string(), "value".to_string())
+            .apply(tx)?
+            .commit(&catalog)
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_update_table_returns_error_when_every_attempt_was_rejected() {
+        for responses in [vec![CONFLICT], vec![THROTTLED, CONFLICT]] {
+            let error = commit_with_update_responses(&responses, false)
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                (error.kind(), error.retryable()),
+                (ErrorKind::CatalogCommitConflicts, true),
+                "{responses:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_table_succeeds_when_unrejected_attempt_was_applied() {
+        for responses in [vec![SERVER_ERROR, CONFLICT], vec![
+            SERVER_ERROR,
+            SERVER_ERROR,
+            SERVER_ERROR,
+        ]] {
+            let table = commit_with_update_responses(&responses, true)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                table.metadata().properties().get("key"),
+                Some(&"value".to_string()),
+                "{responses:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_table_state_is_unknown_when_unrejected_attempt_is_not_visible() {
+        for responses in [vec![SERVER_ERROR, CONFLICT], vec![
+            SERVER_ERROR,
+            SERVER_ERROR,
+            SERVER_ERROR,
+        ]] {
+            let error = commit_with_update_responses(&responses, false)
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                (error.kind(), error.retryable(), error.message()),
+                (
+                    ErrorKind::Unexpected,
+                    false,
+                    "Commit to table db.t failed and could not be confirmed; the commit state \
+                     is unknown"
+                ),
+                "{responses:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_catalog_properties() {

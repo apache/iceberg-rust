@@ -38,7 +38,7 @@ use iceberg::{
 use iceberg_property_macro::Properties;
 use iceberg_storage_opendal::OpenDalStorageFactory;
 
-use crate::utils::create_sdk_config;
+use crate::utils::{AttemptTracker, create_sdk_config, has_metadata_location};
 
 /// S3Tables table bucket ARN property
 pub const S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN: &str = "table_bucket_arn";
@@ -719,23 +719,48 @@ impl Catalog for S3TablesCatalog {
             .version_token(version_token)
             .metadata_location(staged_metadata_location_str);
 
-        let _ = builder
+        let attempts = AttemptTracker::default();
+        if let Err(e) = builder
+            .customize()
+            .interceptor(attempts.clone())
             .send()
             .await
-            .map_err(|e| match e.as_service_error() {
-                Some(UpdateTableMetadataLocationError::ConflictException(_)) => Error::new(
-                    ErrorKind::CatalogCommitConflicts,
-                    format!("Commit conflicted for table: {table_ident}"),
+        {
+            if attempts.all_rejected() {
+                return Err(match e.as_service_error() {
+                    Some(UpdateTableMetadataLocationError::ConflictException(_)) => Error::new(
+                        ErrorKind::CatalogCommitConflicts,
+                        format!("Commit conflicted for table: {table_ident}"),
+                    )
+                    .with_retryable(true)
+                    .with_source(e),
+                    Some(UpdateTableMetadataLocationError::NotFoundException(_)) => Error::new(
+                        ErrorKind::TableNotFound,
+                        format!("Table {table_ident} is not found"),
+                    )
+                    .with_source(e),
+                    _ => from_aws_sdk_error(e),
+                });
+            }
+
+            // S3 Tables may have applied an attempt it did not reject. The
+            // SDK's retry of an applied update fails as a conflict, so the
+            // error does not say whether the commit went through.
+            let committed = self
+                .load_table(&table_ident)
+                .await
+                .is_ok_and(|table| has_metadata_location(&table, staged_metadata_location_str));
+            if !committed {
+                return Err(Error::new(
+                    ErrorKind::Unexpected,
+                    format!(
+                        "Commit to table {table_ident} failed and could not be confirmed; the \
+                         commit state is unknown"
+                    ),
                 )
-                .with_retryable(true)
-                .with_source(e),
-                Some(UpdateTableMetadataLocationError::NotFoundException(_)) => Error::new(
-                    ErrorKind::TableNotFound,
-                    format!("Table {table_ident} is not found"),
-                )
-                .with_source(e),
-                _ => from_aws_sdk_error(e),
-            })?;
+                .with_source(e));
+            }
+        }
 
         Ok(UpdateTableResult::builder()
             .metadata_location(staged_metadata_location_str)
@@ -758,12 +783,172 @@ where T: std::error::Error + Send + Sync + 'static {
 mod tests {
     use std::error::Error as _;
     use std::sync::Mutex;
+    use std::time::Duration;
 
+    use aws_sdk_s3tables::config::retry::RetryConfig;
+    use aws_sdk_s3tables::config::{BehaviorVersion, Credentials, Region};
     use futures::TryStreamExt;
-    use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+    use iceberg::spec::{NestedField, PrimitiveType, Schema, TableProperties, Type};
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
     use super::*;
+
+    const CONFLICT: (usize, &str) = (409, "ConflictException");
+    const THROTTLED: (usize, &str) = (429, "TooManyRequestsException");
+    const SERVER_ERROR: (usize, &str) = (500, "InternalServerErrorException");
+
+    /// Commits a property update to a table in an S3 Tables that answers
+    /// `UpdateTableMetadataLocation` with each of `responses` in turn. With
+    /// `applies_first`, S3 Tables applies the first request whatever it
+    /// answers.
+    async fn commit_with_update_responses(
+        responses: &[(usize, &str)],
+        applies_first: bool,
+    ) -> Result<Table> {
+        let file_io = FileIO::new_with_memory();
+        let creation = TableCreation::builder()
+            .name("t".to_string())
+            .location("memory://warehouse/db/t".to_string())
+            .schema(Schema::builder().build()?)
+            .properties(HashMap::from([(
+                TableProperties::PROPERTY_COMMIT_NUM_RETRIES.to_string(),
+                "0".to_string(),
+            )]))
+            .build();
+        let metadata = TableMetadataBuilder::from_table_creation(creation)?
+            .build()?
+            .metadata;
+        let metadata_location = MetadataLocation::try_new_with_metadata(&metadata)?;
+        metadata.write_to(&file_io, &metadata_location).await?;
+
+        let mut server = mockito::Server::new_async().await;
+        let current_location = Arc::new(Mutex::new(metadata_location.to_string()));
+        let get_table_location = current_location.clone();
+        server
+            .mock("GET", mockito::Matcher::Regex("^/get-table".to_string()))
+            .with_body_from_request(move |_| {
+                serde_json::json!({
+                    "name": "t",
+                    "namespace": ["db"],
+                    "versionToken": "1",
+                    "metadataLocation": *get_table_location.lock().unwrap(),
+                })
+                .to_string()
+                .into()
+            })
+            .create_async()
+            .await;
+        for (attempt, (status, error_type)) in responses.iter().enumerate() {
+            let error = format!(r#"{{"__type": "{error_type}"}}"#);
+            let applied_location =
+                (applies_first && attempt == 0).then(|| current_location.clone());
+            server
+                .mock(
+                    "PUT",
+                    mockito::Matcher::Regex("/metadata-location$".to_string()),
+                )
+                .with_status(*status)
+                .with_body_from_request(move |request| {
+                    if let Some(location) = &applied_location {
+                        let input: serde_json::Value =
+                            serde_json::from_slice(request.body().unwrap()).unwrap();
+                        *location.lock().unwrap() =
+                            input["metadataLocation"].as_str().unwrap().to_string();
+                    }
+                    error.clone().into()
+                })
+                .expect(1)
+                .create_async()
+                .await;
+        }
+
+        let config = aws_sdk_s3tables::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
+            .endpoint_url(server.url())
+            .retry_config(RetryConfig::standard().with_initial_backoff(Duration::from_millis(1)))
+            .build();
+        let catalog = S3TablesCatalog {
+            name: "s3tables".to_string(),
+            properties: S3TablesCatalogProperties {
+                table_bucket_arn: "arn:aws:s3tables:us-east-1:123456789012:bucket/test".to_string(),
+                endpoint_url: None,
+            },
+            s3tables_client: aws_sdk_s3tables::Client::from_conf(config),
+            file_io,
+            runtime: Runtime::current(),
+            kms_client: None,
+        };
+
+        let table = catalog
+            .load_table(&TableIdent::from_strs(["db", "t"])?)
+            .await?;
+        let tx = Transaction::new(&table);
+        tx.update_table_properties()
+            .set("key".to_string(), "value".to_string())
+            .apply(tx)?
+            .commit(&catalog)
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_update_table_returns_error_when_every_attempt_was_rejected() {
+        for responses in [vec![CONFLICT], vec![THROTTLED, CONFLICT]] {
+            let error = commit_with_update_responses(&responses, false)
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                (error.kind(), error.retryable()),
+                (ErrorKind::CatalogCommitConflicts, true),
+                "{responses:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_table_succeeds_when_unrejected_attempt_was_applied() {
+        for responses in [vec![SERVER_ERROR, CONFLICT], vec![
+            SERVER_ERROR,
+            SERVER_ERROR,
+            SERVER_ERROR,
+        ]] {
+            let table = commit_with_update_responses(&responses, true)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                table.metadata().properties().get("key"),
+                Some(&"value".to_string()),
+                "{responses:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_table_state_is_unknown_when_unrejected_attempt_is_not_visible() {
+        for responses in [vec![SERVER_ERROR, CONFLICT], vec![
+            SERVER_ERROR,
+            SERVER_ERROR,
+            SERVER_ERROR,
+        ]] {
+            let error = commit_with_update_responses(&responses, false)
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                (error.kind(), error.retryable(), error.message()),
+                (
+                    ErrorKind::Unexpected,
+                    false,
+                    "Commit to table db.t failed and could not be confirmed; the commit state \
+                     is unknown"
+                ),
+                "{responses:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_catalog_properties() {
