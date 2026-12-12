@@ -104,11 +104,16 @@ impl<'a> StrictMetricsEvaluator<'a> {
         }
     }
 
-    fn may_contain_nan(&self, field_id: i32) -> bool {
-        if let Some(&nan_count) = self.nan_count(field_id) {
-            nan_count > 0
-        } else {
-            true
+    /// Whether the column may hold a NaN.
+    ///
+    /// Only `float` and `double` columns can, and writers record NaN counts for those
+    /// columns alone, so a missing count says nothing about a column of any other type:
+    /// it has no NaNs. For a `float` or `double` column a missing count means unknown.
+    fn may_contain_nan(&self, reference: &BoundReference) -> bool {
+        let field = reference.field();
+        match self.nan_count(field.id) {
+            Some(&nan_count) => nan_count > 0,
+            None => field.field_type.is_floating_type(),
         }
     }
 
@@ -121,7 +126,7 @@ impl<'a> StrictMetricsEvaluator<'a> {
     ) -> Result<bool> {
         let field_id = reference.field().id;
 
-        if self.may_contain_null(field_id) || self.may_contain_nan(field_id) {
+        if self.may_contain_null(field_id) || self.may_contain_nan(reference) {
             return ROWS_MIGHT_NOT_MATCH;
         }
 
@@ -271,7 +276,7 @@ impl BoundPredicateVisitor for StrictMetricsEvaluator<'_> {
     ) -> Result<bool> {
         let field_id = reference.field().id;
 
-        if self.may_contain_null(field_id) || self.may_contain_nan(field_id) {
+        if self.may_contain_null(field_id) || self.may_contain_nan(reference) {
             return ROWS_MIGHT_NOT_MATCH;
         }
 
@@ -348,7 +353,7 @@ impl BoundPredicateVisitor for StrictMetricsEvaluator<'_> {
     ) -> Result<bool> {
         let field_id = reference.field().id;
 
-        if self.may_contain_null(field_id) || self.may_contain_nan(field_id) {
+        if self.may_contain_null(field_id) || self.may_contain_nan(reference) {
             return ROWS_MIGHT_NOT_MATCH;
         }
 
@@ -1447,6 +1452,80 @@ mod test {
         assert!(
             !result,
             "Strict eval: inInt on file1 returns false due to unequal bounds"
+        );
+    }
+
+    #[test]
+    fn test_integer_without_nan_count() {
+        // Writers record NaN counts for float and double columns only, so a file has none
+        // for an int column.
+        let mut file = get_test_file_1();
+        file.nan_value_counts.remove(&1);
+
+        let result =
+            StrictMetricsEvaluator::eval(&less_than_int("id", INT_MAX_VALUE + 1), &file).unwrap();
+        assert!(
+            result,
+            "Strict eval: id < {} should be true without a NaN count",
+            INT_MAX_VALUE + 1
+        );
+
+        let result =
+            StrictMetricsEvaluator::eval(&less_than_int("id", INT_MAX_VALUE), &file).unwrap();
+        assert!(!result, "Strict eval: id < {INT_MAX_VALUE} should be false");
+
+        let result =
+            StrictMetricsEvaluator::eval(&greater_than_or_equal_int("id", INT_MIN_VALUE), &file)
+                .unwrap();
+        assert!(
+            result,
+            "Strict eval: id >= {INT_MIN_VALUE} should be true without a NaN count"
+        );
+
+        let mut eq_file = get_test_file_eq();
+        eq_file.nan_value_counts.clear();
+
+        let result = StrictMetricsEvaluator::eval(&equal_int("id", 42), &eq_file).unwrap();
+        assert!(
+            result,
+            "Strict eval: id = 42 should be true without a NaN count"
+        );
+
+        let result = StrictMetricsEvaluator::eval(&in_int("id", &[42, 43]), &eq_file).unwrap();
+        assert!(
+            result,
+            "Strict eval: id in (42, 43) should be true without a NaN count"
+        );
+    }
+
+    #[test]
+    fn test_double_without_nan_count() {
+        // A double column without a NaN count may hold NaNs, which no comparison matches.
+        let less_than_three = Predicate::Binary(BinaryExpression::new(
+            LessThan,
+            Reference::new("no_nan_stats"),
+            Datum::double(3.0),
+        ))
+        .bind(create_test_schema(), true)
+        .unwrap();
+
+        let mut file = get_test_file_1();
+        file.value_counts.insert(13, 50);
+        file.null_value_counts.insert(13, 0);
+        file.lower_bounds.insert(13, Datum::double(1.0));
+        file.upper_bounds.insert(13, Datum::double(2.0));
+
+        let result = StrictMetricsEvaluator::eval(&less_than_three, &file).unwrap();
+        assert!(
+            !result,
+            "Strict eval: no_nan_stats < 3 should be false without a NaN count"
+        );
+
+        file.nan_value_counts.insert(13, 0);
+        let result = StrictMetricsEvaluator::eval(&less_than_three, &file).unwrap();
+        assert!(
+            result,
+            "Strict eval: no_nan_stats < 3 should be true with a NaN count of 0"
         );
     }
 
