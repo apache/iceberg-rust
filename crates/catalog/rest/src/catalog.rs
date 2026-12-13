@@ -4792,7 +4792,7 @@ mod tests {
         let mut server = Server::new_async().await;
         let _config = create_config_mock(&mut server).await;
         let mut body = load_table_body("v1");
-        body["metadata"]["format-version"] = json!(4);
+        body["metadata"]["format-version"] = json!(99);
         body["config"] = json!({"s3.secret-access-key": "vended-secret-key"});
         body["storage-credentials"] = json!([{
             "prefix": "s3://warehouse/database/table",

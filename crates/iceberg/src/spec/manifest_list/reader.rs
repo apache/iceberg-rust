@@ -59,8 +59,20 @@ impl ManifestListReader {
     /// The returned manifest list may be shared with the cache and other readers.
     pub async fn load(&self) -> Result<Arc<ManifestList>> {
         self.object_cache
-            .get_or_load_manifest_list(self.snapshot.manifest_list(), self.load_uncached())
+            .get_or_load_manifest_list(self.manifest_list_location()?, self.load_uncached())
             .await
+    }
+
+    fn manifest_list_location(&self) -> Result<&str> {
+        self.snapshot.manifest_list().ok_or_else(|| {
+            Error::new(
+                ErrorKind::FeatureUnsupported,
+                format!(
+                    "Cannot read manifests from snapshot {}: root manifests are not supported",
+                    self.snapshot.snapshot_id()
+                ),
+            )
+        })
     }
 
     async fn load_uncached(&self) -> Result<ManifestList> {
@@ -73,12 +85,12 @@ impl ManifestListReader {
                     )
                 })?;
                 let key_metadata = em.decrypt_manifest_list_key_metadata(key_id).await?;
-                let input = self.file_io.new_input(self.snapshot.manifest_list())?;
+                let input = self.file_io.new_input(self.manifest_list_location()?)?;
                 EncryptedInputFile::new(input, key_metadata).read().await?
             }
             None => {
                 self.file_io
-                    .new_input(self.snapshot.manifest_list())?
+                    .new_input(self.manifest_list_location()?)?
                     .read()
                     .await?
             }
@@ -125,7 +137,7 @@ mod tests {
         );
         let snapshot = metadata.snapshots.get_mut(&1).unwrap();
         let mut patched = snapshot.as_ref().clone();
-        patched.manifest_list = manifest_list_path;
+        patched.manifest_list = Some(manifest_list_path);
         *snapshot = Arc::new(patched);
 
         let snapshot_ref = metadata.current_snapshot().unwrap().clone();
@@ -154,7 +166,7 @@ mod tests {
         );
         let snapshot = metadata.snapshots.get_mut(&1).unwrap();
         let mut patched = snapshot.as_ref().clone();
-        patched.manifest_list = manifest_list_path;
+        patched.manifest_list = Some(manifest_list_path);
         *snapshot = Arc::new(patched);
 
         let kms = MemoryKeyManagementClient::new();
@@ -203,7 +215,7 @@ mod tests {
             .with_snapshot_id(current_snapshot.snapshot_id())
             .with_sequence_number(current_snapshot.sequence_number())
             .with_timestamp_ms(current_snapshot.timestamp_ms())
-            .with_manifest_list(current_snapshot.manifest_list())
+            .with_manifest_list(current_snapshot.manifest_list().unwrap())
             .with_summary(Summary {
                 operation: Operation::Append,
                 additional_properties: HashMap::new(),

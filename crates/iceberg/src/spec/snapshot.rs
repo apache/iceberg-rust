@@ -99,8 +99,12 @@ pub struct Snapshot {
     /// The location of a manifest list for this snapshot that
     /// tracks manifest files with additional metadata.
     /// Currently we only support manifest list file, and manifest files are not supported.
-    #[builder(setter(into))]
-    pub(crate) manifest_list: String,
+    #[builder(setter(into, strip_option))]
+    pub(crate) manifest_list: Option<String>,
+    /// Location and size in bytes of this snapshot's root manifest, which replaces the manifest
+    /// list in snapshots written by format version 4. Exactly one of the two is set.
+    #[builder(default, setter(skip))]
+    pub(crate) root_manifest: Option<(String, u64)>,
     /// A string map that summarizes the snapshot changes, including operation.
     pub(crate) summary: Summary,
     /// ID of the table’s current schema when the snapshot was created.
@@ -137,10 +141,18 @@ impl Snapshot {
     pub fn sequence_number(&self) -> i64 {
         self.sequence_number
     }
-    /// Get location of manifest_list file
+    /// Get location of manifest_list file, or `None` if the snapshot has a root manifest.
     #[inline]
-    pub fn manifest_list(&self) -> &str {
-        &self.manifest_list
+    pub fn manifest_list(&self) -> Option<&str> {
+        self.manifest_list.as_deref()
+    }
+
+    /// Get location of the root manifest, or `None` if the snapshot has a manifest list.
+    #[inline]
+    pub fn root_manifest(&self) -> Option<&str> {
+        self.root_manifest
+            .as_ref()
+            .map(|(location, _)| location.as_str())
     }
 
     /// Get summary of the snapshot
@@ -218,6 +230,23 @@ impl Snapshot {
     }
 }
 
+/// Checks that a snapshot has exactly one of a manifest list and a root manifest, and returns the
+/// root manifest's location and size.
+pub(crate) fn validate_snapshot_root(
+    snapshot_id: i64,
+    manifest_list: Option<&str>,
+    root_manifest: Option<String>,
+    root_size_in_bytes: Option<u64>,
+) -> Result<Option<(String, u64)>> {
+    match (manifest_list, root_manifest, root_size_in_bytes) {
+        (Some(_), None, None) => Ok(None),
+        (None, Some(location), Some(size)) => Ok(Some((location, size))),
+        _ => Err(invalid_data!(
+            "Snapshot {snapshot_id} must have either manifest-list, or root-manifest and root-size-in-bytes"
+        )),
+    }
+}
+
 pub(super) mod _serde {
     /// This is a helper module that defines types to help with serialization/deserialization.
     /// For deserialization the input first gets read into either the [SnapshotV1] or [SnapshotV2] struct
@@ -227,11 +256,41 @@ pub(super) mod _serde {
 
     use serde::{Deserialize, Serialize};
 
-    use super::{Operation, Snapshot, Summary};
+    use super::{Operation, Snapshot, Summary, validate_snapshot_root};
     use crate::Error;
-    use crate::error::invalid_data;
+    use crate::error::{Result, invalid_data};
     use crate::spec::SchemaId;
     use crate::spec::snapshot::SnapshotRowRange;
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "kebab-case")]
+    /// Defines the structure of a v4 snapshot for serialization/deserialization
+    ///
+    /// Snapshots written before a table was upgraded to v4 keep their manifest list and may have
+    /// no row lineage.
+    pub(crate) struct SnapshotV4 {
+        pub snapshot_id: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub parent_snapshot_id: Option<i64>,
+        #[serde(default)]
+        pub sequence_number: i64,
+        pub timestamp_ms: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub manifest_list: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub root_manifest: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub root_size_in_bytes: Option<u64>,
+        pub summary: Summary,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub schema_id: Option<SchemaId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub first_row_id: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub added_rows: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub key_id: Option<String>,
+    }
 
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(rename_all = "kebab-case")]
@@ -288,6 +347,69 @@ pub(super) mod _serde {
         pub schema_id: Option<SchemaId>,
     }
 
+    /// Returns the manifest list that snapshots must have before v4.
+    fn required_manifest_list(snapshot_id: i64, manifest_list: Option<String>) -> Result<String> {
+        manifest_list.ok_or_else(|| {
+            invalid_data!(
+                "Snapshot {snapshot_id} must have a manifest-list before format version 4"
+            )
+        })
+    }
+
+    impl TryFrom<SnapshotV4> for Snapshot {
+        type Error = Error;
+
+        fn try_from(s: SnapshotV4) -> Result<Self> {
+            let root_manifest = validate_snapshot_root(
+                s.snapshot_id,
+                s.manifest_list.as_deref(),
+                s.root_manifest,
+                s.root_size_in_bytes,
+            )?;
+
+            Ok(Snapshot {
+                snapshot_id: s.snapshot_id,
+                parent_snapshot_id: s.parent_snapshot_id,
+                sequence_number: s.sequence_number,
+                timestamp_ms: s.timestamp_ms,
+                manifest_list: s.manifest_list,
+                root_manifest,
+                summary: s.summary,
+                schema_id: s.schema_id,
+                encryption_key_id: s.key_id,
+                row_range: s
+                    .first_row_id
+                    .zip(s.added_rows)
+                    .map(|(first_row_id, added_rows)| SnapshotRowRange {
+                        first_row_id,
+                        added_rows,
+                    }),
+            })
+        }
+    }
+
+    impl From<Snapshot> for SnapshotV4 {
+        fn from(s: Snapshot) -> Self {
+            let (first_row_id, added_rows) = s.row_range().unzip();
+            let (root_manifest, root_size_in_bytes) = s.root_manifest.unzip();
+
+            SnapshotV4 {
+                snapshot_id: s.snapshot_id,
+                parent_snapshot_id: s.parent_snapshot_id,
+                sequence_number: s.sequence_number,
+                timestamp_ms: s.timestamp_ms,
+                manifest_list: s.manifest_list,
+                root_manifest,
+                root_size_in_bytes,
+                summary: s.summary,
+                schema_id: s.schema_id,
+                first_row_id,
+                added_rows,
+                key_id: s.encryption_key_id,
+            }
+        }
+    }
+
     impl From<SnapshotV3> for Snapshot {
         fn from(s: SnapshotV3) -> Self {
             Snapshot {
@@ -295,7 +417,8 @@ pub(super) mod _serde {
                 parent_snapshot_id: s.parent_snapshot_id,
                 sequence_number: s.sequence_number,
                 timestamp_ms: s.timestamp_ms,
-                manifest_list: s.manifest_list,
+                manifest_list: Some(s.manifest_list),
+                root_manifest: None,
                 summary: s.summary,
                 schema_id: s.schema_id,
                 encryption_key_id: s.key_id,
@@ -313,7 +436,7 @@ pub(super) mod _serde {
     impl TryFrom<Snapshot> for SnapshotV3 {
         type Error = Error;
 
-        fn try_from(s: Snapshot) -> Result<Self, Self::Error> {
+        fn try_from(s: Snapshot) -> Result<Self> {
             let (first_row_id, added_rows) = match s.row_range {
                 Some(row_range) => (Some(row_range.first_row_id), Some(row_range.added_rows)),
                 None => (None, None),
@@ -324,7 +447,7 @@ pub(super) mod _serde {
                 parent_snapshot_id: s.parent_snapshot_id,
                 sequence_number: s.sequence_number,
                 timestamp_ms: s.timestamp_ms,
-                manifest_list: s.manifest_list,
+                manifest_list: required_manifest_list(s.snapshot_id, s.manifest_list)?,
                 summary: s.summary,
                 schema_id: s.schema_id,
                 first_row_id,
@@ -341,7 +464,8 @@ pub(super) mod _serde {
                 parent_snapshot_id: v2.parent_snapshot_id,
                 sequence_number: v2.sequence_number,
                 timestamp_ms: v2.timestamp_ms,
-                manifest_list: v2.manifest_list,
+                manifest_list: Some(v2.manifest_list),
+                root_manifest: None,
                 summary: v2.summary,
                 schema_id: v2.schema_id,
                 encryption_key_id: None,
@@ -350,31 +474,33 @@ pub(super) mod _serde {
         }
     }
 
-    impl From<Snapshot> for SnapshotV2 {
-        fn from(v2: Snapshot) -> Self {
-            SnapshotV2 {
+    impl TryFrom<Snapshot> for SnapshotV2 {
+        type Error = Error;
+
+        fn try_from(v2: Snapshot) -> Result<Self> {
+            Ok(SnapshotV2 {
                 snapshot_id: v2.snapshot_id,
                 parent_snapshot_id: v2.parent_snapshot_id,
                 sequence_number: v2.sequence_number,
                 timestamp_ms: v2.timestamp_ms,
-                manifest_list: v2.manifest_list,
+                manifest_list: required_manifest_list(v2.snapshot_id, v2.manifest_list)?,
                 summary: v2.summary,
                 schema_id: v2.schema_id,
-            }
+            })
         }
     }
 
     impl TryFrom<SnapshotV1> for Snapshot {
         type Error = Error;
 
-        fn try_from(v1: SnapshotV1) -> Result<Self, Self::Error> {
+        fn try_from(v1: SnapshotV1) -> Result<Self> {
             Ok(Snapshot {
                 snapshot_id: v1.snapshot_id,
                 parent_snapshot_id: v1.parent_snapshot_id,
                 sequence_number: 0,
                 timestamp_ms: v1.timestamp_ms,
                 manifest_list: match (v1.manifest_list, v1.manifests) {
-                    (Some(file), None) => file,
+                    (Some(file), None) => Some(file),
                     (Some(_), Some(_)) => {
                         return Err(invalid_data!(
                             "Invalid v1 snapshot, when manifest list provided, manifest files should be omitted"
@@ -386,6 +512,7 @@ pub(super) mod _serde {
                         ));
                     }
                 },
+                root_manifest: None,
                 summary: v1.summary.unwrap_or(Summary {
                     operation: Operation::default(),
                     additional_properties: HashMap::new(),
@@ -397,17 +524,19 @@ pub(super) mod _serde {
         }
     }
 
-    impl From<Snapshot> for SnapshotV1 {
-        fn from(v2: Snapshot) -> Self {
-            SnapshotV1 {
+    impl TryFrom<Snapshot> for SnapshotV1 {
+        type Error = Error;
+
+        fn try_from(v2: Snapshot) -> Result<Self> {
+            Ok(SnapshotV1 {
                 snapshot_id: v2.snapshot_id,
                 parent_snapshot_id: v2.parent_snapshot_id,
                 timestamp_ms: v2.timestamp_ms,
-                manifest_list: Some(v2.manifest_list),
+                manifest_list: Some(required_manifest_list(v2.snapshot_id, v2.manifest_list)?),
                 summary: Some(v2.summary),
                 schema_id: v2.schema_id,
                 manifests: None,
-            }
+            })
         }
     }
 }
@@ -527,7 +656,7 @@ mod tests {
             },
             *result.summary()
         );
-        assert_eq!("s3://b/wh/.../s1.avro".to_string(), *result.manifest_list());
+        assert_eq!(Some("s3://b/wh/.../s1.avro"), result.manifest_list());
     }
 
     #[test]
@@ -567,7 +696,7 @@ mod tests {
         assert_eq!(v2_snapshot.timestamp_ms(), 1515100955770);
         assert_eq!(
             v2_snapshot.manifest_list(),
-            "s3://bucket/manifest-list.avro"
+            Some("s3://bucket/manifest-list.avro")
         );
         assert_eq!(v2_snapshot.schema_id(), Some(1));
         assert_eq!(v2_snapshot.summary().operation, Operation::Append);

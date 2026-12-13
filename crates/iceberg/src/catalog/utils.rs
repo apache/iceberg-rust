@@ -72,14 +72,13 @@ async fn delete_table_files(table_info: &Table) -> Result<()> {
             )
             .load()
             .await?;
-            Ok::<_, crate::Error>((snapshot.manifest_list().to_string(), manifest_list))
+            Ok::<_, crate::Error>((snapshot.manifest_list().map(str::to_string), manifest_list))
         }))
         .await?;
 
     for (manifest_list_location, manifest_list) in results {
-        if !manifest_list_location.is_empty() {
-            manifest_lists_to_delete.insert(manifest_list_location);
-        }
+        manifest_lists_to_delete
+            .extend(manifest_list_location.filter(|location| !location.is_empty()));
         for manifest_file in manifest_list.entries() {
             manifests_to_delete.insert(manifest_file.manifest_path.clone(), manifest_file.clone());
         }

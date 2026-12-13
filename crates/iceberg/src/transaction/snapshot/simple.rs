@@ -311,8 +311,8 @@ mod tests {
             first_snapshot.manifest_list(),
             second_snapshot.manifest_list()
         );
-        assert!(first_snapshot.manifest_list().contains("-0-"));
-        assert!(second_snapshot.manifest_list().contains("-1-"));
+        assert!(first_snapshot.manifest_list().unwrap().contains("-0-"));
+        assert!(second_snapshot.manifest_list().unwrap().contains("-1-"));
 
         // Both manifest lists point at the same, single added manifest.
         let first_list = table

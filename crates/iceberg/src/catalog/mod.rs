@@ -892,14 +892,14 @@ pub(super) mod _serde {
     use serde::{Deserialize as _, Deserializer, Serialize as _};
 
     use super::*;
-    use crate::spec::{SchemaId, Summary};
+    use crate::spec::{SchemaId, SnapshotRowRange, Summary, validate_snapshot_root};
 
     pub(super) fn deserialize_snapshot<'de, D>(
         deserializer: D,
     ) -> std::result::Result<Snapshot, D::Error>
     where D: Deserializer<'de> {
         let buf = CatalogSnapshot::deserialize(deserializer)?;
-        Ok(buf.into())
+        buf.try_into().map_err(serde::de::Error::custom)
     }
 
     pub(super) fn serialize_snapshot<S>(
@@ -925,7 +925,12 @@ pub(super) mod _serde {
         #[serde(default)]
         sequence_number: i64,
         timestamp_ms: i64,
-        manifest_list: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        manifest_list: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        root_manifest: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        root_size_in_bytes: Option<u64>,
         summary: Summary,
         #[serde(skip_serializing_if = "Option::is_none")]
         schema_id: Option<SchemaId>,
@@ -937,40 +942,47 @@ pub(super) mod _serde {
         key_id: Option<String>,
     }
 
-    impl From<CatalogSnapshot> for Snapshot {
-        fn from(snapshot: CatalogSnapshot) -> Self {
+    impl TryFrom<CatalogSnapshot> for Snapshot {
+        type Error = Error;
+
+        fn try_from(snapshot: CatalogSnapshot) -> Result<Self> {
             let CatalogSnapshot {
                 snapshot_id,
                 parent_snapshot_id,
                 sequence_number,
                 timestamp_ms,
                 manifest_list,
+                root_manifest,
+                root_size_in_bytes,
                 schema_id,
                 summary,
                 first_row_id,
                 added_rows,
                 key_id,
             } = snapshot;
-            let builder = Snapshot::builder()
-                .with_snapshot_id(snapshot_id)
-                .with_parent_snapshot_id(parent_snapshot_id)
-                .with_sequence_number(sequence_number)
-                .with_timestamp_ms(timestamp_ms)
-                .with_manifest_list(manifest_list)
-                .with_summary(summary)
-                .with_encryption_key_id(key_id);
-            let row_range = first_row_id.zip(added_rows);
-            match (schema_id, row_range) {
-                (None, None) => builder.build(),
-                (Some(schema_id), None) => builder.with_schema_id(schema_id).build(),
-                (None, Some((first_row_id, last_row_id))) => {
-                    builder.with_row_range(first_row_id, last_row_id).build()
-                }
-                (Some(schema_id), Some((first_row_id, last_row_id))) => builder
-                    .with_schema_id(schema_id)
-                    .with_row_range(first_row_id, last_row_id)
-                    .build(),
-            }
+            let root_manifest = validate_snapshot_root(
+                snapshot_id,
+                manifest_list.as_deref(),
+                root_manifest,
+                root_size_in_bytes,
+            )?;
+            Ok(Snapshot {
+                snapshot_id,
+                parent_snapshot_id,
+                sequence_number,
+                timestamp_ms,
+                manifest_list,
+                root_manifest,
+                summary,
+                schema_id,
+                encryption_key_id: key_id,
+                row_range: first_row_id
+                    .zip(added_rows)
+                    .map(|(first_row_id, added_rows)| SnapshotRowRange {
+                        first_row_id,
+                        added_rows,
+                    }),
+            })
         }
     }
 
@@ -984,17 +996,21 @@ pub(super) mod _serde {
                 sequence_number,
                 timestamp_ms,
                 manifest_list,
+                root_manifest,
                 summary,
                 schema_id,
                 row_range: _,
                 encryption_key_id: key_id,
             } = snapshot;
+            let (root_manifest, root_size_in_bytes) = root_manifest.unzip();
             CatalogSnapshot {
                 snapshot_id,
                 parent_snapshot_id,
                 sequence_number,
                 timestamp_ms,
                 manifest_list,
+                root_manifest,
+                root_size_in_bytes,
                 summary,
                 schema_id,
                 first_row_id,
@@ -1867,6 +1883,45 @@ mod tests {
         };
 
         test_serde_json(json, update);
+    }
+
+    #[test]
+    fn test_add_snapshot_v4() {
+        let json = r#"
+{
+    "action": "add-snapshot",
+    "snapshot": {
+        "snapshot-id": 3055729675574597000,
+        "parent-snapshot-id": 3051729675574597000,
+        "timestamp-ms": 1555100955770,
+        "sequence-number": 1,
+        "summary": {
+            "operation": "append"
+        },
+        "root-manifest": "s3://a/b/2.parquet",
+        "root-size-in-bytes": 4096,
+        "first-row-id": 0,
+        "added-rows": 10
+    }
+}
+        "#;
+
+        let mut snapshot = Snapshot::builder()
+            .with_snapshot_id(3055729675574597000)
+            .with_parent_snapshot_id(Some(3051729675574597000))
+            .with_timestamp_ms(1555100955770)
+            .with_sequence_number(1)
+            .with_manifest_list("")
+            .with_row_range(0, 10)
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::default(),
+            })
+            .build();
+        snapshot.manifest_list = None;
+        snapshot.root_manifest = Some(("s3://a/b/2.parquet".to_string(), 4096));
+
+        test_serde_json(json, TableUpdate::AddSnapshot { snapshot });
     }
 
     #[test]

@@ -456,7 +456,7 @@ async fn test_catalog_purge_table_with_data(
 
     let metadata_location = table.metadata_location().map(str::to_string);
     let snapshot = table.metadata().current_snapshot().unwrap();
-    let manifest_list_location = snapshot.manifest_list().to_string();
+    let manifest_list_location = snapshot.manifest_list().unwrap().to_string();
     let manifest_list = table.manifest_list_reader(snapshot).load().await?;
     let manifest_location = manifest_list.entries()[0].manifest_path.clone();
 

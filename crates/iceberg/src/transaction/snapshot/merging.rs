@@ -1052,7 +1052,11 @@ mod tests {
                 assert!(producer.owned_artifacts.contains(&m.manifest_path));
             }
         }
-        assert!(producer.owned_artifacts.contains(snapshot.manifest_list()));
+        assert!(
+            producer
+                .owned_artifacts
+                .contains(snapshot.manifest_list().unwrap())
+        );
         // One rewrite, one added manifest, one manifest list.
         assert_eq!(producer.owned_artifacts.len(), 3);
     }

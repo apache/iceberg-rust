@@ -773,7 +773,7 @@ pub(super) mod _serde {
     };
     use crate::error::invalid_data;
     use crate::spec::schema::_serde::{SchemaV1, SchemaV2};
-    use crate::spec::snapshot::_serde::{SnapshotV1, SnapshotV2, SnapshotV3};
+    use crate::spec::snapshot::_serde::{SnapshotV1, SnapshotV2, SnapshotV3, SnapshotV4};
     use crate::spec::{
         EncryptedKey, INITIAL_ROW_ID, PartitionField, PartitionSpec, PartitionSpecRef,
         PartitionStatisticsFile, Schema, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
@@ -784,9 +784,24 @@ pub(super) mod _serde {
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(untagged)]
     pub(super) enum TableMetadataEnum {
+        V4(TableMetadataV4),
         V3(TableMetadataV3),
         V2(TableMetadataV2),
         V1(TableMetadataV1),
+    }
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "kebab-case")]
+    /// Defines the structure of a v4 table metadata for serialization/deserialization
+    pub(super) struct TableMetadataV4 {
+        pub format_version: VersionNumber<4>,
+        #[serde(flatten)]
+        pub shared: TableMetadataV2V3Shared,
+        pub next_row_id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub encryption_keys: Option<Vec<EncryptedKey>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub snapshots: Option<Vec<SnapshotV4>>,
     }
 
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -928,6 +943,7 @@ pub(super) mod _serde {
         type Error = Error;
         fn try_from(value: TableMetadataEnum) -> Result<Self, Error> {
             match value {
+                TableMetadataEnum::V4(value) => value.try_into(),
                 TableMetadataEnum::V3(value) => value.try_into(),
                 TableMetadataEnum::V2(value) => value.try_into(),
                 TableMetadataEnum::V1(value) => value.try_into(),
@@ -939,23 +955,60 @@ pub(super) mod _serde {
         type Error = Error;
         fn try_from(value: TableMetadata) -> Result<Self, Error> {
             Ok(match value.format_version {
+                FormatVersion::V4 => TableMetadataEnum::V4(value.into()),
                 FormatVersion::V3 => TableMetadataEnum::V3(value.try_into()?),
-                FormatVersion::V2 => TableMetadataEnum::V2(value.into()),
+                FormatVersion::V2 => TableMetadataEnum::V2(value.try_into()?),
                 FormatVersion::V1 => TableMetadataEnum::V1(value.try_into()?),
             })
+        }
+    }
+
+    impl TryFrom<TableMetadataV4> for TableMetadata {
+        type Error = Error;
+        fn try_from(value: TableMetadataV4) -> Result<Self, Error> {
+            let snapshots = value
+                .snapshots
+                .unwrap_or_default()
+                .into_iter()
+                .map(|x| Ok((x.snapshot_id, Arc::new(x.try_into()?))))
+                .collect::<Result<_, Error>>()?;
+            value.shared.try_into_row_lineage_metadata(
+                FormatVersion::V4,
+                value.next_row_id,
+                value.encryption_keys,
+                snapshots,
+            )
         }
     }
 
     impl TryFrom<TableMetadataV3> for TableMetadata {
         type Error = Error;
         fn try_from(value: TableMetadataV3) -> Result<Self, Error> {
-            let TableMetadataV3 {
-                format_version: _,
-                shared: value,
-                next_row_id,
-                encryption_keys,
+            let snapshots = value
+                .snapshots
+                .unwrap_or_default()
+                .into_iter()
+                .map(|x| (x.snapshot_id, Arc::new(x.into())))
+                .collect();
+            value.shared.try_into_row_lineage_metadata(
+                FormatVersion::V3,
+                value.next_row_id,
+                value.encryption_keys,
                 snapshots,
-            } = value;
+            )
+        }
+    }
+
+    impl TableMetadataV2V3Shared {
+        /// Builds the metadata of a format version that has row lineage.
+        fn try_into_row_lineage_metadata(
+            self,
+            format_version: FormatVersion,
+            next_row_id: u64,
+            encryption_keys: Option<Vec<EncryptedKey>>,
+            snapshots: HashMap<i64, Arc<Snapshot>>,
+        ) -> Result<TableMetadata, Error> {
+            let value = self;
             let current_snapshot_id = if value.current_snapshot_id == Some(EMPTY_SNAPSHOT_ID) {
                 None
             } else {
@@ -995,7 +1048,7 @@ pub(super) mod _serde {
             let default_partition_type = default_spec.partition_type(current_schema)?;
 
             let mut metadata = TableMetadata {
-                format_version: FormatVersion::V3,
+                format_version,
                 table_uuid: value.table_uuid,
                 location: value.location,
                 last_sequence_number: value.last_sequence_number,
@@ -1009,15 +1062,7 @@ pub(super) mod _serde {
                 last_partition_id: value.last_partition_id,
                 properties: value.properties.unwrap_or_default(),
                 current_snapshot_id,
-                snapshots: snapshots
-                    .map(|snapshots| {
-                        HashMap::from_iter(
-                            snapshots
-                                .into_iter()
-                                .map(|x| (x.snapshot_id, Arc::new(x.into()))),
-                        )
-                    })
-                    .unwrap_or_default(),
+                snapshots,
                 snapshot_log: value.snapshot_log.unwrap_or_default(),
                 metadata_log: value.metadata_log.unwrap_or_default(),
                 sort_orders: HashMap::from_iter(
@@ -1299,6 +1344,36 @@ pub(super) mod _serde {
         }
     }
 
+    impl From<TableMetadata> for TableMetadataV4 {
+        fn from(mut v: TableMetadata) -> Self {
+            let next_row_id = v.next_row_id;
+            let encryption_keys = std::mem::take(&mut v.encryption_keys);
+            let snapshots = std::mem::take(&mut v.snapshots);
+            let shared = v.into();
+
+            TableMetadataV4 {
+                format_version: VersionNumber::<4>,
+                shared,
+                next_row_id,
+                encryption_keys: if encryption_keys.is_empty() {
+                    None
+                } else {
+                    Some(sorted_by_key(encryption_keys))
+                },
+                snapshots: if snapshots.is_empty() {
+                    None
+                } else {
+                    Some(
+                        sorted_snapshots(snapshots)
+                            .into_iter()
+                            .map(|s| SnapshotV4::from(Arc::unwrap_or_clone(s)))
+                            .collect(),
+                    )
+                },
+            }
+        }
+    }
+
     impl TryFrom<TableMetadata> for TableMetadataV3 {
         type Error = Error;
 
@@ -1331,12 +1406,14 @@ pub(super) mod _serde {
         }
     }
 
-    impl From<TableMetadata> for TableMetadataV2 {
-        fn from(mut v: TableMetadata) -> Self {
+    impl TryFrom<TableMetadata> for TableMetadataV2 {
+        type Error = Error;
+
+        fn try_from(mut v: TableMetadata) -> Result<Self, Self::Error> {
             let snapshots = std::mem::take(&mut v.snapshots);
             let shared = v.into();
 
-            TableMetadataV2 {
+            Ok(TableMetadataV2 {
                 format_version: VersionNumber::<2>,
                 shared,
                 snapshots: if snapshots.is_empty() {
@@ -1345,11 +1422,11 @@ pub(super) mod _serde {
                     Some(
                         sorted_snapshots(snapshots)
                             .into_iter()
-                            .map(|s| SnapshotV2::from(Arc::unwrap_or_clone(s)))
-                            .collect(),
+                            .map(|s| SnapshotV2::try_from(Arc::unwrap_or_clone(s)))
+                            .collect::<Result<_, _>>()?,
                     )
                 },
-            }
+            })
         }
     }
 
@@ -1480,8 +1557,8 @@ pub(super) mod _serde {
                     Some(
                         sorted_snapshots(v.snapshots)
                             .into_iter()
-                            .map(|x| Snapshot::clone(&x).into())
-                            .collect(),
+                            .map(|x| SnapshotV1::try_from(Arc::unwrap_or_clone(x)))
+                            .collect::<Result<_, _>>()?,
                     )
                 },
                 snapshot_log: if v.snapshot_log.is_empty() {
@@ -1537,6 +1614,10 @@ pub enum FormatVersion {
     V2 = 2u8,
     /// Iceberg spec version 3
     V3 = 3u8,
+    /// Iceberg spec version 4, which is still under development.
+    ///
+    /// Table metadata can be read and updated, but manifests cannot be read or written.
+    V4 = 4u8,
 }
 
 impl PartialOrd for FormatVersion {
@@ -1557,6 +1638,7 @@ impl Display for FormatVersion {
             FormatVersion::V1 => write!(f, "v1"),
             FormatVersion::V2 => write!(f, "v2"),
             FormatVersion::V3 => write!(f, "v3"),
+            FormatVersion::V4 => write!(f, "v4"),
         }
     }
 }
@@ -2928,6 +3010,77 @@ mod tests {
         "#;
         assert!(serde_json::from_str::<TableMetadata>(data).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn test_table_metadata_v4_round_trip() {
+        let json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string("testdata/table_metadata/TableMetadataV4Valid.json").unwrap(),
+        )
+        .unwrap();
+
+        let metadata: TableMetadata = serde_json::from_value(json.clone()).unwrap();
+
+        let summary = Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::new(),
+        };
+        let written_before_upgrade = Snapshot::builder()
+            .with_snapshot_id(1)
+            .with_sequence_number(33)
+            .with_timestamp_ms(1602638573589)
+            .with_manifest_list("s3://bucket/test/location/metadata/snap-1.avro")
+            .with_summary(summary.clone())
+            .with_schema_id(0)
+            .build();
+        let mut written_by_v4 = Snapshot::builder()
+            .with_snapshot_id(2)
+            .with_parent_snapshot_id(Some(1))
+            .with_sequence_number(34)
+            .with_timestamp_ms(1602638573590)
+            .with_manifest_list("")
+            .with_summary(summary)
+            .with_schema_id(0)
+            .with_row_range(0, 80)
+            .build();
+        written_by_v4.manifest_list = None;
+        written_by_v4.root_manifest = Some((
+            "s3://bucket/test/location/metadata/root-2.parquet".to_string(),
+            4096,
+        ));
+        assert_eq!(metadata.format_version, FormatVersion::V4);
+        assert_eq!(
+            metadata.snapshots,
+            HashMap::from([
+                (1, Arc::new(written_before_upgrade)),
+                (2, Arc::new(written_by_v4)),
+            ])
+        );
+        assert_eq!(serde_json::to_value(&metadata).unwrap(), json);
+    }
+
+    #[test]
+    fn test_table_metadata_v4_rejects_invalid_snapshot_root() {
+        let json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string("testdata/table_metadata/TableMetadataV4Valid.json").unwrap(),
+        )
+        .unwrap();
+        let mut both = json.clone();
+        both["snapshots"][1]["manifest-list"] = "s3://bucket/snap-2.avro".into();
+        let mut without_root_manifest = json.clone();
+        without_root_manifest["snapshots"][1]["root-manifest"].take();
+        let mut without_size = json.clone();
+        without_size["snapshots"][1]["root-size-in-bytes"].take();
+        let mut neither = without_root_manifest.clone();
+        neither["snapshots"][1]["root-size-in-bytes"].take();
+
+        for invalid in [both, without_root_manifest, without_size, neither] {
+            let err = serde_json::from_value::<TableMetadata>(invalid).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "DataInvalid => Snapshot 2 must have either manifest-list, or root-manifest and root-size-in-bytes"
+            );
+        }
     }
 
     #[test]

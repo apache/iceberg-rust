@@ -28,6 +28,7 @@ use super::{FormatVersion, ManifestContentType, ManifestFile, UNASSIGNED_SEQUENC
 use crate::avro::new_writer;
 use crate::error::{Result, invalid_data};
 use crate::io::{FileMetadata, FileWrite};
+use crate::spec::unsupported_v4_manifests;
 use crate::{Error, ErrorKind};
 
 /// A manifest list writer.
@@ -149,6 +150,7 @@ impl ManifestListWriter {
             FormatVersion::V1 => &MANIFEST_LIST_AVRO_SCHEMA_V1,
             FormatVersion::V2 => &MANIFEST_LIST_AVRO_SCHEMA_V2,
             FormatVersion::V3 => &MANIFEST_LIST_AVRO_SCHEMA_V3,
+            FormatVersion::V4 => unreachable!("Manifest lists are only written for v1 to v3."),
         };
         let mut avro_writer = new_writer(avro_schema, Vec::new()).expect(
             "Manifest list Avro schemas should resolve because they refer to no named types.",
@@ -195,6 +197,7 @@ impl ManifestListWriter {
                     }
                 }
             }
+            FormatVersion::V4 => return Err(unsupported_v4_manifests()),
         }
         Ok(())
     }

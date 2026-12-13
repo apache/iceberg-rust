@@ -2319,7 +2319,7 @@ pub(crate) mod tests {
             format!("{manifest_dir}/testdata/manifests_lists/manifest-list-v3-encrypted.avro");
         let snapshot = metadata.snapshots.get_mut(&1).unwrap();
         let mut patched = snapshot.as_ref().clone();
-        patched.manifest_list = manifest_list_path;
+        patched.manifest_list = Some(manifest_list_path);
         *snapshot = Arc::new(patched);
 
         metadata
