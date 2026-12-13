@@ -50,7 +50,7 @@ use crate::request::HttpRequest;
 use crate::response::HttpResponse;
 use crate::types::{
     CatalogConfig, CommitTableRequest, CommitTableResponse, CreateNamespaceRequest,
-    CreateTableRequest, ListNamespaceResponse, ListTablesResponse, LoadTableResult,
+    CreateTableRequest, ErrorResponse, ListNamespaceResponse, ListTablesResponse, LoadTableResult,
     NamespaceResponse, RegisterTableRequest, RenameTableRequest, UnregisterTableResult,
     UpdateNamespacePropertiesRequest,
 };
@@ -909,6 +909,16 @@ impl SessionCatalog for RestSessionCatalog {
                 ErrorKind::NamespaceNotFound,
                 "Tried to update a namespace that does not exist",
             )),
+            StatusCode::UNPROCESSABLE_ENTITY => Err(serde_json::from_slice::<ErrorResponse>(
+                http_response.body(),
+            )
+            .map(Error::from)
+            .unwrap_or_else(|_| {
+                Error::new(
+                    ErrorKind::DataInvalid,
+                    "The catalog rejected the namespace property update",
+                )
+            })),
             _ => Err(deserialize_unexpected_catalog_error(
                 http_response,
                 client.http_client.disable_header_redaction(),
@@ -4186,6 +4196,48 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NamespaceNotFound);
+
+        config_mock.assert_async().await;
+        get_ns_mock.assert_async().await;
+        update_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_namespace_422_is_data_invalid() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let get_ns_mock = create_get_namespace_mock(&mut server, json!({})).await;
+        let update_ns_mock = server
+            .mock("POST", "/v1/namespaces/ns1/properties")
+            .with_status(422)
+            .with_body(
+                json!({
+                    "error": {
+                        "message": "Invalid property: key",
+                        "type": "UnprocessableEntityException",
+                        "code": 422
+                    }
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let err = catalog
+            .update_namespace(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns1".to_string()),
+                HashMap::from([("key".to_string(), "value".to_string())]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.kind(), err.message()),
+            (ErrorKind::DataInvalid, "Invalid property: key")
+        );
 
         config_mock.assert_async().await;
         get_ns_mock.assert_async().await;
