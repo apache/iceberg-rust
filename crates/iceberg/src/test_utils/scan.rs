@@ -1561,7 +1561,7 @@ impl TableTestFixture {
             data_file_builder
                 .partition_spec_id(0)
                 .content(DataContentType::Data)
-                .file_path(format!("{}/{}.parquet", &self.table_location, i + 1))
+                .file_path(format!("{}/{:02}.parquet", &self.table_location, i + 1))
                 .file_format(DataFileFormat::Parquet)
                 .file_size_in_bytes(parquet_file_size)
                 .record_count(1)

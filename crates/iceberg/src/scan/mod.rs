@@ -1583,6 +1583,7 @@ mod tests {
                 let file_size = i64::try_from(file_size).unwrap();
                 vec![
                     Some(vec![4, 100, 200]),
+                    Some(vec![4]),
                     Some(vec![4, file_size - 1]),
                     Some(vec![]),
                     None,
@@ -1615,6 +1616,7 @@ mod tests {
 
         assert_eq!(split_offsets, vec![
             Some(vec![4, 100, 200]),
+            Some(vec![4]),
             Some(vec![4, file_size - 1]),
             None,
             None,

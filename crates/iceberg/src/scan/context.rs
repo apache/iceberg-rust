@@ -252,11 +252,7 @@ impl ManifestEntryContext {
     }
 }
 
-/// The data file's split offsets when they are well defined, see
-/// [`split_offsets_are_well_defined`]. A manifest can carry offsets that are negative, out of
-/// order, or past the end of the file. Such a list is dropped rather than failing the scan, as
-/// Java's `BaseContentScanTask.split` does for offsets that are not strictly ascending and
-/// `BaseFile.splitOffsets` does for offsets past the end of the file.
+/// Returns the data file's split offsets, or `None` if they are absent or not well defined.
 fn split_offsets_if_well_defined(data_file: &DataFile) -> Option<Vec<u64>> {
     let offsets: Vec<u64> = data_file
         .split_offsets()?

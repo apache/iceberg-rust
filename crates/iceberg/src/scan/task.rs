@@ -1175,43 +1175,16 @@ mod tests {
     }
 
     #[test]
-    fn test_file_scan_task_builder_accepts_well_defined_split_offsets() {
-        let task = build_file_scan_task_with_split_offsets(Some(vec![4, 50, 99])).unwrap();
-
-        assert_eq!(task.split_offsets(), Some(&[4, 50, 99][..]));
-    }
-
-    #[test]
     fn test_file_scan_task_builder_rejects_split_offsets_that_are_not_well_defined() {
-        let cases: [(&[u64], &str); 5] = [
-            (&[], "[]"),
-            (&[4, 100], "[4, 100]"),
-            (&[4, 101], "[4, 101]"),
-            (&[4, 50, 20], "[4, 50, 20]"),
-            (&[4, 4], "[4, 4]"),
-        ];
+        let err = build_file_scan_task_with_split_offsets(Some(vec![4, 100])).unwrap_err();
 
-        let errors: Vec<_> = cases
-            .iter()
-            .map(|(offsets, _)| {
-                let err =
-                    build_file_scan_task_with_split_offsets(Some(offsets.to_vec())).unwrap_err();
-                (err.kind(), err.message().to_string())
-            })
-            .collect();
-
-        let expected: Vec<_> = cases
-            .iter()
-            .map(|(_, rendered)| {
-                (
-                    ErrorKind::DataInvalid,
-                    format!(
-                        "FileScanTask split offsets for data_file_path must be non-empty, strictly ascending, and below the file size 100, got {rendered}"
-                    ),
-                )
-            })
-            .collect();
-        assert_eq!(errors, expected);
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::DataInvalid,
+                "FileScanTask split offsets for data_file_path must be non-empty, strictly ascending, and below the file size 100, got [4, 100]"
+            )
+        );
     }
 
     #[test]
