@@ -31,7 +31,7 @@ use crate::scan::TableScanBuilder;
 use crate::spec::{
     ManifestListReader, ManifestReader, SchemaRef, SnapshotRef, TableMetadata, TableMetadataRef,
 };
-use crate::{Result, TableIdent};
+use crate::{Labels, Result, TableIdent};
 
 /// Builder to create table scan.
 pub struct TableBuilder {
@@ -44,6 +44,7 @@ pub struct TableBuilder {
     disable_cache: bool,
     cache_size_bytes: Option<u64>,
     runtime: Option<Runtime>,
+    labels: Option<Labels>,
 }
 
 impl TableBuilder {
@@ -58,6 +59,7 @@ impl TableBuilder {
             disable_cache: false,
             cache_size_bytes: None,
             runtime: None,
+            labels: None,
         }
     }
 
@@ -121,6 +123,12 @@ impl TableBuilder {
         self
     }
 
+    /// optional - sets the labels the catalog returned with the table
+    pub fn labels(mut self, labels: Labels) -> Self {
+        self.labels = Some(labels);
+        self
+    }
+
     /// build the Table
     pub fn build(self) -> Result<Table> {
         let Self {
@@ -133,6 +141,7 @@ impl TableBuilder {
             disable_cache,
             cache_size_bytes,
             runtime,
+            labels,
         } = self;
 
         let Some(file_io) = file_io else {
@@ -179,6 +188,7 @@ impl TableBuilder {
             object_cache,
             runtime,
             encryption_manager,
+            labels,
         })
     }
 }
@@ -194,6 +204,7 @@ pub struct Table {
     object_cache: Arc<ObjectCache>,
     runtime: Runtime,
     encryption_manager: Option<Arc<EncryptionManager>>,
+    labels: Option<Labels>,
 }
 
 impl Table {
@@ -213,6 +224,12 @@ impl Table {
     /// Sets the [`Table`] metadata location and returns an updated instance.
     pub(crate) fn with_metadata_location(mut self, metadata_location: String) -> Self {
         self.metadata_location = Some(metadata_location);
+        self
+    }
+
+    /// Sets the [`Table`] labels and returns an updated instance.
+    pub(crate) fn with_labels(mut self, labels: Option<Labels>) -> Self {
+        self.labels = labels;
         self
     }
 
@@ -296,6 +313,14 @@ impl Table {
     /// Returns the flag indicating whether the `Table` is readonly or not
     pub fn readonly(&self) -> bool {
         self.readonly
+    }
+
+    /// Returns the labels the catalog returned with the table, if any.
+    ///
+    /// `None` means the catalog returned no labels (or `null`); an empty labels
+    /// object gives `Some` with empty `object_labels` and `fields`.
+    pub fn labels(&self) -> Option<&Labels> {
+        self.labels.as_ref()
     }
 
     /// Returns the current schema as a shared reference.

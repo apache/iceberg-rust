@@ -22,11 +22,12 @@ use std::collections::HashMap;
 use fnv::FnvHashSet;
 use ordered_float::OrderedFloat;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
-use parquet::basic::TimeUnit;
+use parquet::basic::{SortOrder, TimeUnit};
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::metadata::page_index::RowGroupPageIndex;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
+use parquet::schema::types::ColumnDescriptor;
 
 use crate::arrow::{parquet_timestamp_to_datum, parquet_timestamp_unit};
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
@@ -170,15 +171,6 @@ impl<'a> PageIndexEvaluator<'a> {
             .get(parquet_column_index)
             .map(|column| column.column_descr());
 
-        // Declared byte width of a FIXED_LEN_BYTE_ARRAY column, used to detect
-        // truncated page-index bounds when decoding decimals. `None` when the
-        // column metadata is absent or reports no fixed width.
-        let type_length = column_descr
-            .map(|descr| descr.type_length())
-            .filter(|&len| len > 0)
-            .map(|len| len as usize);
-        let timestamp_unit = column_descr.and_then(parquet_timestamp_unit);
-
         let row_counts = {
             // Caches row count calculations for columns that appear multiple times in
             // the predicate
@@ -206,8 +198,7 @@ impl<'a> PageIndexEvaluator<'a> {
             field_id,
             predicate,
             field_type,
-            type_length,
-            timestamp_unit,
+            column_descr,
             column_index,
             &row_counts,
         )?
@@ -255,8 +246,7 @@ impl<'a> PageIndexEvaluator<'a> {
         field_id: i32,
         predicate: F,
         field_type: &PrimitiveType,
-        type_length: Option<usize>,
-        timestamp_unit: Option<TimeUnit>,
+        column_descr: Option<&ColumnDescriptor>,
         column_index: &ColumnIndexMetaData,
         row_counts: &[usize],
     ) -> Result<Option<Vec<bool>>>
@@ -281,55 +271,58 @@ impl<'a> PageIndexEvaluator<'a> {
                     )
                 })
                 .collect(),
-            ColumnIndexMetaData::INT32(idx) => idx
-                .min_values_iter()
-                .zip(idx.max_values_iter())
-                .enumerate()
-                .zip(row_counts.iter())
-                .map(|((i, (min, max)), &row_count)| {
-                    predicate(
-                        min.map(|&val| Self::int32_bound_to_datum(field_type, val)),
-                        max.map(|&val| Self::int32_bound_to_datum(field_type, val)),
-                        PageNullCount::from_row_and_null_counts(row_count, idx.null_count(i)),
-                    )
-                })
-                .collect(),
-            ColumnIndexMetaData::INT64(idx) => idx
-                .min_values_iter()
-                .zip(idx.max_values_iter())
-                .enumerate()
-                .zip(row_counts.iter())
-                .map(|((i, (min, max)), &row_count)| {
-                    predicate(
-                        min.and_then(|&val| {
-                            Self::int64_bound_to_datum(field_type, timestamp_unit, val)
-                        }),
-                        max.and_then(|&val| {
-                            Self::int64_bound_to_datum(field_type, timestamp_unit, val)
-                        }),
-                        PageNullCount::from_row_and_null_counts(row_count, idx.null_count(i)),
-                    )
-                })
-                .collect(),
+            ColumnIndexMetaData::INT32(idx) => {
+                // `UINT_32` (and narrower unsigned) columns store their page bounds as
+                // INT32 bits ordered as unsigned values.
+                let unsigned =
+                    column_descr.is_some_and(|descr| descr.sort_order() == SortOrder::UNSIGNED);
+                idx.min_values_iter()
+                    .zip(idx.max_values_iter())
+                    .enumerate()
+                    .zip(row_counts.iter())
+                    .map(|((i, (min, max)), &row_count)| {
+                        let (min, max) =
+                            Self::int32_bounds_to_datums(field_type, unsigned, min, max);
+                        predicate(
+                            min,
+                            max,
+                            PageNullCount::from_row_and_null_counts(row_count, idx.null_count(i)),
+                        )
+                    })
+                    .collect()
+            }
+            ColumnIndexMetaData::INT64(idx) => {
+                let timestamp_unit = column_descr.and_then(parquet_timestamp_unit);
+                idx.min_values_iter()
+                    .zip(idx.max_values_iter())
+                    .enumerate()
+                    .zip(row_counts.iter())
+                    .map(|((i, (min, max)), &row_count)| {
+                        predicate(
+                            min.and_then(|&val| {
+                                Self::int64_bound_to_datum(field_type, timestamp_unit, val)
+                            }),
+                            max.and_then(|&val| {
+                                Self::int64_bound_to_datum(field_type, timestamp_unit, val)
+                            }),
+                            PageNullCount::from_row_and_null_counts(row_count, idx.null_count(i)),
+                        )
+                    })
+                    .collect()
+            }
             ColumnIndexMetaData::FLOAT(idx) => idx
                 .min_values_iter()
                 .zip(idx.max_values_iter())
                 .enumerate()
                 .zip(row_counts.iter())
                 .map(|((i, (min, max)), &row_count)| {
+                    let (min, max) = Self::drop_nan_bounds(
+                        min.map(|&val| Self::float_bound_to_datum(field_type, val)),
+                        max.map(|&val| Self::float_bound_to_datum(field_type, val)),
+                    );
                     predicate(
-                        min.map(|&val| {
-                            Datum::new(
-                                field_type.clone(),
-                                PrimitiveLiteral::Float(OrderedFloat::from(val)),
-                            )
-                        }),
-                        max.map(|&val| {
-                            Datum::new(
-                                field_type.clone(),
-                                PrimitiveLiteral::Float(OrderedFloat::from(val)),
-                            )
-                        }),
+                        min,
+                        max,
                         PageNullCount::from_row_and_null_counts(row_count, idx.null_count(i)),
                     )
                 })
@@ -340,7 +333,7 @@ impl<'a> PageIndexEvaluator<'a> {
                 .enumerate()
                 .zip(row_counts.iter())
                 .map(|((i, (min, max)), &row_count)| {
-                    predicate(
+                    let (min, max) = Self::drop_nan_bounds(
                         min.map(|&val| {
                             Datum::new(
                                 field_type.clone(),
@@ -353,6 +346,10 @@ impl<'a> PageIndexEvaluator<'a> {
                                 PrimitiveLiteral::Double(OrderedFloat::from(val)),
                             )
                         }),
+                    );
+                    predicate(
+                        min,
+                        max,
                         PageNullCount::from_row_and_null_counts(row_count, idx.null_count(i)),
                     )
                 })
@@ -424,6 +421,13 @@ impl<'a> PageIndexEvaluator<'a> {
                     return Ok(None);
                 }
 
+                // Declared byte width of a FIXED_LEN_BYTE_ARRAY column, used to detect
+                // truncated page-index bounds when decoding decimals. `None` when the
+                // column metadata is absent or reports no fixed width.
+                let type_length = column_descr
+                    .map(|descr| descr.type_length())
+                    .filter(|&len| len > 0)
+                    .map(|len| len as usize);
                 let Some(type_length) = type_length else {
                     tracing::debug!(
                         field_id,
@@ -493,16 +497,71 @@ impl<'a> PageIndexEvaluator<'a> {
         Ok(Some(result?))
     }
 
+    /// Converts the `INT32` bounds of a page into [`Datum`]s according to the
+    /// field's primitive type.
+    ///
+    /// Bounds of an unsigned column read as `long` are zero-extended. If they
+    /// come out with `min > max`, the writer ordered them as signed values, so
+    /// both are dropped and the page might match.
+    fn int32_bounds_to_datums(
+        field_type: &PrimitiveType,
+        unsigned: bool,
+        min: Option<&i32>,
+        max: Option<&i32>,
+    ) -> (Option<Datum>, Option<Datum>) {
+        if unsigned && *field_type == PrimitiveType::Long {
+            let min = min.map(|&val| i64::from(val as u32));
+            let max = max.map(|&val| i64::from(val as u32));
+            if let (Some(min), Some(max)) = (min, max)
+                && min > max
+            {
+                return (None, None);
+            }
+            return (min.map(Datum::long), max.map(Datum::long));
+        }
+
+        (
+            min.map(|&val| Self::int32_bound_to_datum(field_type, val)),
+            max.map(|&val| Self::int32_bound_to_datum(field_type, val)),
+        )
+    }
+
     /// Converts an `INT32` page bound into a [`Datum`] according to the field's
-    /// primitive type.
+    /// primitive type, widening it for an `int` -> `long` promotion.
     fn int32_bound_to_datum(field_type: &PrimitiveType, val: i32) -> Datum {
         match field_type {
             PrimitiveType::Decimal { .. } => Datum::new(
                 field_type.clone(),
                 PrimitiveLiteral::Int128(i128::from(val)),
             ),
-            _ => Datum::new(field_type.clone(), PrimitiveLiteral::Int(val)),
+            _ => {
+                let literal = PrimitiveLiteral::Int(val);
+                Datum::new(
+                    field_type.clone(),
+                    literal.promote_to(field_type).unwrap_or(literal),
+                )
+            }
         }
+    }
+
+    /// Converts a `FLOAT` page bound into a [`Datum`] according to the field's
+    /// primitive type, widening it for a `float` -> `double` promotion.
+    fn float_bound_to_datum(field_type: &PrimitiveType, val: f32) -> Datum {
+        let literal = PrimitiveLiteral::Float(OrderedFloat::from(val));
+        Datum::new(
+            field_type.clone(),
+            literal.promote_to(field_type).unwrap_or(literal),
+        )
+    }
+
+    /// Drops both bounds of a page if either is NaN. Legacy writers may store
+    /// NaN bounds for pages that hold other values, so such bounds are
+    /// unreliable and the page might match.
+    fn drop_nan_bounds(min: Option<Datum>, max: Option<Datum>) -> (Option<Datum>, Option<Datum>) {
+        if min.as_ref().is_some_and(Datum::is_nan) || max.as_ref().is_some_and(Datum::is_nan) {
+            return (None, None);
+        }
+        (min, max)
     }
 
     /// Converts an `INT64` page bound into a [`Datum`] according to the field's
@@ -992,7 +1051,7 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        ArrayRef, Decimal128Array, FixedSizeBinaryArray, Float32Array, Int32Array,
+        ArrayRef, Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array,
         LargeBinaryArray, RecordBatch, StringArray, TimestampMicrosecondArray,
         TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array,
     };
@@ -1001,8 +1060,9 @@ mod tests {
     use parquet::arrow::arrow_reader::{
         ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelector,
     };
-    use parquet::file::metadata::page_index::{PageIndex, RowGroupPageIndex};
-    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
+    use parquet::file::metadata::page_index::{PageIndex, PageIndexBuilder, RowGroupPageIndex};
+    use parquet::file::metadata::{ColumnIndexBuilder, PageIndexPolicy, ParquetMetaData};
+    use parquet::file::page_index::column_index::ColumnIndexMetaData;
     use parquet::file::properties::WriterProperties;
     use rand::Rng;
     use tempfile::NamedTempFile;
@@ -2492,47 +2552,94 @@ mod tests {
     }
 
     #[test]
-    fn eval_keeps_int32_pages_of_promoted_long_field() -> Result<()> {
+    fn eval_prunes_int32_pages_of_promoted_long_field() -> Result<()> {
         // An `int` -> `long` promotion leaves older files with INT32 page
-        // bounds, which can't be compared with a `long` literal.
+        // bounds, which are widened to compare with a `long` literal.
         let (metadata, _temp_file) = create_parquet_file_from_values(&[100, 200, 300, 400], |v| {
             Arc::new(Int32Array::from(v))
         })?;
 
-        assert_keeps_all_pages(&metadata, PrimitiveType::Long, 4096, [
-            Reference::new("col").less_than(Datum::long(250)),
-            Reference::new("col").less_than_or_equal_to(Datum::long(250)),
-            Reference::new("col").greater_than(Datum::long(250)),
-            Reference::new("col").greater_than_or_equal_to(Datum::long(250)),
-            // A literal outside the `int` range.
-            Reference::new("col").less_than(Datum::long(i64::from(i32::MAX) + 1)),
-            Reference::new("col").is_in([Datum::long(200), Datum::long(400)]),
+        assert_selects(&metadata, PrimitiveType::Long, [
+            (Reference::new("col").less_than(Datum::long(250)), vec![
+                RowSelector::select(2048),
+                RowSelector::skip(2048),
+            ]),
+            (
+                Reference::new("col").less_than_or_equal_to(Datum::long(250)),
+                vec![RowSelector::select(2048), RowSelector::skip(2048)],
+            ),
+            (Reference::new("col").greater_than(Datum::long(250)), vec![
+                RowSelector::skip(2048),
+                RowSelector::select(2048),
+            ]),
+            (
+                Reference::new("col").greater_than_or_equal_to(Datum::long(250)),
+                vec![RowSelector::skip(2048), RowSelector::select(2048)],
+            ),
+            // Literals outside the `int` range.
+            (
+                Reference::new("col").less_than(Datum::long(i64::from(i32::MAX) + 1)),
+                vec![RowSelector::select(4096)],
+            ),
+            (
+                Reference::new("col").greater_than(Datum::long(i64::from(i32::MAX))),
+                vec![RowSelector::skip(4096)],
+            ),
+            (
+                Reference::new("col").is_in([Datum::long(200), Datum::long(400)]),
+                vec![
+                    RowSelector::skip(1024),
+                    RowSelector::select(1024),
+                    RowSelector::skip(1024),
+                    RowSelector::select(1024),
+                ],
+            ),
         ])
     }
 
     #[test]
-    fn eval_keeps_float_pages_of_promoted_double_field() -> Result<()> {
+    fn eval_prunes_float_pages_of_promoted_double_field() -> Result<()> {
         // A `float` -> `double` promotion leaves older files with FLOAT page
-        // bounds, which can't be compared with a `double` literal.
+        // bounds, which are widened to compare with a `double` literal.
         let (metadata, _temp_file) =
             create_parquet_file_from_values(&[1.0_f32, 2.0, 3.0, 4.0], |v| {
                 Arc::new(Float32Array::from(v))
             })?;
 
-        assert_keeps_all_pages(&metadata, PrimitiveType::Double, 4096, [
-            Reference::new("col").less_than(Datum::double(2.5)),
-            Reference::new("col").less_than_or_equal_to(Datum::double(2.5)),
-            Reference::new("col").greater_than(Datum::double(2.5)),
-            Reference::new("col").greater_than_or_equal_to(Datum::double(2.5)),
-            Reference::new("col").is_in([Datum::double(2.0), Datum::double(4.0)]),
+        assert_selects(&metadata, PrimitiveType::Double, [
+            (Reference::new("col").less_than(Datum::double(2.5)), vec![
+                RowSelector::select(2048),
+                RowSelector::skip(2048),
+            ]),
+            (
+                Reference::new("col").less_than_or_equal_to(Datum::double(2.5)),
+                vec![RowSelector::select(2048), RowSelector::skip(2048)],
+            ),
+            (
+                Reference::new("col").greater_than(Datum::double(2.5)),
+                vec![RowSelector::skip(2048), RowSelector::select(2048)],
+            ),
+            (
+                Reference::new("col").greater_than_or_equal_to(Datum::double(2.5)),
+                vec![RowSelector::skip(2048), RowSelector::select(2048)],
+            ),
+            (
+                Reference::new("col").is_in([Datum::double(2.0), Datum::double(4.0)]),
+                vec![
+                    RowSelector::skip(1024),
+                    RowSelector::select(1024),
+                    RowSelector::skip(1024),
+                    RowSelector::select(1024),
+                ],
+            ),
         ])
     }
 
     #[test]
-    fn eval_keeps_uint32_pages_of_long_field() -> Result<()> {
+    fn eval_prunes_uint32_pages_of_long_field() -> Result<()> {
         // Parquet `UINT_32` columns map to `long` but have INT32 page bounds.
         // The last page mixes both values, so its raw signed max is smaller
-        // than its min and a sign-extending widening would prune it.
+        // than its min and only a zero-extending widening keeps it.
         let mixed: Vec<u32> = [100_u32, 3_000_000_000].repeat(512);
         let (metadata, _temp_file) = create_single_column_parquet_file(&[
             Arc::new(UInt32Array::from(vec![100_u32; 1024])),
@@ -2542,22 +2649,167 @@ mod tests {
 
         let page_index = metadata.page_index_for_row_group(0);
         let column_index = page_index.column_index(0).unwrap();
-        let parquet::file::page_index::column_index::ColumnIndexMetaData::INT32(idx) = column_index
-        else {
+        let ColumnIndexMetaData::INT32(idx) = column_index else {
             panic!("expected INT32 column index, got {column_index:?}");
         };
         let bounds: Vec<_> = idx.min_values_iter().zip(idx.max_values_iter()).collect();
         assert_eq!(bounds.len(), 3);
         assert_eq!(bounds[2], (Some(&100), Some(&(3_000_000_000_u32 as i32))));
 
-        assert_keeps_all_pages(&metadata, PrimitiveType::Long, 3072, [
-            Reference::new("col").equal_to(Datum::long(3_000_000_000_i64)),
-            Reference::new("col").greater_than(Datum::long(2_000_000_000)),
-            Reference::new("col").is_in([
-                Datum::long(3_000_000_000_i64),
-                Datum::long(4_000_000_000_i64),
+        assert_selects(&metadata, PrimitiveType::Long, [
+            (
+                Reference::new("col").equal_to(Datum::long(3_000_000_000_i64)),
+                vec![RowSelector::skip(1024), RowSelector::select(2048)],
+            ),
+            (
+                Reference::new("col").greater_than(Datum::long(2_000_000_000)),
+                vec![RowSelector::skip(1024), RowSelector::select(2048)],
+            ),
+            (Reference::new("col").less_than(Datum::long(200)), vec![
+                RowSelector::select(1024),
+                RowSelector::skip(1024),
+                RowSelector::select(1024),
             ]),
+            (
+                Reference::new("col").is_in([
+                    Datum::long(3_000_000_000_i64),
+                    Datum::long(4_000_000_000_i64),
+                ]),
+                vec![RowSelector::skip(1024), RowSelector::select(2048)],
+            ),
         ])
+    }
+
+    #[test]
+    fn eval_keeps_float_pages_with_nan_bounds() -> Result<()> {
+        // Legacy writers may store NaN bounds for pages holding other values.
+        // The finite bound of each page here would otherwise prune it.
+        fn nan_bounded_index(
+            physical_type: parquet::basic::Type,
+            to_bytes: impl Fn(f64) -> Vec<u8>,
+        ) -> ColumnIndexMetaData {
+            let mut builder = ColumnIndexBuilder::new(physical_type);
+            builder.append(false, to_bytes(f64::NAN), to_bytes(1.0), 0, None);
+            builder.append(false, to_bytes(2.0), to_bytes(f64::NAN), 0, None);
+            builder.build().unwrap()
+        }
+
+        let float_index = nan_bounded_index(parquet::basic::Type::FLOAT, |v| {
+            (v as f32).to_le_bytes().to_vec()
+        });
+        let double_index =
+            nan_bounded_index(parquet::basic::Type::DOUBLE, |v| v.to_le_bytes().to_vec());
+        let (float_metadata, _float_file) =
+            create_parquet_file_from_values(&[1.0_f32, 2.0], |v| Arc::new(Float32Array::from(v)))?;
+        let (double_metadata, _double_file) =
+            create_parquet_file_from_values(&[1.0_f64, 2.0], |v| Arc::new(Float64Array::from(v)))?;
+
+        for (metadata, column_index, field_type, datum, other) in [
+            (
+                &float_metadata,
+                &float_index,
+                PrimitiveType::Float,
+                Datum::float(1.5_f32),
+                Datum::float(1.25_f32),
+            ),
+            // FLOAT bounds widened for a `float` -> `double` promotion.
+            (
+                &float_metadata,
+                &float_index,
+                PrimitiveType::Double,
+                Datum::double(1.5),
+                Datum::double(1.25),
+            ),
+            (
+                &double_metadata,
+                &double_index,
+                PrimitiveType::Double,
+                Datum::double(1.5),
+                Datum::double(1.25),
+            ),
+        ] {
+            let (file_page_index, row_group_metadata) = get_test_metadata(metadata);
+            let mut builder = PageIndexBuilder::new(1, 1);
+            builder.try_put_column_index(column_index.clone(), 0, 0)?;
+            builder.try_put_offset_index(file_page_index.offset_index(0).unwrap().clone(), 0, 0)?;
+            let page_index = RowGroupPageIndex::new(0, Some(Arc::new(builder.build())));
+            let (iceberg_schema, field_id_map) =
+                build_single_field_schema_and_field_map(field_type)?;
+
+            for filter in [
+                Reference::new("col").equal_to(datum.clone()),
+                Reference::new("col").less_than(datum.clone()),
+                Reference::new("col").greater_than(datum.clone()),
+                Reference::new("col").is_in([datum.clone(), other.clone()]),
+            ] {
+                let filter = filter.bind(iceberg_schema.clone(), false)?;
+
+                let result = PageIndexEvaluator::eval(
+                    &filter,
+                    &page_index,
+                    row_group_metadata,
+                    &field_id_map,
+                    iceberg_schema.as_ref(),
+                )?;
+
+                assert_eq!(result, vec![RowSelector::select(2048)], "{filter}");
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn drop_nan_bounds_drops_both_bounds() {
+        assert_eq!(
+            PageIndexEvaluator::drop_nan_bounds(
+                Some(Datum::double(f64::NAN)),
+                Some(Datum::double(1.0)),
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            PageIndexEvaluator::drop_nan_bounds(
+                Some(PageIndexEvaluator::float_bound_to_datum(
+                    &PrimitiveType::Double,
+                    1.0
+                )),
+                Some(PageIndexEvaluator::float_bound_to_datum(
+                    &PrimitiveType::Double,
+                    f32::NAN
+                )),
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            PageIndexEvaluator::drop_nan_bounds(Some(Datum::double(1.0)), Some(Datum::double(2.0)),),
+            (Some(Datum::double(1.0)), Some(Datum::double(2.0)))
+        );
+    }
+
+    #[test]
+    fn int32_bounds_of_unsigned_column_drop_signed_ordered_bounds() {
+        // A writer that ordered `UINT_32` values as signed would report
+        // 3_000_000_000 (negative as INT32) as the min of a page also holding 100.
+        let signed_min = 3_000_000_000_u32 as i32;
+        assert_eq!(
+            PageIndexEvaluator::int32_bounds_to_datums(
+                &PrimitiveType::Long,
+                true,
+                Some(&signed_min),
+                Some(&100),
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            PageIndexEvaluator::int32_bounds_to_datums(
+                &PrimitiveType::Long,
+                true,
+                Some(&100),
+                Some(&signed_min),
+            ),
+            (Some(Datum::long(100)), Some(Datum::long(3_000_000_000_i64)))
+        );
     }
 
     #[test]
@@ -2588,10 +2840,26 @@ mod tests {
         row_count: usize,
         filters: impl IntoIterator<Item = Predicate>,
     ) -> Result<()> {
+        assert_selects(
+            metadata,
+            field_type,
+            filters
+                .into_iter()
+                .map(|filter| (filter, vec![RowSelector::select(row_count)])),
+        )
+    }
+
+    /// Asserts that each filter, bound to a single `field_type` field over the
+    /// column in `metadata`, produces the expected row selection.
+    fn assert_selects(
+        metadata: &ParquetMetaData,
+        field_type: PrimitiveType,
+        cases: impl IntoIterator<Item = (Predicate, Vec<RowSelector>)>,
+    ) -> Result<()> {
         let (page_index, row_group_metadata) = get_test_metadata(metadata);
         let (iceberg_schema, field_id_map) = build_single_field_schema_and_field_map(field_type)?;
 
-        for filter in filters {
+        for (filter, expected) in cases {
             let filter = filter.bind(iceberg_schema.clone(), false)?;
 
             let result = PageIndexEvaluator::eval(
@@ -2602,7 +2870,7 @@ mod tests {
                 iceberg_schema.as_ref(),
             )?;
 
-            assert_eq!(result, vec![RowSelector::select(row_count)], "{filter}");
+            assert_eq!(result, expected, "{filter}");
         }
 
         Ok(())

@@ -1821,25 +1821,46 @@ fn test_json_16_byte_array_converts_to_datum_16_binary() {
 }
 
 #[test]
-fn test_datum_date_convert_to_int() {
-    let datum_date = Datum::date(12345);
+fn test_datum_int_convert_to_long() {
+    let datum = Datum::int(12345);
 
-    let result = datum_date.to(&Primitive(PrimitiveType::Int)).unwrap();
+    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
 
-    let expected = Datum::int(12345);
+    let expected = Datum::long(12345);
 
     assert_eq!(result, expected);
 }
 
 #[test]
-fn test_datum_int_convert_to_date() {
-    let datum_int = Datum::int(12345);
+fn test_datum_date_convert_to_date() {
+    let datum = Datum::date(12345);
 
-    let result = datum_int.to(&Primitive(PrimitiveType::Date)).unwrap();
+    let result = datum.to(&Primitive(PrimitiveType::Date)).unwrap();
 
     let expected = Datum::date(12345);
 
     assert_eq!(result, expected);
+}
+
+#[test]
+fn test_datum_convert_between_integer_and_temporal_types_fails() {
+    for (datum, target) in [
+        (Datum::date(5), PrimitiveType::Int),
+        (Datum::date(5), PrimitiveType::Long),
+        (Datum::int(5), PrimitiveType::Date),
+        (Datum::time_micros(5).unwrap(), PrimitiveType::Int),
+        (Datum::timestamp_micros(5), PrimitiveType::Int),
+        (Datum::timestamptz_micros(5), PrimitiveType::Int),
+        (Datum::timestamp_nanos(5), PrimitiveType::Int),
+        (Datum::timestamptz_nanos(5), PrimitiveType::Int),
+    ] {
+        let source = datum.data_type().clone();
+        assert_eq!(
+            datum.to(&Primitive(target.clone())).unwrap_err().kind(),
+            ErrorKind::DataInvalid,
+            "{source} to {target}"
+        );
+    }
 }
 
 #[test]
@@ -1942,36 +1963,23 @@ fn test_datum_long_convert_to_timestamptz() {
 }
 
 #[test]
-fn test_datum_decimal_convert_to_long() {
-    let datum = Datum::decimal(decimal_new(12345, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::long(12345);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_decimal_convert_to_long_above_max() {
-    let datum = Datum::decimal(decimal_from_i128_with_scale(LONG_MAX as i128 + 1, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Long, PrimitiveLiteral::AboveMax);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_decimal_convert_to_long_below_min() {
-    let datum = Datum::decimal(decimal_from_i128_with_scale(LONG_MIN as i128 - 1, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Long, PrimitiveLiteral::BelowMin);
-
-    assert_eq!(result, expected);
+fn test_datum_decimal_convert_to_long_fails() {
+    for decimal in [
+        decimal_new(12345, 0),
+        decimal_new(150, 2),
+        decimal_from_i128_with_scale(LONG_MAX as i128 + 1, 0),
+        decimal_from_i128_with_scale(LONG_MIN as i128 - 1, 0),
+    ] {
+        let datum = Datum::decimal(decimal).unwrap();
+        assert_eq!(
+            datum
+                .to(&Primitive(PrimitiveType::Long))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DataInvalid,
+            "{decimal}"
+        );
+    }
 }
 
 #[test]
@@ -2268,6 +2276,59 @@ fn test_decimal_from_json_rejects_non_finite_values() {
                 .unwrap_err()
                 .kind(),
             ErrorKind::DataInvalid,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn test_decimal_from_json_rejects_values_that_round_to_scale() {
+    for (input, decimal_type) in [
+        ("14.205", Type::decimal(9, 2).unwrap()),
+        ("-14.205", Type::decimal(9, 2).unwrap()),
+        ("14.2051", Type::decimal(9, 2).unwrap()),
+        ("0.001", Type::decimal(9, 2).unwrap()),
+        ("-0.001", Type::decimal(9, 2).unwrap()),
+        ("14.5", Type::decimal(9, 0).unwrap()),
+        ("1.4205E1", Type::decimal(9, 2).unwrap()),
+        ("1E-3", Type::decimal(9, 2).unwrap()),
+        (
+            "1234567890123456789012345678.12345678901",
+            Type::decimal(38, 10).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            Literal::try_from_json(JsonValue::String(input.to_string()), &decimal_type)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DataInvalid,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn test_decimal_from_json_rescales_without_changing_value() {
+    for (input, decimal_type, mantissa) in [
+        ("14.20", Type::decimal(9, 2).unwrap(), 1420),
+        ("14.2", Type::decimal(9, 2).unwrap(), 1420),
+        ("14", Type::decimal(9, 2).unwrap(), 1400),
+        ("14.2000", Type::decimal(9, 2).unwrap(), 1420),
+        ("-14.200", Type::decimal(9, 2).unwrap(), -1420),
+        ("-0", Type::decimal(9, 2).unwrap(), 0),
+        ("0.000", Type::decimal(9, 2).unwrap(), 0),
+        ("14.0", Type::decimal(9, 0).unwrap(), 14),
+        ("1.42E1", Type::decimal(9, 2).unwrap(), 1420),
+        ("2E+2", Type::decimal(9, 2).unwrap(), 20000),
+        (
+            "1234567890123456789012345678.1234567890",
+            Type::decimal(38, 10).unwrap(),
+            12345678901234567890123456781234567890,
+        ),
+    ] {
+        assert_eq!(
+            Literal::try_from_json(JsonValue::String(input.to_string()), &decimal_type).unwrap(),
+            Some(Literal::Primitive(PrimitiveLiteral::Int128(mantissa))),
             "{input}"
         );
     }
