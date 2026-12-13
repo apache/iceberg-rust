@@ -4070,6 +4070,119 @@ mod tests {
         drop_ns_mock.assert_async().await;
     }
 
+    async fn create_get_namespace_mock(
+        server: &mut ServerGuard,
+        properties: serde_json::Value,
+    ) -> Mock {
+        server
+            .mock("GET", "/v1/namespaces/ns1")
+            .with_status(200)
+            .with_body(json!({ "namespace": ["ns1"], "properties": properties }).to_string())
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_update_namespace_sends_changed_and_removed_keys() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let get_ns_mock = create_get_namespace_mock(
+            &mut server,
+            json!({ "keep": "same", "change": "old", "drop_b": "x", "drop_a": "y" }),
+        )
+        .await;
+        let update_ns_mock = server
+            .mock("POST", "/v1/namespaces/ns1/properties")
+            .match_body(Matcher::Json(json!({
+                "removals": ["drop_a", "drop_b"],
+                "updates": { "change": "new", "add": "z" }
+            })))
+            .with_status(200)
+            .with_body(
+                json!({ "updated": ["change", "add"], "removed": ["drop_a", "drop_b"] })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        catalog
+            .update_namespace(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns1".to_string()),
+                HashMap::from([
+                    ("keep".to_string(), "same".to_string()),
+                    ("change".to_string(), "new".to_string()),
+                    ("add".to_string(), "z".to_string()),
+                ]),
+            )
+            .await
+            .unwrap();
+
+        config_mock.assert_async().await;
+        get_ns_mock.assert_async().await;
+        update_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_namespace_skips_request_when_unchanged() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let get_ns_mock = create_get_namespace_mock(&mut server, json!({ "key": "value" })).await;
+        let update_ns_mock = server
+            .mock("POST", "/v1/namespaces/ns1/properties")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        catalog
+            .update_namespace(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns1".to_string()),
+                HashMap::from([("key".to_string(), "value".to_string())]),
+            )
+            .await
+            .unwrap();
+
+        config_mock.assert_async().await;
+        get_ns_mock.assert_async().await;
+        update_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_namespace_404() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let get_ns_mock = create_get_namespace_mock(&mut server, json!({})).await;
+        let update_ns_mock = server
+            .mock("POST", "/v1/namespaces/ns1/properties")
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let err = catalog
+            .update_namespace(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns1".to_string()),
+                HashMap::from([("key".to_string(), "value".to_string())]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NamespaceNotFound);
+
+        config_mock.assert_async().await;
+        get_ns_mock.assert_async().await;
+        update_ns_mock.assert_async().await;
+    }
+
     #[tokio::test]
     async fn test_list_tables() {
         let mut server = Server::new_async().await;
