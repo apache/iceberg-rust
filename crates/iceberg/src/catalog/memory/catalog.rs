@@ -35,7 +35,7 @@ use crate::spec::{TableMetadata, TableMetadataBuilder};
 use crate::table::Table;
 use crate::{
     Catalog, CatalogBuilder, MetadataLocation, Namespace, NamespaceIdent, Result, TableCommit,
-    TableCreation, TableIdent, delete_removed_metadata_files,
+    TableCreation, TableIdent, UpdateTableResult, delete_removed_metadata_files,
 };
 
 /// Memory catalog warehouse location
@@ -399,8 +399,30 @@ impl Catalog for MemoryCatalog {
         builder.build()
     }
 
+    async fn unregister_table(&self, table_ident: &TableIdent) -> Result<Table> {
+        let (metadata_location, metadata) = {
+            let mut root_namespace_state = self.root_namespace_state.lock().await;
+            // read before removing, this way a failed read keeps the table registered
+            let location = root_namespace_state.get_existing_table_location(table_ident)?;
+            let metadata = TableMetadata::read_from(&self.file_io, location).await?;
+            let metadata_location = root_namespace_state.remove_existing_table(table_ident)?;
+            (metadata_location, metadata)
+        };
+        let mut builder = Table::builder()
+            .identifier(table_ident.clone())
+            .metadata(metadata)
+            .metadata_location(metadata_location)
+            .file_io(self.file_io.clone())
+            .runtime(self.runtime.clone())
+            .readonly(true);
+        if let Some(kms_client) = self.kms_client.clone() {
+            builder = builder.kms_client(kms_client);
+        }
+        builder.build()
+    }
+
     /// Update a table in the catalog.
-    async fn update_table(&self, commit: TableCommit) -> Result<Table> {
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         let mut root_namespace_state = self.root_namespace_state.lock().await;
 
         let current_table = self
@@ -430,7 +452,10 @@ impl Catalog for MemoryCatalog {
         )
         .await;
 
-        Ok(updated_table)
+        Ok(UpdateTableResult::builder()
+            .metadata_location(metadata_location.to_string())
+            .metadata(updated_table.metadata_ref())
+            .build())
     }
 }
 
@@ -1956,6 +1981,53 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_unregister_table() {
+        let catalog = new_memory_catalog().await;
+        let namespace = NamespaceIdent::new("unregister_namespace".into());
+        create_namespace(&catalog, &namespace).await;
+        let table_ident = TableIdent::new(namespace, "unregister_table".into());
+        create_table(&catalog, &table_ident).await;
+
+        let before = catalog.load_table(&table_ident).await.unwrap();
+        let unregistered = catalog.unregister_table(&table_ident).await.unwrap();
+        assert_eq!(unregistered.identifier(), &table_ident);
+        assert_eq!(unregistered.metadata_location(), before.metadata_location());
+        assert_eq!(unregistered.metadata(), before.metadata());
+        assert!(unregistered.readonly());
+        assert!(!catalog.table_exists(&table_ident).await.unwrap());
+
+        let err = catalog.unregister_table(&table_ident).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TableNotFound);
+
+        catalog
+            .register_table(
+                &table_ident,
+                unregistered.metadata_location().unwrap().to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(catalog.table_exists(&table_ident).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_unregister_table_keeps_table_when_metadata_read_fails() {
+        let catalog = new_memory_catalog().await;
+        let namespace = NamespaceIdent::new("unregister_namespace".into());
+        create_namespace(&catalog, &namespace).await;
+        let table_ident = TableIdent::new(namespace, "unregister_table".into());
+        let table = create_table(&catalog, &table_ident).await;
+
+        table
+            .file_io()
+            .delete(table.metadata_location().unwrap())
+            .await
+            .unwrap();
+
+        assert!(catalog.unregister_table(&table_ident).await.is_err());
+        assert!(catalog.table_exists(&table_ident).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_update_table() {
         let catalog = new_memory_catalog().await;
 
@@ -2289,8 +2361,8 @@ pub(crate) mod tests {
 
         let snapshot_ref = table.metadata().current_snapshot().unwrap();
         let manifest_list = table
-            .object_cache()
-            .get_manifest_list(snapshot_ref, &table.metadata_ref())
+            .manifest_list_reader(snapshot_ref)
+            .load()
             .await
             .unwrap();
         assert_eq!(manifest_list.entries().len(), 0);

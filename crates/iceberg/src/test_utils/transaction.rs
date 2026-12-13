@@ -81,5 +81,5 @@ pub(crate) fn with_snapshot(table: &Table, snapshot: SnapshotRef) -> Table {
         .build()
         .unwrap()
         .metadata;
-    table.clone().with_metadata(Arc::new(metadata))
+    table.clone().with_metadata(Arc::new(metadata)).unwrap()
 }

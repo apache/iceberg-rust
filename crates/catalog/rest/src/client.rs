@@ -84,6 +84,7 @@ impl HttpClient {
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
+        accept_gzip(request.headers_mut());
 
         let response = self.client.execute(request.into_inner()).await?;
         HttpResponse::read(response).await
@@ -149,6 +150,7 @@ impl HttpClient {
 
         let mut request = request.into_inner();
         request.headers_mut().extend(self.extra_headers.clone());
+        accept_gzip(request.headers_mut());
         HttpResponse::read(self.client.execute(request).await?).await
     }
 
@@ -158,22 +160,34 @@ impl HttpClient {
     }
 }
 
+/// Asks for a gzip-compressed response unless the caller already chose an encoding.
+fn accept_gzip(headers: &mut HeaderMap) {
+    headers
+        .entry(reqwest::header::ACCEPT_ENCODING)
+        .or_insert(reqwest::header::HeaderValue::from_static("gzip"));
+}
+
 /// Deserializes a catalog response into the given [`DeserializeOwned`] type.
 ///
 /// Returns an error if unable to parse the response bytes.
 pub(crate) fn deserialize_catalog_response<R: DeserializeOwned>(
     response: HttpResponse,
 ) -> Result<R> {
-    let bytes = response.body();
+    serde_json::from_slice::<R>(response.body()).map_err(response_parse_error)
+}
 
-    serde_json::from_slice::<R>(bytes).map_err(|e| {
-        Error::new(
-            ErrorKind::Unexpected,
-            "Failed to parse response from rest catalog server",
-        )
-        .with_context("json", String::from_utf8_lossy(bytes))
-        .with_source(e)
-    })
+/// Returns the error for a successful response whose body failed to parse.
+///
+/// The body is left out of the error because it may carry credentials, such
+/// as the storage credentials a `loadTable` response vends or the token a
+/// token endpoint issues, and redacting them by key name can't be made
+/// complete.
+pub(crate) fn response_parse_error(source: serde_json::Error) -> Error {
+    Error::new(
+        ErrorKind::Unexpected,
+        "Failed to parse response from rest catalog server; the body is omitted because it may contain credentials",
+    )
+    .with_source(source)
 }
 
 /// Returns true if the header may carry a secret (matched by substring, so

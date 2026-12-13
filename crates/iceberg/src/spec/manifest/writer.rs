@@ -582,9 +582,10 @@ mod tests {
     use crate::io::FileIO;
     use crate::runtime::Runtime;
     use crate::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, Literal, Manifest, ManifestReader,
-        NestedField, PrimitiveType, Schema, Struct, Transform, Type,
+        DataContentType, DataFileBuilder, DataFileFormat, Literal, Manifest, NestedField,
+        PrimitiveType, Schema, Struct, Transform, Type,
     };
+    use crate::test_utils::uncached_manifest_reader;
 
     #[tokio::test]
     async fn test_add_delete_existing() {
@@ -1137,7 +1138,7 @@ mod tests {
         writer.add_file(data_file, 1).unwrap();
         let manifest_file = writer.write_manifest_file().await.unwrap();
 
-        let manifest = ManifestReader::new(io, Runtime::current())
+        let manifest = uncached_manifest_reader(io, Runtime::current())
             .read(&manifest_file)
             .await
             .unwrap();
