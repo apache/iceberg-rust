@@ -1142,10 +1142,10 @@ impl Datum {
         match target_type {
             Type::Primitive(target_primitive_type) => {
                 match (&self.literal, &self.r#type, target_primitive_type) {
-                    (PrimitiveLiteral::Int(val), _, PrimitiveType::Int) => Ok(Datum::int(*val)),
-                    (PrimitiveLiteral::Int(val), _, PrimitiveType::Date) => Ok(Datum::date(*val)),
-                    (PrimitiveLiteral::Int(val), _, PrimitiveType::Long) => Ok(Datum::long(*val)),
-                    (PrimitiveLiteral::Long(val), _, PrimitiveType::Int) => {
+                    (PrimitiveLiteral::Int(val), PrimitiveType::Int, PrimitiveType::Long) => {
+                        Ok(Datum::long(*val))
+                    }
+                    (PrimitiveLiteral::Long(val), PrimitiveType::Long, PrimitiveType::Int) => {
                         Ok(Datum::i64_to_i32(*val))
                     }
                     (PrimitiveLiteral::Double(val), _, PrimitiveType::Float) => {
@@ -1161,9 +1161,6 @@ impl Datum {
                         Ok(Datum::timestamptz_micros(*val))
                     }
                     // Let's wait with nano's until this clears up: https://github.com/apache/iceberg/pull/11775
-                    (PrimitiveLiteral::Int128(val), _, PrimitiveType::Long) => {
-                        Ok(Datum::i128_to_i64(*val))
-                    }
                     (
                         PrimitiveLiteral::Int128(val),
                         PrimitiveType::Decimal {
