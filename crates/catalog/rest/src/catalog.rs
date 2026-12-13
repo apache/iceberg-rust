@@ -58,6 +58,7 @@ use crate::types::{
     CatalogConfig, CommitTableRequest, CommitTableResponse, CreateNamespaceRequest,
     CreateTableRequest, ListNamespaceResponse, ListTablesResponse, LoadTableResult,
     NamespaceResponse, RegisterTableRequest, RenameTableRequest, UnregisterTableResult,
+    UpdateNamespacePropertiesRequest,
 };
 
 /// Tables loaded with an `ETag`, keyed by session id and identifier. Loads that
@@ -282,6 +283,10 @@ impl RestCatalogClient {
 
     fn namespace_endpoint(&self, ns: &NamespaceIdent) -> String {
         self.url_prefixed(&["namespaces", &ns.to_url_string()])
+    }
+
+    fn namespace_properties_endpoint(&self, ns: &NamespaceIdent) -> String {
+        self.url_prefixed(&["namespaces", &ns.to_url_string(), "properties"])
     }
 
     fn tables_endpoint(&self, ns: &NamespaceIdent) -> String {
@@ -907,16 +912,60 @@ impl SessionCatalog for RestSessionCatalog {
             .await
     }
 
+    /// `properties` is the full desired set, while the REST endpoint takes a
+    /// delta, so the current properties are loaded first and only the keys
+    /// that differ are sent. Nothing is sent when the sets already match.
     async fn update_namespace(
         &self,
-        _context: &SessionContext,
-        _namespace: &NamespaceIdent,
-        _properties: HashMap<String, String>,
+        context: &SessionContext,
+        namespace: &NamespaceIdent,
+        properties: HashMap<String, String>,
     ) -> Result<()> {
-        Err(Error::new(
-            ErrorKind::FeatureUnsupported,
-            "Updating namespace not supported yet!",
-        ))
+        let loaded = self.get_namespace(context, namespace).await?;
+        let current = loaded.properties();
+
+        let removals: Vec<String> = current
+            .keys()
+            .filter(|key| !properties.contains_key(*key))
+            .cloned()
+            .sorted()
+            .collect();
+        let updates: HashMap<String, String> = properties
+            .into_iter()
+            .filter(|(key, value)| current.get(key) != Some(value))
+            .collect();
+
+        if removals.is_empty() && updates.is_empty() {
+            return Ok(());
+        }
+
+        let client = &self.client;
+        let request = HttpRequest::build(
+            client
+                .http_client
+                .request(
+                    Method::POST,
+                    client.namespace_properties_endpoint(namespace),
+                )
+                .json(&UpdateNamespacePropertiesRequest {
+                    removals: Some(removals),
+                    updates,
+                }),
+        )?;
+
+        let http_response = client.query_catalog(context, request).await?;
+
+        match http_response.status() {
+            StatusCode::OK => Ok(()),
+            StatusCode::NOT_FOUND => Err(Error::new(
+                ErrorKind::NamespaceNotFound,
+                "Tried to update a namespace that does not exist",
+            )),
+            _ => Err(deserialize_unexpected_catalog_error(
+                http_response,
+                client.http_client.disable_header_redaction(),
+            )),
+        }
     }
 
     async fn drop_namespace(
