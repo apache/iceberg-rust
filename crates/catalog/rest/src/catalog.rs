@@ -45,7 +45,9 @@ use crate::auth::{
 use crate::client::{
     HttpClient, deserialize_catalog_response, deserialize_unexpected_catalog_error,
 };
-use crate::endpoint::{Endpoint, V1_NAMESPACE_EXISTS, V1_TABLE_EXISTS, V1_UNREGISTER_TABLE};
+use crate::endpoint::{
+    Endpoint, V1_NAMESPACE_EXISTS, V1_TABLE_EXISTS, V1_UNREGISTER_TABLE, V1_UPDATE_NAMESPACE,
+};
 #[cfg(feature = "sigv4")]
 use crate::properties::REST_CATALOG_PROP_SIGV4_DELEGATE_AUTH_TYPE;
 use crate::properties::{
@@ -921,6 +923,13 @@ impl SessionCatalog for RestSessionCatalog {
         namespace: &NamespaceIdent,
         properties: HashMap<String, String>,
     ) -> Result<()> {
+        if !self.supports_endpoint(&V1_UPDATE_NAMESPACE).await? {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "The catalog does not support updating namespace properties",
+            ));
+        }
+
         let loaded = self.get_namespace(context, namespace).await?;
         let current = loaded.properties();
 
@@ -4728,6 +4737,33 @@ mod tests {
 
         config_mock.assert_async().await;
         get_ns_mock.assert_async().await;
+        update_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_namespace_unsupported_without_advertised_endpoint() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock_with_exists_endpoints(&mut server).await;
+        let update_ns_mock = server
+            .mock("POST", "/v1/namespaces/ns1/properties")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let err = catalog
+            .update_namespace(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns1".to_string()),
+                HashMap::from([("key".to_string(), "value".to_string())]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
+
+        config_mock.assert_async().await;
         update_ns_mock.assert_async().await;
     }
 
