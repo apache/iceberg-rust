@@ -3783,6 +3783,77 @@ mod tests {
         }
     }
 
+    /// Every operator must treat a column missing from the file exactly like a column
+    /// stored as all nulls: dropped for comparison, set, and string predicates, and
+    /// kept only for `IS NULL`. `NOT`-wrapped forms are exercised end to end, through
+    /// the pipeline's `rewrite_not`, which is what makes them match as well.
+    #[tokio::test]
+    async fn test_missing_column_matches_stored_nulls_all_operators() {
+        let schema = schema_with_b(NestedField::optional(
+            2,
+            "b",
+            Type::Primitive(PrimitiveType::String),
+        ));
+        let (missing_path, tmp_dir) = write_file_without_b();
+        let null_path = format!("{}/null-b.parquet", tmp_dir.path().display());
+        let null_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("a", DataType::Int64, 1),
+            field_with_id("b", DataType::Utf8, 2).with_nullable(true),
+        ]));
+        let null_batch = RecordBatch::try_new(null_schema.clone(), vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::new_null(3)),
+        ])
+        .unwrap();
+        write_row_groups(&null_path, null_schema, vec![null_batch], false);
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(false)
+                    .build(),
+            )
+            .build();
+        let b = || Reference::new("b");
+        let x = || Datum::string("x");
+        for (predicate, expected) in [
+            (b().less_than(Datum::string("z")), 0),
+            (b().less_than_or_equal_to(Datum::string("z")), 0),
+            (b().greater_than(x()), 0),
+            (b().greater_than_or_equal_to(x()), 0),
+            (b().equal_to(x()), 0),
+            (b().not_equal_to(x()), 0),
+            (b().is_in([x(), Datum::string("y")]), 0),
+            (b().is_not_in([x(), Datum::string("y")]), 0),
+            (b().starts_with(x()), 0),
+            (b().not_starts_with(x()), 0),
+            (b().is_null(), 3),
+            (b().is_not_null(), 0),
+            (!b().less_than(Datum::string("z")), 0),
+            (!b().equal_to(x()), 0),
+        ] {
+            for projected in [vec![1], vec![1, 2]] {
+                for (path, name) in [(&missing_path, "missing"), (&null_path, "stored nulls")] {
+                    let (batches, _) = read_once(
+                        reader.clone(),
+                        path,
+                        schema.clone(),
+                        projected.clone(),
+                        predicate.clone(),
+                        None,
+                        vec![],
+                    )
+                    .await;
+                    assert_eq!(
+                        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                        expected,
+                        "{predicate} on {name} column, projection {projected:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_missing_required_filter_only_column_comparisons() {
         let schema = schema_with_b(NestedField::required(
@@ -3801,6 +3872,11 @@ mod tests {
         for predicate in [
             Reference::new("b").less_than(Datum::string("z")),
             Reference::new("b").less_than_or_equal_to(Datum::string("z")),
+            Reference::new("b").greater_than(Datum::string("x")),
+            Reference::new("b").greater_than_or_equal_to(Datum::string("x")),
+            Reference::new("b").equal_to(Datum::string("x")),
+            Reference::new("b").is_not_in([Datum::string("x"), Datum::string("y")]),
+            Reference::new("b").not_starts_with(Datum::string("x")),
         ] {
             let (batches, _) = read_once(
                 reader.clone(),
@@ -3923,8 +3999,14 @@ mod tests {
             (b().is_not_null(), 3),
             (b().is_in([Datum::long(7), Datum::long(8)]), 3),
             (b().greater_than(Datum::long(5)), 3),
+            (b().less_than(Datum::long(8)), 3),
+            (b().less_than_or_equal_to(Datum::long(7)), 3),
+            (b().is_not_in([Datum::long(5), Datum::long(6)]), 3),
             (b().equal_to(Datum::long(8)), 0),
             (b().is_null(), 0),
+            (b().less_than(Datum::long(7)), 0),
+            (b().less_than_or_equal_to(Datum::long(6)), 0),
+            (b().is_not_in([Datum::long(6), Datum::long(7)]), 0),
         ])
         .await;
     }
@@ -3948,8 +4030,14 @@ mod tests {
         assert_absent_b_reads_as_7(schema, Some((Arc::new(partition_spec), partition)), vec![
             (b().equal_to(Datum::long(7)), 3),
             (b().is_not_null(), 3),
+            (b().less_than(Datum::long(8)), 3),
+            (b().less_than_or_equal_to(Datum::long(7)), 3),
+            (b().is_not_in([Datum::long(5), Datum::long(6)]), 3),
             (b().equal_to(Datum::long(8)), 0),
             (b().is_null(), 0),
+            (b().less_than(Datum::long(7)), 0),
+            (b().less_than_or_equal_to(Datum::long(6)), 0),
+            (b().is_not_in([Datum::long(6), Datum::long(7)]), 0),
         ])
         .await;
     }
@@ -4040,5 +4128,61 @@ mod tests {
     #[tokio::test]
     async fn folded_nested_predicates_control() {
         assert_folded_nested_predicates(Reference::new("id").equal_to(Datum::long(1))).await;
+    }
+
+    /// A file written before string column `b` was added with `initial-default` "m":
+    /// every predicate reads `b` as "m" on every row, through the residual and the
+    /// row filter composing.
+    #[tokio::test]
+    async fn test_predicates_on_missing_column_with_initial_default() {
+        let schema = schema_with_b(
+            NestedField::optional(2, "b", Type::Primitive(PrimitiveType::String))
+                .with_initial_default(Literal::string("m")),
+        );
+        let (path, _tmp_dir) = write_file_without_b();
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(false)
+                    .build(),
+            )
+            .build();
+        for (predicate, expected) in [
+            (Reference::new("b").less_than(Datum::string("z")), 3),
+            (Reference::new("b").less_than(Datum::string("a")), 0),
+            (
+                Reference::new("b").less_than_or_equal_to(Datum::string("m")),
+                3,
+            ),
+            (
+                Reference::new("b").less_than_or_equal_to(Datum::string("l")),
+                0,
+            ),
+            (
+                Reference::new("b").is_not_in([Datum::string("x"), Datum::string("y")]),
+                3,
+            ),
+            (Reference::new("b").is_not_in([Datum::string("m")]), 0),
+            (Reference::new("b").not_starts_with(Datum::string("x")), 3),
+            (Reference::new("b").not_starts_with(Datum::string("m")), 0),
+        ] {
+            for projected in [vec![1], vec![1, 2]] {
+                let (batches, _) = read_once(
+                    reader.clone(),
+                    &path,
+                    schema.clone(),
+                    projected.clone(),
+                    predicate.clone(),
+                    None,
+                    vec![],
+                )
+                .await;
+                assert_eq!(
+                    batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                    expected,
+                    "{predicate} with initial-default, projection {projected:?}"
+                );
+            }
+        }
     }
 }
