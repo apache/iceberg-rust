@@ -73,9 +73,6 @@ pub(crate) trait TransactionAction: Clone + Send + Sync + 'static {
     /// Cleanup must not change the already-determined transaction result.
     ///
     /// See [`CommitStatus`] for what each terminal status allows cleanup to do.
-    // TODO: invoke this from `Transaction::commit` once terminal status
-    // classification is wired up (stateful transaction RFC, milestone 3).
-    #[allow(dead_code)]
     async fn cleanup(self, state: Self::State, table: &Table, status: CommitStatus);
 }
 
@@ -111,11 +108,8 @@ impl<T: StatelessAction> TransactionAction for T {
 /// Classification of a transaction's terminal result, consumed by
 /// [`TransactionAction::cleanup`] to determine what is safe to delete.
 ///
-/// The transaction/catalog layer determines this classification; actions
-/// consume it rather than independently interpreting catalog errors.
-// TODO: produce this classification in `Transaction::commit` once terminal
-// cleanup is wired up (stateful transaction RFC, milestone 3).
-#[allow(dead_code)]
+/// `Transaction::commit` determines this classification; actions consume it
+/// rather than independently interpreting catalog errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommitStatus {
     /// The catalog confirmed that the commit was applied. Cleanup may remove
@@ -126,11 +120,12 @@ pub(crate) enum CommitStatus {
     Failed,
     /// The commit request was submitted, but its outcome could not be
     /// resolved: the catalog may or may not have applied it. Cleanup must
-    /// delete nothing, and the transaction must not be retried.
+    /// delete nothing.
     ///
     /// Example: every action executed and validated successfully, but the
     /// connection failed while awaiting the catalog's response to
-    /// `update_table`.
+    /// `update_table`. A commit the catalog applied is also `Unknown` when
+    /// the metadata it returned could not be loaded.
     Unknown,
 }
 
@@ -165,9 +160,6 @@ pub(crate) trait DynActionEntry: AsAny + Send + Sync {
     async fn commit(&mut self, table: &Table) -> Result<ActionCommit>;
 
     /// Best-effort terminal cleanup, consuming the entry.
-    // TODO: invoke from `Transaction::commit` once terminal status
-    // classification is wired up (stateful transaction RFC, milestone 3).
-    #[allow(dead_code)]
     async fn cleanup(self: Box<Self>, table: &Table, status: CommitStatus);
 
     /// Creates a new entry for a new logical execution of the same action:

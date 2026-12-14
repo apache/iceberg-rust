@@ -87,6 +87,9 @@ use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdat
 pub struct Transaction {
     table: Table,
     actions: Vec<TransactionActionEntry>,
+    /// Whether an `update_table` call may have applied the commit: it
+    /// succeeded, or failed with an error other than a conflict.
+    may_have_committed: bool,
 }
 
 impl Transaction {
@@ -95,6 +98,7 @@ impl Transaction {
         Self {
             table: table.clone(),
             actions: vec![],
+            may_have_committed: false,
         }
     }
 
@@ -199,6 +203,15 @@ impl Transaction {
     ///
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
+    ///
+    /// Once the commit has succeeded, or has failed and will not be retried,
+    /// the metadata files the actions wrote that the result does not need are
+    /// deleted on a best-effort basis. After a failure they are deleted only
+    /// if every `update_table` call returned
+    /// [`ErrorKind::CatalogCommitConflicts`]; any other result from it may
+    /// mean the catalog applied the commit, so nothing is deleted. The error
+    /// returned is the last attempt's, so it can be retryable even when an
+    /// earlier attempt may have been applied.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -218,7 +231,7 @@ impl Transaction {
         let backoff = Self::build_backoff(table_props)?;
         let tx = self;
 
-        (|mut tx: Transaction| async {
+        let (tx, result) = (|mut tx: Transaction| async {
             let result = tx.do_commit(catalog).await;
             (tx, result)
         })
@@ -226,8 +239,18 @@ impl Transaction {
         .sleep(tokio::time::sleep)
         .context(tx)
         .when(|e| e.retryable())
-        .await
-        .1
+        .await;
+
+        let (status, table) = match &result {
+            Ok(committed) => (CommitStatus::Committed, committed),
+            Err(_) if tx.may_have_committed => (CommitStatus::Unknown, &tx.table),
+            Err(_) => (CommitStatus::Failed, &tx.table),
+        };
+        for entry in tx.actions {
+            entry.cleanup(table, status).await;
+        }
+
+        result
     }
 
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
@@ -274,7 +297,14 @@ impl Transaction {
             .requirements(existing_requirements)
             .build();
 
-        let result = catalog.update_table(table_commit).await?;
+        let result = catalog.update_table(table_commit).await;
+        if !result
+            .as_ref()
+            .is_err_and(|error| error.kind() == ErrorKind::CatalogCommitConflicts)
+        {
+            self.may_have_committed = true;
+        }
+        let result = result?;
         Ok(self
             .table
             .clone()

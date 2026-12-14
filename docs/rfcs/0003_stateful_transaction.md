@@ -356,15 +356,28 @@ For `Unknown`, the supplied table is available execution context only — it is
 not proof that the commit failed or that a potentially committed artifact is
 unreachable — and cleanup deletes nothing.
 
-`Unknown` arises only at the catalog boundary, after local work has succeeded:
-the commit request was submitted, but its result could not be verified — for
-example, a network failure while awaiting the catalog's response. The catalog
-layer should make a best-effort attempt to resolve the true outcome before
-reporting `Unknown` (for example through idempotent request handling or by
-re-checking table state), so `Unknown` is a last resort, not a routine result.
-When it is reported, the transaction fails with an error and must not be
-retried: retrying could commit a second time if the original request landed,
-and cleaning up could delete metadata that is now live.
+`Unknown` arises only at the catalog boundary. `Catalog::update_table` returns
+`CatalogCommitConflicts` only when the commit was certainly not applied, and any
+other error from it may follow a commit the catalog applied. The transaction
+reports `Unknown` when it fails and any of its `update_table` calls either
+failed with another kind or succeeded, even if a later attempt was rejected as
+a conflict. A call succeeds and the transaction still fails when, for example,
+the metadata the catalog returned cannot be loaded. Failures before the
+transaction calls `update_table`, such as loading the table or replaying the
+actions, do not on their own make the outcome unknown. The kind is the only
+signal, so a failure inside a catalog before it contacts its service, such as
+a failed metadata write, also counts as unknown and leaves files behind. The
+catalog layer should make a best-effort attempt to resolve the true outcome
+before returning such an error (for example through idempotent request
+handling or by re-checking table state), so `Unknown` is a last resort, not a
+routine result. Cleaning up after it could delete metadata that is now live.
+
+Whether to retry is decided by `Error::retryable` alone; a catalog returns a
+retryable error only when re-running the whole transaction is safe. A retry
+after an attempt that may have been applied replays a snapshot-producing action
+with the same snapshot id, so if that attempt was applied the replay fails and
+the outcome stays `Unknown`. The error `commit` returns is the last attempt's,
+so it can be retryable even when the outcome is `Unknown`.
 
 Cleanup is best-effort and must not change the already-determined transaction
 result. Failures are reported without turning a successful commit into a failed

@@ -203,6 +203,8 @@ pub trait SessionCatalog: Debug + Send + Sync {
     -> Result<Table>;
 
     /// Update a table to the catalog, returning its metadata after the commit.
+    ///
+    /// Errors follow the contract of [`Catalog::update_table`](crate::Catalog::update_table).
     async fn update_table(
         &self,
         context: &SessionContext,
