@@ -26,7 +26,7 @@
 <a href=#26 id=26 data-nosnippet>26</a>/// [SchemaV1] and [SchemaV2] are internal struct that are only used for serialization and deserialization.
 <a href=#27 id=27 data-nosnippet>27</a></span><span class="kw">use </span>serde::Serialize;
 <a href=#28 id=28 data-nosnippet>28</a>
-<a href=#29 id=29 data-nosnippet>29</a><span class="kw">use </span>super::{DEFAULT_SCHEMA_ID, Schema};
+<a href=#29 id=29 data-nosnippet>29</a><span class="kw">use </span>super::{DEFAULT_SCHEMA_ID, Schema, SchemaId};
 <a href=#30 id=30 data-nosnippet>30</a><span class="kw">use </span><span class="kw">crate</span>::spec::StructType;
 <a href=#31 id=31 data-nosnippet>31</a><span class="kw">use </span>crate::{Error, <span class="prelude-ty">Result</span>};
 <a href=#32 id=32 data-nosnippet>32</a>
@@ -42,7 +42,7 @@
 <a href=#42 id=42 data-nosnippet>42</a>#[serde(rename_all = <span class="string">"kebab-case"</span>)]
 <a href=#43 id=43 data-nosnippet>43</a></span><span class="doccomment">/// Defines the structure of a v2 schema for serialization/deserialization
 <a href=#44 id=44 data-nosnippet>44</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">struct </span>SchemaV2 {
-<a href=#45 id=45 data-nosnippet>45</a>    <span class="kw">pub </span>schema_id: i32,
+<a href=#45 id=45 data-nosnippet>45</a>    <span class="kw">pub </span>schema_id: SchemaId,
 <a href=#46 id=46 data-nosnippet>46</a>    <span class="attr">#[serde(skip_serializing_if = <span class="string">"Option::is_none"</span>)]
 <a href=#47 id=47 data-nosnippet>47</a>    </span><span class="kw">pub </span>identifier_field_ids: <span class="prelude-ty">Option</span>&lt;Vec&lt;i32&gt;&gt;,
 <a href=#48 id=48 data-nosnippet>48</a>    <span class="attr">#[serde(flatten)]
@@ -54,7 +54,7 @@
 <a href=#54 id=54 data-nosnippet>54</a></span><span class="doccomment">/// Defines the structure of a v1 schema for serialization/deserialization
 <a href=#55 id=55 data-nosnippet>55</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">struct </span>SchemaV1 {
 <a href=#56 id=56 data-nosnippet>56</a>    <span class="attr">#[serde(skip_serializing_if = <span class="string">"Option::is_none"</span>)]
-<a href=#57 id=57 data-nosnippet>57</a>    </span><span class="kw">pub </span>schema_id: <span class="prelude-ty">Option</span>&lt;i32&gt;,
+<a href=#57 id=57 data-nosnippet>57</a>    </span><span class="kw">pub </span>schema_id: <span class="prelude-ty">Option</span>&lt;SchemaId&gt;,
 <a href=#58 id=58 data-nosnippet>58</a>    <span class="attr">#[serde(skip_serializing_if = <span class="string">"Option::is_none"</span>)]
 <a href=#59 id=59 data-nosnippet>59</a>    </span><span class="kw">pub </span>identifier_field_ids: <span class="prelude-ty">Option</span>&lt;Vec&lt;i32&gt;&gt;,
 <a href=#60 id=60 data-nosnippet>60</a>    <span class="attr">#[serde(flatten)]

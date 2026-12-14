@@ -24,8 +24,8 @@
 <a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span>super::{
 <a href=#25 id=25 data-nosnippet>25</a>    DEFAULT_PARTITION_SPEC_ID, DEFAULT_SCHEMA_ID, FormatVersion, MAIN_BRANCH, MetadataLog,
 <a href=#26 id=26 data-nosnippet>26</a>    ONE_MINUTE_MS, PartitionField, PartitionSpec, PartitionSpecBuilder, PartitionStatisticsFile,
-<a href=#27 id=27 data-nosnippet>27</a>    Schema, SchemaRef, Snapshot, SnapshotLog, SnapshotReference, SnapshotRetention, SortOrder,
-<a href=#28 id=28 data-nosnippet>28</a>    SortOrderRef, StatisticsFile, StructType, TableMetadata, TableProperties, Transform,
+<a href=#27 id=27 data-nosnippet>27</a>    Schema, SchemaId, SchemaRef, Snapshot, SnapshotLog, SnapshotReference, SnapshotRetention,
+<a href=#28 id=28 data-nosnippet>28</a>    SortOrder, SortOrderRef, StatisticsFile, StructType, TableMetadata, TableProperties, Transform,
 <a href=#29 id=29 data-nosnippet>29</a>    UNPARTITIONED_LAST_ASSIGNED_ID, UnboundPartitionField, UnboundPartitionSpec,
 <a href=#30 id=30 data-nosnippet>30</a>};
 <a href=#31 id=31 data-nosnippet>31</a><span class="kw">use </span><span class="kw">crate</span>::error::{Error, ErrorKind, <span class="prelude-ty">Result</span>, invalid_data};
@@ -50,7 +50,7 @@
 <a href=#50 id=50 data-nosnippet>50</a></span><span class="kw">pub struct </span>TableMetadataBuilder {
 <a href=#51 id=51 data-nosnippet>51</a>    metadata: TableMetadata,
 <a href=#52 id=52 data-nosnippet>52</a>    changes: Vec&lt;TableUpdate&gt;,
-<a href=#53 id=53 data-nosnippet>53</a>    last_added_schema_id: <span class="prelude-ty">Option</span>&lt;i32&gt;,
+<a href=#53 id=53 data-nosnippet>53</a>    last_added_schema_id: <span class="prelude-ty">Option</span>&lt;SchemaId&gt;,
 <a href=#54 id=54 data-nosnippet>54</a>    last_added_spec_id: <span class="prelude-ty">Option</span>&lt;i32&gt;,
 <a href=#55 id=55 data-nosnippet>55</a>    last_added_order_id: <span class="prelude-ty">Option</span>&lt;i64&gt;,
 <a href=#56 id=56 data-nosnippet>56</a>    <span class="comment">// None if this is a new table (from_metadata) method not used
@@ -744,7 +744,7 @@
 <a href=#744 id=744 data-nosnippet>744</a>    /// - provided `schema_id` is -1 but no schema has been added via `add_schema`.
 <a href=#745 id=745 data-nosnippet>745</a>    /// - No schema with the provided `schema_id` exists.
 <a href=#746 id=746 data-nosnippet>746</a>    /// - A field of the schema takes the name of a partition field it is not the source of.
-<a href=#747 id=747 data-nosnippet>747</a>    </span><span class="kw">pub fn </span>set_current_schema(<span class="kw-2">mut </span><span class="self">self</span>, <span class="kw-2">mut </span>schema_id: i32) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#747 id=747 data-nosnippet>747</a>    </span><span class="kw">pub fn </span>set_current_schema(<span class="kw-2">mut </span><span class="self">self</span>, <span class="kw-2">mut </span>schema_id: SchemaId) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
 <a href=#748 id=748 data-nosnippet>748</a>        <span class="kw">if </span>schema_id == <span class="self">Self</span>::LAST_ADDED {
 <a href=#749 id=749 data-nosnippet>749</a>            schema_id = <span class="self">self</span>.last_added_schema_id.ok_or_else(|| {
 <a href=#750 id=750 data-nosnippet>750</a>                <span class="macro">invalid_data!</span>(
@@ -1464,7 +1464,7 @@
 <a href=#1464 id=1464 data-nosnippet>1464</a>        <span class="prelude-val">Ok</span>(())
 <a href=#1465 id=1465 data-nosnippet>1465</a>    }
 <a href=#1466 id=1466 data-nosnippet>1466</a>
-<a href=#1467 id=1467 data-nosnippet>1467</a>    <span class="kw">fn </span>reuse_or_create_new_schema_id(<span class="kw-2">&amp;</span><span class="self">self</span>, new_schema: <span class="kw-2">&amp;</span>Schema) -&gt; i32 {
+<a href=#1467 id=1467 data-nosnippet>1467</a>    <span class="kw">fn </span>reuse_or_create_new_schema_id(<span class="kw-2">&amp;</span><span class="self">self</span>, new_schema: <span class="kw-2">&amp;</span>Schema) -&gt; SchemaId {
 <a href=#1468 id=1468 data-nosnippet>1468</a>        <span class="self">self</span>.metadata
 <a href=#1469 id=1469 data-nosnippet>1469</a>            .schemas
 <a href=#1470 id=1470 data-nosnippet>1470</a>            .iter()
@@ -1472,7 +1472,7 @@
 <a href=#1472 id=1472 data-nosnippet>1472</a>            .unwrap_or_else(|| <span class="self">self</span>.get_highest_schema_id() + <span class="number">1</span>)
 <a href=#1473 id=1473 data-nosnippet>1473</a>    }
 <a href=#1474 id=1474 data-nosnippet>1474</a>
-<a href=#1475 id=1475 data-nosnippet>1475</a>    <span class="kw">fn </span>get_highest_schema_id(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; i32 {
+<a href=#1475 id=1475 data-nosnippet>1475</a>    <span class="kw">fn </span>get_highest_schema_id(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; SchemaId {
 <a href=#1476 id=1476 data-nosnippet>1476</a>        <span class="kw-2">*</span><span class="self">self
 <a href=#1477 id=1477 data-nosnippet>1477</a>            </span>.metadata
 <a href=#1478 id=1478 data-nosnippet>1478</a>            .schemas
@@ -1548,7 +1548,7 @@
 <a href=#1548 id=1548 data-nosnippet>1548</a>
 <a href=#1549 id=1549 data-nosnippet>1549</a>    <span class="doccomment">/// Remove schemas by their ids from the table metadata.
 <a href=#1550 id=1550 data-nosnippet>1550</a>    /// Does nothing if a schema id is not present. Active schemas should not be removed.
-<a href=#1551 id=1551 data-nosnippet>1551</a>    </span><span class="kw">pub fn </span>remove_schemas(<span class="kw-2">mut </span><span class="self">self</span>, schema_id_to_remove: <span class="kw-2">&amp;</span>[i32]) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#1551 id=1551 data-nosnippet>1551</a>    </span><span class="kw">pub fn </span>remove_schemas(<span class="kw-2">mut </span><span class="self">self</span>, schema_id_to_remove: <span class="kw-2">&amp;</span>[SchemaId]) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
 <a href=#1552 id=1552 data-nosnippet>1552</a>        <span class="kw">if </span>schema_id_to_remove.contains(<span class="kw-2">&amp;</span><span class="self">self</span>.metadata.current_schema_id) {
 <a href=#1553 id=1553 data-nosnippet>1553</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">invalid_data!</span>(<span class="string">"Cannot remove current schema"</span>));
 <a href=#1554 id=1554 data-nosnippet>1554</a>        }

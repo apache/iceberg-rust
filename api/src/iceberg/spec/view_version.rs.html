@@ -217,7 +217,7 @@
 <a href=#217 id=217 data-nosnippet>217</a>    /// [ViewVersionV1] are internal struct that are only used for serialization and deserialization.
 <a href=#218 id=218 data-nosnippet>218</a>    </span><span class="kw">use </span>serde::{Deserialize, Serialize};
 <a href=#219 id=219 data-nosnippet>219</a>
-<a href=#220 id=220 data-nosnippet>220</a>    <span class="kw">use </span>super::{ViewRepresentation, ViewRepresentations, ViewVersion};
+<a href=#220 id=220 data-nosnippet>220</a>    <span class="kw">use </span>super::{SchemaId, ViewRepresentation, ViewRepresentations, ViewVersion};
 <a href=#221 id=221 data-nosnippet>221</a>    <span class="kw">use </span><span class="kw">crate</span>::catalog::NamespaceIdent;
 <a href=#222 id=222 data-nosnippet>222</a>
 <a href=#223 id=223 data-nosnippet>223</a>    <span class="attr">#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -225,7 +225,7 @@
 <a href=#225 id=225 data-nosnippet>225</a>    </span><span class="doccomment">/// Defines the structure of a v1 view version for serialization/deserialization
 <a href=#226 id=226 data-nosnippet>226</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">struct </span>ViewVersionV1 {
 <a href=#227 id=227 data-nosnippet>227</a>        <span class="kw">pub </span>version_id: i32,
-<a href=#228 id=228 data-nosnippet>228</a>        <span class="kw">pub </span>schema_id: i32,
+<a href=#228 id=228 data-nosnippet>228</a>        <span class="kw">pub </span>schema_id: SchemaId,
 <a href=#229 id=229 data-nosnippet>229</a>        <span class="kw">pub </span>timestamp_ms: i64,
 <a href=#230 id=230 data-nosnippet>230</a>        <span class="kw">pub </span>summary: std::collections::HashMap&lt;String, String&gt;,
 <a href=#231 id=231 data-nosnippet>231</a>        <span class="kw">pub </span>representations: Vec&lt;ViewRepresentation&gt;,

@@ -576,7 +576,7 @@
 <a href=#576 id=576 data-nosnippet>576</a>    </span><span class="attr">#[serde(rename_all = <span class="string">"kebab-case"</span>)]
 <a href=#577 id=577 data-nosnippet>577</a>    </span>SetCurrentSchema {
 <a href=#578 id=578 data-nosnippet>578</a>        <span class="doccomment">/// Schema ID to set as current, or -1 to set last added schema
-<a href=#579 id=579 data-nosnippet>579</a>        </span>schema_id: i32,
+<a href=#579 id=579 data-nosnippet>579</a>        </span>schema_id: SchemaId,
 <a href=#580 id=580 data-nosnippet>580</a>    },
 <a href=#581 id=581 data-nosnippet>581</a>    <span class="doccomment">/// Add a new partition spec to the table
 <a href=#582 id=582 data-nosnippet>582</a>    </span>AddSpec {
@@ -681,7 +681,7 @@
 <a href=#681 id=681 data-nosnippet>681</a>    </span><span class="attr">#[serde(rename_all = <span class="string">"kebab-case"</span>)]
 <a href=#682 id=682 data-nosnippet>682</a>    </span>RemoveSchemas {
 <a href=#683 id=683 data-nosnippet>683</a>        <span class="doccomment">/// Schema IDs to remove.
-<a href=#684 id=684 data-nosnippet>684</a>        </span>schema_ids: Vec&lt;i32&gt;,
+<a href=#684 id=684 data-nosnippet>684</a>        </span>schema_ids: Vec&lt;SchemaId&gt;,
 <a href=#685 id=685 data-nosnippet>685</a>    },
 <a href=#686 id=686 data-nosnippet>686</a>    <span class="doccomment">/// Add an encryption key
 <a href=#687 id=687 data-nosnippet>687</a>    </span><span class="attr">#[serde(rename_all = <span class="string">"kebab-case"</span>)]

@@ -93,7 +93,7 @@
 <a href=#93 id=93 data-nosnippet>93</a><span class="doccomment">/// Schema builder.
 <a href=#94 id=94 data-nosnippet>94</a></span><span class="attr">#[derive(Debug)]
 <a href=#95 id=95 data-nosnippet>95</a></span><span class="kw">pub struct </span>SchemaBuilder {
-<a href=#96 id=96 data-nosnippet>96</a>    schema_id: i32,
+<a href=#96 id=96 data-nosnippet>96</a>    schema_id: SchemaId,
 <a href=#97 id=97 data-nosnippet>97</a>    fields: Vec&lt;NestedFieldRef&gt;,
 <a href=#98 id=98 data-nosnippet>98</a>    alias_to_id: BiHashMap&lt;String, i32&gt;,
 <a href=#99 id=99 data-nosnippet>99</a>    identifier_field_ids: HashSet&lt;i32&gt;,
@@ -117,7 +117,7 @@
 <a href=#117 id=117 data-nosnippet>117</a>    </span>}
 <a href=#118 id=118 data-nosnippet>118</a>
 <a href=#119 id=119 data-nosnippet>119</a>    <span class="doccomment">/// Set schema id.
-<a href=#120 id=120 data-nosnippet>120</a>    </span><span class="kw">pub fn </span>with_schema_id(<span class="kw-2">mut </span><span class="self">self</span>, schema_id: i32) -&gt; <span class="self">Self </span>{
+<a href=#120 id=120 data-nosnippet>120</a>    </span><span class="kw">pub fn </span>with_schema_id(<span class="kw-2">mut </span><span class="self">self</span>, schema_id: SchemaId) -&gt; <span class="self">Self </span>{
 <a href=#121 id=121 data-nosnippet>121</a>        <span class="self">self</span>.schema_id = schema_id;
 <a href=#122 id=122 data-nosnippet>122</a>        <span class="self">self
 <a href=#123 id=123 data-nosnippet>123</a>    </span>}
