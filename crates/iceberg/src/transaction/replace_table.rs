@@ -105,7 +105,7 @@ impl ReplaceTableAction {
     /// - The properties contain a reserved property.
     pub fn staged_table(&self) -> Result<Table> {
         let metadata = self.replace(self.table.metadata())?.metadata;
-        Ok(self.table.clone().with_metadata(Arc::new(metadata)))
+        self.table.clone().with_metadata(Arc::new(metadata))
     }
 
     fn replace(&self, metadata: &TableMetadata) -> Result<TableMetadataBuildResult> {
