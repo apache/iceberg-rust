@@ -132,10 +132,9 @@ pub trait Catalog: Debug + Sync + Send {
     /// Update a table to the catalog, returning its metadata after the commit.
     ///
     /// Return [`ErrorKind::CatalogCommitConflicts`] only when the commit was
-    /// certainly not applied: a transaction deletes the metadata files it
-    /// wrote after such an error, and keeps them after any other. Mark an
-    /// error [retryable](Error::retryable) only when re-running the whole
-    /// transaction on the refreshed table is safe.
+    /// certainly not applied. A transaction retries only such an error, if
+    /// it is [retryable](Error::retryable). After any other error it keeps
+    /// the metadata files it wrote, since the commit may have been applied.
     async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult>;
 }
 

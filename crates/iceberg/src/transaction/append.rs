@@ -1202,8 +1202,6 @@ mod tests {
         /// Fails with an error of this kind, retryable or not, without
         /// applying the commit.
         Fail(ErrorKind, bool),
-        /// Like `Fail` with a retryable error, and the next `load_table` fails.
-        FailThenLoadFails(ErrorKind),
         /// Applies the commit, then fails with a retryable error as if the
         /// response were lost.
         CommitThenFail,
@@ -1332,10 +1330,6 @@ mod tests {
                         Err(catalog_error(ErrorKind::CatalogCommitConflicts, true))
                     }
                     CatalogReply::Fail(kind, retryable) => Err(catalog_error(kind, retryable)),
-                    CatalogReply::FailThenLoadFails(kind) => {
-                        load_fails.store(true, Ordering::SeqCst);
-                        Err(catalog_error(kind, true))
-                    }
                 };
                 Box::pin(async move { result })
             });
@@ -1388,6 +1382,14 @@ mod tests {
                 1,
             ),
             (exhausted_retries, ErrorKind::CatalogCommitConflicts, 2),
+            (
+                vec![
+                    CatalogReply::Fail(ErrorKind::CatalogCommitConflicts, false),
+                    CatalogReply::Commit,
+                ],
+                ErrorKind::CatalogCommitConflicts,
+                1,
+            ),
             (load_fails_before_retry, ErrorKind::Unexpected, 1),
         ] {
             let (result, _, files) = commit_fast_append(replies).await;
@@ -1399,58 +1401,54 @@ mod tests {
     }
 
     /// An `update_table` error other than a conflict may follow a commit the
-    /// catalog applied. Whichever attempt it ends, the transaction deletes
-    /// none of its files, even when a later attempt is rejected as a conflict.
+    /// catalog applied. The transaction stops there, even when the error is
+    /// retryable, and deletes none of its files.
     #[tokio::test]
     async fn test_commit_deletes_nothing_after_an_uncertain_update_failure() {
         use CatalogReply::*;
         use ErrorKind::*;
 
-        let unreachable = "Catalog is unreachable";
-        for (replies, expected_error) in [
-            (vec![Fail(Unexpected, false)], (Unexpected, "Unexpected")),
-            (
-                vec![Conflict, Fail(Unexpected, false)],
-                (Unexpected, "Unexpected"),
-            ),
+        for (replies, expected_error, attempts) in [
+            (vec![Fail(Unexpected, false)], (Unexpected, "Unexpected"), 1),
             (
                 vec![Conflict, Fail(TableNotFound, false)],
                 (TableNotFound, "TableNotFound"),
+                2,
             ),
             (
                 vec![Fail(Unexpected, true), Conflict],
-                (CatalogCommitConflicts, "CatalogCommitConflicts"),
+                (Unexpected, "Unexpected"),
+                1,
             ),
             (
-                vec![Fail(PreconditionFailed, true), Conflict],
-                (CatalogCommitConflicts, "CatalogCommitConflicts"),
+                vec![Conflict, Fail(Unexpected, true), Commit],
+                (Unexpected, "Unexpected"),
+                2,
             ),
             (
-                vec![FailThenLoadFails(Unexpected), Commit],
-                (Unexpected, unreachable),
+                vec![Fail(PreconditionFailed, true), Commit],
+                (PreconditionFailed, "PreconditionFailed"),
+                1,
             ),
         ] {
             let (result, _, files) = commit_fast_append(replies).await;
 
             let error = result.unwrap_err();
             assert_eq!((error.kind(), error.message()), expected_error);
+            assert_eq!(files.manifest_lists.len(), attempts);
             assert_eq!(files.existing().await, files.all());
         }
     }
 
     /// The catalog applies the commit, but `commit` still fails: the response
-    /// is lost and the retry cannot add the same files again, or the returned
-    /// metadata cannot be loaded. The files the applied snapshot references
-    /// are kept.
+    /// is lost, or the returned metadata cannot be loaded. The files the
+    /// applied snapshot references are kept.
     #[tokio::test]
     async fn test_commit_that_fails_after_the_catalog_applied_it_keeps_its_files() {
         for (replies, expected_error) in [
             (
                 vec![CatalogReply::CommitThenFail, CatalogReply::Commit],
-                (
-                    ErrorKind::DataInvalid,
-                    "Cannot add files that are already referenced by table, files: test/a.parquet",
-                ),
+                (ErrorKind::Unexpected, "Unexpected"),
             ),
             (
                 vec![CatalogReply::CommitWithUnloadableMetadata],

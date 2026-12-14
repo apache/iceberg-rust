@@ -81,15 +81,21 @@ pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
-use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate};
+use crate::{Catalog, Error, ErrorKind, Labels, TableCommit, TableRequirement, TableUpdate};
 
 /// Table transaction.
 pub struct Transaction {
     table: Table,
     actions: Vec<TransactionActionEntry>,
-    /// Whether an `update_table` call may have applied the commit: it
-    /// succeeded, or failed with an error other than a conflict.
-    may_have_committed: bool,
+}
+
+/// A failed commit attempt.
+struct AttemptError {
+    error: Error,
+    /// Whether the catalog may have applied the attempt's commit: its
+    /// `update_table` call succeeded, or failed with an error other than
+    /// [`ErrorKind::CatalogCommitConflicts`].
+    may_be_applied: bool,
 }
 
 impl Transaction {
@@ -98,7 +104,6 @@ impl Transaction {
         Self {
             table: table.clone(),
             actions: vec![],
-            may_have_committed: false,
         }
     }
 
@@ -206,12 +211,11 @@ impl Transaction {
     ///
     /// Once the commit has succeeded, or has failed and will not be retried,
     /// the metadata files the actions wrote that the result does not need are
-    /// deleted on a best-effort basis. After a failure they are deleted only
-    /// if every `update_table` call returned
-    /// [`ErrorKind::CatalogCommitConflicts`]; any other result from it may
-    /// mean the catalog applied the commit, so nothing is deleted. The error
-    /// returned is the last attempt's, so it can be retryable even when an
-    /// earlier attempt may have been applied.
+    /// deleted on a best-effort basis. An `update_table` result other than
+    /// [`ErrorKind::CatalogCommitConflicts`] may mean the catalog applied the
+    /// commit: such an attempt is not retried, and if it failed, nothing is
+    /// deleted. The error returned is the last attempt's, unchanged, so it
+    /// may be retryable even then.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -238,19 +242,19 @@ impl Transaction {
         .retry(backoff)
         .sleep(tokio::time::sleep)
         .context(tx)
-        .when(|e| e.retryable())
+        .when(|e| e.error.retryable() && !e.may_be_applied)
         .await;
 
         let (status, table) = match &result {
             Ok(committed) => (CommitStatus::Committed, committed),
-            Err(_) if tx.may_have_committed => (CommitStatus::Unknown, &tx.table),
+            Err(e) if e.may_be_applied => (CommitStatus::Unknown, &tx.table),
             Err(_) => (CommitStatus::Failed, &tx.table),
         };
         for entry in tx.actions {
             entry.cleanup(table, status).await;
         }
 
-        result
+        result.map_err(|e| e.error)
     }
 
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
@@ -266,7 +270,41 @@ impl Transaction {
             .build())
     }
 
-    async fn do_commit(&mut self, catalog: &dyn Catalog) -> Result<Table> {
+    async fn do_commit(
+        &mut self,
+        catalog: &dyn Catalog,
+    ) -> std::result::Result<Table, AttemptError> {
+        let not_applied = |error| AttemptError {
+            error,
+            may_be_applied: false,
+        };
+        let may_be_applied = |error| AttemptError {
+            error,
+            may_be_applied: true,
+        };
+
+        let (table_commit, labels) = self.replay_actions(catalog).await.map_err(not_applied)?;
+        let result = match catalog.update_table(table_commit).await {
+            Err(error) if error.kind() == ErrorKind::CatalogCommitConflicts => {
+                return Err(not_applied(error));
+            }
+            result => result.map_err(may_be_applied)?,
+        };
+        Ok(self
+            .table
+            .clone()
+            .with_metadata(result.metadata_ref())
+            .map_err(may_be_applied)?
+            .with_metadata_location(result.metadata_location().to_string())
+            .with_labels(labels))
+    }
+
+    /// Replays the actions on the catalog's current table, returning the
+    /// commit to submit and the current table's labels.
+    async fn replay_actions(
+        &mut self,
+        catalog: &dyn Catalog,
+    ) -> Result<(TableCommit, Option<Labels>)> {
         let refreshed = catalog.load_table(self.table.identifier()).await?;
 
         if self.table.metadata() != refreshed.metadata()
@@ -297,20 +335,7 @@ impl Transaction {
             .requirements(existing_requirements)
             .build();
 
-        let result = catalog.update_table(table_commit).await;
-        if !result
-            .as_ref()
-            .is_err_and(|error| error.kind() == ErrorKind::CatalogCommitConflicts)
-        {
-            self.may_have_committed = true;
-        }
-        let result = result?;
-        Ok(self
-            .table
-            .clone()
-            .with_metadata(result.metadata_ref())?
-            .with_metadata_location(result.metadata_location().to_string())
-            .with_labels(refreshed.labels().cloned()))
+        Ok((table_commit, refreshed.labels().cloned()))
     }
 }
 
