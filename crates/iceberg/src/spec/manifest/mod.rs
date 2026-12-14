@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use apache_avro::error::Details;
+use apache_avro::schema::RecordSchema;
 use apache_avro::{Reader as AvroReader, Schema as AvroSchema};
 pub use writer::*;
 
@@ -188,21 +189,22 @@ fn with_writer_names(
     writer_schema: &AvroSchema,
     partition_type: &super::StructType,
 ) -> super::StructType {
-    fn field<'a>(schema: &'a AvroSchema, name: &str) -> Option<&'a AvroSchema> {
+    /// `schema`'s record, including inside a union such as `["null", record]`.
+    fn record(schema: &AvroSchema) -> Option<&RecordSchema> {
         match schema {
-            AvroSchema::Record(record) => {
-                let i = *record.lookup.get(name)?;
-                record.fields.get(i).map(|f| &f.schema)
-            }
+            AvroSchema::Record(record) => Some(record),
+            AvroSchema::Union(union) => union.variants().iter().find_map(record),
             _ => None,
         }
     }
-    let partition_fields = match field(writer_schema, "data_file")
+    fn field<'a>(schema: &'a AvroSchema, name: &str) -> Option<&'a AvroSchema> {
+        let record = record(schema)?;
+        Some(&record.fields.get(*record.lookup.get(name)?)?.schema)
+    }
+    let partition_fields = field(writer_schema, "data_file")
         .and_then(|data_file| field(data_file, "partition"))
-    {
-        Some(AvroSchema::Record(partition)) => partition.fields.as_slice(),
-        _ => &[],
-    };
+        .and_then(record)
+        .map_or(&[][..], |partition| partition.fields.as_slice());
     let names: HashMap<i64, &str> = partition_fields
         .iter()
         .filter_map(|f| {
@@ -269,7 +271,8 @@ mod tests {
 
     use apache_avro::types::Value as AvroValue;
     use apache_avro::{Codec, Writer, to_value};
-    use serde_json::{Value, to_vec};
+    use rstest::rstest;
+    use serde_json::{Value, json, to_vec};
     use tempfile::TempDir;
     use tracing::Level;
     use tracing::subscriber::with_default;
@@ -1969,54 +1972,56 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_parse_manifest_matches_partition_fields_by_field_id() {
+    #[rstest]
+    // In spec order, but `name` and `score` have each other's field IDs.
+    #[case::swapped_ids(
+        json!([
+            {"name": "id", "type": ["null", "long"], "default": null, "field-id": 1000},
+            {"name": "name", "type": ["null", "double"], "default": null, "field-id": 1002},
+            {"name": "score", "type": ["null", "string"], "default": null, "field-id": 1001},
+        ]),
+        json!({"id": 5, "name": 2.5, "score": "a"}),
+        [Some(Literal::long(5)), Some(Literal::string("a")), Some(Literal::double(2.5))],
+    )]
+    // With field IDs, a field whose name matches but whose ID doesn't reads as null.
+    #[case::unknown_id(
+        json!([
+            {"name": "id", "type": ["null", "long"], "default": null, "field-id": 1000},
+            {"name": "name", "type": ["null", "string"], "default": null, "field-id": 1001},
+            {"name": "score", "type": ["null", "double"], "default": null, "field-id": 1005},
+        ]),
+        json!({"id": 5, "name": "a", "score": 2.5}),
+        [Some(Literal::long(5)), Some(Literal::string("a")), None],
+    )]
+    // Without field IDs, fields match by name.
+    #[case::no_ids(
+        json!([
+            {"name": "score", "type": ["null", "double"], "default": null},
+            {"name": "id", "type": ["null", "long"], "default": null},
+            {"name": "name", "type": ["null", "string"], "default": null},
+        ]),
+        json!({"score": 2.5, "id": 5, "name": "a"}),
+        [Some(Literal::long(5)), Some(Literal::string("a")), Some(Literal::double(2.5))],
+    )]
+    fn test_parse_manifest_matches_partition_fields_by_field_id(
+        #[case] partition_fields: Value,
+        #[case] partition: Value,
+        #[case] expected: [Option<Literal>; 3],
+        // Whether the partition record is written as a `["null", record]` union.
+        #[values(false, true)] nullable: bool,
+    ) {
         let metadata = writer_schema_test_metadata(FormatVersion::V2);
-        let cases = [
-            // In spec order, but `name` and `score` have each other's field IDs.
-            (
-                serde_json::json!([
-                    {"name": "id", "type": ["null", "long"], "default": null, "field-id": 1000},
-                    {"name": "name", "type": ["null", "double"], "default": null, "field-id": 1002},
-                    {"name": "score", "type": ["null", "string"], "default": null, "field-id": 1001},
-                ]),
-                serde_json::json!({"id": 5, "name": 2.5, "score": "a"}),
-                Some(Literal::double(2.5)),
-            ),
-            // With field IDs, a field whose name matches but whose ID doesn't reads as null.
-            (
-                serde_json::json!([
-                    {"name": "id", "type": ["null", "long"], "default": null, "field-id": 1000},
-                    {"name": "name", "type": ["null", "string"], "default": null, "field-id": 1001},
-                    {"name": "score", "type": ["null", "double"], "default": null, "field-id": 1005},
-                ]),
-                serde_json::json!({"id": 5, "name": "a", "score": 2.5}),
-                None,
-            ),
-            // Without field IDs, fields match by name.
-            (
-                serde_json::json!([
-                    {"name": "score", "type": ["null", "double"], "default": null},
-                    {"name": "id", "type": ["null", "long"], "default": null},
-                    {"name": "name", "type": ["null", "string"], "default": null},
-                ]),
-                serde_json::json!({"score": 2.5, "id": 5, "name": "a"}),
-                Some(Literal::double(2.5)),
-            ),
-        ];
-        for (partition_fields, partition, score) in cases {
-            let bs =
-                write_with_writer_schema(&metadata, &v2_writer_schema(partition_fields), vec![
-                    v2_entry(partition),
-                ]);
-
-            let partition =
-                Struct::from_iter([Some(Literal::long(5)), Some(Literal::string("a")), score]);
-            assert_eq!(
-                Manifest::parse_avro(&bs).unwrap(),
-                Manifest::new(metadata.clone(), vec![expected_entry(partition)])
-            );
+        let mut writer_schema = v2_writer_schema(partition_fields);
+        if nullable {
+            let field = writer_schema_field(&mut writer_schema, &["data_file", "partition"]);
+            field["type"] = json!(["null", field["type"].take()]);
         }
+        let bs = write_with_writer_schema(&metadata, &writer_schema, vec![v2_entry(partition)]);
+
+        assert_eq!(
+            Manifest::parse_avro(&bs).unwrap(),
+            Manifest::new(metadata, vec![expected_entry(Struct::from_iter(expected))])
+        );
     }
 
     #[test]
