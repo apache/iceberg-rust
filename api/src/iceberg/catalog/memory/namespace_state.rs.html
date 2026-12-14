@@ -55,7 +55,7 @@
 <a href=#55 id=55 data-nosnippet>55</a>    ))
 <a href=#56 id=56 data-nosnippet>56</a>}
 <a href=#57 id=57 data-nosnippet>57</a>
-<a href=#58 id=58 data-nosnippet>58</a><span class="kw">fn </span>table_already_exists_err&lt;T&gt;(table_ident: <span class="kw-2">&amp;</span>TableIdent) -&gt; <span class="prelude-ty">Result</span>&lt;T&gt; {
+<a href=#58 id=58 data-nosnippet>58</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>table_already_exists_err&lt;T&gt;(table_ident: <span class="kw-2">&amp;</span>TableIdent) -&gt; <span class="prelude-ty">Result</span>&lt;T&gt; {
 <a href=#59 id=59 data-nosnippet>59</a>    <span class="prelude-val">Err</span>(Error::new(
 <a href=#60 id=60 data-nosnippet>60</a>        ErrorKind::TableAlreadyExists,
 <a href=#61 id=61 data-nosnippet>61</a>        <span class="macro">format!</span>(<span class="string">"Cannot create table {table_ident:?}. Table already exists."</span>),
