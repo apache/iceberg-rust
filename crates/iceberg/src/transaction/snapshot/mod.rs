@@ -45,7 +45,7 @@ use crate::spec::{
     ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
     Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
     SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, set_iceberg_version,
-    update_snapshot_summaries,
+    unsupported_v4_manifests, update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -129,6 +129,7 @@ pub(crate) fn new_manifest_writer(
             ManifestContentType::Data => Ok(builder.build_v3_data()),
             ManifestContentType::Deletes => Ok(builder.build_v3_deletes()),
         },
+        FormatVersion::V4 => Err(unsupported_v4_manifests()),
     }
 }
 
@@ -545,6 +546,7 @@ pub(crate) async fn write_snapshot_commit(
             next_seq_num,
             Some(first_row_id),
         ),
+        FormatVersion::V4 => return Err(unsupported_v4_manifests()),
     };
 
     manifest_list_writer.add_manifests(manifests.into_iter())?;

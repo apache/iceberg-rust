@@ -399,7 +399,7 @@ impl TableTestFixture {
         let manifest_list_writer = self
             .table
             .file_io()
-            .new_output(current_snapshot.manifest_list())
+            .new_output(current_snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await
@@ -455,7 +455,7 @@ impl TableTestFixture {
         let manifest_list_writer = self
             .table
             .file_io()
-            .new_output(current_snapshot.manifest_list())
+            .new_output(current_snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await
@@ -531,7 +531,7 @@ impl TableTestFixture {
         let manifest_list_writer = self
             .table
             .file_io()
-            .new_output(current_snapshot.manifest_list())
+            .new_output(current_snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await
@@ -649,7 +649,7 @@ impl TableTestFixture {
         let manifest_list_writer = self
             .table
             .file_io()
-            .new_output(current_snapshot.manifest_list())
+            .new_output(current_snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await
@@ -701,6 +701,7 @@ impl TableTestFixture {
             FormatVersion::V1 => data_writer.build_v1(),
             FormatVersion::V2 => data_writer.build_v2_data(),
             FormatVersion::V3 => data_writer.build_v3_data(),
+            FormatVersion::V4 => unreachable!("v4 manifests cannot be written"),
         };
         data_writer
             .add_existing_entry(
@@ -788,7 +789,7 @@ impl TableTestFixture {
         let manifest_list_writer = self
             .table
             .file_io()
-            .new_output(current_snapshot.manifest_list())
+            .new_output(current_snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await
@@ -877,7 +878,7 @@ impl TableTestFixture {
         let manifest_list_writer = self
             .table
             .file_io()
-            .new_output(current_snapshot.manifest_list())
+            .new_output(current_snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await
@@ -980,7 +981,7 @@ impl TableTestFixture {
         let manifest_list_writer = self
             .table
             .file_io()
-            .new_output(current_snapshot.manifest_list())
+            .new_output(current_snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await
@@ -1246,7 +1247,7 @@ impl TableTestFixture {
         let manifest_list_writer = self
             .table
             .file_io()
-            .new_output(current_snapshot.manifest_list())
+            .new_output(current_snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await
@@ -1340,7 +1341,7 @@ impl TableTestFixture {
         let manifest_list_writer = self
             .table
             .file_io()
-            .new_output(current_snapshot.manifest_list())
+            .new_output(current_snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await
@@ -1445,7 +1446,7 @@ impl TableTestFixture {
         let manifest_list_writer = self
             .table
             .file_io()
-            .new_output(current_snapshot.manifest_list())
+            .new_output(current_snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await
@@ -1515,7 +1516,7 @@ impl TableTestFixture {
         let manifest_list_writer = self
             .table
             .file_io()
-            .new_output(current_snapshot.manifest_list())
+            .new_output(current_snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await
@@ -1666,7 +1667,7 @@ impl TableTestFixture {
         let manifest_list_writer = self
             .table
             .file_io()
-            .new_output(current_snapshot.manifest_list())
+            .new_output(current_snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await

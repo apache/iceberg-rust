@@ -994,3 +994,118 @@ mod test_row_lineage {
         assert_eq!(manifest_file.first_row_id, Some(30));
     }
 }
+
+#[cfg(test)]
+mod test_v4 {
+    use std::collections::HashMap;
+
+    use futures::TryStreamExt;
+
+    use crate::memory::tests::new_memory_catalog;
+    use crate::spec::{
+        DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
+        PrimitiveType, Struct, TableMetadata, Type,
+    };
+    use crate::table::Table;
+    use crate::transaction::tests::make_v3_minimal_table_in_catalog;
+    use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
+    use crate::{Catalog, ErrorKind, TableIdent};
+
+    fn data_file() -> DataFile {
+        DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/1.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition(Struct::from_iter([Some(Literal::long(0))]))
+            .partition_spec_id(0)
+            .build()
+            .unwrap()
+    }
+
+    async fn assert_append_unsupported(catalog: &impl Catalog, table: &Table) {
+        let tx = Transaction::new(table);
+        let action = tx.fast_append().add_data_files(vec![data_file()]);
+        let err = action.apply(tx).unwrap().commit(catalog).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
+
+        let reloaded = catalog.load_table(table.identifier()).await.unwrap();
+        assert_eq!(reloaded.metadata(), table.metadata());
+    }
+
+    #[tokio::test]
+    async fn test_append_to_empty_v4_table_is_unsupported() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let tx = Transaction::new(&table);
+        let action = tx
+            .upgrade_table_version()
+            .set_format_version(FormatVersion::V4);
+        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+        assert_eq!(table.metadata().format_version(), FormatVersion::V4);
+
+        assert_append_unsupported(&catalog, &table).await;
+    }
+
+    #[tokio::test]
+    async fn test_v4_table_with_root_manifest_supports_only_metadata_updates() {
+        let catalog = new_memory_catalog().await;
+        let empty = make_v3_minimal_table_in_catalog(&catalog).await;
+        let mut metadata: TableMetadata = serde_json::from_str(include_str!(
+            "../../testdata/table_metadata/TableMetadataV4Valid.json"
+        ))
+        .unwrap();
+        metadata.location = empty.metadata().location().to_string();
+        let metadata_location = format!(
+            "{}/metadata/00001-{}.metadata.json",
+            metadata.location,
+            uuid::Uuid::now_v7()
+        );
+        empty
+            .file_io()
+            .new_output(&metadata_location)
+            .unwrap()
+            .write(serde_json::to_vec(&metadata).unwrap().into())
+            .await
+            .unwrap();
+        let ident = TableIdent::new(empty.identifier().namespace().clone(), "v4".to_string());
+        let table = catalog
+            .register_table(&ident, metadata_location)
+            .await
+            .unwrap();
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .update_table_properties()
+            .set("key".to_string(), "value".to_string());
+        let tx = action.apply(tx).unwrap();
+        let action = tx.update_schema().add_column(AddColumn::optional(
+            "added",
+            Type::Primitive(PrimitiveType::String),
+        ));
+        action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        let table = catalog.load_table(&ident).await.unwrap();
+        assert_eq!(
+            table.metadata().properties(),
+            &HashMap::from([("key".to_string(), "value".to_string())])
+        );
+        assert!(
+            table
+                .metadata()
+                .current_schema()
+                .field_by_name("added")
+                .is_some()
+        );
+        assert_eq!(table.metadata().snapshots, metadata.snapshots);
+
+        let scan = table.scan().build().unwrap();
+        let err = match scan.plan_files().await {
+            Ok(tasks) => tasks.try_collect::<Vec<_>>().await.unwrap_err(),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
+        assert_append_unsupported(&catalog, &table).await;
+    }
+}

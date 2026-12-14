@@ -298,7 +298,7 @@ mod tests {
         let mut manifest_list_writer = ManifestListWriter::v2(
             table
                 .file_io()
-                .new_output(current_snapshot.manifest_list())
+                .new_output(current_snapshot.manifest_list().unwrap())
                 .unwrap()
                 .writer()
                 .await
@@ -423,7 +423,7 @@ mod tests {
             .unwrap();
         let manifest_list_size = table
             .file_io()
-            .new_input(new_snapshot.manifest_list())
+            .new_input(new_snapshot.manifest_list().unwrap())
             .unwrap()
             .metadata()
             .await
@@ -554,9 +554,12 @@ mod tests {
 
         // Manifest list
         assert!(
-            new_snapshot.manifest_list().starts_with(prefix.as_str()),
+            new_snapshot
+                .manifest_list()
+                .unwrap()
+                .starts_with(prefix.as_str()),
             "manifest list {} not under configured write.metadata.path {metadata_root}",
-            new_snapshot.manifest_list()
+            new_snapshot.manifest_list().unwrap()
         );
 
         // Manifest files
@@ -649,7 +652,11 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap();
-        let parent_manifest_list = metadata.current_snapshot().unwrap().manifest_list();
+        let parent_manifest_list = metadata
+            .current_snapshot()
+            .unwrap()
+            .manifest_list()
+            .unwrap();
         file_io
             .new_output(parent_manifest_list)
             .unwrap()
@@ -1272,9 +1279,10 @@ mod tests {
         assert!(
             s2_snapshot
                 .manifest_list()
+                .unwrap()
                 .ends_with(&format!("-1-{a_uuid}.avro")),
             "unexpected manifest list path {}",
-            s2_snapshot.manifest_list()
+            s2_snapshot.manifest_list().unwrap()
         );
 
         // S2 carries B's manifest forward and adds A's. A's manifest is the one

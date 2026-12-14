@@ -173,7 +173,8 @@ impl<B: AsRef<[u8]>> ManifestEntryBatchReader<B> {
                 SEQUENCE_NUMBER_FIELD_ID,
                 FILE_SEQUENCE_NUMBER_FIELD_ID,
             ],
-            _ => &[DATA_FILE_CONTENT_FIELD_ID],
+            FormatVersion::V2 | FormatVersion::V3 => &[DATA_FILE_CONTENT_FIELD_ID],
+            FormatVersion::V4 => return Err(invalid_data!("v4 manifests cannot be Avro files")),
         };
         Ok(Self {
             inner: ProjectingReader {
@@ -293,7 +294,8 @@ impl<B: AsRef<[u8]>> ManifestListBatchReader<B> {
                 MANIFEST_SEQUENCE_NUMBER_FIELD_ID,
                 MIN_SEQUENCE_NUMBER_FIELD_ID,
             ],
-            _ => &[],
+            FormatVersion::V2 | FormatVersion::V3 => &[],
+            FormatVersion::V4 => return Err(invalid_data!("v4 has no manifest lists")),
         };
         Ok(Self {
             inner: ProjectingReader {
@@ -1775,6 +1777,7 @@ mod tests {
             FormatVersion::V1 => ManifestListWriter::v1(output, 1, None),
             FormatVersion::V2 => ManifestListWriter::v2(output, 1, None, 5),
             FormatVersion::V3 => ManifestListWriter::v3(output, 1, None, 5, Some(100)),
+            FormatVersion::V4 => unreachable!("v4 has no manifest lists"),
         };
         writer.add_manifests(manifests.into_iter()).unwrap();
         writer.close().await.unwrap();

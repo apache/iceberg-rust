@@ -302,10 +302,13 @@ impl TableMetadataBuilder {
                     self.changes
                         .push(TableUpdate::UpgradeFormatVersion { format_version });
                 }
-                FormatVersion::V3 => {
+                FormatVersion::V3 | FormatVersion::V4 => {
+                    // Set next-row-id to 0 when upgrading to v3 as per Iceberg spec. Tables that
+                    // already have row lineage keep theirs, so that row IDs are not reused.
+                    if self.metadata.format_version < MIN_FORMAT_VERSION_ROW_LINEAGE {
+                        self.metadata.next_row_id = INITIAL_ROW_ID;
+                    }
                     self.metadata.format_version = format_version;
-                    // Set next-row-id to 0 when upgrading to v3 as per Iceberg spec
-                    self.metadata.next_row_id = INITIAL_ROW_ID;
                     self.changes
                         .push(TableUpdate::UpgradeFormatVersion { format_version });
                 }

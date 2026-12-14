@@ -76,7 +76,13 @@ pub(crate) async fn make_encrypted_table() -> Table {
     ))
     .unwrap();
     file_io
-        .new_output(metadata.current_snapshot().unwrap().manifest_list())
+        .new_output(
+            metadata
+                .current_snapshot()
+                .unwrap()
+                .manifest_list()
+                .unwrap(),
+        )
         .unwrap()
         .write(manifest_list_bytes.into())
         .await

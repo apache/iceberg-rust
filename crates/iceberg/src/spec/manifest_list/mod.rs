@@ -76,7 +76,8 @@ impl ManifestList {
                 let values = Value::Array(reader.collect::<std::result::Result<Vec<Value>, _>>()?);
                 from_value::<_serde::ManifestListV2>(&values)?.try_into()
             }
-            FormatVersion::V3 => {
+            // A v4 table's manifest lists were all written before its upgrade to v4.
+            FormatVersion::V3 | FormatVersion::V4 => {
                 let reader = Reader::new(bs)?;
                 let values = Value::Array(reader.collect::<std::result::Result<Vec<Value>, _>>()?);
                 from_value::<_serde::ManifestListV3>(&values)?.try_into()

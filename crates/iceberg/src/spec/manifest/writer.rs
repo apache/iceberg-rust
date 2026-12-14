@@ -34,7 +34,7 @@ use crate::spec::manifest::_serde::{ManifestEntryV1, ManifestEntryV2, ManifestEn
 use crate::spec::manifest::{manifest_schema_v1, manifest_schema_v2, manifest_schema_v3};
 use crate::spec::{
     DataContentType, DataFile, FieldSummary, ManifestEntry, ManifestFile, ManifestMetadata,
-    ManifestStatus, PrimitiveLiteral, SchemaRef, StructType, Type,
+    ManifestStatus, PrimitiveLiteral, SchemaRef, StructType, Type, unsupported_v4_manifests,
 };
 
 /// Placeholder for snapshot ID. The field with this value must be replaced
@@ -424,6 +424,7 @@ impl ManifestWriter {
             FormatVersion::V1 => manifest_schema_v1(&partition_type)?,
             FormatVersion::V2 => manifest_schema_v2(&partition_type)?,
             FormatVersion::V3 => manifest_schema_v3(&partition_type)?,
+            FormatVersion::V4 => return Err(unsupported_v4_manifests()),
         };
         let mut avro_writer = new_writer(&avro_schema, Vec::new())?;
         avro_writer.add_user_metadata(
@@ -451,7 +452,7 @@ impl ManifestWriter {
         )?;
         match self.metadata.format_version {
             FormatVersion::V1 => {}
-            FormatVersion::V2 | FormatVersion::V3 => {
+            FormatVersion::V2 | FormatVersion::V3 | FormatVersion::V4 => {
                 avro_writer
                     .add_user_metadata("content".to_string(), self.metadata.content.to_string())?;
             }
@@ -473,6 +474,7 @@ impl ManifestWriter {
                     to_value(ManifestEntryV3::try_from(entry, &partition_struct_type)?)?
                         .resolve(&avro_schema)?
                 }
+                FormatVersion::V4 => return Err(unsupported_v4_manifests()),
             };
 
             avro_writer.append_value(value)?;

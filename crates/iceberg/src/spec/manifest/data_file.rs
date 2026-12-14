@@ -32,6 +32,7 @@ use crate::avro::new_writer;
 use crate::error::{Result, invalid_data};
 use crate::spec::{
     DEFAULT_PARTITION_SPEC_ID, Literal, NestedFieldRef, PrimitiveType, Struct, StructType, Type,
+    unsupported_v4_manifests,
 };
 
 /// Data file carries data file path, partition tuple, metrics, …
@@ -367,6 +368,7 @@ pub fn write_data_files_to_avro<W: Write>(
         FormatVersion::V1 => data_file_schema_v1(partition_type).unwrap(),
         FormatVersion::V2 => data_file_schema_v2(partition_type).unwrap(),
         FormatVersion::V3 => data_file_schema_v3(partition_type).unwrap(),
+        FormatVersion::V4 => return Err(unsupported_v4_manifests()),
     };
     let mut writer = new_writer(&avro_schema, writer)?;
 
@@ -398,6 +400,7 @@ pub fn read_data_files_from_avro<R: Read>(
         FormatVersion::V1 => data_file_schema_v1(partition_type).unwrap(),
         FormatVersion::V2 => data_file_schema_v2(partition_type).unwrap(),
         FormatVersion::V3 => data_file_schema_v3(partition_type).unwrap(),
+        FormatVersion::V4 => return Err(unsupported_v4_manifests()),
     };
 
     let reader = AvroReader::builder(reader)

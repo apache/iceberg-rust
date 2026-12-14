@@ -38,7 +38,15 @@ use super::{
     UNASSIGNED_SEQUENCE_NUMBER,
 };
 use crate::avro::{Resolved, define_named_types_once};
-use crate::error::{Error, Result, invalid_data};
+use crate::error::{Error, ErrorKind, Result, invalid_data};
+
+/// The error for reading or writing v4 manifests.
+pub(crate) fn unsupported_v4_manifests() -> Error {
+    Error::new(
+        ErrorKind::FeatureUnsupported,
+        "Reading and writing format version 4 manifests is not supported",
+    )
+}
 
 /// Whether a manifest with repeated Avro named type definitions was logged at
 /// warn level. A table written by an affected release can have many of them.
@@ -142,6 +150,7 @@ impl Manifest {
                     )
                 })
                 .collect::<Result<Vec<_>>>()?,
+            FormatVersion::V4 => return Err(unsupported_v4_manifests()),
         };
 
         Ok((metadata, entries))

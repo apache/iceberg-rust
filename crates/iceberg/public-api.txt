@@ -1727,6 +1727,7 @@ pub fn iceberg::spec::DataFileFormat::deserialize<__D>(deserializer: __D) -> cor
 pub iceberg::spec::FormatVersion::V1 = 1
 pub iceberg::spec::FormatVersion::V2 = 2
 pub iceberg::spec::FormatVersion::V3 = 3
+pub iceberg::spec::FormatVersion::V4 = 4
 impl core::clone::Clone for iceberg::spec::FormatVersion
 pub fn iceberg::spec::FormatVersion::clone(&self) -> iceberg::spec::FormatVersion
 impl core::cmp::Eq for iceberg::spec::FormatVersion
@@ -2763,8 +2764,9 @@ impl iceberg::spec::Snapshot
 pub fn iceberg::spec::Snapshot::added_rows_count(&self) -> core::option::Option<u64>
 pub fn iceberg::spec::Snapshot::encryption_key_id(&self) -> core::option::Option<&str>
 pub fn iceberg::spec::Snapshot::first_row_id(&self) -> core::option::Option<u64>
-pub fn iceberg::spec::Snapshot::manifest_list(&self) -> &str
+pub fn iceberg::spec::Snapshot::manifest_list(&self) -> core::option::Option<&str>
 pub fn iceberg::spec::Snapshot::parent_snapshot_id(&self) -> core::option::Option<i64>
+pub fn iceberg::spec::Snapshot::root_manifest(&self) -> core::option::Option<&str>
 pub fn iceberg::spec::Snapshot::row_range(&self) -> core::option::Option<(u64, u64)>
 pub fn iceberg::spec::Snapshot::schema(&self, table_metadata: &iceberg::spec::TableMetadata) -> iceberg::Result<iceberg::spec::SchemaRef>
 pub fn iceberg::spec::Snapshot::schema_id(&self) -> core::option::Option<iceberg::spec::SchemaId>

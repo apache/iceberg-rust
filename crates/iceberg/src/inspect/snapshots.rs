@@ -112,7 +112,7 @@ impl<'a> SnapshotsTable<'a> {
             committed_at.append_value(snapshot.timestamp_ms() * 1000);
             snapshot_id.append_value(snapshot.snapshot_id());
             parent_id.append_option(snapshot.parent_snapshot_id());
-            manifest_list.append_value(snapshot.manifest_list());
+            manifest_list.append_option(snapshot.manifest_list());
             operation.append_value(snapshot.summary().operation.as_str());
             for (key, value) in &snapshot.summary().additional_properties {
                 summary.keys().append_value(key);

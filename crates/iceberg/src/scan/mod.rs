@@ -1358,7 +1358,7 @@ mod tests {
         let output = fixture
             .table
             .file_io()
-            .new_output(snapshot.manifest_list())
+            .new_output(snapshot.manifest_list().unwrap())
             .unwrap()
             .writer()
             .await
@@ -2237,7 +2237,7 @@ mod tests {
             .with_sequence_number(evolved.last_sequence_number() + 1)
             .with_timestamp_ms(evolved.last_updated_ms + 1)
             .with_schema_id(evolved.current_schema_id())
-            .with_manifest_list(parent.manifest_list())
+            .with_manifest_list(parent.manifest_list().unwrap())
             .with_summary(Summary {
                 operation: Operation::Append,
                 additional_properties: HashMap::new(),
@@ -4645,7 +4645,7 @@ mod tests {
             let output = fixture
                 .table
                 .file_io()
-                .new_output(snapshot.manifest_list())
+                .new_output(snapshot.manifest_list().unwrap())
                 .unwrap()
                 .writer()
                 .await
@@ -4755,7 +4755,7 @@ mod tests {
             let output = fixture
                 .table
                 .file_io()
-                .new_output(snapshot.manifest_list())
+                .new_output(snapshot.manifest_list().unwrap())
                 .unwrap()
                 .writer()
                 .await

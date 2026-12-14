@@ -581,7 +581,7 @@ mod tests {
 
         // And it still holds the manifest list the original table loaded: with
         // the file gone, only a cache hit can answer.
-        fs::remove_file(snapshot.manifest_list()).unwrap();
+        fs::remove_file(snapshot.manifest_list().unwrap()).unwrap();
         let from_cache = rebound
             .manifest_list_reader(&snapshot)
             .load()
@@ -602,7 +602,7 @@ mod tests {
         let manifest = table.manifest_reader().read(manifest_file).await.unwrap();
 
         // With both files gone, only a cache hit can answer the readers below.
-        fs::remove_file(snapshot.manifest_list()).unwrap();
+        fs::remove_file(snapshot.manifest_list().unwrap()).unwrap();
         fs::remove_file(&manifest_file.manifest_path).unwrap();
 
         let list_reader = table.manifest_list_reader(snapshot);
@@ -646,7 +646,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(err.to_string().contains(parent.manifest_list()), "{err}");
+        assert!(
+            err.to_string().contains(parent.manifest_list().unwrap()),
+            "{err}"
+        );
     }
 
     fn make_kms() -> Arc<dyn KeyManagementClient> {
@@ -668,7 +671,7 @@ mod tests {
         );
         let snapshot = metadata.snapshots.get_mut(&1).unwrap();
         let mut patched = snapshot.as_ref().clone();
-        patched.manifest_list = manifest_list_path;
+        patched.manifest_list = Some(manifest_list_path);
         *snapshot = Arc::new(patched);
 
         // Seed the KMS with the same master key bytes used to generate the fixture.
