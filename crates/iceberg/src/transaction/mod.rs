@@ -104,7 +104,9 @@ impl Transaction {
             metadata_builder = update.clone().apply(metadata_builder)?;
         }
 
-        table.with_metadata(Arc::new(metadata_builder.build()?.metadata))
+        let new_metadata = metadata_builder.build()?.metadata;
+        check_encryption_key_id_unchanged(table.metadata(), &new_metadata)?;
+        table.with_metadata(Arc::new(new_metadata))
     }
 
     /// Applies an [`ActionCommit`] to the given [`Table`], returning a new [`Table`] with updated metadata.
@@ -268,8 +270,6 @@ impl Transaction {
             )?;
         }
 
-        check_encryption_key_id_unchanged(self.table.metadata(), current_table.metadata())?;
-
         let table_commit = TableCommit::builder()
             .ident(self.table.identifier().to_owned())
             .updates(existing_updates)
@@ -303,7 +303,9 @@ mod tests {
         Type,
     };
     use crate::table::{StaticTable, Table};
-    use crate::test_utils::{make_encrypted_table, test_runtime};
+    use crate::test_utils::{
+        make_encrypted_table, make_encrypted_table_with_master_keys, test_runtime,
+    };
     use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
     use crate::{Catalog, Error, ErrorKind, Labels, TableCreation, TableIdent, TableRequirement};
 
@@ -886,12 +888,7 @@ mod tests {
         assert_eq!(table.labels(), Some(&loaded_labels));
     }
 
-    #[tokio::test]
-    async fn test_commit_rejects_removing_encryption_key_id() {
-        let table = make_encrypted_table().await.with_metadata_location(
-            "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
-                .to_string(),
-        );
+    fn mock_catalog_rejecting_updates(table: &Table) -> MockCatalog {
         let refreshed_table = table.clone();
         let mut mock_catalog = MockCatalog::new();
         mock_catalog
@@ -902,11 +899,76 @@ mod tests {
                 Box::pin(async move { Ok(refreshed_table) })
             });
         mock_catalog.expect_update_table().times(0);
+        mock_catalog
+    }
+
+    fn unpartitioned_data_file(table: &Table) -> crate::spec::DataFile {
+        DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("memory:///table/data/00000.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .partition(Struct::empty())
+            .record_count(1)
+            .file_size_in_bytes(16)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_commit_rejects_removing_encryption_key_id_before_a_later_append_runs() {
+        let table = make_encrypted_table().await.with_metadata_location(
+            "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
+                .to_string(),
+        );
+        let mock_catalog = mock_catalog_rejecting_updates(&table);
 
         let tx = Transaction::new(&table);
         let tx = tx
             .update_table_properties()
             .remove(TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string())
+            .apply(tx)
+            .unwrap();
+        let tx = tx
+            .fast_append()
+            .add_data_files(vec![unpartitioned_data_file(&table)])
+            .apply(tx)
+            .unwrap();
+
+        let err = tx.commit(&mock_catalog).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot change encryption.key-id after a table is created"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_commit_rejects_encryption_key_id_changed_and_restored_around_an_append() {
+        let table = make_encrypted_table_with_master_keys(&["master-2"])
+            .await
+            .with_metadata_location(
+                "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
+                    .to_string(),
+            );
+        let mock_catalog = mock_catalog_rejecting_updates(&table);
+        let key_id = TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string();
+
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .update_table_properties()
+            .set(key_id.clone(), "master-2".to_string())
+            .apply(tx)
+            .unwrap();
+        let tx = tx
+            .fast_append()
+            .add_data_files(vec![unpartitioned_data_file(&table)])
+            .apply(tx)
+            .unwrap();
+        let tx = tx
+            .update_table_properties()
+            .set(key_id, "master-1".to_string())
             .apply(tx)
             .unwrap();
 
