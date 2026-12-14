@@ -256,7 +256,7 @@ mod tests {
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
-        MAIN_BRANCH, NestedField, PrimitiveType, Schema, Struct, Transform, Type,
+        MAIN_BRANCH, NestedField, PrimitiveType, Schema, SortOrder, Struct, Transform, Type,
         UnboundPartitionField, UnboundPartitionSpec,
     };
     use crate::table::Table;
@@ -459,6 +459,75 @@ mod tests {
         assert_eq!(
             replaced.metadata().current_schema().as_struct(),
             staged.metadata().current_schema().as_struct()
+        );
+    }
+
+    /// Stages a replacement that keeps the table's schema, partition spec and sort order, after
+    /// `add` gives the table a second spec or sort order. Commits it after `switch` makes that
+    /// the default concurrently, returning the staged and the replaced table.
+    async fn replace_with_unchanged_layout_while_switching(
+        add: TableUpdate,
+        switch: TableUpdate,
+    ) -> (Table, Table) {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let commit = |update: TableUpdate| {
+            TableCommit::builder()
+                .ident(table.identifier().clone())
+                .updates(vec![update])
+                .requirements(vec![])
+                .build()
+        };
+        catalog.update_table(commit(add)).await.unwrap();
+        let table = catalog.load_table(table.identifier()).await.unwrap();
+
+        let metadata = table.metadata();
+        let tx = Transaction::new(&table);
+        let replace = tx
+            .replace_table((**metadata.current_schema()).clone())
+            .set_partition_spec((**metadata.default_partition_spec()).clone())
+            .set_sort_order((**metadata.default_sort_order()).clone());
+        let staged = replace.staged_table().unwrap();
+        let tx = replace.apply(tx).unwrap();
+        let tx = tx
+            .fast_append()
+            .add_data_files(vec![data_file(&staged, "test/new.parquet")])
+            .apply(tx)
+            .unwrap();
+
+        catalog.update_table(commit(switch)).await.unwrap();
+        (staged, tx.commit(&catalog).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_replace_table_restores_its_unchanged_spec_over_a_concurrent_change() {
+        let (staged, replaced) = replace_with_unchanged_layout_while_switching(
+            TableUpdate::AddSpec {
+                spec: UnboundPartitionSpec::builder().build(),
+            },
+            TableUpdate::SetDefaultSpec { spec_id: 1 },
+        )
+        .await;
+
+        assert_eq!(
+            replaced.metadata().default_partition_spec(),
+            staged.metadata().default_partition_spec()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_replace_table_restores_its_unchanged_sort_order_over_a_concurrent_change() {
+        let (staged, replaced) = replace_with_unchanged_layout_while_switching(
+            TableUpdate::AddSortOrder {
+                sort_order: SortOrder::unsorted_order(),
+            },
+            TableUpdate::SetDefaultSortOrder { sort_order_id: 0 },
+        )
+        .await;
+
+        assert_eq!(
+            replaced.metadata().default_sort_order(),
+            staged.metadata().default_sort_order()
         );
     }
 
