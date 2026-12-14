@@ -1315,14 +1315,14 @@ pub(super) mod _serde {
                 encryption_keys: if encryption_keys.is_empty() {
                     None
                 } else {
-                    Some(encryption_keys.into_values().collect())
+                    Some(sorted_by_key(encryption_keys))
                 },
                 snapshots: if snapshots.is_empty() {
                     None
                 } else {
                     Some(
-                        snapshots
-                            .into_values()
+                        sorted_snapshots(snapshots)
+                            .into_iter()
                             .map(|s| SnapshotV3::try_from(Arc::unwrap_or_clone(s)))
                             .collect::<Result<_, _>>()?,
                     )
@@ -1343,8 +1343,8 @@ pub(super) mod _serde {
                     None
                 } else {
                     Some(
-                        snapshots
-                            .into_values()
+                        sorted_snapshots(snapshots)
+                            .into_iter()
                             .map(|s| SnapshotV2::from(Arc::unwrap_or_clone(s)))
                             .collect(),
                     )
@@ -1361,9 +1361,8 @@ pub(super) mod _serde {
                 last_sequence_number: v.last_sequence_number,
                 last_updated_ms: v.last_updated_ms,
                 last_column_id: v.last_column_id,
-                schemas: v
-                    .schemas
-                    .into_values()
+                schemas: sorted_by_key(v.schemas)
+                    .into_iter()
                     .map(|x| {
                         Arc::try_unwrap(x)
                             .unwrap_or_else(|schema| schema.as_ref().clone())
@@ -1371,9 +1370,8 @@ pub(super) mod _serde {
                     })
                     .collect(),
                 current_schema_id: v.current_schema_id,
-                partition_specs: v
-                    .partition_specs
-                    .into_values()
+                partition_specs: sorted_by_key(v.partition_specs)
+                    .into_iter()
                     .map(|x| Arc::try_unwrap(x).unwrap_or_else(|s| s.as_ref().clone()))
                     .collect(),
                 default_spec_id: v.default_spec.spec_id(),
@@ -1394,17 +1392,40 @@ pub(super) mod _serde {
                 } else {
                     Some(v.metadata_log)
                 },
-                sort_orders: v
-                    .sort_orders
-                    .into_values()
+                sort_orders: sorted_by_key(v.sort_orders)
+                    .into_iter()
                     .map(|x| Arc::try_unwrap(x).unwrap_or_else(|s| s.as_ref().clone()))
                     .collect(),
                 default_sort_order_id: v.default_sort_order_id,
                 refs: Some(v.refs),
-                statistics: v.statistics.into_values().collect(),
-                partition_statistics: v.partition_statistics.into_values().collect(),
+                statistics: sorted_by_key(v.statistics),
+                partition_statistics: sorted_by_key(v.partition_statistics),
             }
         }
+    }
+
+    /// The values of a map sorted by their keys.
+    ///
+    /// Table metadata keeps schemas, partition specs, sort orders, statistics and
+    /// encryption keys in hash maps keyed by id. Writing them in the maps' iteration order
+    /// would produce a different metadata file for the same table on every write.
+    fn sorted_by_key<K: Ord, V>(map: HashMap<K, V>) -> Vec<V> {
+        let mut entries: Vec<(K, V)> = map.into_iter().collect();
+        entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+        entries.into_iter().map(|(_, value)| value).collect()
+    }
+
+    /// Snapshots in the order they were committed.
+    fn sorted_snapshots(snapshots: HashMap<i64, Arc<Snapshot>>) -> Vec<Arc<Snapshot>> {
+        let mut snapshots: Vec<Arc<Snapshot>> = snapshots.into_values().collect();
+        snapshots.sort_by_key(|snapshot| {
+            (
+                snapshot.sequence_number(),
+                snapshot.timestamp_ms(),
+                snapshot.snapshot_id(),
+            )
+        });
+        snapshots
     }
 
     impl TryFrom<TableMetadata> for TableMetadataV1 {
@@ -1428,8 +1449,8 @@ pub(super) mod _serde {
                         .into(),
                 ),
                 schemas: Some(
-                    v.schemas
-                        .into_values()
+                    sorted_by_key(v.schemas)
+                        .into_iter()
                         .map(|x| {
                             Arc::try_unwrap(x)
                                 .unwrap_or_else(|schema| schema.as_ref().clone())
@@ -1440,8 +1461,8 @@ pub(super) mod _serde {
                 current_schema_id: Some(v.current_schema_id),
                 partition_spec: Some(v.default_spec.fields().to_vec()),
                 partition_specs: Some(
-                    v.partition_specs
-                        .into_values()
+                    sorted_by_key(v.partition_specs)
+                        .into_iter()
                         .map(|x| Arc::try_unwrap(x).unwrap_or_else(|s| s.as_ref().clone()))
                         .collect(),
                 ),
@@ -1457,8 +1478,8 @@ pub(super) mod _serde {
                     None
                 } else {
                     Some(
-                        v.snapshots
-                            .into_values()
+                        sorted_snapshots(v.snapshots)
+                            .into_iter()
                             .map(|x| Snapshot::clone(&x).into())
                             .collect(),
                     )
@@ -1474,15 +1495,15 @@ pub(super) mod _serde {
                     Some(v.metadata_log)
                 },
                 sort_orders: Some(
-                    v.sort_orders
-                        .into_values()
+                    sorted_by_key(v.sort_orders)
+                        .into_iter()
                         .map(|s| Arc::try_unwrap(s).unwrap_or_else(|s| s.as_ref().clone()))
                         .collect(),
                 ),
                 default_sort_order_id: Some(v.default_sort_order_id),
                 refs: Some(v.refs),
-                statistics: v.statistics.into_values().collect(),
-                partition_statistics: v.partition_statistics.into_values().collect(),
+                statistics: sorted_by_key(v.statistics),
+                partition_statistics: sorted_by_key(v.partition_statistics),
             })
         }
     }
@@ -2999,6 +3020,112 @@ mod tests {
         };
 
         check_table_metadata_serde(&metadata_str, expected);
+    }
+
+    #[test]
+    fn test_table_metadata_is_written_in_a_stable_order() {
+        // Schemas, partition specs, sort orders and snapshots are kept in hash maps, and
+        // the identifier field ids of a schema in a hash set. Start from a metadata file
+        // that lists many of each in descending order.
+        let path = "testdata/table_metadata/TableMetadataV2Valid.json";
+        let mut json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+
+        let fields: Vec<serde_json::Value> = (1..=8)
+            .map(|id| {
+                serde_json::json!({
+                    "id": id, "name": format!("f{id}"), "required": true, "type": "long"
+                })
+            })
+            .collect();
+        let schemas: Vec<serde_json::Value> = (0..=9)
+            .rev()
+            .map(|id| {
+                serde_json::json!({
+                    "type": "struct",
+                    "schema-id": id,
+                    "identifier-field-ids": [8, 7, 6, 5, 4, 3, 2, 1],
+                    "fields": fields
+                })
+            })
+            .collect();
+        let specs: Vec<serde_json::Value> = (0..=9)
+            .rev()
+            .map(|id| {
+                serde_json::json!({
+                    "spec-id": id,
+                    "fields": [{
+                        "name": "f1", "transform": "identity", "source-id": 1, "field-id": 1000
+                    }]
+                })
+            })
+            .collect();
+        let sort_orders: Vec<serde_json::Value> = (1..=10)
+            .rev()
+            .map(|id| {
+                serde_json::json!({
+                    "order-id": id,
+                    "fields": [{
+                        "transform": "identity", "source-id": 2, "direction": "asc",
+                        "null-order": "nulls-first"
+                    }]
+                })
+            })
+            .collect();
+        let snapshots: Vec<serde_json::Value> = (1..=10)
+            .rev()
+            .map(|sequence_number| {
+                serde_json::json!({
+                    "snapshot-id": 1000 - sequence_number,
+                    "timestamp-ms": 1515100955770_i64,
+                    "sequence-number": sequence_number,
+                    "summary": {"operation": "append"},
+                    "manifest-list": format!("s3://a/b/{sequence_number}.avro")
+                })
+            })
+            .collect();
+        json["last-column-id"] = 8.into();
+        json["current-schema-id"] = 0.into();
+        json["schemas"] = schemas.into();
+        json["default-spec-id"] = 0.into();
+        json["partition-specs"] = specs.into();
+        json["default-sort-order-id"] = 1.into();
+        json["sort-orders"] = sort_orders.into();
+        json["snapshots"] = snapshots.into();
+        json["current-snapshot-id"] = 990.into();
+        json["snapshot-log"] = serde_json::json!([]);
+
+        let metadata: TableMetadata = serde_json::from_value(json).unwrap();
+        let written = serde_json::to_value(&metadata).unwrap();
+
+        let ids = |list: &str, id: &str| -> Vec<i64> {
+            written[list]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item[id].as_i64().unwrap())
+                .collect()
+        };
+        assert_eq!(ids("schemas", "schema-id"), (0..=9).collect::<Vec<_>>());
+        assert_eq!(
+            ids("partition-specs", "spec-id"),
+            (0..=9).collect::<Vec<_>>()
+        );
+        assert_eq!(ids("sort-orders", "order-id"), (1..=10).collect::<Vec<_>>());
+        assert_eq!(
+            ids("snapshots", "sequence-number"),
+            (1..=10).collect::<Vec<_>>()
+        );
+        for schema in written["schemas"].as_array().unwrap() {
+            assert_eq!(
+                schema["identifier-field-ids"],
+                serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8])
+            );
+        }
+
+        // The metadata that is read back from what was written is written the same way.
+        let read_back: TableMetadata = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read_back).unwrap(), written);
     }
 
     #[test]

@@ -55,7 +55,7 @@ fn namespace_already_exists_err<T>(namespace_ident: &NamespaceIdent) -> Result<T
     ))
 }
 
-fn table_already_exists_err<T>(table_ident: &TableIdent) -> Result<T> {
+pub(crate) fn table_already_exists_err<T>(table_ident: &TableIdent) -> Result<T> {
     Err(Error::new(
         ErrorKind::TableAlreadyExists,
         format!("Cannot create table {table_ident:?}. Table already exists."),
