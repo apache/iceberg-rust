@@ -26,7 +26,7 @@ use crate::error::invalid_data;
 use crate::expr::BoundPredicate;
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, Datum, ManifestEntryRef, NameMapping, PartitionSpec,
-    PrimitiveType, Schema, SchemaRef, SortOrderRef, Struct, StructType,
+    PartitionSpecRef, PrimitiveType, Schema, SchemaRef, SortOrderRef, Struct, StructType,
 };
 use crate::{Error, Result};
 
@@ -140,6 +140,14 @@ pub struct FileScanTask {
 
     #[builder(default, setter(transform = |stats: Option<FileScanTaskColumnStats>| stats.map(Box::new)))]
     column_stats: Option<Box<FileScanTaskColumnStats>>,
+    /// Split offsets recorded on the data file (spec field 132): the byte offsets at which
+    /// the file can be split for parallel reading, in Parquet the start of each row group.
+    /// An engine that splits large files into several tasks uses these so a split boundary
+    /// never falls inside a row group. `Some` is always well defined (non-empty, strictly
+    /// ascending, below `file_size_in_bytes`), enforced by [`Self::validate`]; `None` when
+    /// the writer did not record them or recorded a list that is not.
+    #[builder(default)]
+    split_offsets: Option<Vec<u64>>,
 
     /// Whether this scan task should treat column names as case-sensitive when binding predicates.
     case_sensitive: bool,
@@ -257,6 +265,18 @@ impl FileScanTask {
         self.sort_order_id
     }
 
+    /// The data file's split offsets, see [`DataFile::split_offsets()`](crate::spec::DataFile::split_offsets).
+    ///
+    /// `Some` is always well defined: non-empty, strictly ascending, and with its last
+    /// offset below [`Self::file_size_in_bytes`], the conditions Java's `BaseFile.splitOffsets`
+    /// and `BaseContentScanTask.split` check before a file is cut on them. Planning drops a
+    /// list a writer recorded that fails that check, and building or deserializing a task
+    /// with one is an error, so an engine cutting a file at these offsets never cuts past
+    /// its end or out of order.
+    pub fn split_offsets(&self) -> Option<&[u64]> {
+        self.split_offsets.as_deref()
+    }
+
     /// Returns the sort order this file's rows are sorted by, if resolved.
     pub fn sort_order(&self) -> Option<&SortOrderRef> {
         self.sort_order.as_ref()
@@ -280,6 +300,16 @@ impl FileScanTask {
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(offsets) = &self.split_offsets
+            && !split_offsets_are_well_defined(offsets, self.file_size_in_bytes)
+        {
+            return Err(invalid_data!(
+                "FileScanTask split offsets for {} must be non-empty, strictly ascending, and below the file size {}, got {:?}",
+                self.data_file_path,
+                self.file_size_in_bytes,
+                offsets
+            ));
+        }
         match (self.partition.as_ref(), self.partition_spec.as_deref()) {
             (None, None) => Ok(()),
             (None, Some(partition_spec)) if partition_spec.is_unpartitioned() => Ok(()),
@@ -314,10 +344,25 @@ impl From<FileScanTask> for Result<FileScanTask> {
     }
 }
 
+/// Whether `offsets` can split a file of `file_size_in_bytes` bytes: non-empty, strictly
+/// ascending, and below the file size. Java's `BaseFile.splitOffsets` returns no offsets when
+/// the last one is not below the file size, and `BaseContentScanTask.split` cuts on them only
+/// when they are strictly ascending, falling back to fixed-size splits otherwise; the spec
+/// requires the list to be sorted ascending.
+pub(crate) fn split_offsets_are_well_defined(offsets: &[u64], file_size_in_bytes: u64) -> bool {
+    offsets
+        .last()
+        .is_some_and(|&last| last < file_size_in_bytes)
+        && offsets.windows(2).all(|pair| pair[0] < pair[1])
+}
+
 #[derive(Debug)]
 pub(crate) struct DeleteFileContext {
     pub(crate) manifest_entry: ManifestEntryRef,
     pub(crate) partition_spec_id: i32,
+    /// The delete file's partition spec, or `None` if the table metadata does not have it.
+    /// Building the delete file index fails for an equality delete without one.
+    pub(crate) partition_spec: Option<PartitionSpecRef>,
 }
 
 impl TryFrom<&DeleteFileContext> for FileScanTaskDeleteFile {
@@ -377,8 +422,17 @@ pub struct FileScanTaskDeleteFile {
     /// The delete file path
     file_path: String,
 
-    /// The total size of the delete file in bytes, from the manifest entry.
-    file_size_in_bytes: u64,
+    /// The total size of the delete file in bytes. Tasks planned from manifest entries carry
+    /// the recorded size. An externally constructed task may pass `None` when the size is
+    /// unavailable or the recorded size can't be trusted, such as position delete files
+    /// rewritten by `rewrite_table_path` before Iceberg Java 1.12.0
+    /// (<https://github.com/apache/iceberg/issues/12554>). The Parquet delete-file loader then
+    /// resolves it with one metadata request when the file is first loaded. Deletion vectors
+    /// do not use it.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[builder(setter(strip_option(fallback = with_file_size_in_bytes_opt)))]
+    file_size_in_bytes: Option<u64>,
 
     /// delete file type
     file_type: DataContentType,
@@ -479,6 +533,8 @@ mod _serde {
         #[serde(default)]
         sort_order_id: Option<i32>,
         #[serde(default)]
+        split_offsets: Option<Vec<u64>>,
+        #[serde(default)]
         sort_order: Option<SortOrderRef>,
         #[serde(default)]
         column_stats: Option<FileScanTaskColumnStats>,
@@ -515,6 +571,8 @@ mod _serde {
         unified_partition_type: Option<&'a Arc<StructType>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         sort_order_id: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        split_offsets: Option<&'a [u64]>,
         #[serde(skip_serializing_if = "Option::is_none")]
         sort_order: Option<&'a SortOrderRef>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -567,6 +625,7 @@ mod _serde {
                 name_mapping: value.name_mapping.as_ref(),
                 unified_partition_type: value.unified_partition_type.as_ref(),
                 sort_order_id: value.sort_order_id,
+                split_offsets: value.split_offsets.as_deref(),
                 sort_order: value.sort_order.as_ref(),
                 column_stats: value.column_stats.as_deref(),
                 case_sensitive: value.case_sensitive,
@@ -618,6 +677,7 @@ mod _serde {
                 .with_name_mapping(value.name_mapping)
                 .with_unified_partition_type(value.unified_partition_type)
                 .with_sort_order_id(value.sort_order_id)
+                .with_split_offsets(value.split_offsets)
                 .with_sort_order(value.sort_order)
                 .with_column_stats(value.column_stats)
                 .with_case_sensitive(value.case_sensitive)
@@ -629,7 +689,8 @@ mod _serde {
     #[derive(Deserialize)]
     pub(super) struct FileScanTaskDeleteFileSerde {
         file_path: String,
-        file_size_in_bytes: u64,
+        #[serde(default)]
+        file_size_in_bytes: Option<u64>,
         file_type: DataContentType,
         file_format: DataFileFormat,
         partition_spec_id: i32,
@@ -652,7 +713,7 @@ mod _serde {
         fn try_from(value: FileScanTaskDeleteFileSerde) -> Result<Self> {
             Self::builder()
                 .with_file_path(value.file_path)
-                .with_file_size_in_bytes(value.file_size_in_bytes)
+                .with_file_size_in_bytes_opt(value.file_size_in_bytes)
                 .with_file_type(value.file_type)
                 .with_file_format(value.file_format)
                 .with_partition_spec_id(value.partition_spec_id)
@@ -719,8 +780,9 @@ impl FileScanTaskDeleteFile {
         &self.file_path
     }
 
-    /// Returns the total size of the delete file in bytes.
-    pub fn file_size_in_bytes(&self) -> u64 {
+    /// Returns the total size of the delete file in bytes, or `None` if the task does not
+    /// carry it.
+    pub fn file_size_in_bytes(&self) -> Option<u64> {
         self.file_size_in_bytes
     }
 
@@ -871,7 +933,9 @@ fn bound_as_column_type(bound: &Datum, column_type: &PrimitiveType) -> Option<Da
     if bound.data_type() == column_type {
         return Some(bound.clone());
     }
-    if let Some(promoted) = bound.promote_to(column_type) {
+    // A date bound that overflows the promoted timestamp type is dropped, which
+    // only loses pruning for that column.
+    if let Ok(Some(promoted)) = bound.promote_to(column_type) {
         return Some(promoted);
     }
     match (bound.data_type(), column_type) {
@@ -1094,6 +1158,35 @@ mod tests {
         .unwrap();
     }
 
+    fn build_file_scan_task_with_split_offsets(
+        split_offsets: Option<Vec<u64>>,
+    ) -> Result<FileScanTask> {
+        FileScanTask::builder()
+            .with_file_size_in_bytes(100)
+            .with_start(0)
+            .with_length(100)
+            .with_data_file_path("data_file_path".to_string())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(Arc::new(Schema::builder().build().unwrap()))
+            .with_project_field_ids(vec![])
+            .with_split_offsets(split_offsets)
+            .with_case_sensitive(false)
+            .build()
+    }
+
+    #[test]
+    fn test_file_scan_task_builder_rejects_split_offsets_that_are_not_well_defined() {
+        let err = build_file_scan_task_with_split_offsets(Some(vec![4, 100])).unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::DataInvalid,
+                "FileScanTask split offsets for data_file_path must be non-empty, strictly ascending, and below the file size 100, got [4, 100]"
+            )
+        );
+    }
+
     #[test]
     fn test_file_scan_task_builder_rejects_partition_arity_mismatch() {
         let (schema, partition_spec) = schema_and_spec(PrimitiveType::Long, Transform::Identity);
@@ -1171,7 +1264,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(task.file_path(), "dv.puffin");
-        assert_eq!(task.file_size_in_bytes(), 100);
+        assert_eq!(task.file_size_in_bytes(), Some(100));
         assert_eq!(task.file_type(), DataContentType::PositionDeletes);
         assert_eq!(task.file_format(), DataFileFormat::Puffin);
         assert_eq!(task.partition_spec_id(), 7);
@@ -1300,6 +1393,7 @@ mod tests {
                     .build(),
             ),
             partition_spec_id: 0,
+            partition_spec: None,
         }
     }
 

@@ -248,7 +248,15 @@ impl PopulatedDeleteFileIndex {
                 }
                 DataContentType::EqualityDeletes => {
                     // The spec states that "Equality delete files stored with an unpartitioned spec are applied as global deletes".
-                    if partition.fields().is_empty() {
+                    // As in Java, a spec whose fields are all void transforms is unpartitioned.
+                    let spec = arc_ctx.partition_spec.as_ref().ok_or_else(|| {
+                        invalid_data!(
+                            "equality delete file {} uses partition spec {}, which is not in the table metadata",
+                            data_file.file_path(),
+                            arc_ctx.partition_spec_id
+                        )
+                    })?;
+                    if spec.is_unpartitioned() {
                         global_equality_deletes.push(arc_ctx);
                     } else {
                         eq_deletes_by_partition
@@ -397,7 +405,7 @@ mod tests {
     use crate::ErrorKind;
     use crate::spec::{
         DataContentType, DataFileBuilder, DataFileFormat, Datum, Literal, ManifestEntry,
-        ManifestStatus, Struct,
+        ManifestStatus, NestedField, PartitionSpec, PrimitiveType, Schema, Struct, Transform, Type,
     };
 
     #[test]
@@ -419,6 +427,7 @@ mod tests {
             .map(|entry| DeleteFileContext {
                 manifest_entry: entry.into(),
                 partition_spec_id: 0,
+                partition_spec: unpartitioned_spec(),
             })
             .collect();
 
@@ -517,6 +526,7 @@ mod tests {
             .map(|entry| DeleteFileContext {
                 manifest_entry: entry.into(),
                 partition_spec_id: spec_id,
+                partition_spec: identity_spec(spec_id, PrimitiveType::Long),
             })
             .collect();
 
@@ -604,6 +614,66 @@ mod tests {
     }
 
     #[test]
+    fn test_void_spec_equality_delete_is_global() {
+        // Dropping a v1 table's only partition field leaves it as a void transform. Like Java,
+        // such a spec is unpartitioned, so its equality deletes also apply to data files written
+        // under the earlier, partitioned spec.
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "x", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .unwrap();
+        let void_spec = PartitionSpec::builder(schema)
+            .with_spec_id(1)
+            .add_partition_field("x", "x_void", Transform::Void)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let eq_delete = build_partitioned_eq_delete(&Struct::from_iter([None::<Literal>]), 1);
+        let index = PopulatedDeleteFileIndex::new(vec![DeleteFileContext {
+            manifest_entry: build_added_manifest_entry(5, &eq_delete).into(),
+            partition_spec_id: 1,
+            partition_spec: Some(Arc::new(void_spec)),
+        }])
+        .unwrap();
+
+        let old_spec_file =
+            build_partitioned_data_file(&Struct::from_iter([Some(Literal::long(100))]), 0);
+        let deletes = index
+            .get_deletes_for_data_file(&old_spec_file, Some(1))
+            .unwrap();
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(deletes[0].file_path(), eq_delete.file_path());
+
+        // The sequence number rule still applies.
+        assert!(
+            index
+                .get_deletes_for_data_file(&old_spec_file, Some(5))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_equality_delete_without_partition_spec_is_rejected() {
+        let eq_delete =
+            build_partitioned_eq_delete(&Struct::from_iter([Some(Literal::long(1))]), 7);
+        let err = PopulatedDeleteFileIndex::new(vec![DeleteFileContext {
+            manifest_entry: build_added_manifest_entry(5, &eq_delete).into(),
+            partition_spec_id: 7,
+            partition_spec: None,
+        }])
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("uses partition spec 7, which is not in the table metadata"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn test_partition_scoped_deletes_distinguish_signed_zero() {
         let neg_zero = Struct::from_iter([Some(Literal::double(-0.0))]);
         let pos_zero = Struct::from_iter([Some(Literal::double(0.0))]);
@@ -617,6 +687,7 @@ mod tests {
         .map(|delete| DeleteFileContext {
             manifest_entry: build_added_manifest_entry(4, delete).into(),
             partition_spec_id: spec_id,
+            partition_spec: identity_spec(spec_id, PrimitiveType::Double),
         })
         .collect();
 
@@ -644,6 +715,7 @@ mod tests {
         let index = PopulatedDeleteFileIndex::new(vec![DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &pos_delete).into(),
             partition_spec_id: 0,
+            partition_spec: None,
         }])
         .unwrap();
 
@@ -956,6 +1028,7 @@ mod tests {
         let index = PopulatedDeleteFileIndex::new(vec![DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &pos_delete).into(),
             partition_spec_id: 0,
+            partition_spec: None,
         }])
         .unwrap();
 
@@ -986,6 +1059,7 @@ mod tests {
         let index = PopulatedDeleteFileIndex::new(vec![DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &pos_delete).into(),
             partition_spec_id: 0,
+            partition_spec: None,
         }])
         .unwrap();
 
@@ -1015,6 +1089,7 @@ mod tests {
         let index = PopulatedDeleteFileIndex::new(vec![DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &pos_delete).into(),
             partition_spec_id: spec_id,
+            partition_spec: None,
         }])
         .unwrap();
 
@@ -1035,6 +1110,7 @@ mod tests {
         let index = PopulatedDeleteFileIndex::new(vec![DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &pos_delete).into(),
             partition_spec_id: 0,
+            partition_spec: None,
         }])
         .unwrap();
 
@@ -1085,14 +1161,17 @@ mod tests {
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &path_delete).into(),
                 partition_spec_id: 0,
+                partition_spec: None,
             },
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &partition_delete).into(),
                 partition_spec_id: 0,
+                partition_spec: None,
             },
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &eq_delete).into(),
                 partition_spec_id: 0,
+                partition_spec: unpartitioned_spec(),
             },
         ])
         .unwrap();
@@ -1126,10 +1205,12 @@ mod tests {
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &first_delete).into(),
                 partition_spec_id: 0,
+                partition_spec: None,
             },
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(6, &second_delete).into(),
                 partition_spec_id: 0,
+                partition_spec: None,
             },
         ])
         .unwrap();
@@ -1166,6 +1247,7 @@ mod tests {
         let index = PopulatedDeleteFileIndex::new(vec![DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &pos_delete).into(),
             partition_spec_id: 1,
+            partition_spec: None,
         }])
         .unwrap();
 
@@ -1200,6 +1282,7 @@ mod tests {
         let index = PopulatedDeleteFileIndex::new(vec![DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &pos_delete).into(),
             partition_spec_id: 0,
+            partition_spec: None,
         }])
         .unwrap();
 
@@ -1294,6 +1377,7 @@ mod tests {
         let ctx = DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &dv).into(),
             partition_spec_id: 0,
+            partition_spec: None,
         };
 
         let task = FileScanTaskDeleteFile::try_from(&ctx).unwrap();
@@ -1321,10 +1405,12 @@ mod tests {
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &dv).into(),
                 partition_spec_id: spec_id,
+                partition_spec: None,
             },
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &pos_del).into(),
                 partition_spec_id: spec_id,
+                partition_spec: None,
             },
         ];
 
@@ -1352,6 +1438,7 @@ mod tests {
         let contexts = vec![DeleteFileContext {
             manifest_entry: build_added_manifest_entry(3, &dv).into(),
             partition_spec_id: spec_id,
+            partition_spec: None,
         }];
 
         let index = PopulatedDeleteFileIndex::new(contexts).unwrap();
@@ -1383,6 +1470,7 @@ mod tests {
         let contexts = vec![DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &dv).into(),
             partition_spec_id: spec_id,
+            partition_spec: None,
         }];
 
         let index = PopulatedDeleteFileIndex::new(contexts).unwrap();
@@ -1409,6 +1497,7 @@ mod tests {
         let contexts = vec![DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &dv).into(),
             partition_spec_id: 2,
+            partition_spec: None,
         }];
 
         let index = PopulatedDeleteFileIndex::new(contexts).unwrap();
@@ -1436,10 +1525,12 @@ mod tests {
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &dv).into(),
                 partition_spec_id: spec_id,
+                partition_spec: None,
             },
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &pos_del).into(),
                 partition_spec_id: 0,
+                partition_spec: None,
             },
         ];
 
@@ -1471,10 +1562,12 @@ mod tests {
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &dv).into(),
                 partition_spec_id: spec_id,
+                partition_spec: None,
             },
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &eq_del).into(),
                 partition_spec_id: 0,
+                partition_spec: unpartitioned_spec(),
             },
         ];
 
@@ -1510,6 +1603,7 @@ mod tests {
         let contexts = vec![DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &malformed_dv).into(),
             partition_spec_id: 0,
+            partition_spec: None,
         }];
 
         let err = PopulatedDeleteFileIndex::new(contexts).unwrap_err();
@@ -1551,6 +1645,7 @@ mod tests {
         let contexts = vec![DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &malformed_dv).into(),
             partition_spec_id: 0,
+            partition_spec: None,
         }];
 
         let delete_file_index = PopulatedDeleteFileIndex::new(contexts).unwrap();
@@ -1575,10 +1670,12 @@ mod tests {
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(5, &dv_1).into(),
                 partition_spec_id: spec_id,
+                partition_spec: None,
             },
             DeleteFileContext {
                 manifest_entry: build_added_manifest_entry(6, &dv_2).into(),
                 partition_spec_id: spec_id,
+                partition_spec: None,
             },
         ];
 
@@ -1600,11 +1697,13 @@ mod tests {
         tx.try_send(DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &dv_1).into(),
             partition_spec_id: spec_id,
+            partition_spec: None,
         })
         .unwrap();
         tx.try_send(DeleteFileContext {
             manifest_entry: build_added_manifest_entry(6, &dv_2).into(),
             partition_spec_id: spec_id,
+            partition_spec: None,
         })
         .unwrap();
         drop(tx);
@@ -1645,6 +1744,27 @@ mod tests {
             .file_size_in_bytes(60)
             .build()
             .unwrap()
+    }
+
+    fn unpartitioned_spec() -> Option<Arc<PartitionSpec>> {
+        Some(Arc::new(PartitionSpec::unpartition_spec()))
+    }
+
+    /// An identity spec on one field `x` of the given type.
+    fn identity_spec(spec_id: i32, ty: PrimitiveType) -> Option<Arc<PartitionSpec>> {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "x", Type::Primitive(ty)).into(),
+            ])
+            .build()
+            .unwrap();
+        let spec = PartitionSpec::builder(schema)
+            .with_spec_id(spec_id)
+            .add_partition_field("x", "x", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        Some(Arc::new(spec))
     }
 
     fn build_unpartitioned_eq_delete() -> DataFile {
