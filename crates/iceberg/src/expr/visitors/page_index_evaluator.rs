@@ -1566,29 +1566,37 @@ mod tests {
         builder.try_put_column_index(column_index.build().unwrap(), 0, 0)?;
         builder.try_put_offset_index(file_page_index.offset_index(0).unwrap().clone(), 0, 0)?;
         let page_index = RowGroupPageIndex::new(0, Some(Arc::new(builder.build())));
-        let (iceberg_schema, field_id_map) =
-            build_single_field_schema_and_field_map(PrimitiveType::Float)?;
 
-        let col = || Reference::new("col");
-        for filter in [
-            col().equal_to(Datum::float(-0.0_f32)),
-            col().less_than(Datum::float(0.0_f32)),
-            col().is_in([Datum::float(-0.0_f32), Datum::float(-5.0_f32)]),
-            col().equal_to(Datum::float(0.0_f32)),
-            col().greater_than(Datum::float(-0.0_f32)),
-            col().is_in([Datum::float(0.0_f32), Datum::float(5.0_f32)]),
-        ] {
-            let filter = filter.bind(iceberg_schema.clone(), false)?;
+        // A `double` field reads the same FLOAT bounds after a `float` -> `double` promotion.
+        for field_type in [PrimitiveType::Float, PrimitiveType::Double] {
+            let (iceberg_schema, field_id_map) =
+                build_single_field_schema_and_field_map(field_type.clone())?;
 
-            let result = PageIndexEvaluator::eval(
-                &filter,
-                &page_index,
-                row_group_metadata,
-                &field_id_map,
-                iceberg_schema.as_ref(),
-            )?;
+            let col = || Reference::new("col");
+            for filter in [
+                col().equal_to(Datum::float(-0.0_f32)),
+                col().less_than(Datum::float(0.0_f32)),
+                col().is_in([Datum::float(-0.0_f32), Datum::float(-5.0_f32)]),
+                col().equal_to(Datum::float(0.0_f32)),
+                col().greater_than(Datum::float(-0.0_f32)),
+                col().is_in([Datum::float(0.0_f32), Datum::float(5.0_f32)]),
+            ] {
+                let filter = filter.bind(iceberg_schema.clone(), false)?;
 
-            assert_eq!(result, vec![RowSelector::select(2048)], "{filter}");
+                let result = PageIndexEvaluator::eval(
+                    &filter,
+                    &page_index,
+                    row_group_metadata,
+                    &field_id_map,
+                    iceberg_schema.as_ref(),
+                )?;
+
+                assert_eq!(
+                    result,
+                    vec![RowSelector::select(2048)],
+                    "{field_type}: {filter}"
+                );
+            }
         }
 
         Ok(())
