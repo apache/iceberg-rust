@@ -1035,7 +1035,7 @@ impl RecordBatchTransformer {
                 // table schema, so use the mapped Arrow field as-is.
                 Ok(field_id_to_mapped_schema_map
                     .get(field_id)
-                    .ok_or(Error::new(ErrorKind::Unexpected, "field not found"))?
+                    .ok_or_else(|| Error::new(ErrorKind::Unexpected, "field not found"))?
                     .0
                     .clone())
             })
@@ -1204,10 +1204,12 @@ impl RecordBatchTransformer {
                             } else {
                                 field_id_to_mapped_schema_map
                                     .get(field_id)
-                                    .ok_or(Error::new(
-                                        ErrorKind::Unexpected,
-                                        "could not find field in schema",
-                                    ))?
+                                    .ok_or_else(|| {
+                                        Error::new(
+                                            ErrorKind::Unexpected,
+                                            "could not find field in schema",
+                                        )
+                                    })?
                                     .0
                                     .data_type()
                                     .clone()
@@ -1263,16 +1265,20 @@ impl RecordBatchTransformer {
                 let (target_field, _) =
                     field_id_to_mapped_schema_map
                         .get(field_id)
-                        .ok_or(Error::new(
-                            ErrorKind::Unexpected,
-                            format!("could not find field {field_id} in schema"),
-                        ))?;
+                        .ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::Unexpected,
+                                format!("could not find field {field_id} in schema"),
+                            )
+                        })?;
                 let target_type = target_field.data_type();
 
-                let iceberg_field = snapshot_schema.field_by_id(*field_id).ok_or(Error::new(
-                    ErrorKind::Unexpected,
-                    "Field not found in snapshot schema",
-                ))?;
+                let iceberg_field = snapshot_schema.field_by_id(*field_id).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Unexpected,
+                        "Field not found in snapshot schema",
+                    )
+                })?;
 
                 // Iceberg spec's "Column Projection" rules (https://iceberg.apache.org/spec/#column-projection).
                 // For fields "not present" in data files:

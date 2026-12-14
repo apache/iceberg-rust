@@ -757,10 +757,12 @@ impl<'a> EqDelColumnProcessor<'a> {
                                 .map(|primitive_literal| {
                                     Datum::new(primitive_type.clone(), primitive_literal)
                                 })
-                                .ok_or(Error::new(
-                                    ErrorKind::Unexpected,
-                                    "failed to convert to primitive literal",
-                                ))
+                                .ok_or_else(|| {
+                                    Error::new(
+                                        ErrorKind::Unexpected,
+                                        "failed to convert to primitive literal",
+                                    )
+                                })
                         })
                         .transpose()
                     }));

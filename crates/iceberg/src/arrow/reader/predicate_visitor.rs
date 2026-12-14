@@ -472,10 +472,12 @@ impl PredicateConverter<'_> {
                 .column_indices
                 .iter()
                 .position(|&idx| idx == *column_idx)
-                .ok_or(invalid_data!(
-                "Leaf column `{}` in predicates cannot be found in the required column indices.",
-                reference.field().name
-            ))?;
+                .ok_or_else(|| {
+                    invalid_data!(
+                        "Leaf column `{}` in predicates cannot be found in the required column indices.",
+                        reference.field().name
+                    )
+                })?;
 
             Ok(Some(index))
         } else {
