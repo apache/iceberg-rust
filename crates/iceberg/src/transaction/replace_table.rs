@@ -26,13 +26,15 @@ use crate::spec::{
     TableMetadata, TableMetadataBuildResult, UnboundPartitionSpec,
 };
 use crate::table::Table;
-use crate::transaction::action::{ActionCommit, StatelessAction};
+use crate::transaction::Transaction;
+use crate::transaction::action::{ActionCommit, ApplyTransactionAction, StatelessAction};
 use crate::{TableRequirement, TableUpdate};
 
 /// Replaces a table's schema, partition spec and sort order, leaving it with no current
 /// snapshot. Backs `REPLACE TABLE`.
 ///
-/// Must be the first action in its transaction. Write the new contents against
+/// Must be the first action in its transaction: applying it to a transaction that already has
+/// actions returns [`ErrorKind::PreconditionFailed`]. Write the new contents against
 /// [`ReplaceTableAction::staged_table`] and add them with a later action, such as
 /// [`FastAppendAction`](crate::transaction::FastAppendAction).
 ///
@@ -124,10 +126,27 @@ impl ReplaceTableAction {
     }
 }
 
+impl ApplyTransactionAction for ReplaceTableAction {
+    fn apply(self, tx: Transaction) -> Result<Transaction> {
+        if !tx.actions.is_empty() {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "Cannot replace table: it must be the first action in its transaction",
+            ));
+        }
+        ReplaceTable(self).apply(tx)
+    }
+}
+
+/// The [`ReplaceTableAction`] as committed, behind its check that it is the first action.
+#[derive(Clone)]
+struct ReplaceTable(ReplaceTableAction);
+
 #[async_trait]
-impl StatelessAction for ReplaceTableAction {
+impl StatelessAction for ReplaceTable {
     async fn commit(&self, table: &Table) -> Result<ActionCommit> {
-        let original = self.table.metadata();
+        let action = &self.0;
+        let original = action.table.metadata();
         let base = table.metadata();
         // Catches the table being dropped and recreated under the same name.
         if base.uuid() != original.uuid() {
@@ -148,7 +167,7 @@ impl StatelessAction for ReplaceTableAction {
             ));
         }
 
-        let staged = self.replace(original)?;
+        let staged = action.replace(original)?;
         let sets = |matches: fn(&TableUpdate) -> bool| staged.changes.iter().any(matches);
         let mut updates = Vec::new();
         // main didn't exist when staged, but a concurrent commit such as a first append created it.
@@ -233,6 +252,7 @@ fn layout(metadata: &TableMetadata) -> (&StructType, &PartitionSpecRef, &SortOrd
 mod tests {
     use std::collections::HashMap;
 
+    use super::ReplaceTable;
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
@@ -511,13 +531,37 @@ mod tests {
         assert!(!err.retryable());
     }
 
+    #[test]
+    fn test_replace_table_must_be_the_first_action() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .update_table_properties()
+            .set("key".to_string(), "value".to_string())
+            .apply(tx)
+            .unwrap();
+
+        let err = tx
+            .replace_table(replacement_schema())
+            .apply(tx)
+            .err()
+            .unwrap();
+
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert_eq!(
+            err.message(),
+            "Cannot replace table: it must be the first action in its transaction"
+        );
+    }
+
     #[tokio::test]
     async fn test_replace_table_requires_the_base_it_replaced() {
         let table = make_v2_table();
         let tx = Transaction::new(&table);
-        let mut commit = commit_with_fresh_state(tx.replace_table(replacement_schema()), &table)
-            .await
-            .unwrap();
+        let mut commit =
+            commit_with_fresh_state(ReplaceTable(tx.replace_table(replacement_schema())), &table)
+                .await
+                .unwrap();
 
         let base = table.metadata();
         assert_eq!(commit.take_requirements(), vec![
