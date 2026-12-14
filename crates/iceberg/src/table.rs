@@ -216,25 +216,6 @@ pub struct Table {
 }
 
 impl Table {
-    /// Sets the [`Table`] metadata and returns an updated instance with the new metadata applied.
-    pub(crate) fn with_metadata(mut self, metadata: TableMetadataRef) -> Result<Self> {
-        // The new metadata may hold keys the old manager doesn't, such as keys
-        // another writer committed.
-        let encryption_manager = EncryptionManager::from_table_metadata(
-            self.encryption_manager.as_ref().map(|em| em.kms_client()),
-            &metadata,
-        )?;
-        self.encryption_manager = encryption_manager;
-        self.metadata = metadata;
-        Ok(self)
-    }
-
-    /// Sets the [`Table`] metadata location and returns an updated instance.
-    pub(crate) fn with_metadata_location(mut self, metadata_location: String) -> Self {
-        self.metadata_location = Some(metadata_location);
-        self
-    }
-
     /// Sets the [`Table`] labels and returns an updated instance.
     pub(crate) fn with_labels(mut self, labels: Option<Labels>) -> Self {
         self.labels = labels;
@@ -275,6 +256,7 @@ impl Table {
             cache_size_bytes,
             object_cache: Some(self.object_cache),
             runtime: Some(self.runtime),
+            labels: self.labels,
         }
     }
 
@@ -764,6 +746,13 @@ mod tests {
     async fn into_builder_preserves_table_state_and_cache_config() {
         let metadata = load_test_metadata("TableMetadataV3ValidMinimal.json");
         let runtime = Runtime::try_current().unwrap();
+        let labels = Labels {
+            object_labels: std::collections::HashMap::from([(
+                "owner".to_string(),
+                "finance".to_string(),
+            )]),
+            fields: vec![],
+        };
 
         let custom_cache_table = Table::builder()
             .file_io(FileIO::new_with_memory())
@@ -772,6 +761,7 @@ mod tests {
             .identifier(TableIdent::from_strs(["ns", "tbl"]).unwrap())
             .readonly(true)
             .cache_size_bytes(1024)
+            .labels(labels.clone())
             .runtime(runtime.clone())
             .build()
             .unwrap();
@@ -791,6 +781,7 @@ mod tests {
             Some("s3://bucket/metadata/v2.metadata.json")
         );
         assert!(rebuilt.readonly());
+        assert_eq!(rebuilt.labels(), Some(&labels));
         assert_eq!(rebuilt.object_cache.cache_size_bytes(), 1024);
         assert!(Arc::ptr_eq(&original_cache, &rebuilt.object_cache));
 

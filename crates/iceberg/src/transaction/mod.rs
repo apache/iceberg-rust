@@ -277,10 +277,13 @@ impl Transaction {
             .build();
 
         let result = catalog.update_table(table_commit).await?;
-        self.table
+        Ok(self
+            .table
             .clone()
-            .with_metadata(result.metadata_ref())?
-            .with_metadata_location(result.metadata_location().to_string())
+            .into_builder()
+            .metadata(result.metadata_ref())
+            .metadata_location(result.metadata_location().to_string())
+            .build()?
             .with_labels(refreshed.labels().cloned()))
     }
 }
