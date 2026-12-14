@@ -31,7 +31,7 @@ use crate::scan::TableScanBuilder;
 use crate::spec::{
     ManifestListReader, ManifestReader, SchemaRef, SnapshotRef, TableMetadata, TableMetadataRef,
 };
-use crate::{Result, TableIdent};
+use crate::{Labels, Result, TableIdent};
 
 /// Builder to create table scan.
 pub struct TableBuilder {
@@ -44,6 +44,7 @@ pub struct TableBuilder {
     disable_cache: bool,
     cache_size_bytes: Option<u64>,
     runtime: Option<Runtime>,
+    labels: Option<Labels>,
 }
 
 impl TableBuilder {
@@ -58,6 +59,7 @@ impl TableBuilder {
             disable_cache: false,
             cache_size_bytes: None,
             runtime: None,
+            labels: None,
         }
     }
 
@@ -121,6 +123,12 @@ impl TableBuilder {
         self
     }
 
+    /// optional - sets the labels the catalog returned with the table
+    pub fn labels(mut self, labels: Labels) -> Self {
+        self.labels = Some(labels);
+        self
+    }
+
     /// build the Table
     pub fn build(self) -> Result<Table> {
         let Self {
@@ -133,6 +141,7 @@ impl TableBuilder {
             disable_cache,
             cache_size_bytes,
             runtime,
+            labels,
         } = self;
 
         let Some(file_io) = file_io else {
@@ -163,24 +172,11 @@ impl TableBuilder {
             EncryptionManager::from_table_metadata(kms_client.as_ref(), &metadata)?;
 
         let object_cache = if disable_cache {
-            Arc::new(ObjectCache::with_disabled_cache(
-                file_io.clone(),
-                encryption_manager.clone(),
-                runtime.clone(),
-            ))
+            Arc::new(ObjectCache::with_disabled_cache())
         } else if let Some(cache_size_bytes) = cache_size_bytes {
-            Arc::new(ObjectCache::new_with_capacity(
-                file_io.clone(),
-                cache_size_bytes,
-                encryption_manager.clone(),
-                runtime.clone(),
-            ))
+            Arc::new(ObjectCache::new_with_capacity(cache_size_bytes))
         } else {
-            Arc::new(ObjectCache::new(
-                file_io.clone(),
-                encryption_manager.clone(),
-                runtime.clone(),
-            ))
+            Arc::new(ObjectCache::new())
         };
 
         Ok(Table {
@@ -192,6 +188,7 @@ impl TableBuilder {
             object_cache,
             runtime,
             encryption_manager,
+            labels,
         })
     }
 }
@@ -207,6 +204,7 @@ pub struct Table {
     object_cache: Arc<ObjectCache>,
     runtime: Runtime,
     encryption_manager: Option<Arc<EncryptionManager>>,
+    labels: Option<Labels>,
 }
 
 impl Table {
@@ -218,10 +216,6 @@ impl Table {
             self.encryption_manager.as_ref().map(|em| em.kms_client()),
             &metadata,
         )?;
-        self.object_cache = Arc::new(
-            self.object_cache
-                .with_encryption_manager(encryption_manager.clone()),
-        );
         self.encryption_manager = encryption_manager;
         self.metadata = metadata;
         Ok(self)
@@ -233,12 +227,17 @@ impl Table {
         self
     }
 
+    /// Sets the [`Table`] labels and returns an updated instance.
+    pub(crate) fn with_labels(mut self, labels: Option<Labels>) -> Self {
+        self.labels = labels;
+        self
+    }
+
     /// Returns this table bound to `runtime`, sharing its manifest cache.
     ///
     /// Tasks such as scan planning and reads are spawned on `runtime`. A table rebuilt
     /// through [`Table::builder`] starts with an empty cache.
     pub fn with_runtime(mut self, runtime: Runtime) -> Self {
-        self.object_cache = Arc::new(self.object_cache.with_runtime(runtime.clone()));
         self.runtime = runtime;
         self
     }
@@ -280,9 +279,9 @@ impl Table {
         &self.file_io
     }
 
-    /// Returns this table's object cache
-    pub(crate) fn object_cache(&self) -> Arc<ObjectCache> {
-        self.object_cache.clone()
+    /// Drops every manifest and manifest list cached for this table and its clones.
+    pub(crate) fn invalidate_object_cache(&self) {
+        self.object_cache.invalidate_all();
     }
 
     /// Returns the [`EncryptionManager`] for this table, if encryption is
@@ -316,29 +315,43 @@ impl Table {
         self.readonly
     }
 
+    /// Returns the labels the catalog returned with the table, if any.
+    ///
+    /// `None` means the catalog returned no labels (or `null`); an empty labels
+    /// object gives `Some` with empty `object_labels` and `fields`.
+    pub fn labels(&self) -> Option<&Labels> {
+        self.labels.as_ref()
+    }
+
     /// Returns the current schema as a shared reference.
     pub fn current_schema_ref(&self) -> SchemaRef {
         self.metadata.current_schema().clone()
     }
 
-    /// Creates a [`ManifestListReader`] for the given snapshot.
+    /// Creates a [`ManifestListReader`] for the given snapshot that shares this table's cache.
     pub fn manifest_list_reader(&self, snapshot: &SnapshotRef) -> ManifestListReader {
         ManifestListReader::new(
             snapshot.clone(),
             self.file_io.clone(),
             self.metadata.clone(),
             self.encryption_manager.clone(),
+            self.object_cache.clone(),
         )
     }
 
-    /// Creates a [`ManifestReader`] for loading manifests referenced by this table.
+    /// Creates a [`ManifestReader`] for loading manifests referenced by this table that shares
+    /// this table's cache.
     ///
     /// The reader parses manifests on this table's [`Runtime::cpu`] handle, so
     /// [`ManifestReader::read`] returns an
     /// [`ErrorKind::Unexpected`](crate::ErrorKind::Unexpected) error once that
     /// runtime has shut down.
     pub fn manifest_reader(&self) -> ManifestReader {
-        ManifestReader::new(self.file_io.clone(), self.runtime.clone())
+        ManifestReader::new(
+            self.file_io.clone(),
+            self.runtime.clone(),
+            self.object_cache.clone(),
+        )
     }
 
     /// Create a reader for the table.
@@ -527,15 +540,15 @@ mod tests {
         assert_eq!(table.identifier.name(), "table");
     }
 
-    /// `with_runtime` must move both the table's own spawns and the object
-    /// cache's manifest parses onto the new runtime, while the rebound cache
-    /// keeps serving what the original already loaded.
+    /// `with_runtime` must move both the table's own spawns and its manifest
+    /// parses onto the new runtime, while the rebound table keeps serving what
+    /// the original already cached.
     #[tokio::test]
     async fn test_table_with_runtime_moves_work_and_keeps_object_cache() {
         let old = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let mut fixture = TableTestFixture::new();
         fixture.setup_manifest_files().await;
-        // Built on `old` from the start, so its object cache is bound to `old`
+        // Built on `old` from the start, so its manifest readers parse on `old`
         // too; `with_runtime` on a table built elsewhere would not show that.
         let table = Table::builder()
             .metadata(fixture.table.metadata().clone())
@@ -547,11 +560,7 @@ mod tests {
 
         // Load the manifest list through the original table so it is cached.
         let snapshot = table.metadata().current_snapshot().unwrap().clone();
-        let manifest_list = table
-            .object_cache()
-            .get_manifest_list(&snapshot, &table.metadata_ref())
-            .await
-            .unwrap();
+        let manifest_list = table.manifest_list_reader(&snapshot).load().await.unwrap();
         // With the old runtime shut down, every spawn below succeeds only if
         // `rebound` uses the new one.
         old.shutdown_background();
@@ -562,11 +571,11 @@ mod tests {
             42
         );
 
-        // The rebound cache parses a manifest it has not seen on the new runtime.
+        // The rebound table parses a manifest it has not seen on the new runtime.
         let manifest_file = manifest_list.entries()[0].clone();
         rebound
-            .object_cache()
-            .get_manifest(&manifest_file)
+            .manifest_reader()
+            .read(&manifest_file)
             .await
             .unwrap();
 
@@ -574,11 +583,70 @@ mod tests {
         // the file gone, only a cache hit can answer.
         fs::remove_file(snapshot.manifest_list()).unwrap();
         let from_cache = rebound
-            .object_cache()
-            .get_manifest_list(&snapshot, &rebound.metadata_ref())
+            .manifest_list_reader(&snapshot)
+            .load()
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&manifest_list, &from_cache));
+    }
+
+    #[tokio::test]
+    async fn test_table_readers_serve_repeat_reads_from_object_cache() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let table = &fixture.table;
+        let snapshot = table.metadata().current_snapshot().unwrap();
+
+        let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        let manifest_file = &manifest_list.entries()[0];
+        let manifest = table.manifest_reader().read(manifest_file).await.unwrap();
+
+        // With both files gone, only a cache hit can answer the readers below.
+        fs::remove_file(snapshot.manifest_list()).unwrap();
+        fs::remove_file(&manifest_file.manifest_path).unwrap();
+
+        let list_reader = table.manifest_list_reader(snapshot);
+        let manifest_reader = table.manifest_reader();
+        assert!(Arc::ptr_eq(
+            &manifest_list,
+            &list_reader.load().await.unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &manifest,
+            &manifest_reader.read(manifest_file).await.unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_table_readers_keep_error_kind_of_failed_loads() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let table = &fixture.table;
+        let snapshot = table.metadata().current_snapshot().unwrap();
+
+        let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        let manifest_file = &manifest_list.entries()[0];
+        fs::remove_file(&manifest_file.manifest_path).unwrap();
+        let err = table
+            .manifest_reader()
+            .read(manifest_file)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(
+            err.to_string().contains(&manifest_file.manifest_path),
+            "{err}"
+        );
+
+        // The fixture never writes the parent snapshot's manifest list.
+        let parent = snapshot.parent_snapshot(table.metadata()).unwrap();
+        let err = table
+            .manifest_list_reader(&parent)
+            .load()
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(err.to_string().contains(parent.manifest_list()), "{err}");
     }
 
     fn make_kms() -> Arc<dyn KeyManagementClient> {
@@ -628,8 +696,8 @@ mod tests {
 
         let snapshot_ref = table.metadata().current_snapshot().unwrap();
         let manifest_list = table
-            .object_cache()
-            .get_manifest_list(snapshot_ref, &table.metadata_ref())
+            .manifest_list_reader(snapshot_ref)
+            .load()
             .await
             .unwrap();
         assert_eq!(manifest_list.entries().len(), 0);

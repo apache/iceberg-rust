@@ -402,13 +402,14 @@ impl<'a> TableScanBuilder<'a> {
         );
 
         let plan_context = PlanContext {
+            manifest_list_reader: self.table.manifest_list_reader(&snapshot),
             snapshot,
             table_metadata: self.table.metadata_ref(),
             snapshot_schema: schema,
             case_sensitive: self.case_sensitive,
             predicate: self.filter.map(Arc::new),
             snapshot_bound_predicate,
-            object_cache: self.table.object_cache(),
+            manifest_reader: Arc::new(self.table.manifest_reader()),
             field_ids: Arc::new(field_ids),
             name_mapping,
             partition_filter_cache: Arc::new(PartitionFilterCache::new()),
@@ -734,6 +735,7 @@ impl TableScan {
             .send(DeleteFileContext {
                 manifest_entry: manifest_entry_context.manifest_entry.clone(),
                 partition_spec_id: manifest_entry_context.partition_spec_id,
+                partition_spec: manifest_entry_context.partition_spec.clone(),
             })
             .await?;
 
@@ -1571,6 +1573,59 @@ mod tests {
             assert_eq!(mapping.fields().len(), 1);
             assert_eq!(mapping.fields()[0].field_id(), Some(1));
         }
+    }
+
+    #[tokio::test]
+    async fn test_plan_files_carries_well_defined_split_offsets_from_the_manifest_entry() {
+        let mut fixture = TableTestFixture::new();
+        fixture
+            .setup_manifest_files_with_split_offsets(|file_size| {
+                let file_size = i64::try_from(file_size).unwrap();
+                vec![
+                    Some(vec![4, 100, 200]),
+                    Some(vec![4]),
+                    Some(vec![4, file_size - 1]),
+                    Some(vec![]),
+                    None,
+                    Some(vec![4, file_size]),
+                    Some(vec![4, file_size + 1]),
+                    Some(vec![4, 200, 100]),
+                    Some(vec![4, 4]),
+                    Some(vec![-1, 4]),
+                ]
+            })
+            .await;
+
+        let mut tasks: Vec<_> = fixture
+            .table
+            .scan()
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        tasks.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
+        let file_size = tasks[0].file_size_in_bytes();
+        let split_offsets: Vec<_> = tasks
+            .iter()
+            .map(|task| task.split_offsets().map(<[u64]>::to_vec))
+            .collect();
+
+        assert_eq!(split_offsets, vec![
+            Some(vec![4, 100, 200]),
+            Some(vec![4]),
+            Some(vec![4, file_size - 1]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]);
     }
 
     #[tokio::test]
@@ -3015,6 +3070,7 @@ mod tests {
                 vec![],
             )]))))
             .with_unified_partition_type(Some(unified_partition_type))
+            .with_split_offsets(Some(vec![4, 100]))
             .with_sort_order_id(Some(1))
             .with_sort_order(Some(sort_order))
             .with_column_stats(Some(
@@ -3042,6 +3098,26 @@ mod tests {
             .build()
             .unwrap();
         assert_file_scan_task_serde_round_trip(task);
+    }
+
+    #[test]
+    fn test_file_scan_task_deserialize_rejects_split_offsets_that_are_not_well_defined() {
+        let task = file_scan_task_with_partition(
+            PrimitiveType::Long,
+            Transform::Identity,
+            Literal::long(42),
+        );
+        let mut serialized = serde_json::to_value(&task).unwrap();
+        serialized["split_offsets"] = serde_json::json!([4, 1_048_580]);
+
+        let err = serde_json::from_value::<FileScanTask>(serialized).unwrap_err();
+
+        assert!(
+            err.to_string().contains(
+                "FileScanTask split offsets for data_file_path must be non-empty, strictly ascending, and below the file size 123, got [4, 1048580]"
+            ),
+            "{err}"
+        );
     }
 
     #[test]
@@ -3676,7 +3752,7 @@ mod tests {
         let err = plan_files_with_timeout(&fixture.table)
             .await
             .expect_err("a corrupt manifest must fail the plan");
-        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.to_string().contains(&path), "{err}");
     }
 
@@ -3690,7 +3766,7 @@ mod tests {
         let err = plan_files_with_timeout(&fixture.table)
             .await
             .expect_err("a missing manifest must fail the plan");
-        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.to_string().contains(&path), "{err}");
     }
 
@@ -4525,7 +4601,7 @@ mod tests {
                 .iter()
                 .find(|file| file.content == content)
                 .unwrap();
-            let manifest = context.object_cache.get_manifest(source).await.unwrap();
+            let manifest = context.manifest_reader.read(source).await.unwrap();
             let builder = ManifestWriterBuilder::new(
                 fixture.next_manifest_file(),
                 Some(snapshot.snapshot_id()),
@@ -4639,8 +4715,8 @@ mod tests {
             let context = scan.plan_context.as_ref().unwrap();
             let list = context.get_manifest_list().await.unwrap();
             let manifest = context
-                .object_cache
-                .get_manifest(&list.entries()[0])
+                .manifest_reader
+                .read(&list.entries()[0])
                 .await
                 .unwrap();
             let entry = manifest

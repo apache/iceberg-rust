@@ -17,6 +17,7 @@
 
 //! Catalog API for Apache Iceberg
 
+mod labels;
 pub mod memory;
 mod metadata_location;
 mod session;
@@ -32,6 +33,7 @@ use std::sync::Arc;
 
 use _serde::{deserialize_snapshot, serialize_snapshot};
 use async_trait::async_trait;
+pub use labels::*;
 pub use memory::MemoryCatalog;
 pub use metadata_location::*;
 #[cfg(test)]
@@ -120,6 +122,12 @@ pub trait Catalog: Debug + Sync + Send {
 
     /// Register an existing table to the catalog.
     async fn register_table(&self, table: &TableIdent, metadata_location: String) -> Result<Table>;
+
+    /// Unregister a table without deleting its data or metadata files.
+    ///
+    /// The returned table contains the last committed metadata and its location,
+    /// which can be passed to [`Catalog::register_table`] to register it again.
+    async fn unregister_table(&self, table: &TableIdent) -> Result<Table>;
 
     /// Update a table to the catalog, returning its metadata after the commit.
     async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult>;

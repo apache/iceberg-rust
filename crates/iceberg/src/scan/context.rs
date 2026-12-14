@@ -23,15 +23,15 @@ use futures::{SinkExt, TryFutureExt};
 
 use crate::delete_file_index::DeleteFileIndex;
 use crate::expr::{Bind, BoundPredicate, Predicate};
-use crate::io::object_cache::ObjectCache;
 use crate::scan::{
     BoundPredicates, ColumnStatsColumns, ExpressionEvaluatorCache, FileScanTask,
     FileScanTaskColumnStats, ManifestEvaluatorCache, PartitionFilterCache,
+    split_offsets_are_well_defined,
 };
 use crate::spec::{
-    ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList, NameMapping,
-    PartitionSpecRef, PrimitiveType, SchemaRef, SnapshotRef, SortOrderRef, StructType,
-    TableMetadataRef,
+    DataFile, ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList,
+    ManifestListReader, ManifestReader, NameMapping, PartitionSpecRef, PrimitiveType, SchemaRef,
+    SnapshotRef, SortOrderRef, StructType, TableMetadataRef,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -44,7 +44,7 @@ pub(crate) struct ManifestFileContext {
 
     field_ids: Arc<Vec<i32>>,
     bound_predicates: Option<Arc<BoundPredicates>>,
-    object_cache: Arc<ObjectCache>,
+    manifest_reader: Arc<ManifestReader>,
     snapshot_schema: SchemaRef,
     expression_evaluator_cache: Arc<ExpressionEvaluatorCache>,
     delete_file_index: DeleteFileIndex,
@@ -102,7 +102,7 @@ impl ManifestFileContext {
     /// Fetches the manifest and streams its live entries to the context's channel.
     pub(crate) async fn fetch_manifest_and_stream_manifest_entries(self) -> Result<()> {
         let ManifestFileContext {
-            object_cache,
+            manifest_reader,
             manifest_file,
             bound_predicates,
             snapshot_schema,
@@ -118,7 +118,7 @@ impl ManifestFileContext {
             column_stats_columns,
         } = self;
 
-        let manifest = object_cache.get_manifest(&manifest_file).await?;
+        let manifest = manifest_reader.read(&manifest_file).await?;
 
         // A manifest written under an older schema stores partition values in that
         // schema's (narrower) types. When the current partition type widens the one the
@@ -228,6 +228,9 @@ impl ManifestEntryContext {
             .with_column_stats(self.column_stats_columns.as_deref().map(|columns| {
                 FileScanTaskColumnStats::from_data_file(self.manifest_entry.data_file(), columns)
             }))
+            .with_split_offsets(split_offsets_if_well_defined(
+                self.manifest_entry.data_file(),
+            ))
             .build()
     }
 
@@ -249,6 +252,16 @@ impl ManifestEntryContext {
     }
 }
 
+/// Returns the data file's split offsets, or `None` if they are absent or not well defined.
+fn split_offsets_if_well_defined(data_file: &DataFile) -> Option<Vec<u64>> {
+    let offsets: Vec<u64> = data_file
+        .split_offsets()?
+        .iter()
+        .map(|&offset| u64::try_from(offset).ok())
+        .collect::<Option<_>>()?;
+    split_offsets_are_well_defined(&offsets, data_file.file_size_in_bytes()).then_some(offsets)
+}
+
 /// PlanContext wraps a [`SnapshotRef`] alongside all the other
 /// objects that are required to perform a scan file plan.
 #[derive(Debug)]
@@ -263,7 +276,8 @@ pub(crate) struct PlanContext {
     pub case_sensitive: bool,
     pub predicate: Option<Arc<Predicate>>,
     pub snapshot_bound_predicate: Option<Arc<BoundPredicate>>,
-    pub object_cache: Arc<ObjectCache>,
+    pub manifest_list_reader: ManifestListReader,
+    pub manifest_reader: Arc<ManifestReader>,
     pub field_ids: Arc<Vec<i32>>,
     pub name_mapping: Option<Arc<NameMapping>>,
 
@@ -284,10 +298,7 @@ pub(crate) struct PlanContext {
 
 impl PlanContext {
     pub(crate) async fn get_manifest_list(&self) -> Result<Arc<ManifestList>> {
-        self.object_cache
-            .as_ref()
-            .get_manifest_list(&self.snapshot, &self.table_metadata)
-            .await
+        self.manifest_list_reader.load().await
     }
 
     /// Returns the partition filter for a manifest. See [`PartitionFilterCache::get`] for the
@@ -407,7 +418,7 @@ impl PlanContext {
             manifest_file: manifest_file.clone(),
             bound_predicates,
             sender,
-            object_cache: self.object_cache.clone(),
+            manifest_reader: self.manifest_reader.clone(),
             snapshot_schema: self.snapshot_schema.clone(),
             field_ids: self.field_ids.clone(),
             expression_evaluator_cache: self.expression_evaluator_cache.clone(),
