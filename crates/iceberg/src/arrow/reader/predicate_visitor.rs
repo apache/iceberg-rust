@@ -1079,6 +1079,29 @@ mod tests {
     }
 
     #[test]
+    fn test_missing_float_column_nan_predicates() {
+        let schema = table_schema_simple();
+        for (predicate, expected) in [
+            (Reference::new("qux").is_nan(), false),
+            (Reference::new("qux").is_not_nan(), true),
+        ] {
+            let batch = RecordBatch::try_from_iter([(
+                "bar",
+                Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            )])
+            .unwrap();
+            let result = apply_predicate_to_batch(
+                predicate.clone(),
+                schema.clone(),
+                "message schema { required int32 bar = 2; }",
+                batch,
+            )
+            .unwrap();
+            assert_eq!(result, constant_bool_array(expected, 2), "{predicate}");
+        }
+    }
+
+    #[test]
     fn test_predicate_converter_nan() {
         use arrow_array::Float32Array;
 
