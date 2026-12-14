@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 
+use crate::Result;
 use crate::metadata_columns::{
     RESERVED_FIELD_ID_DELETE_FILE_PATH, RESERVED_FIELD_ID_DELETE_FILE_POS,
 };
@@ -102,28 +103,24 @@ impl MetricsModes {
     /// resolving the column names against `schema`. Like Java's `MetricsConfig`, an invalid
     /// mode is ignored with a warning (the default stays `full`, a column keeps the default
     /// mode) and a column name that is not in the schema is ignored.
-    pub(crate) fn new(table_props: &TableProperties<'_>, schema: &Schema) -> Self {
-        let properties = table_props.raw();
+    pub(crate) fn new(table_props: &TableProperties<'_>, schema: &Schema) -> Result<Self> {
+        let (default, columns) = table_props.metrics_mode_properties()?;
         let mut modes = Self::default();
-        if let Some(mode) = properties
-            .get(TableProperties::PROPERTY_METRICS_DEFAULT)
+        if let Some(mode) = default
+            .as_deref()
             .and_then(|value| Self::parse_or_warn(value, "default"))
         {
             modes.default_mode = mode;
         }
-        for (key, value) in properties {
-            let Some(column) = key.strip_prefix(TableProperties::PROPERTY_METRICS_COLUMN_PREFIX)
-            else {
+        for (column, value) in columns {
+            let Some(mode) = Self::parse_or_warn(&value, &format!("column {column}")) else {
                 continue;
             };
-            let Some(mode) = Self::parse_or_warn(value, &format!("column {column}")) else {
-                continue;
-            };
-            if let Some(field_id) = schema.field_id_by_name(column) {
+            if let Some(field_id) = schema.field_id_by_name(&column) {
                 modes.column_modes.insert(field_id, mode);
             }
         }
-        modes
+        Ok(modes)
     }
 
     fn parse_or_warn(value: &str, what: &str) -> Option<MetricsMode> {
@@ -165,7 +162,7 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        MetricsModes::new(&TableProperties::new(&properties), &schema())
+        MetricsModes::new(&TableProperties::new(&properties), &schema()).unwrap()
     }
 
     #[test]

@@ -126,7 +126,7 @@ impl ParquetWriterBuilder {
             .set_data_page_row_count_limit(table_props.parquet_page_row_limit()?)
             .set_dictionary_page_size_limit(table_props.parquet_dict_size_bytes()?)
             .build();
-        let metrics_modes = MetricsModes::new(table_props, &schema);
+        let metrics_modes = MetricsModes::new(table_props, &schema)?;
         let mut builder = Self::new_with_match_mode(props, schema, FieldMatchMode::Id);
         builder.metrics_modes = metrics_modes;
         Ok(builder)
@@ -204,13 +204,22 @@ impl FileWriterBuilder for ParquetWriterBuilder {
             metrics_modes = MetricsModes::for_position_delete();
         }
         let writer_properties = resolve_writer_properties(props, key_metadata.as_ref())?;
+        let excluded_field_ids = self
+            .schema
+            .field_id_to_fields()
+            .keys()
+            .copied()
+            .filter(|field_id| !metrics_modes.mode(*field_id).has_counts())
+            .collect();
+        let nan_value_count_visitor = NanValueCountVisitor::new_with_match_mode(self.match_mode)
+            .with_excluded_field_ids(excluded_field_ids);
         Ok(ParquetWriter {
             schema: self.schema.clone(),
             inner_writer: None,
             writer_properties,
             current_row_num: 0,
             output_file,
-            nan_value_count_visitor: NanValueCountVisitor::new_with_match_mode(self.match_mode),
+            nan_value_count_visitor,
             key_metadata,
             metrics_modes,
         })
@@ -574,7 +583,7 @@ impl ParquetWriter {
         let metrics_modes = MetricsModes::new(
             &TableProperties::new(table_metadata.properties()),
             table_metadata.current_schema(),
-        );
+        )?;
 
         for file_path in file_paths {
             let input_file = file_io.new_input(&file_path)?;
@@ -669,10 +678,11 @@ impl ParquetWriter {
             None => None,
         };
 
-        let nan_value_counts: HashMap<i32, u64> = nan_value_counts
-            .into_iter()
-            .filter(|(field_id, _)| metrics_modes.mode(*field_id).has_counts())
-            .collect();
+        debug_assert!(
+            nan_value_counts
+                .keys()
+                .all(|field_id| metrics_modes.mode(*field_id).has_counts())
+        );
 
         let mut builder = DataFileBuilder::default();
         builder
@@ -1252,6 +1262,14 @@ mod tests {
             ),
             (
                 vec![
+                    ("write.metadata.metrics.default", "counts"),
+                    ("write.metadata.metrics.column.data", "none"),
+                ],
+                vec![1, 3],
+                vec![],
+            ),
+            (
+                vec![
                     ("write.metadata.metrics.default", "truncate(16)"),
                     ("write.metadata.metrics.column.name", "none"),
                 ],
@@ -1298,6 +1316,15 @@ mod tests {
             .build(output_file)
             .await?;
             pw.write(&to_write).await?;
+            let expected_nan_counts = if counted.contains(&2) {
+                HashMap::from([(2, 1)])
+            } else {
+                HashMap::new()
+            };
+            assert_eq!(
+                pw.nan_value_count_visitor.nan_value_counts, expected_nan_counts,
+                "{properties:?}"
+            );
             let data_file = pw
                 .close()
                 .await?
@@ -1342,12 +1369,8 @@ mod tests {
                 "{properties:?}"
             );
             assert_eq!(
-                keys(data_file.nan_value_counts().keys().collect()),
-                counted
-                    .iter()
-                    .copied()
-                    .filter(|id| *id == 2)
-                    .collect::<Vec<_>>(),
+                data_file.nan_value_counts(),
+                &expected_nan_counts,
                 "{properties:?}"
             );
         }
@@ -2383,6 +2406,12 @@ mod tests {
             struct_nested_float_field_col,
         ])
         .unwrap();
+        let schema = Arc::new(to_write.schema().as_ref().try_into().unwrap());
+        let mut filtered_visitor = NanValueCountVisitor::new()
+            .with_excluded_field_ids(std::collections::HashSet::from([7]));
+        filtered_visitor.compute(schema, to_write.clone())?;
+        assert_eq!(filtered_visitor.nan_value_counts, HashMap::from([(4, 1)]));
+
         let output_file = file_io.new_output(
             location_gen.generate_location(None, &file_name_gen.generate_file_name()),
         )?;

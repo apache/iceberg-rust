@@ -338,6 +338,10 @@ pub struct TableProperties {
         getter
     )]
     metadata_delete_after_commit_enabled: bool,
+    #[property(key = Self::PROPERTY_METRICS_DEFAULT, default = None)]
+    raw_metrics_default: Option<String>,
+    #[property(prefix = Self::PROPERTY_METRICS_COLUMN_PREFIX)]
+    raw_metrics_columns: HashMap<String, String>,
     /// The table's default name mapping, used to assign field ids when reading data files
     /// that carry no field id metadata. `None` if `schema.name-mapping.default` is not set.
     #[property(
@@ -356,9 +360,10 @@ impl TableProperties<'_> {
     pub(crate) const PROPERTY_METRICS_COLUMN_PREFIX: &'static str =
         "write.metadata.metrics.column.";
 
-    /// The raw, unparsed properties.
-    pub(crate) fn raw(&self) -> &HashMap<String, String> {
-        self.properties
+    pub(crate) fn metrics_mode_properties(
+        &self,
+    ) -> Result<(Option<String>, HashMap<String, String>)> {
+        Ok((self.raw_metrics_default()?, self.raw_metrics_columns()?))
     }
 
     /// Reserved table property for table format version.
