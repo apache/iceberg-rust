@@ -3297,7 +3297,6 @@ mod tests {
     #[test]
     fn test_min_max_aggregator_truncated_fixed_drops_bounds() {
         let schema = fixed_and_string_schema();
-        let mut min_max_agg = MinMaxColAggregator::new(schema.clone());
         let create_statistics = |min: Vec<u8>, max: Vec<u8>, max_is_exact: bool| {
             column_chunk(
                 &schema,
@@ -3316,16 +3315,19 @@ mod tests {
                 1,
             )
         };
-        min_max_agg
-            .update(1, &create_statistics(vec![0; 64], vec![1; 64], false))
-            .unwrap();
+        let truncated = create_statistics(vec![0; 64], vec![1; 64], false);
         let mut exact_max = vec![0xFF; 64];
         exact_max.push(1);
-        min_max_agg
-            .update(1, &create_statistics(vec![0xFF; 64], exact_max, true))
-            .unwrap();
+        let exact = create_statistics(vec![0xFF; 64], exact_max, true);
 
-        assert_eq!(min_max_agg.produce(), (HashMap::new(), HashMap::new()));
+        // The bounds stay unknown whichever row group comes first.
+        for row_groups in [[&truncated, &exact], [&exact, &truncated]] {
+            let mut min_max_agg = MinMaxColAggregator::new(schema.clone());
+            for row_group in row_groups {
+                min_max_agg.update(1, row_group).unwrap();
+            }
+            assert_eq!(min_max_agg.produce(), (HashMap::new(), HashMap::new()));
+        }
     }
 
     #[test]
