@@ -1336,7 +1336,10 @@ mod tests {
             .add_data_files(vec![data_file(&s0, "test/a.parquet", 1)])
             .apply(tx)
             .unwrap();
-        let result = tx.commit(&catalog).await;
+        let (result, cleanup) = tx.commit_and_spawn_cleanup(&catalog).await;
+        if let Some(cleanup) = cleanup {
+            cleanup.await.unwrap();
+        }
 
         let manifest_lists = manifest_lists.lock().unwrap().clone();
         let catalog_table = current.lock().unwrap().clone();

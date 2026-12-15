@@ -80,7 +80,9 @@ pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
-use crate::{Catalog, Error, ErrorKind, Labels, TableCommit, TableRequirement, TableUpdate};
+use crate::{
+    Catalog, Error, ErrorKind, JoinHandle, Labels, TableCommit, TableRequirement, TableUpdate,
+};
 
 /// Table transaction.
 pub struct Transaction {
@@ -216,23 +218,39 @@ impl Transaction {
     /// commit: such an attempt is not retried, and if it failed, nothing is
     /// deleted. The error returned is the last attempt's, unchanged, so it
     /// may be retryable even then.
+    ///
+    /// The deletes run in the background on the table's IO runtime. When
+    /// `commit` returns they may not have finished, and they may never run
+    /// if the runtime shuts down.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
+        self.commit_and_spawn_cleanup(catalog).await.0
+    }
+
+    /// Commits, then spawns the cleanup and returns its handle, if any.
+    async fn commit_and_spawn_cleanup(
+        self,
+        catalog: &dyn Catalog,
+    ) -> (Result<Table>, Option<JoinHandle<()>>) {
         if self.table.readonly() {
-            return Err(Error::new(
+            let error = Error::new(
                 ErrorKind::PreconditionFailed,
                 "Cannot modify a read-only table",
             )
-            .with_context("table", self.table.identifier().to_string()));
+            .with_context("table", self.table.identifier().to_string());
+            return (Err(error), None);
         }
 
         if self.actions.is_empty() {
             // nothing to commit
-            return Ok(self.table);
+            return (Ok(self.table), None);
         }
 
         let table_props = self.table.metadata().table_properties();
 
-        let backoff = Self::build_backoff(table_props)?;
+        let backoff = match Self::build_backoff(table_props) {
+            Ok(backoff) => backoff,
+            Err(error) => return (Err(error), None),
+        };
         let tx = self;
 
         let (tx, result) = (|mut tx: Transaction| async {
@@ -246,14 +264,19 @@ impl Transaction {
         .await;
 
         let (status, table) = match &result {
-            Ok(committed) => (CommitStatus::Committed, committed),
-            Err(e) => (e.status, &tx.table),
+            Ok(committed) => (CommitStatus::Committed, committed.clone()),
+            Err(e) => (e.status, tx.table),
         };
-        for entry in tx.actions {
-            entry.cleanup(table, status).await;
-        }
+        let cleanup = (status != CommitStatus::Unknown).then(|| {
+            let actions = tx.actions;
+            table.runtime().io().clone().spawn(async move {
+                for entry in actions {
+                    entry.cleanup(&table, status).await;
+                }
+            })
+        });
 
-        result.map_err(|e| e.error)
+        (result.map_err(|e| e.error), cleanup)
     }
 
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
