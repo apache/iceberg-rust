@@ -15,13 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
-use hive_metastore::{Database, PrincipalType, SerDeInfo, StorageDescriptor};
+use hive_metastore::model::{Database, PrincipalType, SerDeInfo, StorageDescriptor, Table};
 use iceberg::spec::Schema;
 use iceberg::{Error, ErrorKind, Namespace, NamespaceIdent, Result};
-use pilota::{AHashMap, FastStr};
 
 use crate::schema::HiveSchemaBuilder;
 
@@ -53,106 +52,117 @@ const INPUT_FORMAT: &str = "org.apache.hadoop.mapred.FileInputFormat";
 const OUTPUT_FORMAT: &str = "org.apache.hadoop.mapred.FileOutputFormat";
 
 /// Returns a `Namespace` by extracting database name and properties
-/// from `hive_metastore::hms::Database`
+/// from `hive_metastore::model::Database`
 pub(crate) fn convert_to_namespace(database: &Database) -> Result<Namespace> {
     let mut properties = HashMap::new();
 
-    let name = database
-        .name
-        .as_ref()
-        .ok_or_else(|| Error::new(ErrorKind::DataInvalid, "Database name must be specified"))?
-        .to_string();
+    let name = &database.name;
+    if name.is_empty() {
+        return Err(Error::new(
+            ErrorKind::DataInvalid,
+            "Database name must be specified",
+        ));
+    }
 
     if let Some(description) = &database.description {
-        properties.insert(COMMENT.to_string(), description.to_string());
+        properties.insert(COMMENT.to_string(), description.clone());
     };
 
     if let Some(location) = &database.location_uri {
-        properties.insert(LOCATION.to_string(), location.to_string());
+        properties.insert(LOCATION.to_string(), location.clone());
     };
 
     if let Some(owner) = &database.owner_name {
-        properties.insert(HMS_DB_OWNER.to_string(), owner.to_string());
+        properties.insert(HMS_DB_OWNER.to_string(), owner.clone());
     };
 
     if let Some(owner_type) = database.owner_type {
-        let value = if owner_type == PrincipalType::USER {
-            "User"
-        } else if owner_type == PrincipalType::GROUP {
-            "Group"
-        } else if owner_type == PrincipalType::ROLE {
-            "Role"
-        } else {
-            unreachable!("Invalid owner type")
+        let value = match owner_type {
+            PrincipalType::USER => Some("User"),
+            PrincipalType::GROUP => Some("Group"),
+            PrincipalType::ROLE => Some("Role"),
+            _ => None,
         };
-
-        properties.insert(HMS_DB_OWNER_TYPE.to_string(), value.to_string());
+        if let Some(value) = value {
+            properties.insert(HMS_DB_OWNER_TYPE.to_string(), value.to_string());
+        }
     };
 
-    if let Some(params) = &database.parameters {
-        params.iter().for_each(|(k, v)| {
-            properties.insert(k.clone().into(), v.clone().into());
-        });
-    };
+    for (key, value) in database.parameters.iter() {
+        properties.insert(key.clone(), value.clone());
+    }
 
     Ok(Namespace::with_properties(
-        NamespaceIdent::new(name),
+        NamespaceIdent::new(name.clone()),
         properties,
     ))
 }
 
-/// Converts name and properties into `hive_metastore::hms::Database`
+/// Converts name and properties into `hive_metastore::model::Database`
 /// after validating the `namespace` and `owner-settings`.
 pub(crate) fn convert_to_database(
     namespace: &NamespaceIdent,
     properties: &HashMap<String, String>,
 ) -> Result<Database> {
     let name = validate_namespace(namespace)?;
+    let mut database = Database::builder(name).build();
+    apply_database_properties(&mut database, properties)?;
+    Ok(database)
+}
+
+/// Applies a full namespace property set to a database read from HMS.
+///
+/// `Catalog::update_namespace` receives the complete set of namespace
+/// properties, so the database parameter map is replaced rather than merged:
+/// custom properties the caller removed must not survive the write. Fields
+/// that Iceberg does not manage keep the values returned by HMS, including
+/// fields this client does not model.
+///
+/// Hive only applies `description` and `location_uri` when they are non-blank
+/// and replaces `owner_name` and the parameter map unconditionally, so fields
+/// missing from the property set keep the read-back values, except that a
+/// missing owner is restored to the default owner used for creation.
+pub(crate) fn apply_database_properties(
+    database: &mut Database,
+    properties: &HashMap<String, String>,
+) -> Result<()> {
     validate_owner_settings(properties)?;
 
-    let mut db = Database::default();
-    let mut parameters = AHashMap::new();
+    database.parameters.clear();
 
-    db.name = Some(name.into());
-
-    for (k, v) in properties {
-        match k.as_str() {
-            COMMENT => db.description = Some(v.clone().into()),
-            LOCATION => db.location_uri = Some(format_location_uri(v.clone()).into()),
-            HMS_DB_OWNER => db.owner_name = Some(v.clone().into()),
+    for (key, value) in properties {
+        match key.as_str() {
+            COMMENT => database.description = Some(value.clone()),
+            LOCATION => database.location_uri = Some(format_location_uri(value.clone())),
+            HMS_DB_OWNER => database.owner_name = Some(value.clone()),
             HMS_DB_OWNER_TYPE => {
-                let owner_type = match v.to_lowercase().as_str() {
+                let owner_type = match value.to_lowercase().as_str() {
                     "user" => PrincipalType::USER,
                     "group" => PrincipalType::GROUP,
                     "role" => PrincipalType::ROLE,
                     _ => {
                         return Err(Error::new(
                             ErrorKind::DataInvalid,
-                            format!("Invalid value for setting 'owner_type': {v}"),
+                            format!("Invalid value for setting 'owner_type': {value}"),
                         ));
                     }
                 };
-                db.owner_type = Some(owner_type);
+                database.owner_type = Some(owner_type);
             }
             _ => {
-                parameters.insert(
-                    FastStr::from_string(k.clone()),
-                    FastStr::from_string(v.clone()),
-                );
+                database.parameters.insert(key.clone(), value.clone());
             }
         }
     }
 
-    db.parameters = Some(parameters);
-
-    // Set default owner, if none provided
+    // Set default owner, if none provided.
     // https://github.com/apache/iceberg/blob/main/hive-metastore/src/main/java/org/apache/iceberg/hive/HiveHadoopUtil.java#L44
-    if db.owner_name.is_none() {
-        db.owner_name = Some(HMS_DEFAULT_DB_OWNER.into());
-        db.owner_type = Some(PrincipalType::USER);
+    if !properties.contains_key(HMS_DB_OWNER) {
+        database.owner_name = Some(HMS_DEFAULT_DB_OWNER.to_string());
+        database.owner_type = Some(PrincipalType::USER);
     }
 
-    Ok(db)
+    Ok(())
 }
 
 pub(crate) fn convert_to_hive_table(
@@ -162,48 +172,39 @@ pub(crate) fn convert_to_hive_table(
     location: String,
     metadata_location: String,
     properties: &HashMap<String, String>,
-) -> Result<hive_metastore::Table> {
-    let serde_info = SerDeInfo {
-        serialization_lib: Some(SERIALIZATION_LIB.into()),
-        ..Default::default()
-    };
+) -> Result<Table> {
+    let serde_info = SerDeInfo::with_serialization_lib(SERIALIZATION_LIB);
 
     let hive_schema = HiveSchemaBuilder::from_iceberg(schema)?.build();
 
-    let storage_descriptor = StorageDescriptor {
-        location: Some(location.into()),
-        cols: Some(hive_schema),
-        input_format: Some(INPUT_FORMAT.into()),
-        output_format: Some(OUTPUT_FORMAT.into()),
-        serde_info: Some(serde_info),
-        ..Default::default()
-    };
+    let storage_descriptor = StorageDescriptor::builder()
+        .location(location)
+        .columns(hive_schema)
+        .input_format(INPUT_FORMAT)
+        .output_format(OUTPUT_FORMAT)
+        .serde_info(serde_info)
+        .build();
 
-    let parameters = AHashMap::from([
-        (FastStr::from(EXTERNAL), FastStr::from("TRUE")),
-        (FastStr::from(TABLE_TYPE), FastStr::from("ICEBERG")),
-        (
-            FastStr::from(METADATA_LOCATION),
-            FastStr::from(metadata_location),
-        ),
+    let parameters = BTreeMap::from([
+        (EXTERNAL.to_string(), "TRUE".to_string()),
+        (TABLE_TYPE.to_string(), "ICEBERG".to_string()),
+        (METADATA_LOCATION.to_string(), metadata_location),
     ]);
 
     let current_time_ms = get_current_time()?;
     let owner = properties
         .get(OWNER)
-        .map_or(HMS_DEFAULT_DB_OWNER.to_string(), |v| v.into());
+        .cloned()
+        .unwrap_or_else(|| HMS_DEFAULT_DB_OWNER.to_string());
 
-    Ok(hive_metastore::Table {
-        table_name: Some(table_name.into()),
-        db_name: Some(db_name.into()),
-        table_type: Some(EXTERNAL_TABLE.into()),
-        owner: Some(owner.into()),
-        create_time: Some(current_time_ms),
-        last_access_time: Some(current_time_ms),
-        sd: Some(storage_descriptor),
-        parameters: Some(parameters),
-        ..Default::default()
-    })
+    Ok(Table::builder(db_name, table_name)
+        .table_type(EXTERNAL_TABLE)
+        .owner(owner)
+        .create_time(current_time_ms)
+        .last_access_time(current_time_ms)
+        .sd(storage_descriptor)
+        .parameters(parameters)
+        .build())
 }
 
 /// Checks if provided `NamespaceIdent` is valid.
@@ -247,27 +248,28 @@ pub(crate) fn get_default_table_location(
     format!("{}/{}", location, table_name.as_ref())
 }
 
-/// Get metadata location from `HiveTable` parameters
-pub(crate) fn get_metadata_location(
-    parameters: &Option<AHashMap<FastStr, FastStr>>,
-) -> Result<String> {
-    match parameters {
-        Some(properties) => match properties.get(METADATA_LOCATION) {
-            Some(location) => Ok(location.to_string()),
-            None => Err(Error::new(
-                ErrorKind::DataInvalid,
-                format!("No '{METADATA_LOCATION}' set on table"),
-            )),
-        },
+/// Get metadata location from `Table` parameters
+pub(crate) fn get_metadata_location(parameters: &BTreeMap<String, String>) -> Result<String> {
+    match parameters.get(METADATA_LOCATION) {
+        Some(location) => Ok(location.clone()),
         None => Err(Error::new(
             ErrorKind::DataInvalid,
-            "No 'parameters' set on table. Location of metadata is undefined",
+            format!("No '{METADATA_LOCATION}' set on table"),
         )),
     }
 }
 
-/// Formats location_uri by e.g. removing trailing slashes.
+/// Normalizes a location for storage in HMS.
+///
+/// Values that start with a URI scheme, such as `s3a://warehouse/hive` or
+/// `file:/tmp/db`, are preserved byte-for-byte so a namespace location read
+/// from HMS round-trips unchanged through a full property update. Bare paths
+/// keep the historical `/`-prefixed form.
 fn format_location_uri(location: String) -> String {
+    if has_uri_scheme(&location) {
+        return location;
+    }
+
     let mut location = location;
 
     if !location.starts_with('/') {
@@ -279,6 +281,22 @@ fn format_location_uri(location: String) -> String {
     }
 
     location
+}
+
+/// Returns whether `location` starts with a URI scheme, as defined by RFC 3986.
+fn has_uri_scheme(location: &str) -> bool {
+    let Some((scheme, _)) = location.split_once(':') else {
+        return false;
+    };
+
+    let mut characters = scheme.chars();
+    match characters.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+
+    characters
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.'))
 }
 
 /// Checks if `owner-settings` are valid.
@@ -312,28 +330,22 @@ fn get_current_time() -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use iceberg::spec::{NestedField, PrimitiveType, TableMetadataBuilder, Type};
-    use iceberg::{MetadataLocation, Namespace, NamespaceIdent, TableCreation};
+    use iceberg::{MetadataLocation, TableCreation};
 
     use super::*;
 
     #[test]
     fn test_get_metadata_location() -> Result<()> {
-        let params_valid = Some(AHashMap::from([(
-            FastStr::new(METADATA_LOCATION),
-            FastStr::new("my_location"),
-        )]));
-        let params_missing_key = Some(AHashMap::from([(
-            FastStr::new("not_here"),
-            FastStr::new("my_location"),
-        )]));
+        let params_valid =
+            BTreeMap::from([(METADATA_LOCATION.to_string(), "my_location".to_string())]);
+        let params_missing_key =
+            BTreeMap::from([("not_here".to_string(), "my_location".to_string())]);
 
         let result_valid = get_metadata_location(&params_valid)?;
         let result_missing_key = get_metadata_location(&params_missing_key);
-        let result_no_params = get_metadata_location(&None);
 
         assert_eq!(result_valid, "my_location");
         assert!(result_missing_key.is_err());
-        assert!(result_no_params.is_err());
 
         Ok(())
     }
@@ -372,27 +384,23 @@ mod tests {
             &properties,
         )?;
 
-        let serde_info = SerDeInfo {
-            serialization_lib: Some(SERIALIZATION_LIB.into()),
-            ..Default::default()
-        };
+        let serde_info = SerDeInfo::with_serialization_lib(SERIALIZATION_LIB);
 
         let hive_schema = HiveSchemaBuilder::from_iceberg(&schema)?.build();
 
-        let sd = StorageDescriptor {
-            location: Some(location.into()),
-            cols: Some(hive_schema),
-            input_format: Some(INPUT_FORMAT.into()),
-            output_format: Some(OUTPUT_FORMAT.into()),
-            serde_info: Some(serde_info),
-            ..Default::default()
-        };
+        let sd = StorageDescriptor::builder()
+            .location(location)
+            .columns(hive_schema)
+            .input_format(INPUT_FORMAT)
+            .output_format(OUTPUT_FORMAT)
+            .serde_info(serde_info)
+            .build();
 
-        assert_eq!(result.db_name, Some(db_name.into()));
-        assert_eq!(result.table_name, Some(table_name.into()));
-        assert_eq!(result.table_type, Some(EXTERNAL_TABLE.into()));
-        assert_eq!(result.owner, Some(HMS_DEFAULT_DB_OWNER.into()));
-        assert_eq!(result.sd, Some(sd));
+        assert_eq!(result.db_name, db_name);
+        assert_eq!(result.table_name, table_name);
+        assert_eq!(result.table_type, EXTERNAL_TABLE);
+        assert_eq!(result.owner, HMS_DEFAULT_DB_OWNER);
+        assert_eq!(result.sd, sd);
 
         Ok(())
     }
@@ -472,14 +480,12 @@ mod tests {
 
         let db = convert_to_database(&ns, &properties)?;
 
-        assert_eq!(db.name, Some(FastStr::from("my_namespace")));
-        assert_eq!(db.description, Some(FastStr::from("my_description")));
-        assert_eq!(db.owner_name, Some(FastStr::from("apache")));
+        assert_eq!(db.name, "my_namespace");
+        assert_eq!(db.description, Some("my_description".to_string()));
+        assert_eq!(db.owner_name, Some("apache".to_string()));
         assert_eq!(db.owner_type, Some(PrincipalType::USER));
 
-        if let Some(params) = db.parameters {
-            assert_eq!(params.get("key1"), Some(&FastStr::from("value1")));
-        }
+        assert_eq!(db.parameters.get("key1"), Some(&"value1".to_string()));
 
         Ok(())
     }
@@ -491,11 +497,89 @@ mod tests {
 
         let db = convert_to_database(&ns, &properties)?;
 
-        assert_eq!(db.name, Some(FastStr::from("my_namespace")));
-        assert_eq!(db.owner_name, Some(FastStr::from(HMS_DEFAULT_DB_OWNER)));
+        assert_eq!(db.name, "my_namespace");
+        assert_eq!(db.owner_name, Some(HMS_DEFAULT_DB_OWNER.to_string()));
         assert_eq!(db.owner_type, Some(PrincipalType::USER));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_apply_database_properties_replaces_parameters() -> Result<()> {
+        let mut db = Database::builder("my_namespace")
+            .description("original description")
+            .location_uri("s3a://warehouse/my_namespace")
+            .owner_name("apache")
+            .owner_type(PrincipalType::ROLE)
+            .parameter("keep", "me")
+            .build();
+
+        // `update_namespace` receives the full property set, so the parameter
+        // map is replaced instead of merged.
+        let properties = HashMap::from([("changed".to_string(), "yes".to_string())]);
+        apply_database_properties(&mut db, &properties)?;
+
+        assert_eq!(db.description, Some("original description".to_string()));
+        assert_eq!(
+            db.location_uri,
+            Some("s3a://warehouse/my_namespace".to_string())
+        );
+        assert_eq!(db.parameters.get("changed"), Some(&"yes".to_string()));
+        assert!(!db.parameters.contains_key("keep"));
+
+        // A missing owner is restored to the default owner used for creation.
+        assert_eq!(db.owner_name, Some(HMS_DEFAULT_DB_OWNER.to_string()));
+        assert_eq!(db.owner_type, Some(PrincipalType::USER));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_apply_database_properties_updates_reserved_fields() -> Result<()> {
+        let mut db = Database::builder("my_namespace")
+            .description("old comment")
+            .location_uri("file:/tmp/my_namespace")
+            .owner_name("apache")
+            .owner_type(PrincipalType::ROLE)
+            .build();
+
+        let properties = HashMap::from([
+            (COMMENT.to_string(), "new comment".to_string()),
+            (LOCATION.to_string(), "file:/tmp/other".to_string()),
+            (HMS_DB_OWNER.to_string(), "public".to_string()),
+            (HMS_DB_OWNER_TYPE.to_string(), "group".to_string()),
+            ("custom".to_string(), "value".to_string()),
+        ]);
+        apply_database_properties(&mut db, &properties)?;
+
+        assert_eq!(db.description, Some("new comment".to_string()));
+        assert_eq!(db.location_uri, Some("file:/tmp/other".to_string()));
+        assert_eq!(db.owner_name, Some("public".to_string()));
+        assert_eq!(db.owner_type, Some(PrincipalType::GROUP));
+        assert_eq!(db.parameters.get("custom"), Some(&"value".to_string()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_format_location_uri_preserves_qualified_uris() {
+        assert_eq!(
+            format_location_uri("s3a://warehouse/hive/db".to_string()),
+            "s3a://warehouse/hive/db"
+        );
+        // Hadoop paths can use a single slash after the scheme.
+        assert_eq!(
+            format_location_uri("file:/tmp/db".to_string()),
+            "file:/tmp/db"
+        );
+        assert_eq!(
+            format_location_uri("/already/absolute".to_string()),
+            "/already/absolute"
+        );
+        assert_eq!(
+            format_location_uri("relative/path/".to_string()),
+            "/relative/path"
+        );
     }
 
     #[test]
