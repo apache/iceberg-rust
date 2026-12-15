@@ -1562,6 +1562,48 @@ fn test_pre_epoch_timestamptz_formatting() {
 
 #[test]
 fn test_display_outside_chrono_range() {
+    // The first and last values chrono can represent, and one past each.
+    for (datum, expected) in [
+        (Datum::date(95_026_236), "+262142-12-31"),
+        (Datum::date(95_026_237), "95026237 days since epoch"),
+        (Datum::date(-96_465_292), "-262143-01-01"),
+        (Datum::date(-96_465_293), "-96465293 days since epoch"),
+        (
+            Datum::timestamp_micros(8_210_266_876_799_999_999),
+            "+262142-12-31 23:59:59.999999",
+        ),
+        (
+            Datum::timestamp_micros(8_210_266_876_800_000_000),
+            "8210266876800000000 microseconds since epoch",
+        ),
+        (
+            Datum::timestamp_micros(-8_334_601_228_800_000_000),
+            "-262143-01-01 00:00:00",
+        ),
+        (
+            Datum::timestamp_micros(-8_334_601_228_800_000_001),
+            "-8334601228800000001 microseconds since epoch",
+        ),
+        (
+            Datum::timestamptz_micros(8_210_266_876_799_999_999),
+            "+262142-12-31 23:59:59.999999 UTC",
+        ),
+        (
+            Datum::timestamptz_micros(8_210_266_876_800_000_000),
+            "8210266876800000000 microseconds since epoch UTC",
+        ),
+        (
+            Datum::timestamptz_micros(-8_334_601_228_800_000_000),
+            "-262143-01-01 00:00:00 UTC",
+        ),
+        (
+            Datum::timestamptz_micros(-8_334_601_228_800_000_001),
+            "-8334601228800000001 microseconds since epoch UTC",
+        ),
+    ] {
+        assert_eq!(datum.to_string(), expected);
+    }
+
     assert_eq!(
         Datum::date(106_751_991).to_string(),
         "106751991 days since epoch"
