@@ -1,4 +1,4 @@
-<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/iceberg/src/transaction/mod.rs`."><title>mod.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-17e0aaed.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="iceberg" data-themes="" data-resource-suffix="" data-rustdoc-version="1.97.0-nightly (e8e4541ff 2026-04-15)" data-channel="nightly" data-search-js="search-b5634cc7.js" data-stringdex-js="stringdex-2da4960a.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-5013f961.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-f7c3ffd8.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">iceberg/transaction/</div>mod.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="comment">// Licensed to the Apache Software Foundation (ASF) under one
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/iceberg/src/transaction/mod.rs`."><title>mod.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-17e0aaed.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="iceberg" data-themes="" data-resource-suffix="" data-rustdoc-version="1.97.0-nightly (e8e4541ff 2026-04-15)" data-channel="nightly" data-search-js="search-b5634cc7.js" data-stringdex-js="stringdex-2da4960a.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-5013f961.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-f7c3ffd8.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">iceberg/transaction/</div>mod.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-4"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="comment">// Licensed to the Apache Software Foundation (ASF) under one
 <a href=#2 id=2 data-nosnippet>2</a>// or more contributor license agreements.  See the NOTICE file
 <a href=#3 id=3 data-nosnippet>3</a>// distributed with this work for additional information
 <a href=#4 id=4 data-nosnippet>4</a>// regarding copyright ownership.  The ASF licenses this file
@@ -927,71 +927,107 @@
 <a href=#927 id=927 data-nosnippet>927</a>    <span class="kw">use </span><span class="kw">crate</span>::spec::{
 <a href=#928 id=928 data-nosnippet>928</a>        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, Struct,
 <a href=#929 id=929 data-nosnippet>929</a>    };
-<a href=#930 id=930 data-nosnippet>930</a>    <span class="kw">use </span><span class="kw">crate</span>::transaction::tests::make_v3_minimal_table_in_catalog;
-<a href=#931 id=931 data-nosnippet>931</a>    <span class="kw">use </span><span class="kw">crate</span>::transaction::{ApplyTransactionAction, Transaction};
-<a href=#932 id=932 data-nosnippet>932</a>
-<a href=#933 id=933 data-nosnippet>933</a>    <span class="attr">#[tokio::test]
-<a href=#934 id=934 data-nosnippet>934</a>    </span><span class="kw">async fn </span>test_fast_append_with_row_lineage() {
-<a href=#935 id=935 data-nosnippet>935</a>        <span class="comment">// Helper function to create a data file with specified number of rows
-<a href=#936 id=936 data-nosnippet>936</a>        </span><span class="kw">fn </span>file_with_rows(record_count: u64) -&gt; DataFile {
-<a href=#937 id=937 data-nosnippet>937</a>            DataFileBuilder::default()
-<a href=#938 id=938 data-nosnippet>938</a>                .content(DataContentType::Data)
-<a href=#939 id=939 data-nosnippet>939</a>                .file_path(<span class="macro">format!</span>(<span class="string">"test/{record_count}.parquet"</span>))
-<a href=#940 id=940 data-nosnippet>940</a>                .file_format(DataFileFormat::Parquet)
-<a href=#941 id=941 data-nosnippet>941</a>                .file_size_in_bytes(<span class="number">100</span>)
-<a href=#942 id=942 data-nosnippet>942</a>                .record_count(record_count)
-<a href=#943 id=943 data-nosnippet>943</a>                .partition(Struct::from_iter([<span class="prelude-val">Some</span>(Literal::long(<span class="number">0</span>))]))
-<a href=#944 id=944 data-nosnippet>944</a>                .partition_spec_id(<span class="number">0</span>)
-<a href=#945 id=945 data-nosnippet>945</a>                .build()
-<a href=#946 id=946 data-nosnippet>946</a>                .unwrap()
-<a href=#947 id=947 data-nosnippet>947</a>        }
-<a href=#948 id=948 data-nosnippet>948</a>        <span class="kw">let </span>catalog = new_memory_catalog().<span class="kw">await</span>;
-<a href=#949 id=949 data-nosnippet>949</a>
-<a href=#950 id=950 data-nosnippet>950</a>        <span class="kw">let </span>table = make_v3_minimal_table_in_catalog(<span class="kw-2">&amp;</span>catalog).<span class="kw">await</span>;
+<a href=#930 id=930 data-nosnippet>930</a>    <span class="kw">use </span><span class="kw">crate</span>::test_utils::data_file;
+<a href=#931 id=931 data-nosnippet>931</a>    <span class="kw">use </span><span class="kw">crate</span>::transaction::tests::make_v3_minimal_table_in_catalog;
+<a href=#932 id=932 data-nosnippet>932</a>    <span class="kw">use </span><span class="kw">crate</span>::transaction::{ApplyTransactionAction, Transaction};
+<a href=#933 id=933 data-nosnippet>933</a>    <span class="kw">use </span>crate::{Catalog, ErrorKind};
+<a href=#934 id=934 data-nosnippet>934</a>
+<a href=#935 id=935 data-nosnippet>935</a>    <span class="attr">#[tokio::test]
+<a href=#936 id=936 data-nosnippet>936</a>    </span><span class="kw">async fn </span>test_fast_append_with_row_lineage() {
+<a href=#937 id=937 data-nosnippet>937</a>        <span class="comment">// Helper function to create a data file with specified number of rows
+<a href=#938 id=938 data-nosnippet>938</a>        </span><span class="kw">fn </span>file_with_rows(record_count: u64) -&gt; DataFile {
+<a href=#939 id=939 data-nosnippet>939</a>            DataFileBuilder::default()
+<a href=#940 id=940 data-nosnippet>940</a>                .content(DataContentType::Data)
+<a href=#941 id=941 data-nosnippet>941</a>                .file_path(<span class="macro">format!</span>(<span class="string">"test/{record_count}.parquet"</span>))
+<a href=#942 id=942 data-nosnippet>942</a>                .file_format(DataFileFormat::Parquet)
+<a href=#943 id=943 data-nosnippet>943</a>                .file_size_in_bytes(<span class="number">100</span>)
+<a href=#944 id=944 data-nosnippet>944</a>                .record_count(record_count)
+<a href=#945 id=945 data-nosnippet>945</a>                .partition(Struct::from_iter([<span class="prelude-val">Some</span>(Literal::long(<span class="number">0</span>))]))
+<a href=#946 id=946 data-nosnippet>946</a>                .partition_spec_id(<span class="number">0</span>)
+<a href=#947 id=947 data-nosnippet>947</a>                .build()
+<a href=#948 id=948 data-nosnippet>948</a>                .unwrap()
+<a href=#949 id=949 data-nosnippet>949</a>        }
+<a href=#950 id=950 data-nosnippet>950</a>        <span class="kw">let </span>catalog = new_memory_catalog().<span class="kw">await</span>;
 <a href=#951 id=951 data-nosnippet>951</a>
-<a href=#952 id=952 data-nosnippet>952</a>        <span class="comment">// Check initial state - next_row_id should be 0
-<a href=#953 id=953 data-nosnippet>953</a>        </span><span class="macro">assert_eq!</span>(table.metadata().next_row_id(), <span class="number">0</span>);
-<a href=#954 id=954 data-nosnippet>954</a>
-<a href=#955 id=955 data-nosnippet>955</a>        <span class="comment">// First fast append with 30 rows
-<a href=#956 id=956 data-nosnippet>956</a>        </span><span class="kw">let </span>tx = Transaction::new(<span class="kw-2">&amp;</span>table);
-<a href=#957 id=957 data-nosnippet>957</a>        <span class="kw">let </span>data_file_30 = file_with_rows(<span class="number">30</span>);
-<a href=#958 id=958 data-nosnippet>958</a>        <span class="kw">let </span>action = tx.fast_append().add_data_files(<span class="macro">vec!</span>[data_file_30]);
-<a href=#959 id=959 data-nosnippet>959</a>        <span class="kw">let </span>tx = action.apply(tx).unwrap();
-<a href=#960 id=960 data-nosnippet>960</a>        <span class="kw">let </span>table = tx.commit(<span class="kw-2">&amp;</span>catalog).<span class="kw">await</span>.unwrap();
-<a href=#961 id=961 data-nosnippet>961</a>
-<a href=#962 id=962 data-nosnippet>962</a>        <span class="comment">// Check snapshot and table state after first append
-<a href=#963 id=963 data-nosnippet>963</a>        </span><span class="kw">let </span>snapshot = table.metadata().current_snapshot().unwrap();
-<a href=#964 id=964 data-nosnippet>964</a>        <span class="macro">assert_eq!</span>(snapshot.first_row_id(), <span class="prelude-val">Some</span>(<span class="number">0</span>));
-<a href=#965 id=965 data-nosnippet>965</a>        <span class="macro">assert_eq!</span>(table.metadata().next_row_id(), <span class="number">30</span>);
-<a href=#966 id=966 data-nosnippet>966</a>
-<a href=#967 id=967 data-nosnippet>967</a>        <span class="comment">// Check written manifest for first_row_id
-<a href=#968 id=968 data-nosnippet>968</a>        </span><span class="kw">let </span>snapshot = table.metadata().current_snapshot().unwrap();
-<a href=#969 id=969 data-nosnippet>969</a>        <span class="kw">let </span>manifest_list = table.manifest_list_reader(snapshot).load().<span class="kw">await</span>.unwrap();
-<a href=#970 id=970 data-nosnippet>970</a>
-<a href=#971 id=971 data-nosnippet>971</a>        <span class="macro">assert_eq!</span>(manifest_list.entries().len(), <span class="number">1</span>);
-<a href=#972 id=972 data-nosnippet>972</a>        <span class="kw">let </span>manifest_file = <span class="kw-2">&amp;</span>manifest_list.entries()[<span class="number">0</span>];
-<a href=#973 id=973 data-nosnippet>973</a>        <span class="macro">assert_eq!</span>(manifest_file.first_row_id, <span class="prelude-val">Some</span>(<span class="number">0</span>));
-<a href=#974 id=974 data-nosnippet>974</a>
-<a href=#975 id=975 data-nosnippet>975</a>        <span class="comment">// Second fast append with 17 and 11 rows
-<a href=#976 id=976 data-nosnippet>976</a>        </span><span class="kw">let </span>tx = Transaction::new(<span class="kw-2">&amp;</span>table);
-<a href=#977 id=977 data-nosnippet>977</a>        <span class="kw">let </span>data_file_17 = file_with_rows(<span class="number">17</span>);
-<a href=#978 id=978 data-nosnippet>978</a>        <span class="kw">let </span>data_file_11 = file_with_rows(<span class="number">11</span>);
-<a href=#979 id=979 data-nosnippet>979</a>        <span class="kw">let </span>action = tx
-<a href=#980 id=980 data-nosnippet>980</a>            .fast_append()
-<a href=#981 id=981 data-nosnippet>981</a>            .add_data_files(<span class="macro">vec!</span>[data_file_17, data_file_11]);
-<a href=#982 id=982 data-nosnippet>982</a>        <span class="kw">let </span>tx = action.apply(tx).unwrap();
-<a href=#983 id=983 data-nosnippet>983</a>        <span class="kw">let </span>table = tx.commit(<span class="kw-2">&amp;</span>catalog).<span class="kw">await</span>.unwrap();
-<a href=#984 id=984 data-nosnippet>984</a>
-<a href=#985 id=985 data-nosnippet>985</a>        <span class="comment">// Check snapshot and table state after second append
-<a href=#986 id=986 data-nosnippet>986</a>        </span><span class="kw">let </span>snapshot = table.metadata().current_snapshot().unwrap();
-<a href=#987 id=987 data-nosnippet>987</a>        <span class="macro">assert_eq!</span>(snapshot.first_row_id(), <span class="prelude-val">Some</span>(<span class="number">30</span>));
-<a href=#988 id=988 data-nosnippet>988</a>        <span class="macro">assert_eq!</span>(table.metadata().next_row_id(), <span class="number">30 </span>+ <span class="number">17 </span>+ <span class="number">11</span>);
-<a href=#989 id=989 data-nosnippet>989</a>
-<a href=#990 id=990 data-nosnippet>990</a>        <span class="comment">// Check written manifest for first_row_id
-<a href=#991 id=991 data-nosnippet>991</a>        </span><span class="kw">let </span>manifest_list = table.manifest_list_reader(snapshot).load().<span class="kw">await</span>.unwrap();
-<a href=#992 id=992 data-nosnippet>992</a>        <span class="macro">assert_eq!</span>(manifest_list.entries().len(), <span class="number">2</span>);
-<a href=#993 id=993 data-nosnippet>993</a>        <span class="kw">let </span>manifest_file = <span class="kw-2">&amp;</span>manifest_list.entries()[<span class="number">1</span>];
-<a href=#994 id=994 data-nosnippet>994</a>        <span class="macro">assert_eq!</span>(manifest_file.first_row_id, <span class="prelude-val">Some</span>(<span class="number">30</span>));
-<a href=#995 id=995 data-nosnippet>995</a>    }
-<a href=#996 id=996 data-nosnippet>996</a>}
+<a href=#952 id=952 data-nosnippet>952</a>        <span class="kw">let </span>table = make_v3_minimal_table_in_catalog(<span class="kw-2">&amp;</span>catalog).<span class="kw">await</span>;
+<a href=#953 id=953 data-nosnippet>953</a>
+<a href=#954 id=954 data-nosnippet>954</a>        <span class="comment">// Check initial state - next_row_id should be 0
+<a href=#955 id=955 data-nosnippet>955</a>        </span><span class="macro">assert_eq!</span>(table.metadata().next_row_id(), <span class="number">0</span>);
+<a href=#956 id=956 data-nosnippet>956</a>
+<a href=#957 id=957 data-nosnippet>957</a>        <span class="comment">// First fast append with 30 rows
+<a href=#958 id=958 data-nosnippet>958</a>        </span><span class="kw">let </span>tx = Transaction::new(<span class="kw-2">&amp;</span>table);
+<a href=#959 id=959 data-nosnippet>959</a>        <span class="kw">let </span>data_file_30 = file_with_rows(<span class="number">30</span>);
+<a href=#960 id=960 data-nosnippet>960</a>        <span class="kw">let </span>action = tx.fast_append().add_data_files(<span class="macro">vec!</span>[data_file_30]);
+<a href=#961 id=961 data-nosnippet>961</a>        <span class="kw">let </span>tx = action.apply(tx).unwrap();
+<a href=#962 id=962 data-nosnippet>962</a>        <span class="kw">let </span>table = tx.commit(<span class="kw-2">&amp;</span>catalog).<span class="kw">await</span>.unwrap();
+<a href=#963 id=963 data-nosnippet>963</a>
+<a href=#964 id=964 data-nosnippet>964</a>        <span class="comment">// Check snapshot and table state after first append
+<a href=#965 id=965 data-nosnippet>965</a>        </span><span class="kw">let </span>snapshot = table.metadata().current_snapshot().unwrap();
+<a href=#966 id=966 data-nosnippet>966</a>        <span class="macro">assert_eq!</span>(snapshot.first_row_id(), <span class="prelude-val">Some</span>(<span class="number">0</span>));
+<a href=#967 id=967 data-nosnippet>967</a>        <span class="macro">assert_eq!</span>(table.metadata().next_row_id(), <span class="number">30</span>);
+<a href=#968 id=968 data-nosnippet>968</a>
+<a href=#969 id=969 data-nosnippet>969</a>        <span class="comment">// Check written manifest for first_row_id
+<a href=#970 id=970 data-nosnippet>970</a>        </span><span class="kw">let </span>snapshot = table.metadata().current_snapshot().unwrap();
+<a href=#971 id=971 data-nosnippet>971</a>        <span class="kw">let </span>manifest_list = table.manifest_list_reader(snapshot).load().<span class="kw">await</span>.unwrap();
+<a href=#972 id=972 data-nosnippet>972</a>
+<a href=#973 id=973 data-nosnippet>973</a>        <span class="macro">assert_eq!</span>(manifest_list.entries().len(), <span class="number">1</span>);
+<a href=#974 id=974 data-nosnippet>974</a>        <span class="kw">let </span>manifest_file = <span class="kw-2">&amp;</span>manifest_list.entries()[<span class="number">0</span>];
+<a href=#975 id=975 data-nosnippet>975</a>        <span class="macro">assert_eq!</span>(manifest_file.first_row_id, <span class="prelude-val">Some</span>(<span class="number">0</span>));
+<a href=#976 id=976 data-nosnippet>976</a>
+<a href=#977 id=977 data-nosnippet>977</a>        <span class="comment">// Second fast append with 17 and 11 rows
+<a href=#978 id=978 data-nosnippet>978</a>        </span><span class="kw">let </span>tx = Transaction::new(<span class="kw-2">&amp;</span>table);
+<a href=#979 id=979 data-nosnippet>979</a>        <span class="kw">let </span>data_file_17 = file_with_rows(<span class="number">17</span>);
+<a href=#980 id=980 data-nosnippet>980</a>        <span class="kw">let </span>data_file_11 = file_with_rows(<span class="number">11</span>);
+<a href=#981 id=981 data-nosnippet>981</a>        <span class="kw">let </span>action = tx
+<a href=#982 id=982 data-nosnippet>982</a>            .fast_append()
+<a href=#983 id=983 data-nosnippet>983</a>            .add_data_files(<span class="macro">vec!</span>[data_file_17, data_file_11]);
+<a href=#984 id=984 data-nosnippet>984</a>        <span class="kw">let </span>tx = action.apply(tx).unwrap();
+<a href=#985 id=985 data-nosnippet>985</a>        <span class="kw">let </span>table = tx.commit(<span class="kw-2">&amp;</span>catalog).<span class="kw">await</span>.unwrap();
+<a href=#986 id=986 data-nosnippet>986</a>
+<a href=#987 id=987 data-nosnippet>987</a>        <span class="comment">// Check snapshot and table state after second append
+<a href=#988 id=988 data-nosnippet>988</a>        </span><span class="kw">let </span>snapshot = table.metadata().current_snapshot().unwrap();
+<a href=#989 id=989 data-nosnippet>989</a>        <span class="macro">assert_eq!</span>(snapshot.first_row_id(), <span class="prelude-val">Some</span>(<span class="number">30</span>));
+<a href=#990 id=990 data-nosnippet>990</a>        <span class="macro">assert_eq!</span>(table.metadata().next_row_id(), <span class="number">30 </span>+ <span class="number">17 </span>+ <span class="number">11</span>);
+<a href=#991 id=991 data-nosnippet>991</a>
+<a href=#992 id=992 data-nosnippet>992</a>        <span class="comment">// Check written manifest for first_row_id
+<a href=#993 id=993 data-nosnippet>993</a>        </span><span class="kw">let </span>manifest_list = table.manifest_list_reader(snapshot).load().<span class="kw">await</span>.unwrap();
+<a href=#994 id=994 data-nosnippet>994</a>        <span class="macro">assert_eq!</span>(manifest_list.entries().len(), <span class="number">2</span>);
+<a href=#995 id=995 data-nosnippet>995</a>        <span class="kw">let </span>manifest_file = <span class="kw-2">&amp;</span>manifest_list.entries()[<span class="number">1</span>];
+<a href=#996 id=996 data-nosnippet>996</a>        <span class="macro">assert_eq!</span>(manifest_file.first_row_id, <span class="prelude-val">Some</span>(<span class="number">30</span>));
+<a href=#997 id=997 data-nosnippet>997</a>    }
+<a href=#998 id=998 data-nosnippet>998</a>
+<a href=#999 id=999 data-nosnippet>999</a>    <span class="attr">#[tokio::test]
+<a href=#1000 id=1000 data-nosnippet>1000</a>    </span><span class="kw">async fn </span>test_fast_append_rejects_caller_first_row_id() {
+<a href=#1001 id=1001 data-nosnippet>1001</a>        <span class="kw">let </span>catalog = new_memory_catalog().<span class="kw">await</span>;
+<a href=#1002 id=1002 data-nosnippet>1002</a>        <span class="kw">let </span>table = make_v3_minimal_table_in_catalog(<span class="kw-2">&amp;</span>catalog).<span class="kw">await</span>;
+<a href=#1003 id=1003 data-nosnippet>1003</a>
+<a href=#1004 id=1004 data-nosnippet>1004</a>        <span class="kw">let </span>tx = Transaction::new(<span class="kw-2">&amp;</span>table);
+<a href=#1005 id=1005 data-nosnippet>1005</a>        <span class="kw">let </span>action = tx
+<a href=#1006 id=1006 data-nosnippet>1006</a>            .fast_append()
+<a href=#1007 id=1007 data-nosnippet>1007</a>            .add_data_files(<span class="macro">vec!</span>[data_file(<span class="kw-2">&amp;</span>table, <span class="string">"test/a.parquet"</span>, <span class="number">10</span>)]);
+<a href=#1008 id=1008 data-nosnippet>1008</a>        <span class="kw">let </span>table = action.apply(tx).unwrap().commit(<span class="kw-2">&amp;</span>catalog).<span class="kw">await</span>.unwrap();
+<a href=#1009 id=1009 data-nosnippet>1009</a>
+<a href=#1010 id=1010 data-nosnippet>1010</a>        <span class="comment">// Row ids 0..10 already belong to a.parquet.
+<a href=#1011 id=1011 data-nosnippet>1011</a>        </span><span class="kw">let </span>tx = Transaction::new(<span class="kw-2">&amp;</span>table);
+<a href=#1012 id=1012 data-nosnippet>1012</a>        <span class="kw">let </span>action = tx.fast_append().add_data_files(<span class="macro">vec!</span>[DataFile {
+<a href=#1013 id=1013 data-nosnippet>1013</a>            first_row_id: <span class="prelude-val">Some</span>(<span class="number">0</span>),
+<a href=#1014 id=1014 data-nosnippet>1014</a>            ..data_file(<span class="kw-2">&amp;</span>table, <span class="string">"test/b.parquet"</span>, <span class="number">5</span>)
+<a href=#1015 id=1015 data-nosnippet>1015</a>        }]);
+<a href=#1016 id=1016 data-nosnippet>1016</a>        <span class="kw">let </span>err = action
+<a href=#1017 id=1017 data-nosnippet>1017</a>            .apply(tx)
+<a href=#1018 id=1018 data-nosnippet>1018</a>            .unwrap()
+<a href=#1019 id=1019 data-nosnippet>1019</a>            .commit(<span class="kw-2">&amp;</span>catalog)
+<a href=#1020 id=1020 data-nosnippet>1020</a>            .<span class="kw">await
+<a href=#1021 id=1021 data-nosnippet>1021</a>            </span>.expect_err(<span class="string">"a caller-set first_row_id must fail the commit"</span>);
+<a href=#1022 id=1022 data-nosnippet>1022</a>        <span class="macro">assert_eq!</span>(
+<a href=#1023 id=1023 data-nosnippet>1023</a>            (err.kind(), err.message()),
+<a href=#1024 id=1024 data-nosnippet>1024</a>            (
+<a href=#1025 id=1025 data-nosnippet>1025</a>                ErrorKind::DataInvalid,
+<a href=#1026 id=1026 data-nosnippet>1026</a>                <span class="string">"Cannot add data file test/b.parquet with first_row_id 0: first_row_id must not be assigned for added files"
+<a href=#1027 id=1027 data-nosnippet>1027</a>            </span>)
+<a href=#1028 id=1028 data-nosnippet>1028</a>        );
+<a href=#1029 id=1029 data-nosnippet>1029</a>        <span class="kw">let </span>reloaded = catalog.load_table(table.identifier()).<span class="kw">await</span>.unwrap();
+<a href=#1030 id=1030 data-nosnippet>1030</a>        <span class="macro">assert_eq!</span>(reloaded.metadata(), table.metadata());
+<a href=#1031 id=1031 data-nosnippet>1031</a>    }
+<a href=#1032 id=1032 data-nosnippet>1032</a>}
 </code></pre></div></section></main></body></html>
