@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use aws_config::default_provider::credentials::DefaultCredentialsChain;
 use aws_config::default_provider::region::DefaultRegionChain;
+use aws_config::meta::region::ProvideRegion;
 use aws_config::sts::AssumeRoleProvider;
 use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::provider::error::CredentialsError;
@@ -421,6 +422,12 @@ fn overlay_signing(
     Ok((signer, credentials))
 }
 
+/// The region `provider` gives, trimmed, treating blank as absent.
+async fn region_name(provider: impl ProvideRegion) -> Option<String> {
+    let region = provider.region().await?;
+    Some(region.as_ref().trim().to_string()).filter(|name| !name.is_empty())
+}
+
 /// Trims a property, treating blank as absent.
 fn non_blank(props: &HashMap<String, String>, key: &str) -> Option<String> {
     props
@@ -727,8 +734,9 @@ impl SigV4AuthManager {
         let region = self
             .default_region
             .get_or_try_init(|| async {
-                let region = DefaultRegionChain::builder().build().region().await;
-                region.map(|region| region.to_string()).ok_or(())
+                region_name(DefaultRegionChain::builder().build())
+                    .await
+                    .ok_or(())
             })
             .await;
         region.ok().cloned()
@@ -1875,6 +1883,17 @@ mod tests {
             let (signer, _) = manager.signing_for(&props).await.unwrap();
             assert_eq!(signer.region, "ap-east-1");
         }
+    }
+
+    #[tokio::test]
+    async fn a_blank_region_from_a_provider_is_no_region() {
+        assert_eq!(
+            [
+                region_name(Region::new(" ")).await,
+                region_name(Region::new(" us-west-2 ")).await,
+            ],
+            [None, Some("us-west-2".to_string())]
+        );
     }
 
     #[tokio::test]
