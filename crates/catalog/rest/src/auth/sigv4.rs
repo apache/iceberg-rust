@@ -18,7 +18,7 @@
 //! AWS SigV4 request signing for the REST catalog.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -404,22 +404,15 @@ const SIGNING_PROPERTIES: [&str; 5] = [
     REST_CATALOG_PROP_SESSION_TOKEN,
 ];
 
-/// Applies `overrides` to `signer` and `credentials`. Any credential override
-/// replaces the credentials as a set.
-fn overlay_signing(
-    signer: &SigV4Signer,
-    credentials: &SharedCredentialsProvider,
-    overrides: &HashMap<String, String>,
-) -> Result<(SigV4Signer, SharedCredentialsProvider)> {
-    let signer = SigV4Signer {
+/// Applies `overrides` to `signer`'s region and signing name.
+fn overlay_signer(signer: &SigV4Signer, overrides: &HashMap<String, String>) -> SigV4Signer {
+    SigV4Signer {
         region: non_blank(overrides, REST_CATALOG_PROP_SIGNING_REGION)
             .unwrap_or_else(|| signer.region.clone()),
         service: non_blank(overrides, REST_CATALOG_PROP_SIGNING_NAME)
             .unwrap_or_else(|| signer.service.clone()),
         mode: signer.mode,
-    };
-    let credentials = static_credentials(overrides)?.unwrap_or_else(|| credentials.clone());
-    Ok((signer, credentials))
+    }
 }
 
 /// The region `provider` gives, trimmed, treating blank as absent.
@@ -549,6 +542,7 @@ impl ProvideCredentials for CachedCredentials {
     }
 }
 
+const CLIENT_ASSUME_ROLE_PREFIX: &str = "client.assume-role.";
 const CLIENT_ASSUME_ROLE_REGION: &str = "client.assume-role.region";
 const CLIENT_ASSUME_ROLE_TIMEOUT_SEC: &str = "client.assume-role.timeout-sec";
 const CLIENT_ASSUME_ROLE_TAGS_PREFIX: &str = "client.assume-role.tags.";
@@ -575,8 +569,7 @@ impl AssumeRole {
         let Some(region) = non_blank(props, CLIENT_ASSUME_ROLE_REGION) else {
             tracing::warn!(
                 "Cannot assume role {arn} to sign REST requests because \
-                 {CLIENT_ASSUME_ROLE_REGION} is not set; falling back to the default \
-                 credentials chain"
+                 {CLIENT_ASSUME_ROLE_REGION} is not set"
             );
             return Ok(None);
         };
@@ -644,7 +637,9 @@ impl AssumeRole {
 /// `client.assume-role.*`, then the default AWS credentials chain. Without a
 /// region, a session fails with [`ErrorKind::DataInvalid`]. Context values
 /// override the catalog session's; context credentials replace its credentials
-/// as a set.
+/// as a set, and so does a role that a context without them names in
+/// `client.assume-role.arn`, with its other `client.assume-role.*` values over
+/// the catalog's.
 ///
 /// As in Java, [`AuthManager::contextual_session`] accepts only a catalog
 /// session this manager created.
@@ -660,7 +655,29 @@ pub struct SigV4AuthManager {
     /// retried.
     default_region: OnceCell<String>,
     default_credentials: OnceCell<SharedCredentialsProvider>,
+    /// Roles contexts assume, since a contextual session is created for every
+    /// request.
+    context_roles: ContextRoles,
 }
+
+/// A role's credentials, or `None` for an incomplete role, resolved once.
+type ContextRole = Arc<OnceCell<Option<SharedCredentialsProvider>>>;
+
+/// Context roles by their `client.assume-role.*` values, which `Debug` leaves
+/// out since a context may pass them as credentials.
+struct ContextRoles(moka::sync::Cache<BTreeMap<String, String>, ContextRole>);
+
+impl Debug for ContextRoles {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContextRoles").finish_non_exhaustive()
+    }
+}
+
+/// An evicted role is assumed again on its next use.
+const CONTEXT_ROLE_CAPACITY: u64 = 1000;
+/// How long an unused context role is kept, as Java's `AuthSessionCache` keeps
+/// an unused session.
+const CONTEXT_ROLE_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 impl SigV4AuthManager {
     /// Signs on top of `delegate`, with [`PayloadHashMode::IcebergRest`].
@@ -671,6 +688,12 @@ impl SigV4AuthManager {
             mode: PayloadHashMode::IcebergRest,
             default_region: OnceCell::new(),
             default_credentials: OnceCell::new(),
+            context_roles: ContextRoles(
+                moka::sync::Cache::builder()
+                    .max_capacity(CONTEXT_ROLE_CAPACITY)
+                    .time_to_idle(CONTEXT_ROLE_IDLE_TIMEOUT)
+                    .build(),
+            ),
         }
     }
 
@@ -754,6 +777,68 @@ impl SigV4AuthManager {
             .await
             .clone()
     }
+
+    /// Credentials of the role `props` name, or `None` when they name no
+    /// complete role, resolved once for equal `props`.
+    async fn context_role(
+        &self,
+        props: BTreeMap<String, String>,
+    ) -> Result<Option<SharedCredentialsProvider>> {
+        let role = self
+            .context_roles
+            .0
+            .get_with_by_ref(&props, ContextRole::default);
+        let credentials = role
+            .get_or_try_init(|| async {
+                let props = props.clone().into_iter().collect();
+                Ok::<_, Error>(match AssumeRole::from_props(&props)? {
+                    Some(role) => Some(role.credentials().await),
+                    None => None,
+                })
+            })
+            .await;
+        if credentials.is_err() {
+            self.context_roles.0.invalidate(&props);
+        }
+        credentials.cloned()
+    }
+}
+
+/// The `client.assume-role.*` values in `props`.
+fn role_props(props: &HashMap<String, String>) -> Arc<BTreeMap<String, String>> {
+    Arc::new(
+        props
+            .iter()
+            .filter(|(key, _)| key.starts_with(CLIENT_ASSUME_ROLE_PREFIX))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+/// `parent`'s `client.assume-role.*` values with a context's over them, as
+/// Java merges them, or `None` when the context sets no role ARN. Credentials
+/// win over properties.
+fn context_role_props(
+    parent: &BTreeMap<String, String>,
+    context: &SessionContext,
+) -> Option<BTreeMap<String, String>> {
+    let arn = match context.credentials().get(S3_ASSUME_ROLE_ARN) {
+        Some(arn) => arn.expose(),
+        None => context.properties().get(S3_ASSUME_ROLE_ARN)?,
+    };
+    if arn.trim().is_empty() {
+        return None;
+    }
+    let properties = context.properties().iter().map(|(k, v)| (k, v.as_str()));
+    let credentials = context.credentials().iter().map(|(k, v)| (k, v.expose()));
+    let mut props = parent.clone();
+    props.extend(
+        properties
+            .chain(credentials)
+            .filter(|(key, _)| key.starts_with(CLIENT_ASSUME_ROLE_PREFIX))
+            .map(|(key, value)| (key.clone(), value.to_string())),
+    );
+    Some(props)
 }
 
 /// Non-blank signing values from a context; credentials win over properties.
@@ -784,6 +869,7 @@ impl AuthManager for SigV4AuthManager {
             delegate: Arc::from(self.delegate.init_session(client, props).await?),
             signer,
             credentials,
+            role_props: role_props(props),
         }))
     }
 
@@ -797,6 +883,7 @@ impl AuthManager for SigV4AuthManager {
             delegate: self.delegate.catalog_session(client, props).await?,
             signer,
             credentials,
+            role_props: role_props(props),
         }))
     }
 
@@ -816,15 +903,22 @@ impl AuthManager for SigV4AuthManager {
             .contextual_session(context, parent.delegate.clone())
             .await?;
         let overrides = context_signing_overrides(context);
-        if overrides.is_empty() && Arc::ptr_eq(&delegate, &parent.delegate) {
+        let credentials = match static_credentials(&overrides)? {
+            Some(credentials) => Some(credentials),
+            None => match context_role_props(&parent.role_props, context) {
+                Some(props) => self.context_role(props).await?,
+                None => None,
+            },
+        };
+        if overrides.is_empty() && credentials.is_none() && Arc::ptr_eq(&delegate, &parent.delegate)
+        {
             return Ok(catalog_session);
         }
-        let (signer, credentials) =
-            overlay_signing(&parent.signer, &parent.credentials, &overrides)?;
         Ok(Arc::new(SigV4Session {
             delegate,
-            signer,
-            credentials,
+            signer: overlay_signer(&parent.signer, &overrides),
+            credentials: credentials.unwrap_or_else(|| parent.credentials.clone()),
+            role_props: parent.role_props.clone(),
         }))
     }
 
@@ -839,6 +933,8 @@ struct SigV4Session {
     delegate: Arc<dyn AuthSession>,
     signer: SigV4Signer,
     credentials: SharedCredentialsProvider,
+    /// The catalog's `client.assume-role.*` values, which a context's override.
+    role_props: Arc<BTreeMap<String, String>>,
 }
 
 #[async_trait]
@@ -1698,6 +1794,7 @@ mod tests {
             delegate: Arc::new(crate::auth::NoopSession),
             signer: test_signer(PayloadHashMode::IcebergRest),
             credentials: test_credentials_provider(),
+            role_props: Default::default(),
         }
     }
 
@@ -1761,6 +1858,7 @@ mod tests {
             delegate: Arc::new(crate::auth::NoopSession),
             signer: test_signer(PayloadHashMode::IcebergRest),
             credentials: SharedCredentialsProvider::new(counted),
+            role_props: Default::default(),
         };
 
         let mut first = request_with(&[]);
@@ -1799,6 +1897,7 @@ mod tests {
             delegate: Arc::new(Bearer),
             signer: test_signer(PayloadHashMode::IcebergRest),
             credentials: test_credentials_provider(),
+            role_props: Default::default(),
         };
         let mut request = request_with(&[]);
         session.authenticate(&mut request).await.unwrap();
@@ -2165,6 +2264,7 @@ mod tests {
             delegate: Arc::new(Failing),
             signer: test_signer(PayloadHashMode::IcebergRest),
             credentials: test_credentials_provider(),
+            role_props: Default::default(),
         };
         let mut request = request_with(&[]);
         let err = session.authenticate(&mut request).await.unwrap_err();
@@ -2453,6 +2553,231 @@ mod tests {
         );
     }
 
+    fn session_credentials(session: &Arc<dyn AuthSession>) -> SharedCredentialsProvider {
+        (&**session as &dyn Any)
+            .downcast_ref::<SigV4Session>()
+            .unwrap()
+            .credentials
+            .clone()
+    }
+
+    fn sensitive(pairs: &[(&str, &str)]) -> HashMap<String, iceberg::sensitive::SensitiveString> {
+        props(pairs)
+            .into_iter()
+            .map(|(k, v)| (k, v.into()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_context_role_takes_unset_values_from_the_catalog_and_is_shared() {
+        let base = props(&[
+            (REST_CATALOG_PROP_SIGNING_REGION, "us-east-1"),
+            (REST_CATALOG_PROP_ACCESS_KEY_ID, "CATALOG"),
+            (REST_CATALOG_PROP_SECRET_ACCESS_KEY, "catalog-secret"),
+            (CLIENT_ASSUME_ROLE_REGION, "us-west-2"),
+        ]);
+        let manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()));
+        let parent = manager
+            .catalog_session(&test_client(), &base)
+            .await
+            .unwrap();
+        let context = SessionContext::builder()
+            .properties(props(&[(
+                S3_ASSUME_ROLE_ARN,
+                "arn:aws:iam::123456789012:role/context",
+            )]))
+            .build();
+
+        let (first, second) = tokio::join!(
+            manager.contextual_session(&context, parent.clone()),
+            manager.contextual_session(&context, parent),
+        );
+
+        // Each role gets a random session name, so equal providers are one.
+        let first = format!("{:?}", session_credentials(&first.unwrap()));
+        assert!(first.contains("role/context"), "{first}");
+        assert!(first.contains("iceberg-aws-"), "{first}");
+        assert_eq!(
+            first,
+            format!("{:?}", session_credentials(&second.unwrap()))
+        );
+    }
+
+    #[tokio::test]
+    async fn context_static_credentials_win_over_a_context_role() {
+        let base = props(&[(REST_CATALOG_PROP_SIGNING_REGION, "us-east-1")]);
+        let manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()))
+            .with_credentials_provider(test_credentials_provider());
+        let parent = manager
+            .catalog_session(&test_client(), &base)
+            .await
+            .unwrap();
+        let context = SessionContext::builder()
+            .properties(props(&[
+                (S3_ASSUME_ROLE_ARN, "arn:aws:iam::123456789012:role/context"),
+                (CLIENT_ASSUME_ROLE_REGION, "us-west-2"),
+                (REST_CATALOG_PROP_ACCESS_KEY_ID, "CONTEXT"),
+                (REST_CATALOG_PROP_SECRET_ACCESS_KEY, "context-secret"),
+            ]))
+            .build();
+
+        let session = manager.contextual_session(&context, parent).await.unwrap();
+
+        let credentials = session_credentials(&session)
+            .provide_credentials()
+            .await
+            .unwrap();
+        assert_eq!(credentials.access_key_id(), "CONTEXT");
+    }
+
+    #[tokio::test]
+    async fn a_context_role_without_a_region_keeps_the_catalog_session_and_warns_once() {
+        let base = props(&[(REST_CATALOG_PROP_SIGNING_REGION, "us-east-1")]);
+        let manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()))
+            .with_credentials_provider(test_credentials_provider());
+        let parent = manager
+            .catalog_session(&test_client(), &base)
+            .await
+            .unwrap();
+        let context = SessionContext::builder()
+            .properties(props(&[(
+                S3_ASSUME_ROLE_ARN,
+                "arn:aws:iam::123456789012:role/context",
+            )]))
+            .build();
+        let log = CapturedLog::default();
+        let _guard = tracing::subscriber::set_default(log.clone());
+
+        for _ in 0..2 {
+            let session = manager
+                .contextual_session(&context, parent.clone())
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&session, &parent));
+        }
+
+        let captured = log.0.lock().unwrap().clone();
+        assert_eq!(
+            captured.matches("Cannot assume role").count(),
+            1,
+            "{captured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_context_role_is_rejected_and_not_cached() {
+        let base = props(&[(REST_CATALOG_PROP_SIGNING_REGION, "us-east-1")]);
+        let manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()))
+            .with_credentials_provider(test_credentials_provider());
+        let parent = manager
+            .catalog_session(&test_client(), &base)
+            .await
+            .unwrap();
+        let context = SessionContext::builder()
+            .properties(props(&[
+                (S3_ASSUME_ROLE_ARN, "arn:aws:iam::123456789012:role/context"),
+                (CLIENT_ASSUME_ROLE_REGION, "us-west-2"),
+                (CLIENT_ASSUME_ROLE_TIMEOUT_SEC, "an hour"),
+            ]))
+            .build();
+
+        let err = manager
+            .contextual_session(&context, parent)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid, "{err}");
+        assert!(
+            err.message().contains(CLIENT_ASSUME_ROLE_TIMEOUT_SEC),
+            "{err}"
+        );
+        manager.context_roles.0.run_pending_tasks();
+        assert_eq!(manager.context_roles.0.entry_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_manager_debug_leaves_out_context_role_values() {
+        let base = props(&[(REST_CATALOG_PROP_SIGNING_REGION, "us-east-1")]);
+        let manager = SigV4AuthManager::new(Arc::new(RecordingManager::default()))
+            .with_credentials_provider(test_credentials_provider());
+        let parent = manager
+            .catalog_session(&test_client(), &base)
+            .await
+            .unwrap();
+        let context = SessionContext::builder()
+            .credentials(sensitive(&[
+                (S3_ASSUME_ROLE_ARN, "arn:aws:iam::123456789012:role/context"),
+                (CLIENT_ASSUME_ROLE_REGION, "us-west-2"),
+                (S3_ASSUME_ROLE_EXTERNAL_ID, "context-external-id"),
+            ]))
+            .build();
+
+        manager.contextual_session(&context, parent).await.unwrap();
+
+        assert!(!format!("{manager:?}").contains("context-external-id"));
+    }
+
+    #[test]
+    fn a_context_overrides_the_catalog_role_values_it_sets() {
+        let owned = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            props(pairs).into_iter().collect()
+        };
+        let catalog = owned(&[
+            (S3_ASSUME_ROLE_ARN, "arn:aws:iam::123456789012:role/catalog"),
+            (CLIENT_ASSUME_ROLE_REGION, "us-west-2"),
+            (S3_ASSUME_ROLE_EXTERNAL_ID, "catalog-external-id"),
+        ]);
+        let context = SessionContext::builder()
+            .properties(props(&[
+                (
+                    S3_ASSUME_ROLE_ARN,
+                    "arn:aws:iam::123456789012:role/property",
+                ),
+                (S3_ASSUME_ROLE_EXTERNAL_ID, " "),
+                ("client.assume-role.tags.env", ""),
+                (REST_CATALOG_PROP_SIGNING_REGION, "us-east-1"),
+            ]))
+            .credentials(sensitive(&[(
+                S3_ASSUME_ROLE_ARN,
+                "arn:aws:iam::123456789012:role/credential",
+            )]))
+            .build();
+        let without_arn = SessionContext::builder()
+            .properties(props(&[
+                (CLIENT_ASSUME_ROLE_REGION, "eu-west-1"),
+                ("client.assume-role.tags.env", "dev"),
+            ]))
+            .build();
+        let blank_arn = SessionContext::builder()
+            .properties(props(&[(
+                S3_ASSUME_ROLE_ARN,
+                "arn:aws:iam::123456789012:role/property",
+            )]))
+            .credentials(sensitive(&[(S3_ASSUME_ROLE_ARN, " ")]))
+            .build();
+
+        assert_eq!(
+            [
+                context_role_props(&catalog, &context),
+                context_role_props(&catalog, &without_arn),
+                context_role_props(&catalog, &blank_arn),
+            ],
+            [
+                Some(owned(&[
+                    (
+                        S3_ASSUME_ROLE_ARN,
+                        "arn:aws:iam::123456789012:role/credential"
+                    ),
+                    (CLIENT_ASSUME_ROLE_REGION, "us-west-2"),
+                    (S3_ASSUME_ROLE_EXTERNAL_ID, " "),
+                    ("client.assume-role.tags.env", ""),
+                ])),
+                None,
+                None,
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn the_manager_forwards_to_the_matching_delegate_method() {
         let delegate = Arc::new(RecordingManager::default());
@@ -2646,6 +2971,7 @@ mod tests {
             delegate: Arc::new(crate::auth::NoopSession),
             signer: test_signer(PayloadHashMode::IcebergRest),
             credentials: test_credentials_provider(),
+            role_props: Default::default(),
         };
         let mut request = HttpRequest::new(
             reqwest::Client::new()
@@ -2668,6 +2994,7 @@ mod tests {
             delegate: Arc::new(crate::auth::NoopSession),
             signer: test_signer(PayloadHashMode::IcebergRest),
             credentials: failing_credentials("no creds"),
+            role_props: Default::default(),
         };
         let mut request = request_with(&[]);
 
