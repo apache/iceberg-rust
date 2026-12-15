@@ -197,7 +197,15 @@ impl FileIO {
         self.get_storage()?.delete_prefix(path.as_ref()).await
     }
 
-    /// Recursively lists files beneath a directory using this FileIO's configured storage.
+    /// List all files under a directory recursively.
+    ///
+    /// # Arguments
+    ///
+    /// * path: It should be *absolute* path starting with scheme string used to construct [`FileIO`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ErrorKind::FeatureUnsupported`] if the storage backend does not support listing.
     pub async fn list_prefix(
         &self,
         path: impl AsRef<str>,
@@ -306,14 +314,14 @@ pub struct FileMetadata {
     pub size: u64,
 }
 
-/// A file discovered by a directory listing.
+/// Metadata for a file returned by a directory listing.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FileInfo {
-    /// The full location accepted by this storage backend.
+    /// The absolute location of the file.
     pub location: String,
     /// The size of the file in bytes.
     pub size: u64,
-    /// Last modification time in milliseconds since the Unix epoch, when available.
+    /// The last modification time in milliseconds since the Unix epoch, if available.
     pub last_modified_millis: Option<i64>,
 }
 
