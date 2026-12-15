@@ -429,11 +429,12 @@ impl ArrowReader {
     }
 }
 
-/// Returns the value each top-level field in `field_ids` reads as in a data file that does not
-/// store it, per the spec's column projection rules: the identity partition value, otherwise the
-/// field's `initial-default`. Fields with neither read as null and are left out. Nested fields are
-/// left out too, because a nested field also reads as null in any row where an ancestor struct is
-/// null.
+/// Returns the value each field in `field_ids` reads as in a data file that does not store it, per
+/// the spec's column projection rules: the identity partition value, otherwise the field's
+/// `initial-default`. Fields with neither read as null and are left out.
+///
+/// A nested field takes only its identity partition value, which every row of the file holds.
+/// Nested `initial-default`s are left out, as projection does not apply them yet (#3261).
 pub(super) fn missing_field_values(
     field_ids: &HashSet<i32>,
     schema: &Schema,
@@ -451,6 +452,11 @@ pub(super) fn missing_field_values(
 
     let mut values = HashMap::new();
     for field in schema.as_struct().fields() {
+        if let Type::Struct(struct_type) = &*field.field_type {
+            let children = struct_type.fields();
+            add_nested_partition_values(children, field_ids, &partition_constants, &mut values);
+            continue;
+        }
         if !field_ids.contains(&field.id) {
             continue;
         }
@@ -473,6 +479,25 @@ pub(super) fn missing_field_values(
         values.insert(field.id, Datum::new(ty.clone(), value.clone()));
     }
     Ok(values)
+}
+
+/// Adds the identity partition value of each leaf under `fields` that is in `field_ids`.
+fn add_nested_partition_values(
+    fields: &[NestedFieldRef],
+    field_ids: &HashSet<i32>,
+    partition_constants: &HashMap<i32, Datum>,
+    values: &mut HashMap<i32, Datum>,
+) {
+    for field in fields {
+        if let Type::Struct(struct_type) = &*field.field_type {
+            let children = struct_type.fields();
+            add_nested_partition_values(children, field_ids, partition_constants, values);
+        } else if field_ids.contains(&field.id)
+            && let Some(datum) = partition_constants.get(&field.id)
+        {
+            values.insert(field.id, datum.clone());
+        }
+    }
 }
 
 /// The top-level fields holding `leaf_ids`, pruned to those leaves, in leaf order (the filter
@@ -4181,6 +4206,235 @@ mod tests {
                     batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
                     expected,
                     "{predicate} with initial-default, projection {projected:?}"
+                );
+            }
+        }
+    }
+
+    /// `region` was added to the existing struct `s` after this file was written, and the
+    /// file's identity partition value for `s.region` is "us": every row reads
+    /// `s.region = "us"`, so filters fold on the partition value instead of treating the
+    /// missing leaf as null.
+    #[tokio::test]
+    async fn test_nested_predicate_on_absent_leaf_uses_identity_partition() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(
+                        2,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(
+                                3,
+                                "region",
+                                Type::Primitive(PrimitiveType::String),
+                            )
+                            .into(),
+                            NestedField::optional(4, "x", Type::Primitive(PrimitiveType::Long))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let tmp_dir = TempDir::new().unwrap();
+        let path = format!("{}/nested-leaf.parquet", tmp_dir.path().display());
+        let s_field = Field::new(
+            "s",
+            DataType::Struct(vec![field_with_id("x", DataType::Int64, 4)].into()),
+            true,
+        )
+        .with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            "2".to_string(),
+        )]));
+        let file_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("id", DataType::Int64, 1),
+            s_field,
+        ]));
+        let s_array = arrow_array::StructArray::new(
+            arrow_schema::Fields::from(vec![field_with_id("x", DataType::Int64, 4)]),
+            vec![Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef],
+            None,
+        );
+        let batch = RecordBatch::try_new(file_schema.clone(), vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(s_array),
+        ])
+        .unwrap();
+        write_row_groups(&path, file_schema, vec![batch], false);
+
+        let spec = Arc::new(
+            PartitionSpec::builder(schema.clone())
+                .with_spec_id(7)
+                .add_partition_field("s.region", "region", Transform::Identity)
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let partition = Struct::from_iter([Some(Literal::string("us"))]);
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(false)
+                    .build(),
+            )
+            .build();
+
+        // Projection fills the missing leaf from the partition value.
+        let (batches, _) = read_once(
+            reader.clone(),
+            &path,
+            schema.clone(),
+            vec![1, 2],
+            Predicate::AlwaysTrue,
+            Some((spec.clone(), partition.clone())),
+            vec![],
+        )
+        .await;
+        let s_col = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::StructArray>()
+            .unwrap();
+        let region = s_col
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(region.iter().collect::<Vec<_>>(), vec![
+            Some("us"),
+            Some("us")
+        ]);
+
+        for (label, part, cases) in [
+            (
+                "partitioned",
+                Some((spec.clone(), partition.clone())),
+                vec![
+                    (Reference::new("s.region").less_than(Datum::string("z")), 2),
+                    (Reference::new("s.region").equal_to(Datum::string("us")), 2),
+                    (Reference::new("s.region").less_than(Datum::string("a")), 0),
+                    (Reference::new("s.region").is_null(), 0),
+                ],
+            ),
+            ("unpartitioned", None, vec![
+                (Reference::new("s.region").less_than(Datum::string("z")), 0),
+                (Reference::new("s.region").is_null(), 2),
+            ]),
+        ] {
+            for (predicate, expected) in cases {
+                let (batches, _) = read_once(
+                    reader.clone(),
+                    &path,
+                    schema.clone(),
+                    vec![1, 2],
+                    predicate.clone(),
+                    part.clone(),
+                    vec![],
+                )
+                .await;
+                assert_eq!(
+                    batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                    expected,
+                    "{label} {predicate}"
+                );
+            }
+        }
+    }
+
+    /// The whole struct `s` is absent from the file, but the file's identity partition
+    /// value for `s.region` is "us": filters fold on the partition value.
+    #[tokio::test]
+    async fn test_nested_predicate_on_absent_struct_uses_identity_partition() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(
+                        2,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(
+                                3,
+                                "region",
+                                Type::Primitive(PrimitiveType::String),
+                            )
+                            .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let tmp_dir = TempDir::new().unwrap();
+        let path = format!("{}/nested-struct.parquet", tmp_dir.path().display());
+        let file_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
+            "id",
+            DataType::Int64,
+            1,
+        )]));
+        let batch =
+            RecordBatch::try_new(file_schema.clone(), vec![Arc::new(Int64Array::from(vec![
+                1, 2,
+            ]))])
+            .unwrap();
+        write_row_groups(&path, file_schema, vec![batch], false);
+
+        let spec = Arc::new(
+            PartitionSpec::builder(schema.clone())
+                .with_spec_id(7)
+                .add_partition_field("s.region", "region", Transform::Identity)
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let partition = Struct::from_iter([Some(Literal::string("us"))]);
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(false)
+                    .build(),
+            )
+            .build();
+
+        for (label, part, cases) in [
+            (
+                "partitioned",
+                Some((spec.clone(), partition.clone())),
+                vec![
+                    (Reference::new("s.region").less_than(Datum::string("z")), 2),
+                    (Reference::new("s.region").equal_to(Datum::string("us")), 2),
+                    (Reference::new("s.region").less_than(Datum::string("a")), 0),
+                    (Reference::new("s.region").is_null(), 0),
+                ],
+            ),
+            ("unpartitioned", None, vec![
+                (Reference::new("s.region").less_than(Datum::string("z")), 0),
+                (Reference::new("s.region").is_null(), 2),
+            ]),
+        ] {
+            for (predicate, expected) in cases {
+                let (batches, _) = read_once(
+                    reader.clone(),
+                    &path,
+                    schema.clone(),
+                    vec![1, 2],
+                    predicate.clone(),
+                    part.clone(),
+                    vec![],
+                )
+                .await;
+                assert_eq!(
+                    batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                    expected,
+                    "{label} {predicate}"
                 );
             }
         }
