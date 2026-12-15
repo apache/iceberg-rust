@@ -38,6 +38,7 @@ sigv4 = [
   "dep:aws-sigv4",
   "dep:base64",
   "dep:sha2",
+  "tokio/time",
 ]
 
 [dependencies]
@@ -71,7 +72,7 @@ mockito = { workspace = true }
 # `stream` lets tests build a streaming body to exercise HttpRequestBody::Streaming.
 reqwest = { workspace = true, features = ["stream"] }
 rstest = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

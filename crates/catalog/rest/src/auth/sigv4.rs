@@ -28,6 +28,7 @@ use aws_config::default_provider::credentials::DefaultCredentialsChain;
 use aws_config::default_provider::region::DefaultRegionChain;
 use aws_config::sts::AssumeRoleProvider;
 use aws_config::{BehaviorVersion, Region};
+use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
 use chrono::{DateTime, Utc};
 use iceberg::io::{S3_ASSUME_ROLE_ARN, S3_ASSUME_ROLE_EXTERNAL_ID, S3_ASSUME_ROLE_SESSION_NAME};
@@ -465,6 +466,8 @@ fn static_credentials(
 
 const CREDENTIALS_REFRESH_BUFFER: Duration = Duration::from_secs(10);
 const CREDENTIALS_DEFAULT_LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// The AWS SDK cache's load timeout.
+const CREDENTIALS_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Caches credentials as the AWS SDK does; AWS credential providers don't.
 struct CachedCredentials {
@@ -501,15 +504,40 @@ impl ProvideCredentials for CachedCredentials {
             {
                 return Ok(credentials.clone());
             }
-            let credentials = self.provider.provide_credentials().await?;
-            let expiry = credentials
-                .expiry()
-                .unwrap_or(now + CREDENTIALS_DEFAULT_LIFETIME);
-            let refresh_at = expiry
-                .checked_sub(CREDENTIALS_REFRESH_BUFFER)
-                .unwrap_or(now);
-            *cached = Some((credentials.clone(), refresh_at));
-            Ok(credentials)
+            let loaded = tokio::time::timeout(
+                CREDENTIALS_LOAD_TIMEOUT,
+                self.provider.provide_credentials(),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(CredentialsError::provider_timed_out(
+                    CREDENTIALS_LOAD_TIMEOUT,
+                ))
+            });
+            let now = SystemTime::now();
+            match (loaded, cached.as_mut()) {
+                (Ok(credentials), _) => {
+                    let expiry = credentials
+                        .expiry()
+                        .unwrap_or(now + CREDENTIALS_DEFAULT_LIFETIME);
+                    let refresh_at = expiry
+                        .checked_sub(CREDENTIALS_REFRESH_BUFFER)
+                        .unwrap_or(now);
+                    *cached = Some((credentials.clone(), refresh_at));
+                    Ok(credentials)
+                }
+                // A refresh starts before expiry, so a failed one keeps the
+                // cached credentials, and is retried only once they expire.
+                (Err(_), Some((credentials, refresh_at)))
+                    if credentials.expiry().is_none_or(|expiry| now < expiry) =>
+                {
+                    *refresh_at = credentials
+                        .expiry()
+                        .unwrap_or(now + CREDENTIALS_DEFAULT_LIFETIME);
+                    Ok(credentials.clone())
+                }
+                (Err(err), _) => Err(err),
+            }
         })
     }
 }
@@ -640,7 +668,8 @@ impl SigV4AuthManager {
     }
 
     /// Signs with `provider` when the properties hold no static credentials,
-    /// caching its credentials as the AWS SDK does.
+    /// caching its credentials as the AWS SDK does, with its 5-second load
+    /// timeout.
     pub fn with_credentials_provider(mut self, provider: SharedCredentialsProvider) -> Self {
         self.credentials = Some(SharedCredentialsProvider::new(CachedCredentials::new(
             provider,
@@ -1784,9 +1813,7 @@ mod tests {
     /// Credentials that fail to resolve, named `name`.
     fn failing_credentials(name: &'static str) -> SharedCredentialsProvider {
         SharedCredentialsProvider::new(aws_credential_types::credential_fn::provide_credentials_fn(
-            move || async move {
-                Err(aws_credential_types::provider::error::CredentialsError::not_loaded(name))
-            },
+            move || async move { Err(CredentialsError::not_loaded(name)) },
         ))
     }
 
@@ -2044,6 +2071,64 @@ mod tests {
             ],
             [1, 2, 1]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_provider_times_out() {
+        let stalled = SharedCredentialsProvider::new(
+            aws_credential_types::credential_fn::provide_credentials_fn(std::future::pending),
+        );
+
+        let err = CachedCredentials::new(stalled)
+            .provide_credentials()
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, CredentialsError::ProviderTimedOut(_)),
+            "{err:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::stalled(true)]
+    #[case::failing(false)]
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_refresh_keeps_unexpired_credentials_until_they_expire(#[case] stall: bool) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let expiring = Credentials::new(
+            "AKID",
+            "secret",
+            None,
+            Some(SystemTime::now() + Duration::from_secs(60)),
+            "test",
+        );
+        let provider = {
+            let (calls, expiring) = (calls.clone(), expiring.clone());
+            aws_credential_types::credential_fn::provide_credentials_fn(move || {
+                let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let expiring = expiring.clone();
+                async move {
+                    match (first, stall) {
+                        (true, _) => Ok(expiring),
+                        (false, true) => std::future::pending().await,
+                        (false, false) => Err(CredentialsError::not_loaded("refresh failed")),
+                    }
+                }
+            })
+        };
+        let cached = CachedCredentials::new(SharedCredentialsProvider::new(provider));
+        cached.provide_credentials().await.unwrap();
+        // Due for a refresh, as within the refresh buffer.
+        cached.cached.lock().await.as_mut().unwrap().1 = SystemTime::now();
+
+        let credentials = [
+            cached.provide_credentials().await.unwrap(),
+            cached.provide_credentials().await.unwrap(),
+        ];
+
+        assert_eq!(credentials, [expiring.clone(), expiring]);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
