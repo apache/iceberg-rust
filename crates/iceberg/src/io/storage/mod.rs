@@ -31,7 +31,7 @@ use futures::stream::BoxStream;
 pub use local_fs::{LocalFsStorage, LocalFsStorageFactory};
 pub use memory::{MemoryStorage, MemoryStorageFactory};
 
-use super::{FileMetadata, FileRead, FileWrite, InputFile, OutputFile};
+use super::{FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile};
 use crate::Result;
 
 /// Trait for storage operations in Iceberg.
@@ -93,6 +93,18 @@ pub trait Storage: Debug + Send + Sync {
 
     /// Delete all files with the given prefix
     async fn delete_prefix(&self, path: &str) -> Result<()>;
+
+    /// List all files under a directory recursively.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ErrorKind::FeatureUnsupported`] by default.
+    async fn list_prefix(&self, _path: &str) -> Result<BoxStream<'static, Result<FileInfo>>> {
+        Err(crate::Error::new(
+            crate::ErrorKind::FeatureUnsupported,
+            "Storage does not support directory listing",
+        ))
+    }
 
     /// Delete multiple files from a stream of paths.
     async fn delete_stream(&self, paths: BoxStream<'static, String>) -> Result<()>;

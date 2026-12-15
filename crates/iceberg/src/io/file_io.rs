@@ -197,6 +197,22 @@ impl FileIO {
         self.get_storage()?.delete_prefix(path.as_ref()).await
     }
 
+    /// List all files under a directory recursively.
+    ///
+    /// # Arguments
+    ///
+    /// * path: It should be *absolute* path starting with scheme string used to construct [`FileIO`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ErrorKind::FeatureUnsupported`] if the storage backend does not support listing.
+    pub async fn list_prefix(
+        &self,
+        path: impl AsRef<str>,
+    ) -> Result<futures::stream::BoxStream<'static, Result<FileInfo>>> {
+        self.get_storage()?.list_prefix(path.as_ref()).await
+    }
+
     /// Delete multiple files from a stream of paths.
     ///
     /// # Arguments
@@ -302,6 +318,17 @@ impl FileIOBuilder {
 pub struct FileMetadata {
     /// The size of the file.
     pub size: u64,
+}
+
+/// Metadata for a file returned by a directory listing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileInfo {
+    /// The absolute location of the file.
+    pub location: String,
+    /// The size of the file in bytes.
+    pub size: u64,
+    /// The last modification time in milliseconds since the Unix epoch, if available.
+    pub last_modified_millis: Option<i64>,
 }
 
 /// Trait for reading file.

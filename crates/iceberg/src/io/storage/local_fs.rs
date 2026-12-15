@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::invalid_data;
 use crate::io::{
-    FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
+    FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
     StorageFactory,
 };
 use crate::{Error, ErrorKind, Result};
@@ -175,6 +175,61 @@ impl Storage for LocalFsStorage {
             })?;
         }
         Ok(())
+    }
+
+    async fn list_prefix(&self, path: &str) -> Result<BoxStream<'static, Result<FileInfo>>> {
+        let root = Self::normalize_path(path);
+        let directory = fs::read_dir(&root).map_err(|error| {
+            Error::new(ErrorKind::Unexpected, "Failed to list directory").with_source(error)
+        })?;
+        let base = path.trim_end_matches('/').to_owned();
+        Ok(futures::stream::try_unfold(
+            (vec![directory], root, base),
+            |(mut directories, root, base)| async move {
+                while let Some(directory) = directories.last_mut() {
+                    let Some(entry) = directory.next() else {
+                        directories.pop();
+                        continue;
+                    };
+                    let entry = entry.map_err(|error| {
+                        Error::new(ErrorKind::Unexpected, "Failed to list entry").with_source(error)
+                    })?;
+                    let kind = entry.file_type().map_err(|error| {
+                        Error::new(ErrorKind::Unexpected, "Failed to read entry type")
+                            .with_source(error)
+                    })?;
+                    if kind.is_dir() {
+                        directories.push(fs::read_dir(entry.path()).map_err(|error| {
+                            Error::new(ErrorKind::Unexpected, "Failed to list child directory")
+                                .with_source(error)
+                        })?);
+                    } else if kind.is_file() {
+                        let metadata = entry.metadata().map_err(|error| {
+                            Error::new(ErrorKind::Unexpected, "Failed to read file metadata")
+                                .with_source(error)
+                        })?;
+                        let path = entry.path();
+                        let relative = path.strip_prefix(&root).map_err(|error| {
+                            Error::new(ErrorKind::Unexpected, "Listed path is outside root")
+                                .with_source(error)
+                        })?;
+                        let relative = relative
+                            .to_str()
+                            .ok_or_else(|| invalid_data!("Listed path is not UTF-8"))?;
+                        let file = FileInfo {
+                            location: format!("{base}/{relative}"),
+                            size: metadata.len(),
+                            last_modified_millis: metadata.modified().ok().map(|time| {
+                                chrono::DateTime::<chrono::Utc>::from(time).timestamp_millis()
+                            }),
+                        };
+                        return Ok(Some((file, (directories, root, base))));
+                    }
+                }
+                Ok(None)
+            },
+        )
+        .boxed())
     }
 
     async fn delete_prefix(&self, path: &str) -> Result<()> {

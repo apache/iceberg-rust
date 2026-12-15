@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::invalid_data;
 use crate::io::{
-    FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
+    FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
     StorageFactory,
 };
 use crate::{Error, ErrorKind, Result};
@@ -182,6 +182,32 @@ impl Storage for MemoryStorage {
         })?;
         data.remove(&normalized);
         Ok(())
+    }
+
+    async fn list_prefix(&self, path: &str) -> Result<BoxStream<'static, Result<FileInfo>>> {
+        let normalized = Self::normalize_path(path);
+        let prefix = if normalized.trim_end_matches('/').is_empty() {
+            String::new()
+        } else {
+            format!("{}/", normalized.trim_end_matches('/'))
+        };
+        let data = self
+            .data
+            .read()
+            .map_err(|error| Error::new(ErrorKind::Unexpected, error.to_string()))?;
+        let files: Vec<_> = data
+            .iter()
+            .filter_map(|(location, bytes)| {
+                location.strip_prefix(&prefix).map(|relative| {
+                    Ok(FileInfo {
+                        location: format!("{}/{}", path.trim_end_matches('/'), relative),
+                        size: bytes.len() as u64,
+                        last_modified_millis: None,
+                    })
+                })
+            })
+            .collect();
+        Ok(futures::stream::iter(files).boxed())
     }
 
     async fn delete_prefix(&self, path: &str) -> Result<()> {

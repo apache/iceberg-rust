@@ -36,7 +36,7 @@ use cfg_if::cfg_if;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use iceberg::io::{
-    FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
+    FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
     StorageFactory,
 };
 use iceberg::{Error, ErrorKind, Result};
@@ -808,6 +808,39 @@ impl Storage for OpenDalStorage {
     async fn delete(&self, path: &str) -> Result<()> {
         let (op, relative_path) = self.create_operator(&path)?;
         Ok(op.delete(relative_path).await.map_err(from_opendal_error)?)
+    }
+
+    async fn list_prefix(&self, path: &str) -> Result<BoxStream<'static, Result<FileInfo>>> {
+        let (operator, relative) = self.create_operator(&path)?;
+        let relative = relative.trim_start_matches('/');
+        let origin = path[..path.len() - relative.len()].to_owned();
+        let prefix = if relative.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", relative.trim_end_matches('/'))
+        };
+        let entries = operator
+            .lister_with(&prefix)
+            .recursive(true)
+            .await
+            .map_err(from_opendal_error)?;
+        Ok(entries
+            .filter_map(move |entry| {
+                let result = match entry {
+                    Ok(entry) if entry.metadata().is_file() => Some(Ok(FileInfo {
+                        location: format!("{origin}{}", entry.path()),
+                        size: entry.metadata().content_length(),
+                        last_modified_millis: entry
+                            .metadata()
+                            .last_modified()
+                            .map(|time| time.into_inner().as_millisecond()),
+                    })),
+                    Ok(_) => None,
+                    Err(error) => Some(Err(from_opendal_error(error))),
+                };
+                futures::future::ready(result)
+            })
+            .boxed())
     }
 
     async fn delete_prefix(&self, path: &str) -> Result<()> {
