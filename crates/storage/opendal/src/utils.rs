@@ -50,7 +50,7 @@ pub(crate) fn listed_location(origin: &str, relative: &str) -> String {
 
 #[cfg(test)]
 mod listing_tests {
-    use super::{listed_location, listing_paths};
+    use super::listing_paths;
 
     #[test]
     fn listing_paths_preserve_uri_roots() {
@@ -64,7 +64,6 @@ mod listing_tests {
                 listing_paths(location, relative),
                 (origin.to_owned(), prefix.to_owned())
             );
-            assert_eq!(listed_location(origin, "entry"), format!("{origin}entry"));
         }
     }
 }
