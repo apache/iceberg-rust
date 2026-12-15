@@ -2209,6 +2209,62 @@ mod tests {
         ]);
     }
 
+    // After a column move, the table schema lists the key columns in another order than the
+    // data file stores them.
+    #[tokio::test]
+    async fn test_eq_delete_multi_column_key_in_other_order_than_data_file() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(3, "b", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(2, "a", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("id", DataType::Int64, 1, false),
+                eqd_field("a", DataType::Int64, 2, false),
+                eqd_field("b", DataType::Int64, 3, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![100, 200, 300])) as ArrayRef,
+            ],
+        );
+
+        // (20, 200) is row 2; (10, 300) matches row 1 on `a` and row 3 on `b` only.
+        let del_path = format!("{loc}/eq-del.parquet");
+        eqd_write(
+            &del_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("a", DataType::Int64, 2, false),
+                eqd_field("b", DataType::Int64, 3, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![20, 10])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![200, 300])) as ArrayRef,
+            ],
+        );
+
+        let result = eqd_read(&data_path, table_schema, vec![1], vec![eqd_delete_file(
+            &del_path,
+            vec![2, 3],
+        )])
+        .await;
+
+        assert_eq!(eqd_collect_i64(&result, 0), vec![1, 3]);
+    }
+
     // The data file stored `id` as int32 but the table type is long, so it must be promoted
     // to the table type.
     #[tokio::test]
