@@ -30,7 +30,6 @@ use arrow_buffer::BooleanBuffer;
 use arrow_cast::cast::{CastOptions, cast_with_options};
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
 use arrow_schema::{ArrowError, DataType};
-use arrow_select::take::take;
 use arrow_string::like::starts_with;
 use fnv::FnvHashSet;
 use once_cell::unsync::OnceCell;
@@ -524,11 +523,10 @@ impl PredicateConverter<'_> {
         Ok(Box::new(move |batch| {
             let column = project_column(&batch, idx)?;
             if let Some(index) = &index
-                && let Some(result) = probe_set(index, column.as_ref(), negated)?
+                && let Some(result) = probe_set(index, column.as_ref(), negated)
             {
                 return Ok(result);
             }
-            // Schema evolution can give a file a different physical type from the bound literals.
             let scalars = scalars
                 .get_or_try_init(&arrow_literals)
                 .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
@@ -587,18 +585,8 @@ fn project_column(
     }
 }
 
-fn probe_set(
-    index: &SetIndex,
-    column: &dyn Array,
-    negated: bool,
-) -> std::result::Result<Option<BooleanArray>, ArrowError> {
-    if let Some(dict) = column.as_any_dictionary_opt() {
-        let Some(values) = probe_set(index, dict.values().as_ref(), negated)? else {
-            return Ok(None);
-        };
-        return Ok(Some(take(&values, dict.keys(), None)?.as_boolean().clone()));
-    }
-    Ok(Some(match (index, column.data_type()) {
+fn probe_set(index: &SetIndex, column: &dyn Array, negated: bool) -> Option<BooleanArray> {
+    Some(match (index, column.data_type()) {
         (SetIndex::Int(keys), DataType::Int32) => {
             BooleanArray::from_unary(column.as_primitive::<Int32Type>(), |x| {
                 keys.contains(&x) ^ negated
@@ -618,8 +606,8 @@ fn probe_set(
         (SetIndex::String(keys), DataType::Utf8View) => {
             BooleanArray::from_unary(column.as_string_view(), |s| keys.contains(s) ^ negated)
         }
-        _ => return Ok(None),
-    }))
+        _ => return None,
+    })
 }
 
 fn compute_is_nan(array: &ArrayRef) -> std::result::Result<BooleanArray, ArrowError> {
@@ -980,7 +968,7 @@ mod tests {
     };
     use crate::arrow::reader::projection::build_field_id_map;
     use crate::expr::visitors::bound_predicate_visitor::visit;
-    use crate::expr::{Bind, BoundPredicate, Predicate, Reference, SetIndex};
+    use crate::expr::{Bind, BoundPredicate, Predicate, Reference};
     use crate::spec::{
         Datum, Literal, NestedField, PartitionSpec, PrimitiveType, Schema, SchemaRef, Struct,
         StructType, Transform, Type,
@@ -1184,12 +1172,7 @@ mod tests {
                 Datum::string("a long string outside the view"),
             ])
             .collect::<Vec<_>>();
-        for ty in [
-            DataType::Utf8,
-            DataType::LargeUtf8,
-            DataType::Utf8View,
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
-        ] {
+        for ty in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
             check_set_filter(
                 cast(&strings, &ty).unwrap(),
                 PrimitiveType::String,
@@ -1224,44 +1207,12 @@ mod tests {
         let longs = Int64Array::from(vec![1, 100]);
         let strings = StringArray::from(vec!["1", "100"]);
         let expected = Some(BooleanArray::from(vec![true, false]));
-        assert_eq!(probe_set(&int_index, &ints, false).unwrap(), expected);
-        assert_eq!(probe_set(&long_index, &longs, false).unwrap(), expected);
-        assert_eq!(probe_set(&long_index, &ints, false).unwrap(), None);
-        for ty in [
-            DataType::Utf8,
-            DataType::LargeUtf8,
-            DataType::Utf8View,
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
-        ] {
+        assert_eq!(probe_set(&int_index, &ints, false), expected);
+        assert_eq!(probe_set(&long_index, &longs, false), expected);
+        assert_eq!(probe_set(&long_index, &ints, false), None);
+        for ty in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
             let column = cast(&strings, &ty).unwrap();
-            assert_eq!(
-                probe_set(&string_index, column.as_ref(), false).unwrap(),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn dictionary_set_probes_preserve_null_keys_and_values() {
-        use arrow_array::types::Int32Type;
-        use arrow_array::{DictionaryArray, Int32Array, StringArray};
-
-        let values = Arc::new(StringArray::from(vec![
-            Some("hit"),
-            None,
-            Some("miss"),
-            Some("unused"),
-        ]));
-        let keys = Int32Array::from(vec![Some(0), Some(2), None, Some(1), Some(0)]);
-        let dictionary = DictionaryArray::<Int32Type>::try_new(keys, values).unwrap();
-        let index = SetIndex::String([String::from("hit")].into_iter().collect());
-        let matches = [Some(true), Some(false), None, None, Some(true)];
-        for negated in [false, true] {
-            let expected = BooleanArray::from_iter(matches.map(|v| v.map(|hit| hit ^ negated)));
-            assert_eq!(
-                probe_set(&index, &dictionary, negated).unwrap(),
-                Some(expected)
-            );
+            assert_eq!(probe_set(&string_index, column.as_ref(), false), expected);
         }
     }
 

@@ -275,8 +275,8 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use arrow_array::{
-        ArrayRef, Date32Array, Decimal128Array, Float32Array, Int32Array, Int64Array,
-        LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+        ArrayRef, Date32Array, Decimal128Array, Float32Array, Int32Array, Int64Array, RecordBatch,
+        StringArray, TimestampMicrosecondArray,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
@@ -370,11 +370,7 @@ mod tests {
 
         let file_io = FileIO::new_with_fs();
 
-        let col = match col_a_type {
-            DataType::Utf8 => Arc::new(StringArray::from(data_for_col_a)) as ArrayRef,
-            DataType::LargeUtf8 => Arc::new(LargeStringArray::from(data_for_col_a)) as ArrayRef,
-            _ => panic!("unexpected col_a_type"),
-        };
+        let col = arrow_cast::cast(&StringArray::from(data_for_col_a), &col_a_type).unwrap();
 
         let to_write = RecordBatch::try_new(arrow_schema.clone(), vec![col]).unwrap();
 
@@ -509,6 +505,35 @@ mod tests {
             .await;
 
             assert_eq!(result_data, expected, "predicate={predicate}");
+        }
+    }
+
+    #[tokio::test]
+    async fn set_filters_on_dictionary_strings() {
+        let values = vec![
+            Some("hit".into()),
+            None,
+            Some("miss".into()),
+            Some("hit".into()),
+        ];
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let (io, schema, location, _dir) = setup_kleene_logic(values, dictionary);
+        let reader = ArrowReaderBuilder::new(io, Runtime::current()).build();
+        let literals = ["hit", "one", "two", "three"].map(Datum::string);
+        let column = Reference::new("a");
+        for (predicate, expected) in [
+            (column.clone().is_in(literals.clone()), vec![
+                Some(
+                    "hit".to_owned()
+                );
+                2
+            ]),
+            (column.is_not_in(literals), vec![Some("miss".to_owned())]),
+        ] {
+            let actual =
+                test_perform_read(predicate, schema.clone(), location.clone(), reader.clone())
+                    .await;
+            assert_eq!(actual, expected);
         }
     }
 
