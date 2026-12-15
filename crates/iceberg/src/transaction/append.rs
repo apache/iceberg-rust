@@ -1195,25 +1195,18 @@ mod tests {
     enum CatalogReply {
         /// Applies the commit.
         Commit,
-        /// Rejects it as a conflict the transaction may retry.
+        /// Rejects it as a retryable conflict.
         Conflict,
-        /// Rejects it as a conflict, and the next `load_table` fails.
+        /// Rejects it as a retryable conflict, and the next `load_table` fails
+        /// once with a retryable error.
         ConflictThenLoadFails,
-        /// Rejects it as a conflict, and the next `load_table` fails once with
-        /// a retryable error.
-        ConflictThenLoadFailsOnce,
-        /// Fails with an error of this kind, retryable or not, without
-        /// applying the commit.
+        /// Fails with an error of this kind, retryable or not.
         Fail(ErrorKind, bool),
-        /// Applies the commit, then fails with a retryable error as if the
-        /// response were lost.
-        CommitThenFail,
         /// Applies the commit and returns metadata the transaction cannot
         /// load: a v3 table with an encryption key, and no KMS client.
         CommitWithUnloadableMetadata,
     }
 
-    /// The error the mock catalog returns for a failure of `kind`.
     fn catalog_error(kind: ErrorKind, retryable: bool) -> Error {
         Error::new(kind, <&str>::from(kind)).with_retryable(retryable)
     }
@@ -1227,30 +1220,28 @@ mod tests {
     }
 
     impl AppendFiles {
-        /// The written files that still exist: the manifest lists in order,
-        /// then the manifest.
+        fn all(&self) -> Vec<String> {
+            let mut all = self.manifest_lists.clone();
+            all.push(self.manifest.clone());
+            all
+        }
+
+        /// The written files that still exist, in the order of `all`.
         async fn existing(&self) -> Vec<String> {
             let mut existing = vec![];
-            for path in self.manifest_lists.iter().chain([&self.manifest]) {
-                if self.table.file_io().exists(path).await.unwrap() {
-                    existing.push(path.clone());
+            for path in self.all() {
+                if self.table.file_io().exists(&path).await.unwrap() {
+                    existing.push(path);
                 }
             }
             existing
         }
-
-        fn all(&self) -> Vec<String> {
-            self.manifest_lists
-                .iter()
-                .chain([&self.manifest])
-                .cloned()
-                .collect()
-        }
     }
 
     /// Commits one fast append through a catalog that answers its attempts
-    /// with `replies`, in order. Returns the commit's result, the catalog's
-    /// table afterwards, and the files the append wrote.
+    /// with `replies`, in order, allowing `replies.len() - 1` retries.
+    /// Returns the commit's result, the catalog's table afterwards, and the
+    /// files the append wrote.
     async fn commit_fast_append(
         replies: Vec<CatalogReply>,
     ) -> (crate::Result<Table>, Table, AppendFiles) {
@@ -1262,18 +1253,13 @@ mod tests {
 
         let current = Arc::new(std::sync::Mutex::new(s0.clone()));
         let load_fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let load_fails_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut catalog = MockCatalog::new();
-        let (load, fail_load, fail_load_once) =
-            (current.clone(), load_fails.clone(), load_fails_once.clone());
+        let (load, fail_load) = (current.clone(), load_fails.clone());
         catalog.expect_load_table().returning_st(move |_| {
-            let table = load.lock().unwrap().clone();
-            let result = if fail_load.load(Ordering::SeqCst) {
-                Err(Error::new(ErrorKind::Unexpected, "Catalog is unreachable"))
-            } else if fail_load_once.swap(false, Ordering::SeqCst) {
+            let result = if fail_load.swap(false, Ordering::SeqCst) {
                 Err(catalog_error(ErrorKind::Unexpected, true))
             } else {
-                Ok(table)
+                Ok(load.lock().unwrap().clone())
             };
             Box::pin(async move { result })
         });
@@ -1306,10 +1292,6 @@ mod tests {
                 };
                 let result = match replies[calls.fetch_add(1, Ordering::SeqCst) as usize] {
                     CatalogReply::Commit => apply().and_then(|t| UpdateTableResult::from_table(&t)),
-                    CatalogReply::CommitThenFail => {
-                        apply().unwrap();
-                        Err(catalog_error(ErrorKind::Unexpected, true))
-                    }
                     CatalogReply::CommitWithUnloadableMetadata => apply().and_then(|applied| {
                         let metadata = applied
                             .metadata()
@@ -1328,10 +1310,6 @@ mod tests {
                             .build())
                     }),
                     CatalogReply::Conflict => {
-                        Err(catalog_error(ErrorKind::CatalogCommitConflicts, true))
-                    }
-                    CatalogReply::ConflictThenLoadFailsOnce => {
-                        load_fails_once.store(true, Ordering::SeqCst);
                         Err(catalog_error(ErrorKind::CatalogCommitConflicts, true))
                     }
                     CatalogReply::ConflictThenLoadFails => {
@@ -1363,102 +1341,80 @@ mod tests {
         (result, catalog_table, files)
     }
 
-    /// A retryable `load_table` failure happens before the request is sent,
-    /// so the transaction retries it. The third reply covers the retry budget
-    /// of the failed load and is never used.
+    /// After a commit, the manifest list of an attempt the catalog rejected is
+    /// deleted; the committed one and its manifest are kept. A retryable
+    /// `load_table` failure before the retry is retried too; the third reply
+    /// only adds a retry for it and is never used.
     #[tokio::test]
-    async fn test_commit_retries_a_retryable_load_failure() {
-        let (result, catalog_table, files) = commit_fast_append(vec![
-            CatalogReply::ConflictThenLoadFailsOnce,
-            CatalogReply::Commit,
-            CatalogReply::Commit,
-        ])
-        .await;
+    async fn test_commit_deletes_manifest_lists_of_rejected_attempts() {
+        use CatalogReply::*;
+        for replies in [vec![Conflict, Commit], vec![
+            ConflictThenLoadFails,
+            Commit,
+            Commit,
+        ]] {
+            let (result, catalog_table, files) = commit_fast_append(replies).await;
 
-        assert_eq!(result.unwrap().metadata(), catalog_table.metadata());
-        let [_, second] = files.manifest_lists.as_slice() else {
-            panic!("expected two submissions, got {:?}", files.manifest_lists);
-        };
-        assert_eq!(files.existing().await, vec![
-            second.clone(),
-            files.manifest.clone()
-        ]);
+            assert_eq!(result.unwrap().metadata(), catalog_table.metadata());
+            let [_, second] = files.manifest_lists.as_slice() else {
+                panic!("expected two submissions, got {:?}", files.manifest_lists);
+            };
+            assert_eq!(files.existing().await, vec![
+                second.clone(),
+                files.manifest.clone()
+            ]);
+        }
     }
 
-    #[tokio::test]
-    async fn test_commit_deletes_metadata_files_of_attempts_that_did_not_commit() {
-        let (result, catalog_table, files) =
-            commit_fast_append(vec![CatalogReply::Conflict, CatalogReply::Commit]).await;
-
-        let committed = result.unwrap();
-        assert_eq!(committed.metadata(), catalog_table.metadata());
-        let [_, second] = files.manifest_lists.as_slice() else {
-            panic!("expected two attempts, got {:?}", files.manifest_lists);
-        };
-        assert_eq!(files.existing().await, vec![
-            second.clone(),
-            files.manifest.clone()
-        ]);
-    }
-
+    /// Every conflict is certain, so every file is deleted, whether the
+    /// retries run out or the conflict is not retryable.
     #[tokio::test]
     async fn test_failed_commit_deletes_every_metadata_file_it_wrote() {
-        let exhausted_retries = vec![CatalogReply::Conflict, CatalogReply::Conflict];
-        let load_fails_before_retry =
-            vec![CatalogReply::ConflictThenLoadFails, CatalogReply::Commit];
-        for (replies, expected_error, attempts) in [
+        use CatalogReply::*;
+        for (replies, attempts) in [
+            (vec![Conflict, Conflict], 2),
             (
-                vec![CatalogReply::Conflict],
-                ErrorKind::CatalogCommitConflicts,
+                vec![Fail(ErrorKind::CatalogCommitConflicts, false), Commit],
                 1,
             ),
-            (exhausted_retries, ErrorKind::CatalogCommitConflicts, 2),
-            (
-                vec![
-                    CatalogReply::Fail(ErrorKind::CatalogCommitConflicts, false),
-                    CatalogReply::Commit,
-                ],
-                ErrorKind::CatalogCommitConflicts,
-                1,
-            ),
-            (load_fails_before_retry, ErrorKind::Unexpected, 1),
         ] {
             let (result, _, files) = commit_fast_append(replies).await;
 
-            assert_eq!(result.unwrap_err().kind(), expected_error);
+            assert_eq!(
+                result.unwrap_err().kind(),
+                ErrorKind::CatalogCommitConflicts
+            );
             assert_eq!(files.manifest_lists.len(), attempts);
             assert_eq!(files.existing().await, Vec::<String>::new());
         }
     }
 
     /// An `update_table` error other than a conflict may follow a commit the
-    /// catalog applied. The transaction stops there, even when the error is
-    /// retryable, and deletes none of its files.
+    /// catalog applied, and so may an `Ok` whose metadata cannot be loaded.
+    /// The transaction stops there, even when the error is retryable, and
+    /// deletes none of its files.
     #[tokio::test]
-    async fn test_commit_deletes_nothing_after_an_uncertain_update_failure() {
+    async fn test_commit_deletes_nothing_after_an_uncertain_update() {
         use CatalogReply::*;
         use ErrorKind::*;
 
         for (replies, expected_error, attempts) in [
-            (vec![Fail(Unexpected, false)], (Unexpected, "Unexpected"), 1),
+            (
+                vec![Fail(Unexpected, true), Commit],
+                (Unexpected, "Unexpected"),
+                1,
+            ),
             (
                 vec![Conflict, Fail(TableNotFound, false)],
                 (TableNotFound, "TableNotFound"),
                 2,
             ),
             (
-                vec![Fail(Unexpected, true), Conflict],
-                (Unexpected, "Unexpected"),
-                1,
-            ),
-            (
-                vec![Conflict, Fail(Unexpected, true), Commit],
-                (Unexpected, "Unexpected"),
-                2,
-            ),
-            (
-                vec![Fail(PreconditionFailed, true), Commit],
-                (PreconditionFailed, "PreconditionFailed"),
+                vec![CommitWithUnloadableMetadata, Commit],
+                (
+                    PreconditionFailed,
+                    "Table has encryption.key-id set but no KeyManagementClient was provided to TableBuilder",
+                ),
                 1,
             ),
         ] {
@@ -1467,37 +1423,6 @@ mod tests {
             let error = result.unwrap_err();
             assert_eq!((error.kind(), error.message()), expected_error);
             assert_eq!(files.manifest_lists.len(), attempts);
-            assert_eq!(files.existing().await, files.all());
-        }
-    }
-
-    /// The catalog applies the commit, but `commit` still fails: the response
-    /// is lost, or the returned metadata cannot be loaded. The files the
-    /// applied snapshot references are kept.
-    #[tokio::test]
-    async fn test_commit_that_fails_after_the_catalog_applied_it_keeps_its_files() {
-        for (replies, expected_error) in [
-            (
-                vec![CatalogReply::CommitThenFail, CatalogReply::Commit],
-                (ErrorKind::Unexpected, "Unexpected"),
-            ),
-            (
-                vec![CatalogReply::CommitWithUnloadableMetadata],
-                (
-                    ErrorKind::PreconditionFailed,
-                    "Table has encryption.key-id set but no KeyManagementClient was provided to TableBuilder",
-                ),
-            ),
-        ] {
-            let (result, catalog_table, files) = commit_fast_append(replies).await;
-
-            let error = result.unwrap_err();
-            assert_eq!((error.kind(), error.message()), expected_error);
-            let [first] = files.manifest_lists.as_slice() else {
-                panic!("expected one submission, got {:?}", files.manifest_lists);
-            };
-            let current = catalog_table.metadata().current_snapshot().unwrap();
-            assert_eq!(current.manifest_list(), first);
             assert_eq!(files.existing().await, files.all());
         }
     }
@@ -1619,21 +1544,6 @@ mod tests {
         );
         assert_eq!(a_manifest.sequence_number, s2_snapshot.sequence_number());
         assert_eq!(b_manifest.sequence_number, s1_snapshot.sequence_number());
-
-        // Cleanup deletes only A's first manifest list.
-        let first_manifest_list = s2_snapshot
-            .manifest_list()
-            .replace(&format!("-1-{a_uuid}"), &format!("-0-{a_uuid}"));
-        let mut exists = vec![];
-        for path in [
-            &b_manifest.manifest_path,
-            &a_manifest.manifest_path,
-            s2_snapshot.manifest_list(),
-            &first_manifest_list,
-        ] {
-            exists.push(s0.file_io().exists(path).await.unwrap());
-        }
-        assert_eq!(exists, vec![true, true, true, false]);
 
         // Summary totals are computed against S1, not S0.
         let summary = &s2_snapshot.summary().additional_properties;

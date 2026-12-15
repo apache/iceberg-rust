@@ -313,12 +313,6 @@ impl OwnedArtifacts {
                 .collect(),
         )
     }
-
-    /// Every path recorded so far.
-    #[cfg(test)]
-    fn paths(&self) -> &HashSet<String> {
-        &self.paths
-    }
 }
 
 /// The manifests a producer wrote for one execution's added files.

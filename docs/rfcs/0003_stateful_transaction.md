@@ -356,20 +356,15 @@ For `Unknown`, the supplied table is available execution context only — it is
 not proof that the commit failed or that a potentially committed artifact is
 unreachable — and cleanup deletes nothing.
 
-`Unknown` arises only at the catalog boundary. `Catalog::update_table` returns
-`CatalogCommitConflicts` only when the commit was certainly not applied; any
-other error from it, or a success followed by a local failure such as metadata
-the transaction cannot load, may follow a commit the catalog applied. Such an
-attempt ends the retry loop, even when its error is retryable, so the last
-attempt alone decides the status: success is `Committed`, a possibly applied
-attempt is `Unknown`, and a conflict or a failure before `update_table` is
-called (loading the table, replaying the actions) is `Failed`. The kind is the
-only signal, so a failure inside a catalog before it contacts its service, such
-as a failed metadata write, also counts as unknown and leaves files behind. The
-catalog layer should make a best-effort attempt to resolve the true outcome
-before returning such an error (for example through idempotent request
-handling or by re-checking table state), so `Unknown` is a last resort, not a
-routine result. Cleaning up after it could delete metadata that is now live.
+`Unknown` arises only at the catalog boundary, after local work has succeeded:
+the commit request was submitted, but its result could not be verified — for
+example, a network failure while awaiting the catalog's response. The catalog
+layer should make a best-effort attempt to resolve the true outcome before
+reporting `Unknown` (for example through idempotent request handling or by
+re-checking table state), so `Unknown` is a last resort, not a routine result.
+When it is reported, the transaction fails with an error and must not be
+retried: retrying could commit a second time if the original request landed,
+and cleaning up could delete metadata that is now live.
 
 Cleanup is best-effort and must not change the already-determined transaction
 result. Failures are reported without turning a successful commit into a failed

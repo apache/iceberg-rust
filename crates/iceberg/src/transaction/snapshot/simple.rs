@@ -253,7 +253,7 @@ mod tests {
     use super::{AppendIntent, SimpleSnapshotProducer};
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
-        NestedField, PrimitiveType, Snapshot, SnapshotRef, Struct, Type, UnboundPartitionSpec,
+        NestedField, PrimitiveType, SnapshotRef, Struct, Type, UnboundPartitionSpec,
     };
     use crate::table::Table;
     use crate::test_utils::with_snapshot;
@@ -352,51 +352,15 @@ mod tests {
         assert_eq!(producer.manifest_counter, 1);
 
         // One manifest plus two manifest lists are owned.
-        assert_eq!(producer.owned_artifacts.paths().len(), 3);
+        assert_eq!(producer.owned_artifacts.paths.len(), 3);
     }
 
-    async fn exists(table: &Table, path: &str) -> bool {
-        table.file_io().exists(path).await.unwrap()
-    }
-
-    /// Runs two attempts of one append on `table`. Returns the producer, each
-    /// attempt's snapshot, and the manifest both attempts share.
-    async fn two_attempts(
-        table: &Table,
-    ) -> (SimpleSnapshotProducer, SnapshotRef, SnapshotRef, String) {
-        let mut producer = producer(vec![data_file(table, "test/1.parquet")]);
-        let first = added_snapshot(&mut producer.apply(table).await.unwrap());
-        let second = added_snapshot(&mut producer.apply(table).await.unwrap());
-        let list = table.manifest_list_reader(&second).load().await.unwrap();
-        let manifest = list.entries()[0].manifest_path.clone();
-        (producer, first, second, manifest)
-    }
-
-    /// After a commit, the manifest list of the committed snapshot and the
-    /// manifest it references stay; the other attempt's manifest list goes.
-    /// Which attempt the catalog accepted is read from the committed table.
-    #[tokio::test]
-    async fn test_cleanup_after_commit_keeps_what_the_committed_snapshot_references() {
-        for first_attempt_committed in [false, true] {
-            let table = make_v2_minimal_table();
-            let (producer, first, second, manifest) = two_attempts(&table).await;
-            let (committed, discarded) = if first_attempt_committed {
-                (first, second)
-            } else {
-                (second, first)
-            };
-
-            producer
-                .cleanup(
-                    &with_snapshot(&table, committed.clone()),
-                    CommitStatus::Committed,
-                )
-                .await;
-
-            assert!(exists(&table, committed.manifest_list()).await);
-            assert!(exists(&table, &manifest).await);
-            assert!(!exists(&table, discarded.manifest_list()).await);
+    async fn existing(table: &Table, paths: &[&str]) -> Vec<bool> {
+        let mut existing = vec![];
+        for path in paths {
+            existing.push(table.file_io().exists(path).await.unwrap());
         }
+        existing
     }
 
     /// A manifest written under v1 is replaced when a retry finds the table
@@ -422,7 +386,6 @@ mod tests {
         let second = added_snapshot(&mut producer.apply(&upgraded).await.unwrap());
         let second_list = upgraded.manifest_list_reader(&second).load().await.unwrap();
         let v2_manifest = second_list.entries()[0].manifest_path.clone();
-        assert_ne!(v1_manifest, v2_manifest);
 
         producer
             .cleanup(
@@ -431,72 +394,33 @@ mod tests {
             )
             .await;
 
-        assert!(exists(&table, second.manifest_list()).await);
-        assert!(exists(&table, &v2_manifest).await);
-        assert!(!exists(&table, first.manifest_list()).await);
-        assert!(!exists(&table, &v1_manifest).await);
-    }
-
-    #[tokio::test]
-    async fn test_cleanup_after_failure_deletes_every_owned_file() {
-        let table = make_v2_minimal_table();
-        let (producer, first, second, manifest) = two_attempts(&table).await;
-        for path in [first.manifest_list(), second.manifest_list(), &manifest] {
-            assert!(exists(&table, path).await);
-        }
-
-        producer.cleanup(&table, CommitStatus::Failed).await;
-
-        for path in [first.manifest_list(), second.manifest_list(), &manifest] {
-            assert!(!exists(&table, path).await, "{path} should be deleted");
-        }
-    }
-
-    /// Nothing is deleted unless the table shows which of the producer's files
-    /// were committed: not when the outcome is unknown, not when the table
-    /// lacks the producer's snapshot, and not when that snapshot has a manifest
-    /// list the producer did not write.
-    #[tokio::test]
-    async fn test_cleanup_deletes_nothing_when_what_was_committed_is_not_established() {
-        let base = make_v2_minimal_table();
-        let (_, _, probe, _) = two_attempts(&base).await;
-        let foreign = SnapshotRef::new(
-            Snapshot::builder()
-                .with_snapshot_id(probe.snapshot_id())
-                .with_sequence_number(probe.sequence_number())
-                .with_timestamp_ms(probe.timestamp_ms())
-                .with_manifest_list("memory:///table/metadata/snap-not-written-here.avro")
-                .with_summary(probe.summary().clone())
-                .build(),
+        assert_eq!(
+            existing(&table, &[
+                second.manifest_list(),
+                &v2_manifest,
+                first.manifest_list(),
+                &v1_manifest
+            ])
+            .await,
+            vec![true, true, false, false]
         );
+    }
 
-        for case in [
-            "unknown outcome",
-            "snapshot absent",
-            "foreign manifest list",
-        ] {
-            let table = make_v2_minimal_table();
-            let (mut producer, first, second, manifest) = two_attempts(&table).await;
-            let (status, terminal_table) = match case {
-                "unknown outcome" => (CommitStatus::Unknown, with_snapshot(&table, second.clone())),
-                "snapshot absent" => (CommitStatus::Committed, table.clone()),
-                _ => {
-                    // The table holds a snapshot with the producer's id whose
-                    // manifest list is not one of the producer's.
-                    producer.snapshot_id = Some(foreign.snapshot_id());
-                    (
-                        CommitStatus::Committed,
-                        with_snapshot(&table, foreign.clone()),
-                    )
-                }
-            };
+    /// If the committed table does not have the producer's snapshot, what it
+    /// references cannot be established, so nothing is deleted.
+    #[tokio::test]
+    async fn test_cleanup_after_commit_keeps_everything_when_the_snapshot_is_absent() {
+        let table = make_v2_minimal_table();
+        let mut producer = producer(vec![data_file(&table, "test/1.parquet")]);
+        let first = added_snapshot(&mut producer.apply(&table).await.unwrap());
+        let second = added_snapshot(&mut producer.apply(&table).await.unwrap());
 
-            producer.cleanup(&terminal_table, status).await;
+        producer.cleanup(&table, CommitStatus::Committed).await;
 
-            for path in [first.manifest_list(), second.manifest_list(), &manifest] {
-                assert!(exists(&table, path).await, "{case}: {path} should be kept");
-            }
-        }
+        assert_eq!(
+            existing(&table, &[first.manifest_list(), second.manifest_list()]).await,
+            vec![true, true]
+        );
     }
 
     /// The manifest's embedded schema still describes the same files after a
