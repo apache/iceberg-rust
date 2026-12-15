@@ -16,10 +16,12 @@
 // under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, Int64Array, StringArray, StructArray};
 use bytes::Bytes;
+use fnv::FnvHashSet;
 use futures::{StreamExt, TryStreamExt};
 use tokio::sync::oneshot::{Receiver, channel};
 
@@ -45,20 +47,35 @@ use crate::{Error, ErrorKind, Result};
 
 /// A single composite equality-delete key: one entry per column, in the
 /// column order of [`EqDeleteSet::fields`]. `None` encodes a SQL null.
-#[derive(Hash, Eq, PartialEq, Debug, Clone)]
+#[derive(Eq, PartialEq, Debug, Clone)]
 pub(crate) struct EqDeleteKey(pub(crate) Vec<Option<Datum>>);
+
+/// Hashes only the literals. Every key of a set has the column types of [`EqDeleteSet::fields`],
+/// so hashing each value's type adds work and no information. Equality still compares whole
+/// `Datum`s, so equal keys hash alike.
+impl Hash for EqDeleteKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for value in &self.0 {
+            value.as_ref().map(Datum::literal).hash(state);
+        }
+    }
+}
+
+/// The keys of an [`EqDeleteSet`]. Every data row is hashed once, so the hasher is on the hot
+/// path of a scan with equality deletes.
+pub(crate) type EqDeleteKeySet = FnvHashSet<EqDeleteKey>;
 
 /// The parsed contents of equality-delete files sharing one column layout.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EqDeleteSet {
-    pub(crate) keys: HashSet<EqDeleteKey>,
+    pub(crate) keys: EqDeleteKeySet,
     pub(crate) fields: Vec<(String, i32, Type)>,
 }
 
 impl EqDeleteSet {
     fn new(fields: Vec<(String, i32, Type)>) -> Self {
         Self {
-            keys: HashSet::new(),
+            keys: EqDeleteKeySet::default(),
             fields,
         }
     }
@@ -1048,7 +1065,7 @@ mod tests {
             ("b".to_string(), 8, Type::Primitive(PrimitiveType::Binary)),
         ]);
 
-        let expected_keys = HashSet::from([
+        let expected_keys = EqDeleteKeySet::from_iter([
             EqDeleteKey(vec![
                 Some(Datum::long(1)),
                 Some(Datum::long(100)),
@@ -1102,7 +1119,7 @@ mod tests {
         )]);
         assert_eq!(
             set.keys,
-            HashSet::from([EqDeleteKey(vec![Some(Datum::string("INACTIVE"))])])
+            EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::string("INACTIVE"))])])
         );
     }
 
@@ -1131,7 +1148,10 @@ mod tests {
         .await
         .expect("error parsing equality delete stream");
 
-        assert_eq!(set.keys, HashSet::from([EqDeleteKey(vec![None])]));
+        assert_eq!(
+            set.keys,
+            EqDeleteKeySet::from_iter([EqDeleteKey(vec![None])])
+        );
     }
 
     // A delete row with several equality columns keeps a data row that differs in any one of them,
@@ -1168,7 +1188,7 @@ mod tests {
         ]);
         assert_eq!(
             set.keys,
-            HashSet::from([EqDeleteKey(vec![
+            EqDeleteKeySet::from_iter([EqDeleteKey(vec![
                 Some(Datum::long(1)),
                 Some(Datum::string("X")),
             ])])
@@ -1202,7 +1222,7 @@ mod tests {
 
         assert_eq!(
             set.keys,
-            HashSet::from([
+            EqDeleteKeySet::from_iter([
                 EqDeleteKey(vec![Some(Datum::string("A"))]),
                 EqDeleteKey(vec![Some(Datum::string("B"))]),
             ])

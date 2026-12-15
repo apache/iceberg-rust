@@ -496,7 +496,7 @@ fn filter_schema(snapshot_schema: &Schema, leaf_ids: &[i32]) -> Result<Schema> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::fs::File;
     use std::sync::Arc;
 
@@ -521,7 +521,7 @@ mod tests {
 
     use super::filter_schema;
     use crate::Runtime;
-    use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
+    use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteKeySet, EqDeleteSet};
     use crate::arrow::{
         ArrowReader, ArrowReaderBuilder, ArrowReaderOptions as ReaderOptions, ParquetReadOptions,
     };
@@ -3031,7 +3031,7 @@ mod tests {
         let message = "message schema { OPTIONAL group s = 2 { OPTIONAL INT64 f = 3; } }";
         let parquet_schema = SchemaDescriptor::new(Arc::new(parse_message_type(message).unwrap()));
         let set = Arc::new(EqDeleteSet {
-            keys: HashSet::from([EqDeleteKey(vec![Some(Datum::long(7))])]),
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(7))])]),
             fields: vec![("s.f".to_string(), 3, Type::Primitive(PrimitiveType::Long))],
         });
 

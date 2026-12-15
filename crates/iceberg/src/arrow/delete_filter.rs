@@ -389,7 +389,6 @@ pub(crate) fn is_equality_delete(f: &FileScanTaskDeleteFile) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::HashSet;
     use std::fs::File;
     use std::path::Path;
     use std::sync::Arc;
@@ -403,7 +402,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::arrow::caching_delete_file_loader::{
-        CachingDeleteFileLoader, EqDeleteKey, EqDeleteSet,
+        CachingDeleteFileLoader, EqDeleteKey, EqDeleteKeySet, EqDeleteSet,
     };
     use crate::io::FileIO;
     use crate::spec::{DataFileFormat, Datum, NestedField, PrimitiveType, Schema, Type};
@@ -524,7 +523,7 @@ pub(crate) mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         filter.insert_equality_delete(path, notify, rx);
         let set = Arc::new(EqDeleteSet {
-            keys: HashSet::from([EqDeleteKey(vec![Some(Datum::long(1))])]),
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
             fields: vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))],
         });
         tx.send(set.clone()).unwrap();
@@ -783,11 +782,11 @@ pub(crate) mod tests {
         let filter = DeleteFilter::new(Runtime::current());
 
         insert_set(&filter, "eq-a.parquet", EqDeleteSet {
-            keys: HashSet::from([EqDeleteKey(vec![Some(Datum::long(1))])]),
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
             fields: vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))],
         });
         insert_set(&filter, "eq-b.parquet", EqDeleteSet {
-            keys: HashSet::from([EqDeleteKey(vec![Some(Datum::long(2))])]),
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(2))])]),
             fields: vec![("id2".to_string(), 2, Type::Primitive(PrimitiveType::Long))],
         });
 
@@ -799,11 +798,11 @@ pub(crate) mod tests {
     #[test]
     fn test_union_rejects_mismatched_layout() {
         let mut a = EqDeleteSet {
-            keys: HashSet::from([EqDeleteKey(vec![Some(Datum::long(1))])]),
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
             fields: vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))],
         };
         let b = EqDeleteSet {
-            keys: HashSet::from([EqDeleteKey(vec![Some(Datum::int(2))])]),
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::int(2))])]),
             fields: vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Int))],
         };
         assert!(!a.layout_matches(&b));
@@ -824,11 +823,11 @@ pub(crate) mod tests {
 
         let fields = vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))];
         insert_set(&filter, "eq-a.parquet", EqDeleteSet {
-            keys: HashSet::from([EqDeleteKey(vec![Some(Datum::long(1))])]),
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
             fields: fields.clone(),
         });
         insert_set(&filter, "eq-b.parquet", EqDeleteSet {
-            keys: HashSet::from([EqDeleteKey(vec![Some(Datum::long(2))])]),
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(2))])]),
             fields,
         });
 
@@ -836,7 +835,7 @@ pub(crate) mod tests {
         assert_eq!(sets.len(), 1);
         assert_eq!(
             sets[0].keys,
-            HashSet::from([
+            EqDeleteKeySet::from_iter([
                 EqDeleteKey(vec![Some(Datum::long(1))]),
                 EqDeleteKey(vec![Some(Datum::long(2))]),
             ])
