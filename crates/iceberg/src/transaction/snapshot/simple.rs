@@ -246,7 +246,6 @@ fn validated_added_data_files<'a>(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use uuid::Uuid;
 
@@ -382,7 +381,12 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let upgraded = table.clone().with_metadata(Arc::new(metadata)).unwrap();
+        let upgraded = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
         let second = added_snapshot(&mut producer.apply(&upgraded).await.unwrap());
         let second_list = upgraded.manifest_list_reader(&second).load().await.unwrap();
         let v2_manifest = second_list.entries()[0].manifest_path.clone();
@@ -454,7 +458,12 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let rebased = table.clone().with_metadata(Arc::new(metadata)).unwrap();
+        let rebased = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
 
         let mut second = producer.apply(&rebased).await.unwrap();
         let second_snapshot = added_snapshot(&mut second);
@@ -545,7 +554,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let rebased = table.with_metadata(Arc::new(metadata)).unwrap();
+        let rebased = table.into_builder().metadata(metadata).build().unwrap();
         let err = state
             .apply(&rebased)
             .await
@@ -574,7 +583,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = table.with_metadata(Arc::new(metadata)).unwrap();
+        let table = table.into_builder().metadata(metadata).build().unwrap();
         let mut unpartitioned_file = partitioned_file.clone();
         unpartitioned_file.file_path = "test/2.parquet".to_string();
         unpartitioned_file.partition_spec_id = table.metadata().default_partition_spec_id();
@@ -594,7 +603,12 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let upgraded = table.clone().with_metadata(Arc::new(metadata)).unwrap();
+        let upgraded = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
         assert_eq!(
             upgraded.metadata().current_schema_id(),
             table.metadata().current_schema_id()

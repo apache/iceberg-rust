@@ -63,7 +63,6 @@ mod update_schema;
 mod update_statistics;
 mod upgrade_format_version;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWithContext};
@@ -111,7 +110,10 @@ impl Transaction {
             metadata_builder = update.clone().apply(metadata_builder)?;
         }
 
-        table.with_metadata(Arc::new(metadata_builder.build()?.metadata))
+        table
+            .into_builder()
+            .metadata(metadata_builder.build()?.metadata)
+            .build()
     }
 
     /// Applies an [`ActionCommit`] to the given [`Table`], returning a new [`Table`] with updated metadata.
@@ -289,12 +291,14 @@ impl Transaction {
         Ok(self
             .table
             .clone()
-            .with_metadata(result.metadata_ref())
+            .into_builder()
+            .metadata(result.metadata_ref())
+            .metadata_location(result.metadata_location().to_string())
+            .build()
             .map_err(|error| AttemptError {
                 error,
                 status: CommitStatus::Unknown,
             })?
-            .with_metadata_location(result.metadata_location().to_string())
             .with_labels(labels))
     }
 
@@ -343,7 +347,6 @@ mod tests {
     use std::collections::HashMap;
     use std::fs::File;
     use std::io::BufReader;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::catalog::{MockCatalog, UpdateTableResult};
@@ -457,7 +460,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        table.with_metadata(Arc::new(metadata)).unwrap()
+        table.into_builder().metadata(metadata).build().unwrap()
     }
 
     async fn make_v2_minimal_readonly_table() -> Table {
@@ -536,7 +539,7 @@ mod tests {
             .unwrap()
             .metadata;
 
-        table.with_metadata(Arc::new(metadata)).unwrap()
+        table.into_builder().metadata(metadata).build().unwrap()
     }
 
     /// Helper function to create a transaction with a simple update action
@@ -850,10 +853,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_to_encrypted_table() {
-        let table = make_encrypted_table().await.with_metadata_location(
-            "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
-                .to_string(),
-        );
+        let table = make_encrypted_table()
+            .await
+            .into_builder()
+            .metadata_location(
+                "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json",
+            )
+            .build()
+            .unwrap();
         let refreshed_table = table.clone();
         let update_table = table.clone();
         let mut mock_catalog = MockCatalog::new();
@@ -981,8 +988,10 @@ mod test_row_lineage {
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, Struct,
     };
+    use crate::test_utils::data_file;
     use crate::transaction::tests::make_v3_minimal_table_in_catalog;
     use crate::transaction::{ApplyTransactionAction, Transaction};
+    use crate::{Catalog, ErrorKind};
 
     #[tokio::test]
     async fn test_fast_append_with_row_lineage() {
@@ -1046,5 +1055,39 @@ mod test_row_lineage {
         assert_eq!(manifest_list.entries().len(), 2);
         let manifest_file = &manifest_list.entries()[1];
         assert_eq!(manifest_file.first_row_id, Some(30));
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_rejects_caller_first_row_id() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .fast_append()
+            .add_data_files(vec![data_file(&table, "test/a.parquet", 10)]);
+        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        // Row ids 0..10 already belong to a.parquet.
+        let tx = Transaction::new(&table);
+        let action = tx.fast_append().add_data_files(vec![DataFile {
+            first_row_id: Some(0),
+            ..data_file(&table, "test/b.parquet", 5)
+        }]);
+        let err = action
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .expect_err("a caller-set first_row_id must fail the commit");
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::DataInvalid,
+                "Cannot add data file test/b.parquet with first_row_id 0: first_row_id must not be assigned for added files"
+            )
+        );
+        let reloaded = catalog.load_table(table.identifier()).await.unwrap();
+        assert_eq!(reloaded.metadata(), table.metadata());
     }
 }
