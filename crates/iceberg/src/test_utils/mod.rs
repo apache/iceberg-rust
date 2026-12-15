@@ -30,7 +30,9 @@ pub(crate) mod scan;
 mod transaction;
 
 pub(crate) use delete_vector::encode_dv_blob;
-pub(crate) use encryption::{make_encrypted_table, make_encryption_manager};
+pub(crate) use encryption::{
+    make_encrypted_table, make_encrypted_table_with_master_keys, make_encryption_manager,
+};
 pub(crate) use manifest::uncached_manifest_reader;
 pub(crate) use record_batch::check_record_batches;
 pub(crate) use runtime::test_runtime;

@@ -47,6 +47,11 @@ pub(crate) fn make_encryption_manager(table_key_id: &str) -> Arc<EncryptionManag
 /// are seeded into the in-memory `FileIO` at that path so callers can read
 /// the current snapshot's manifest list.
 pub(crate) async fn make_encrypted_table() -> Table {
+    make_encrypted_table_with_master_keys(&[]).await
+}
+
+/// [`make_encrypted_table`] with `extra_master_keys` added to its KMS.
+pub(crate) async fn make_encrypted_table_with_master_keys(extra_master_keys: &[&str]) -> Table {
     let metadata_json = std::fs::read_to_string(format!(
         "{}/testdata/table_metadata/TableMetadataV3ValidEncryption.json",
         env!("CARGO_MANIFEST_DIR"),
@@ -64,6 +69,9 @@ pub(crate) async fn make_encrypted_table() -> Table {
             ]),
         )
         .unwrap();
+        for key in extra_master_keys {
+            k.add_master_key(*key).unwrap();
+        }
         Arc::new(k)
     };
 
