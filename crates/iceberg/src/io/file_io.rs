@@ -197,6 +197,14 @@ impl FileIO {
         self.get_storage()?.delete_prefix(path.as_ref()).await
     }
 
+    /// Recursively lists files beneath a directory using this FileIO's configured storage.
+    pub async fn list_prefix(
+        &self,
+        path: impl AsRef<str>,
+    ) -> Result<futures::stream::BoxStream<'static, Result<FileInfo>>> {
+        self.get_storage()?.list_prefix(path.as_ref()).await
+    }
+
     /// Delete multiple files from a stream of paths.
     ///
     /// # Arguments
@@ -296,6 +304,17 @@ impl FileIOBuilder {
 pub struct FileMetadata {
     /// The size of the file.
     pub size: u64,
+}
+
+/// A file discovered by a directory listing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileInfo {
+    /// The full location accepted by this storage backend.
+    pub location: String,
+    /// The size of the file in bytes.
+    pub size: u64,
+    /// Last modification time in milliseconds since the Unix epoch, when available.
+    pub last_modified_millis: Option<i64>,
 }
 
 /// Trait for reading file.
