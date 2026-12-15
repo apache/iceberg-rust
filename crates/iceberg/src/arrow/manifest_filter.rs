@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::str::from_utf8;
 use std::sync::Arc;
 
-use arrow_arith::boolean::{and, is_null, not, or};
+use arrow_arith::boolean::{and, is_not_null, is_null, not, or};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{
@@ -30,7 +30,7 @@ use arrow_array::{
     Int32Array, Int64Array, RecordBatch, Scalar,
 };
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
-use arrow_ord::cmp::{gt, gt_eq, lt, lt_eq};
+use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq};
 use arrow_schema::ArrowError;
 use arrow_select::nullif::nullif;
 use arrow_select::take::take;
@@ -289,6 +289,31 @@ impl FieldSummaries {
             Ok(all_null)
         }
     }
+
+    /// The field's single value where it has one, and null elsewhere, as in
+    /// `ManifestEvaluator::unique_value`. A field has a single value if it has
+    /// no nulls, equal bounds, and, for floats, is known to contain no NaN.
+    /// Bounds are decoded only where those other conditions hold.
+    fn unique_value(&self) -> Result<ArrayRef> {
+        let mut candidate = and(
+            &not(&self.contains_null)?,
+            &and(
+                &is_not_null(&self.lower_bound)?,
+                &is_not_null(&self.upper_bound)?,
+            )?,
+        )?;
+        if matches!(
+            self.field_type,
+            PrimitiveType::Float | PrimitiveType::Double
+        ) {
+            candidate = and(&candidate, &null_as_false(&not(&self.contains_nan)?))?;
+        }
+        let skip = not(&candidate)?;
+        let lower = decode_bounds(&null_where(&self.lower_bound, &skip)?, &self.field_type)?;
+        let upper = decode_bounds(&null_where(&self.upper_bound, &skip)?, &self.field_type)?;
+        let single = null_as_false(&eq(&lower, &upper)?);
+        Ok(nullif(&lower, &not(&single)?)?)
+    }
 }
 
 /// Evaluates a partition filter over the summaries of the manifests whose
@@ -476,13 +501,19 @@ impl BoundPredicateVisitor for SummaryVisitor<'_> {
 
     fn not_eq(
         &mut self,
-        _: &BoundReference,
-        _: &Datum,
+        reference: &BoundReference,
+        datum: &Datum,
         _: &BoundPredicate,
     ) -> Result<BooleanArray> {
-        // The bounds aren't necessarily values in the manifest, so they can't
-        // rule out a value other than the literal.
-        Ok(self.constant(true))
+        // `!=` can't match only if every value is the literal, which the
+        // bounds show only when the field holds a single value. The bounds are
+        // decoded before the literal is checked, as `ManifestEvaluator` does,
+        // so a malformed bound fails the same way.
+        let value = self.field(reference)?.unique_value()?;
+        if out_of_range(datum) {
+            return Ok(self.constant(true));
+        }
+        Ok(not(&compare(eq, &value, &literal_scalar(datum)?)?)?)
     }
 
     fn starts_with(
@@ -549,13 +580,7 @@ impl BoundPredicateVisitor for SummaryVisitor<'_> {
         // `ManifestEvaluator` doesn't prune on a literal that doesn't compare
         // with the bounds, such as one outside the field type's range, which
         // binding keeps as `AboveMax` or `BelowMin`.
-        let out_of_range = literals.iter().any(|literal| {
-            matches!(
-                literal.literal(),
-                PrimitiveLiteral::AboveMax | PrimitiveLiteral::BelowMin
-            )
-        });
-        if literals.len() > IN_PREDICATE_LIMIT || out_of_range {
+        if literals.len() > IN_PREDICATE_LIMIT || literals.iter().any(out_of_range) {
             return Ok(has_lower);
         }
         let lower = field.lower()?;
@@ -580,14 +605,31 @@ impl BoundPredicateVisitor for SummaryVisitor<'_> {
 
     fn not_in(
         &mut self,
-        _: &BoundReference,
-        _: &FnvHashSet<Datum>,
+        reference: &BoundReference,
+        literals: &FnvHashSet<Datum>,
         _: &BoundPredicate,
     ) -> Result<BooleanArray> {
-        // The bounds aren't necessarily values in the manifest, so they can't
-        // rule out values other than the literals.
-        Ok(self.constant(true))
+        // `NOT IN` can't match only if every value is one of the literals,
+        // which the bounds show only when the field holds a single value.
+        let value = self.field(reference)?.unique_value()?;
+        if value.null_count() == value.len() {
+            return Ok(self.constant(true));
+        }
+        let mut excluded = BooleanArray::new(BooleanBuffer::new_unset(value.len()), None);
+        for literal in literals.iter().filter(|literal| !out_of_range(literal)) {
+            excluded = or(&excluded, &compare(eq, &value, &literal_scalar(literal)?)?)?;
+        }
+        Ok(not(&excluded)?)
     }
+}
+
+/// Whether binding kept `literal` as `AboveMax` or `BelowMin` because it's
+/// outside the field type's range, so it compares with no bound.
+fn out_of_range(literal: &Datum) -> bool {
+    matches!(
+        literal.literal(),
+        PrimitiveLiteral::AboveMax | PrimitiveLiteral::BelowMin
+    )
 }
 
 /// Compares `bounds` with `literal`, with false where a bound is missing.
@@ -1200,6 +1242,112 @@ mod tests {
         assert!(pruned > 0);
     }
 
+    /// A summary with equal bounds, no nulls, and, for floats, no NaN holds a
+    /// single value, so `!=` and `NOT IN` that exclude it can't match.
+    #[tokio::test]
+    async fn test_single_value_summaries_prune_not_eq_and_not_in() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "i", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(2, "f", Type::Primitive(PrimitiveType::Float)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let specs = vec![partition_spec(&schema, 0, &[
+            ("i", Transform::Identity),
+            ("f", Transform::Identity),
+        ])];
+        let summary = |contains_null, contains_nan, lower: Option<Datum>, upper: Option<Datum>| {
+            FieldSummary {
+                contains_null,
+                contains_nan,
+                lower_bound: lower.map(|d| d.to_bytes().unwrap()),
+                upper_bound: upper.map(|d| d.to_bytes().unwrap()),
+            }
+        };
+        let int = |v| Some(Datum::int(v));
+        let float = |v: f32| Some(Datum::float(v));
+        let manifests = vec![
+            // Both fields hold a single value.
+            manifest(
+                "single",
+                0,
+                Some(vec![
+                    summary(false, None, int(5), int(5)),
+                    summary(false, Some(false), float(1.0), float(1.0)),
+                ]),
+            ),
+            // `i` also holds nulls, and `f` may hold NaN.
+            manifest(
+                "null-or-nan-unknown",
+                0,
+                Some(vec![
+                    summary(true, None, int(5), int(5)),
+                    summary(false, None, float(1.0), float(1.0)),
+                ]),
+            ),
+            // `i` holds a range, and `f` holds NaN.
+            manifest(
+                "range-or-nan",
+                0,
+                Some(vec![
+                    summary(false, None, int(5), int(6)),
+                    summary(false, Some(true), float(1.0), float(1.0)),
+                ]),
+            ),
+            // `i` has no upper bound, and `f` holds a range.
+            manifest(
+                "lower-only-or-range",
+                0,
+                Some(vec![
+                    summary(false, None, int(5), None),
+                    summary(false, Some(false), float(1.0), float(2.0)),
+                ]),
+            ),
+        ];
+        let batch = manifest_list_batch(FormatVersion::V2, manifests.clone()).await;
+        let i = || Reference::new("i");
+        let f = || Reference::new("f");
+        let cases = [
+            (i().not_equal_to(Datum::int(5)), [false, true, true, true]),
+            (i().not_equal_to(Datum::int(6)), [true; 4]),
+            (i().is_not_in([Datum::int(5), Datum::int(7)]), [
+                false, true, true, true,
+            ]),
+            (i().is_not_in([Datum::int(6), Datum::int(7)]), [true; 4]),
+            (f().not_equal_to(Datum::float(1.0_f32)), [
+                false, true, true, true,
+            ]),
+            (f().not_equal_to(Datum::float(2.0_f32)), [true; 4]),
+            (
+                f().is_not_in([Datum::float(1.0_f32), Datum::float(3.0_f32)]),
+                [false, true, true, true],
+            ),
+        ];
+        for (predicate, expected) in cases.clone() {
+            let filter = ManifestFilter::builder()
+                .schema(schema.clone())
+                .partition_specs(specs.clone())
+                .filter(predicate.clone())
+                .build()
+                .unwrap();
+            let mask = filter.manifest_list_mask(&batch).unwrap();
+            assert_eq!(mask, BooleanArray::from(expected.to_vec()), "{predicate}");
+        }
+        let predicates = cases.into_iter().map(|(predicate, _)| predicate).collect();
+        assert_masks_match_manifest_evaluator(
+            &schema,
+            &specs,
+            manifests,
+            predicates,
+            FormatVersion::V2,
+            true,
+        )
+        .await;
+    }
+
     /// `TableScan` doesn't prune a spec that references a dropped source column.
     #[tokio::test]
     async fn test_spec_with_dropped_source_column_is_not_pruned() {
@@ -1355,8 +1503,6 @@ mod tests {
             vec![
                 i().is_null(),
                 i().is_not_null(),
-                i().not_equal_to(Datum::int(15)),
-                i().is_not_in([Datum::int(15), Datum::int(16)]),
                 i().is_in((1000..=1200).map(Datum::int)),
                 Reference::new("l").less_than(Datum::long(15)),
             ]
@@ -1388,6 +1534,8 @@ mod tests {
                 i().less_than_or_equal_to(Datum::int(15)),
                 i().equal_to(Datum::int(15)),
                 i().is_in([Datum::int(15), Datum::int(16)]),
+                i().not_equal_to(Datum::int(15)),
+                i().is_not_in([Datum::int(15), Datum::int(16)]),
             ],
             "failed to convert byte slice to array",
         )
@@ -1420,6 +1568,8 @@ mod tests {
                 i().greater_than_or_equal_to(Datum::int(15)),
                 i().equal_to(Datum::int(15)),
                 i().is_in([Datum::int(15), Datum::int(16)]),
+                i().not_equal_to(Datum::int(15)),
+                i().is_not_in([Datum::int(15), Datum::int(16)]),
             ],
             "failed to convert byte slice to array",
         )
