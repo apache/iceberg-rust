@@ -167,78 +167,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refs_include_tag_without_retention() {
+    async fn refs_include_each_reference_to_a_shared_snapshot() {
         let snapshot_id = 3051729675574597004;
-        let table = table_with_refs(&[(
-            "release",
-            SnapshotReference::new(snapshot_id, SnapshotRetention::Tag {
-                max_ref_age_ms: None,
-            }),
-        )]);
-        let actual = scan_refs(&table).await;
-        let expected = RecordBatch::try_new(actual.schema(), vec![
-            Arc::new(StringArray::from(vec!["main", "release"])),
-            Arc::new(StringArray::from(vec!["BRANCH", "TAG"])),
-            Arc::new(Int64Array::from(vec![
-                table.metadata().current_snapshot_id().unwrap(),
-                snapshot_id,
-            ])),
-            Arc::new(Int64Array::from(vec![None, None])),
-            Arc::new(Int32Array::from(vec![None, None])),
-            Arc::new(Int64Array::from(vec![None, None])),
-        ])
-        .unwrap();
-
-        assert_eq!(actual, expected);
-    }
-
-    #[tokio::test]
-    async fn refs_include_branch_retention() {
-        let snapshot_id = 3051729675574597004;
-        let table = table_with_refs(&[(
-            "dev",
-            SnapshotReference::new(
-                snapshot_id,
-                SnapshotRetention::branch(Some(3), Some(86_400_000), Some(604_800_000)),
+        let table = table_with_refs(&[
+            (
+                "dev",
+                SnapshotReference::new(
+                    snapshot_id,
+                    SnapshotRetention::branch(Some(3), Some(86_400_000), Some(604_800_000)),
+                ),
             ),
-        )]);
+            (
+                "release",
+                SnapshotReference::new(snapshot_id, SnapshotRetention::Tag {
+                    max_ref_age_ms: Some(172_800_000),
+                }),
+            ),
+            (
+                "stable",
+                SnapshotReference::new(snapshot_id, SnapshotRetention::Tag {
+                    max_ref_age_ms: None,
+                }),
+            ),
+        ]);
         let actual = scan_refs(&table).await;
         let expected = RecordBatch::try_new(actual.schema(), vec![
-            Arc::new(StringArray::from(vec!["dev", "main"])),
-            Arc::new(StringArray::from(vec!["BRANCH", "BRANCH"])),
+            Arc::new(StringArray::from(vec!["dev", "main", "release", "stable"])),
+            Arc::new(StringArray::from(vec!["BRANCH", "BRANCH", "TAG", "TAG"])),
             Arc::new(Int64Array::from(vec![
                 snapshot_id,
                 table.metadata().current_snapshot_id().unwrap(),
-            ])),
-            Arc::new(Int64Array::from(vec![Some(604_800_000), None])),
-            Arc::new(Int32Array::from(vec![Some(3), None])),
-            Arc::new(Int64Array::from(vec![Some(86_400_000), None])),
-        ])
-        .unwrap();
-
-        assert_eq!(actual, expected);
-    }
-
-    #[tokio::test]
-    async fn refs_include_tag_reference_age() {
-        let snapshot_id = 3051729675574597004;
-        let table = table_with_refs(&[(
-            "release",
-            SnapshotReference::new(snapshot_id, SnapshotRetention::Tag {
-                max_ref_age_ms: Some(172_800_000),
-            }),
-        )]);
-        let actual = scan_refs(&table).await;
-        let expected = RecordBatch::try_new(actual.schema(), vec![
-            Arc::new(StringArray::from(vec!["main", "release"])),
-            Arc::new(StringArray::from(vec!["BRANCH", "TAG"])),
-            Arc::new(Int64Array::from(vec![
-                table.metadata().current_snapshot_id().unwrap(),
+                snapshot_id,
                 snapshot_id,
             ])),
-            Arc::new(Int64Array::from(vec![None, Some(172_800_000)])),
-            Arc::new(Int32Array::from(vec![None, None])),
-            Arc::new(Int64Array::from(vec![None, None])),
+            Arc::new(Int64Array::from(vec![
+                Some(604_800_000),
+                None,
+                Some(172_800_000),
+                None,
+            ])),
+            Arc::new(Int32Array::from(vec![Some(3), None, None, None])),
+            Arc::new(Int64Array::from(vec![Some(86_400_000), None, None, None])),
         ])
         .unwrap();
 
