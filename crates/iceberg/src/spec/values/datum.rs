@@ -1152,6 +1152,7 @@ impl Datum {
         match target_type {
             Type::Primitive(target_primitive_type) => {
                 match (&self.literal, &self.r#type, target_primitive_type) {
+                    (_, self_type, target_type) if self_type == target_type => Ok(self),
                     (PrimitiveLiteral::Int(val), PrimitiveType::Int, PrimitiveType::Long) => {
                         Ok(Datum::long(*val))
                     }
@@ -1216,7 +1217,6 @@ impl Datum {
                     }
 
                     // TODO: implement more type conversions
-                    (_, self_type, target_type) if self_type == target_type => Ok(self),
                     _ => Err(invalid_data!(
                         "Can't convert datum from {} type to {} type.",
                         self.r#type,

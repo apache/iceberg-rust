@@ -525,4 +525,56 @@ mod tests {
 
         assert_eq!(result.to_string(), expected)
     }
+
+    #[test]
+    fn test_inclusive_projection_decimal_truncate_boundary_above_precision() {
+        let decimal_type = PrimitiveType::Decimal {
+            precision: 5,
+            scale: 2,
+        };
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![Arc::new(NestedField::required(
+                    1,
+                    "x",
+                    Type::Primitive(decimal_type),
+                ))])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(1)
+            .add_unbound_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("x_trunc".to_string())
+                    .field_id(1000)
+                    .transform(Transform::Truncate(10))
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let partition_type = partition_spec.partition_type(&schema).unwrap();
+        let partition_schema = Arc::new(
+            Schema::builder()
+                .with_fields(partition_type.fields().to_vec())
+                .build()
+                .unwrap(),
+        );
+
+        let bound_predicate = Reference::new("x")
+            .greater_than(Datum::decimal_from_str("999.99").unwrap())
+            .bind(schema, false)
+            .unwrap();
+
+        // The boundary one step above 999.99 is outside decimal(5, 2), and
+        // rebinding the projection against the partition schema must keep it.
+        let result = InclusiveProjection::new(Arc::new(partition_spec))
+            .project(&bound_predicate)
+            .unwrap();
+        assert_eq!(result.to_string(), "x_trunc >= 1000.00");
+        result.bind(partition_schema, false).unwrap();
+    }
 }
