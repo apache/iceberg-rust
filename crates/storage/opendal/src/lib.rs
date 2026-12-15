@@ -36,8 +36,8 @@ use cfg_if::cfg_if;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use iceberg::io::{
-    FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
-    StorageFactory,
+    DirectoryEntry, FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage,
+    StorageConfig, StorageFactory,
 };
 use iceberg::{Error, ErrorKind, Result};
 use iceberg_property_macro::Properties;
@@ -680,7 +680,11 @@ impl Storage for OpenDalStorage {
         Ok(op.delete(relative_path).await.map_err(from_opendal_error)?)
     }
 
-    async fn list_prefix(&self, path: &str) -> Result<BoxStream<'static, Result<FileInfo>>> {
+    async fn list_prefix(
+        &self,
+        path: &str,
+        recursive: bool,
+    ) -> Result<BoxStream<'static, Result<DirectoryEntry>>> {
         let (operator, relative) = self.create_operator(&path)?;
         let relative = relative.trim_start_matches('/');
         let origin = path[..path.len() - relative.len()].to_owned();
@@ -691,20 +695,25 @@ impl Storage for OpenDalStorage {
         };
         let entries = operator
             .lister_with(&prefix)
-            .recursive(true)
+            .recursive(recursive)
             .await
             .map_err(from_opendal_error)?;
         Ok(entries
             .filter_map(move |entry| {
                 let result = match entry {
-                    Ok(entry) if entry.metadata().is_file() => Some(Ok(FileInfo {
+                    Ok(entry) if entry.metadata().is_dir() => Some(Ok(DirectoryEntry::Directory {
                         location: format!("{origin}{}", entry.path()),
-                        size: entry.metadata().content_length(),
-                        last_modified_millis: entry
-                            .metadata()
-                            .last_modified()
-                            .map(|time| time.into_inner().as_millisecond()),
                     })),
+                    Ok(entry) if entry.metadata().is_file() => {
+                        Some(Ok(DirectoryEntry::File(FileInfo {
+                            location: format!("{origin}{}", entry.path()),
+                            size: entry.metadata().content_length(),
+                            last_modified_millis: entry
+                                .metadata()
+                                .last_modified()
+                                .map(|time| time.into_inner().as_millisecond()),
+                        })))
+                    }
                     Ok(_) => None,
                     Err(error) => Some(Err(from_opendal_error(error))),
                 };

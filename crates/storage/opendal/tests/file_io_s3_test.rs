@@ -24,10 +24,10 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use futures::StreamExt;
+    use futures::{StreamExt, TryStreamExt};
     use iceberg::io::{
-        FileIO, FileIOBuilder, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION,
-        S3_SECRET_ACCESS_KEY,
+        DirectoryEntry, FileIO, FileIOBuilder, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS,
+        S3_REGION, S3_SECRET_ACCESS_KEY,
     };
     use iceberg_storage_opendal::{
         AwsCredential, CustomAwsCredentialLoader, OpenDalStorageFactory, ProvideCredential,
@@ -280,5 +280,57 @@ mod tests {
         let stream = futures::stream::empty().boxed();
         // Should succeed with no-op
         file_io.delete_stream(stream).await.unwrap();
+    }
+    #[tokio::test]
+    async fn test_file_io_s3_listing() {
+        let file_io = get_file_io().await;
+        let root = format!(
+            "s3://bucket1/{}",
+            normalize_test_name_with_parts!("test_file_io_s3_listing")
+        );
+        let sibling = format!("{root}-other");
+        file_io.delete_prefix(&root).await.unwrap();
+        for (path, data) in [
+            (format!("{root}/a"), "data"),
+            (format!("{root}/nested/b"), "more-data"),
+            (format!("{sibling}/ignored"), "ignored"),
+        ] {
+            file_io
+                .new_output(path)
+                .unwrap()
+                .write(Bytes::from(data))
+                .await
+                .unwrap();
+        }
+        for prefix in [root.clone(), format!("{root}/")] {
+            for recursive in [false, true] {
+                let mut entries: Vec<_> = file_io
+                    .list_prefix(&prefix, recursive)
+                    .await
+                    .unwrap()
+                    .map_ok(|entry| match entry {
+                        DirectoryEntry::File(file) => (
+                            file.location,
+                            Some((file.size, file.last_modified_millis.is_some())),
+                        ),
+                        DirectoryEntry::Directory { location } => (location, None),
+                    })
+                    .try_collect()
+                    .await
+                    .unwrap();
+                entries.sort();
+                let second = if recursive {
+                    (format!("{root}/nested/b"), Some((9, true)))
+                } else {
+                    (format!("{root}/nested/"), None)
+                };
+                assert_eq!(entries, vec![
+                    (format!("{root}/a"), Some((4, true))),
+                    second
+                ]);
+            }
+        }
+        file_io.delete_prefix(root).await.unwrap();
+        file_io.delete_prefix(sibling).await.unwrap();
     }
 }

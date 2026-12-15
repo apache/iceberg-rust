@@ -35,8 +35,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::invalid_data;
 use crate::io::{
-    FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
-    StorageFactory,
+    DirectoryEntry, FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage,
+    StorageConfig, StorageFactory,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -177,15 +177,23 @@ impl Storage for LocalFsStorage {
         Ok(())
     }
 
-    async fn list_prefix(&self, path: &str) -> Result<BoxStream<'static, Result<FileInfo>>> {
+    async fn list_prefix(
+        &self,
+        path: &str,
+        recursive: bool,
+    ) -> Result<BoxStream<'static, Result<DirectoryEntry>>> {
         let root = Self::normalize_path(path);
         let directory = fs::read_dir(&root).map_err(|error| {
             Error::new(ErrorKind::Unexpected, "Failed to list directory").with_source(error)
         })?;
-        let base = path.trim_end_matches('/').to_owned();
+        let base = if path.ends_with('/') {
+            path.to_owned()
+        } else {
+            format!("{path}/")
+        };
         Ok(futures::stream::try_unfold(
             (vec![directory], root, base),
-            |(mut directories, root, base)| async move {
+            move |(mut directories, root, base)| async move {
                 while let Some(directory) = directories.last_mut() {
                     let Some(entry) = directory.next() else {
                         directories.pop();
@@ -198,33 +206,41 @@ impl Storage for LocalFsStorage {
                         Error::new(ErrorKind::Unexpected, "Failed to read entry type")
                             .with_source(error)
                     })?;
-                    if kind.is_dir() {
-                        directories.push(fs::read_dir(entry.path()).map_err(|error| {
-                            Error::new(ErrorKind::Unexpected, "Failed to list child directory")
-                                .with_source(error)
-                        })?);
-                    } else if kind.is_file() {
+                    if !kind.is_dir() && !kind.is_file() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let relative = path.strip_prefix(&root).map_err(|error| {
+                        Error::new(ErrorKind::Unexpected, "Listed path is outside root")
+                            .with_source(error)
+                    })?;
+                    let relative = relative
+                        .to_str()
+                        .ok_or_else(|| invalid_data!("Listed path is not UTF-8"))?;
+                    let listed = if kind.is_dir() {
+                        if recursive {
+                            directories.push(fs::read_dir(&path).map_err(|error| {
+                                Error::new(ErrorKind::Unexpected, "Failed to list child directory")
+                                    .with_source(error)
+                            })?);
+                        }
+                        DirectoryEntry::Directory {
+                            location: format!("{base}{relative}/"),
+                        }
+                    } else {
                         let metadata = entry.metadata().map_err(|error| {
                             Error::new(ErrorKind::Unexpected, "Failed to read file metadata")
                                 .with_source(error)
                         })?;
-                        let path = entry.path();
-                        let relative = path.strip_prefix(&root).map_err(|error| {
-                            Error::new(ErrorKind::Unexpected, "Listed path is outside root")
-                                .with_source(error)
-                        })?;
-                        let relative = relative
-                            .to_str()
-                            .ok_or_else(|| invalid_data!("Listed path is not UTF-8"))?;
-                        let file = FileInfo {
-                            location: format!("{base}/{relative}"),
+                        DirectoryEntry::File(FileInfo {
+                            location: format!("{base}{relative}"),
                             size: metadata.len(),
                             last_modified_millis: metadata.modified().ok().map(|time| {
                                 chrono::DateTime::<chrono::Utc>::from(time).timestamp_millis()
                             }),
-                        };
-                        return Ok(Some((file, (directories, root, base))));
-                    }
+                        })
+                    };
+                    return Ok(Some((listed, (directories, root, base))));
                 }
                 Ok(None)
             },

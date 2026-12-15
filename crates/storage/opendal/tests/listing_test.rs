@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::TryStreamExt;
-use iceberg::io::FileIOBuilder;
+use iceberg::io::{DirectoryEntry, FileIOBuilder};
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 
 #[tokio::test]
@@ -38,19 +38,29 @@ async fn listing_reuses_the_configured_resolving_backend() {
             .await
             .unwrap();
     }
-    let mut actual: Vec<_> = io
-        .list_prefix("memory://table")
-        .await
-        .unwrap()
-        .map_ok(|entry| (entry.location, entry.size))
-        .try_collect()
-        .await
-        .unwrap();
-    actual.sort();
-    assert_eq!(actual, vec![
-        ("memory://table/a".to_owned(), 4),
-        ("memory://table/nested/b".to_owned(), 4)
-    ]);
+    for recursive in [false, true] {
+        let mut actual: Vec<_> = io
+            .list_prefix("memory://table", recursive)
+            .await
+            .unwrap()
+            .map_ok(|entry| match entry {
+                DirectoryEntry::File(file) => (file.location, Some(file.size)),
+                DirectoryEntry::Directory { location } => (location, None),
+            })
+            .try_collect()
+            .await
+            .unwrap();
+        actual.sort();
+        let second = if recursive {
+            ("memory://table/nested/b".to_owned(), Some(4))
+        } else {
+            ("memory://table/nested/".to_owned(), None)
+        };
+        assert_eq!(actual, vec![
+            ("memory://table/a".to_owned(), Some(4)),
+            second
+        ]);
+    }
 }
 
 #[tokio::test]
@@ -58,5 +68,5 @@ async fn resolving_listing_honors_client_configuration() {
     let io = FileIOBuilder::new(Arc::new(OpenDalResolvingStorageFactory::default()))
         .with_prop("opendal.io-timeout-ms", "0")
         .build();
-    assert!(io.list_prefix("memory://table").await.is_err());
+    assert!(io.list_prefix("memory://table", true).await.is_err());
 }

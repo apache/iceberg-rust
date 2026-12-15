@@ -17,15 +17,23 @@
 
 use bytes::Bytes;
 use futures::TryStreamExt;
-use iceberg::io::{FileIO, FileInfo};
+use iceberg::io::{DirectoryEntry, FileIO, FileInfo};
+
+fn location(entry: &DirectoryEntry) -> &str {
+    match entry {
+        DirectoryEntry::File(file) => &file.location,
+        DirectoryEntry::Directory { location } => location,
+    }
+}
 
 #[tokio::test]
-async fn memory_listing_preserves_paths_and_excludes_sibling_prefixes() {
+async fn memory_listing_supports_recursive_and_delimited_results() {
     let io = FileIO::new_with_memory();
     for path in [
         "memory://table/a",
         "memory://table/nested/b",
-        "memory://table-other/c",
+        "memory://table/nested/c",
+        "memory://table-other/ignored",
     ] {
         io.new_output(path)
             .unwrap()
@@ -33,26 +41,35 @@ async fn memory_listing_preserves_paths_and_excludes_sibling_prefixes() {
             .await
             .unwrap();
     }
-    let mut actual: Vec<_> = io
-        .list_prefix("memory://table")
-        .await
-        .unwrap()
-        .try_collect()
-        .await
-        .unwrap();
-    actual.sort_by(|a, b| a.location.cmp(&b.location));
-    assert_eq!(actual, vec![
-        FileInfo {
+    for recursive in [false, true] {
+        let mut actual: Vec<_> = io
+            .list_prefix("memory://table", recursive)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        actual.sort_by(|a, b| location(a).cmp(location(b)));
+        let mut expected = vec![DirectoryEntry::File(FileInfo {
             location: "memory://table/a".to_owned(),
             size: 4,
-            last_modified_millis: None
-        },
-        FileInfo {
-            location: "memory://table/nested/b".to_owned(),
-            size: 4,
-            last_modified_millis: None
-        },
-    ]);
+            last_modified_millis: None,
+        })];
+        if recursive {
+            for name in ["b", "c"] {
+                expected.push(DirectoryEntry::File(FileInfo {
+                    location: format!("memory://table/nested/{name}"),
+                    size: 4,
+                    last_modified_millis: None,
+                }));
+            }
+        } else {
+            expected.push(DirectoryEntry::Directory {
+                location: "memory://table/nested/".to_owned(),
+            });
+        }
+        assert_eq!(actual, expected);
+    }
 }
 
 #[tokio::test]
@@ -76,21 +93,30 @@ async fn filesystem_listing_preserves_uri_and_reports_metadata() {
         format!("file:{}", root.display()),
         format!("file://{}", root.display()),
     ] {
-        let actual: Vec<_> = io
-            .list_prefix(&prefix)
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(actual, vec![FileInfo {
-            location: format!("{prefix}/nested/file"),
-            size: 4,
-            last_modified_millis: Some(0)
-        }]);
+        for recursive in [false, true] {
+            let mut actual: Vec<_> = io
+                .list_prefix(&prefix, recursive)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            actual.sort_by(|a, b| location(a).cmp(location(b)));
+            let mut expected = vec![DirectoryEntry::Directory {
+                location: format!("{prefix}/nested/"),
+            }];
+            if recursive {
+                expected.push(DirectoryEntry::File(FileInfo {
+                    location: format!("{prefix}/nested/file"),
+                    size: 4,
+                    last_modified_millis: Some(0),
+                }));
+            }
+            assert_eq!(actual, expected);
+        }
     }
     assert!(
-        io.list_prefix(directory.path().join("missing").to_str().unwrap())
+        io.list_prefix(directory.path().join("missing").to_str().unwrap(), true)
             .await
             .is_err()
     );

@@ -26,8 +26,8 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use iceberg::io::{
-    FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
-    StorageFactory,
+    DirectoryEntry, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage,
+    StorageConfig, StorageFactory,
 };
 use iceberg::{Error, ErrorKind, Result};
 use serde::{Deserialize, Serialize};
@@ -304,8 +304,12 @@ impl Storage for OpenDalResolvingStorage {
         self.resolve(path)?.delete(path).await
     }
 
-    async fn list_prefix(&self, path: &str) -> Result<BoxStream<'static, Result<FileInfo>>> {
-        self.resolve(path)?.list_prefix(path).await
+    async fn list_prefix(
+        &self,
+        path: &str,
+        recursive: bool,
+    ) -> Result<BoxStream<'static, Result<DirectoryEntry>>> {
+        self.resolve(path)?.list_prefix(path, recursive).await
     }
 
     async fn delete_prefix(&self, path: &str) -> Result<()> {

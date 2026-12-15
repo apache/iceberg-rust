@@ -197,11 +197,12 @@ impl FileIO {
         self.get_storage()?.delete_prefix(path.as_ref()).await
     }
 
-    /// List all files under a directory recursively.
+    /// List entries under a directory.
     ///
     /// # Arguments
     ///
     /// * path: It should be *absolute* path starting with scheme string used to construct [`FileIO`].
+    /// * recursive: Whether to recursively list subdirectories.
     ///
     /// # Errors
     ///
@@ -209,8 +210,11 @@ impl FileIO {
     pub async fn list_prefix(
         &self,
         path: impl AsRef<str>,
-    ) -> Result<futures::stream::BoxStream<'static, Result<FileInfo>>> {
-        self.get_storage()?.list_prefix(path.as_ref()).await
+        recursive: bool,
+    ) -> Result<futures::stream::BoxStream<'static, Result<DirectoryEntry>>> {
+        self.get_storage()?
+            .list_prefix(path.as_ref(), recursive)
+            .await
     }
 
     /// Delete multiple files from a stream of paths.
@@ -312,6 +316,18 @@ impl FileIOBuilder {
 pub struct FileMetadata {
     /// The size of the file.
     pub size: u64,
+}
+
+/// An entry returned by a directory listing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirectoryEntry {
+    /// A file and its metadata.
+    File(FileInfo),
+    /// A directory.
+    Directory {
+        /// The absolute location of the directory.
+        location: String,
+    },
 }
 
 /// Metadata for a file returned by a directory listing.

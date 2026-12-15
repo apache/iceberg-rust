@@ -25,7 +25,8 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use iceberg::io::{FileIO, FileIOBuilder, GCS_NO_AUTH, GCS_SERVICE_HOST};
+    use futures::TryStreamExt;
+    use iceberg::io::{DirectoryEntry, FileIO, FileIOBuilder, GCS_NO_AUTH, GCS_SERVICE_HOST};
     use iceberg_storage_opendal::OpenDalStorageFactory;
     use iceberg_test_utils::{get_gcs_endpoint, set_up};
 
@@ -118,5 +119,54 @@ mod tests {
 
         let input = file_io.new_input(gs_file).unwrap();
         assert_eq!(input.read().await.unwrap(), Bytes::from_static(b"iceberg!"));
+    }
+    #[tokio::test]
+    async fn test_file_io_gcs_listing() {
+        let file_io = get_file_io_gcs().await;
+        let root = format!("{}/listing", get_gs_path());
+        let sibling = format!("{root}-other");
+        file_io.delete_prefix(&root).await.unwrap();
+        for (path, data) in [
+            (format!("{root}/a"), "data"),
+            (format!("{root}/nested/b"), "more-data"),
+            (format!("{sibling}/ignored"), "ignored"),
+        ] {
+            file_io
+                .new_output(path)
+                .unwrap()
+                .write(Bytes::from(data))
+                .await
+                .unwrap();
+        }
+        for prefix in [root.clone(), format!("{root}/")] {
+            for recursive in [false, true] {
+                let mut entries: Vec<_> = file_io
+                    .list_prefix(&prefix, recursive)
+                    .await
+                    .unwrap()
+                    .map_ok(|entry| match entry {
+                        DirectoryEntry::File(file) => (
+                            file.location,
+                            Some((file.size, file.last_modified_millis.is_some())),
+                        ),
+                        DirectoryEntry::Directory { location } => (location, None),
+                    })
+                    .try_collect()
+                    .await
+                    .unwrap();
+                entries.sort();
+                let second = if recursive {
+                    (format!("{root}/nested/b"), Some((9, true)))
+                } else {
+                    (format!("{root}/nested/"), None)
+                };
+                assert_eq!(entries, vec![
+                    (format!("{root}/a"), Some((4, true))),
+                    second
+                ]);
+            }
+        }
+        file_io.delete_prefix(root).await.unwrap();
+        file_io.delete_prefix(sibling).await.unwrap();
     }
 }

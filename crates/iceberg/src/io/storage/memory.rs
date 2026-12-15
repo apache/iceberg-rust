@@ -34,8 +34,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::invalid_data;
 use crate::io::{
-    FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
-    StorageFactory,
+    DirectoryEntry, FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage,
+    StorageConfig, StorageFactory,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -184,30 +184,55 @@ impl Storage for MemoryStorage {
         Ok(())
     }
 
-    async fn list_prefix(&self, path: &str) -> Result<BoxStream<'static, Result<FileInfo>>> {
+    async fn list_prefix(
+        &self,
+        path: &str,
+        recursive: bool,
+    ) -> Result<BoxStream<'static, Result<DirectoryEntry>>> {
+        enum Kind {
+            File(u64),
+            Directory,
+        }
         let normalized = Self::normalize_path(path);
         let prefix = if normalized.trim_end_matches('/').is_empty() {
             String::new()
         } else {
             format!("{}/", normalized.trim_end_matches('/'))
         };
-        let data = self
-            .data
-            .read()
-            .map_err(|error| Error::new(ErrorKind::Unexpected, error.to_string()))?;
-        let files: Vec<_> = data
-            .iter()
-            .filter_map(|(location, bytes)| {
-                location.strip_prefix(&prefix).map(|relative| {
-                    Ok(FileInfo {
-                        location: format!("{}/{}", path.trim_end_matches('/'), relative),
-                        size: bytes.len() as u64,
+        let snapshot: HashMap<String, Kind> = {
+            let data = self
+                .data
+                .read()
+                .map_err(|error| Error::new(ErrorKind::Unexpected, error.to_string()))?;
+            data.iter()
+                .filter_map(|(location, bytes)| {
+                    let relative = location.strip_prefix(&prefix)?;
+                    if !recursive && let Some(separator) = relative.find('/') {
+                        Some((relative[..=separator].to_owned(), Kind::Directory))
+                    } else {
+                        Some((relative.to_owned(), Kind::File(bytes.len() as u64)))
+                    }
+                })
+                .collect()
+        };
+        let base = if path.ends_with('/') {
+            path.to_owned()
+        } else {
+            format!("{path}/")
+        };
+        Ok(futures::stream::iter(snapshot)
+            .map(move |(relative, kind)| {
+                let location = format!("{base}{relative}");
+                Ok(match kind {
+                    Kind::File(size) => DirectoryEntry::File(FileInfo {
+                        location,
+                        size,
                         last_modified_millis: None,
-                    })
+                    }),
+                    Kind::Directory => DirectoryEntry::Directory { location },
                 })
             })
-            .collect();
-        Ok(futures::stream::iter(files).boxed())
+            .boxed())
     }
 
     async fn delete_prefix(&self, path: &str) -> Result<()> {
