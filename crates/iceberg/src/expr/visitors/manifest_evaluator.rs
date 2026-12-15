@@ -307,12 +307,20 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
 
     fn not_eq(
         &mut self,
-        _reference: &BoundReference,
-        _datum: &Datum,
+        reference: &BoundReference,
+        datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
         // because the bounds are not necessarily a min or max value, this cannot be answered using
         // them. notEq(col, X) with (X, Y) doesn't guarantee that X is a value in col.
+        // However, when lower == upper and the manifest has no nulls or NaN values, we can safely
+        // prune if that value equals the literal.
+        if let Some(value) = self.unique_value(reference)
+            && &value == datum
+        {
+            return ROWS_CANNOT_MATCH;
+        }
+
         ROWS_MIGHT_MATCH
     }
 
@@ -429,12 +437,20 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
 
     fn not_in(
         &mut self,
-        _reference: &BoundReference,
-        _literals: &FnvHashSet<Datum>,
+        reference: &BoundReference,
+        literals: &FnvHashSet<Datum>,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
         // because the bounds are not necessarily a min or max value, this cannot be answered using
         // them. notIn(col, {X, ...}) with (X, Y) doesn't guarantee that X is a value in col.
+        // However, when lower == upper and the manifest has no nulls or NaN values, we can safely
+        // prune if that value is in the exclusion set.
+        if let Some(value) = self.unique_value(reference)
+            && literals.contains(&value)
+        {
+            return ROWS_CANNOT_MATCH;
+        }
+
         ROWS_MIGHT_MATCH
     }
 }
@@ -443,6 +459,28 @@ impl ManifestFilterVisitor<'_> {
     fn field_summary_for_reference(&self, reference: &BoundReference) -> &FieldSummary {
         let pos = reference.accessor().position();
         &self.partitions[pos]
+    }
+
+    /// Returns the partition field's single value if all partitions contain the same value.
+    ///
+    /// That is a field with no nulls, no NaNs (for floating-point types, an unknown NaN count
+    /// also disqualifies it), and a lower bound equal to its upper bound. Returns `None` otherwise.
+    fn unique_value(&self, reference: &BoundReference) -> Option<Datum> {
+        let field = self.field_summary_for_reference(reference);
+        if field.contains_null {
+            return None;
+        }
+
+        let field_type = reference.field().field_type.as_ref();
+        if field_type.is_floating_type() && field.contains_nan != Some(false) {
+            return None;
+        }
+
+        let (lower_bytes, upper_bytes) = (field.lower_bound.as_ref()?, field.upper_bound.as_ref()?);
+        let lower = ManifestFilterVisitor::bytes_to_datum(lower_bytes, field_type);
+        let upper = ManifestFilterVisitor::bytes_to_datum(upper_bytes, field_type);
+
+        (lower == upper).then_some(lower)
     }
 
     fn are_all_null(field: &FieldSummary, r#type: &Type) -> bool {
@@ -567,6 +605,21 @@ mod test {
                     "no_nulls_same_value_a",
                     Type::Primitive(PrimitiveType::String),
                 )),
+                Arc::new(NestedField::optional(
+                    14,
+                    "single_value_with_nan",
+                    Type::Primitive(PrimitiveType::Float),
+                )),
+                Arc::new(NestedField::optional(
+                    15,
+                    "single_value_nan_unknown",
+                    Type::Primitive(PrimitiveType::Float),
+                )),
+                Arc::new(NestedField::optional(
+                    16,
+                    "single_value_no_nan",
+                    Type::Primitive(PrimitiveType::Float),
+                )),
             ])
             .build()?;
 
@@ -665,6 +718,27 @@ mod test {
                 contains_nan: None,
                 lower_bound: Some(Datum::string(STRING_MIN_VALUE).to_bytes().unwrap()),
                 upper_bound: Some(Datum::string(STRING_MIN_VALUE).to_bytes().unwrap()),
+            },
+            // single_value_with_nan
+            FieldSummary {
+                contains_null: false,
+                contains_nan: Some(true),
+                lower_bound: Some(Datum::float(5.0_f32).to_bytes().unwrap()),
+                upper_bound: Some(Datum::float(5.0_f32).to_bytes().unwrap()),
+            },
+            // single_value_nan_unknown
+            FieldSummary {
+                contains_null: false,
+                contains_nan: None,
+                lower_bound: Some(Datum::float(5.0_f32).to_bytes().unwrap()),
+                upper_bound: Some(Datum::float(5.0_f32).to_bytes().unwrap()),
+            },
+            // single_value_no_nan
+            FieldSummary {
+                contains_null: false,
+                contains_nan: Some(false),
+                lower_bound: Some(Datum::float(5.0_f32).to_bytes().unwrap()),
+                upper_bound: Some(Datum::float(5.0_f32).to_bytes().unwrap()),
             },
         ]
     }
@@ -1325,6 +1399,103 @@ mod test {
             "Should read: id below lower bound"
         );
 
+        Ok(())
+    }
+
+    fn eval_not_eq(column: &str, datum: Datum) -> Result<bool> {
+        let schema = create_schema()?;
+        let manifest_file = create_manifest_file(create_partitions());
+        let filter = Predicate::Binary(BinaryExpression::new(
+            PredicateOperator::NotEq,
+            Reference::new(column),
+            datum,
+        ))
+        .bind(schema, true)?;
+        ManifestEvaluator::builder(filter)
+            .build()
+            .eval(&manifest_file)
+    }
+
+    fn eval_not_in(column: &str, datums: Vec<Datum>) -> Result<bool> {
+        let schema = create_schema()?;
+        let manifest_file = create_manifest_file(create_partitions());
+        let filter = Predicate::Set(SetExpression::new(
+            PredicateOperator::NotIn,
+            Reference::new(column),
+            FnvHashSet::from_iter(datums),
+        ))
+        .bind(schema, true)?;
+        ManifestEvaluator::builder(filter)
+            .build()
+            .eval(&manifest_file)
+    }
+
+    #[test]
+    fn test_not_eq_with_single_value() -> Result<()> {
+        assert!(
+            eval_not_eq("no_nulls", Datum::string("a"))?,
+            "Should read: manifest has range of values"
+        );
+        assert!(
+            !eval_not_eq("no_nulls_same_value_a", Datum::string("a"))?,
+            "Should not read: manifest contains single value equal to literal"
+        );
+        assert!(
+            eval_not_eq("no_nulls_same_value_a", Datum::string("b"))?,
+            "Should read: manifest contains single value not equal to literal"
+        );
+        assert!(
+            eval_not_eq("all_same_value_or_null", Datum::string("a"))?,
+            "Should read: manifest has nulls which match != predicate"
+        );
+        assert!(
+            eval_not_eq("single_value_with_nan", Datum::float(5.0_f32))?,
+            "Should read: manifest has NaN values which match != predicate"
+        );
+        assert!(
+            eval_not_eq("single_value_nan_unknown", Datum::float(5.0_f32))?,
+            "Should read: manifest has unknown NaN info"
+        );
+        assert!(
+            !eval_not_eq("single_value_no_nan", Datum::float(5.0_f32))?,
+            "Should not read: manifest contains single float value with no NaNs"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_not_in_with_single_value() -> Result<()> {
+        let strs = |v: &[&str]| v.iter().map(|s| Datum::string(*s)).collect::<Vec<_>>();
+        let floats = vec![Datum::float(5.0_f32), Datum::float(10.0_f32)];
+
+        assert!(
+            eval_not_in("no_nulls", strs(&["a", "b"]))?,
+            "Should read: manifest has range of values"
+        );
+        assert!(
+            !eval_not_in("no_nulls_same_value_a", strs(&["a", "b"]))?,
+            "Should not read: manifest contains single value in exclusion list"
+        );
+        assert!(
+            eval_not_in("no_nulls_same_value_a", strs(&["b", "c"]))?,
+            "Should read: manifest contains single value not in exclusion list"
+        );
+        assert!(
+            eval_not_in("all_same_value_or_null", strs(&["a", "b"]))?,
+            "Should read: manifest has nulls which match NOT IN predicate"
+        );
+        assert!(
+            eval_not_in("single_value_with_nan", floats.clone())?,
+            "Should read: manifest has NaN values which match NOT IN predicate"
+        );
+        assert!(
+            eval_not_in("single_value_nan_unknown", floats.clone())?,
+            "Should read: manifest has unknown NaN info"
+        );
+        assert!(
+            !eval_not_in("single_value_no_nan", floats)?,
+            "Should not read: manifest contains single float value with no NaNs"
+        );
         Ok(())
     }
 

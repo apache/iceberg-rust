@@ -152,7 +152,7 @@ mod tests {
     use tempfile::TempDir;
     use uuid::Uuid;
 
-    use crate::catalog::MockCatalog;
+    use crate::catalog::{MockCatalog, UpdateTableResult};
     use crate::encryption::kms::MemoryKeyManagementClient;
     use crate::encryption::{SensitiveBytes, StandardKeyMetadata};
     use crate::io::FileIO;
@@ -526,7 +526,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = base.with_metadata(Arc::new(metadata));
+        let table = base.with_metadata(Arc::new(metadata)).unwrap();
 
         let data_file = DataFileBuilder::default()
             .content(DataContentType::Data)
@@ -1021,7 +1021,7 @@ mod tests {
                 .build()
                 .unwrap()
                 .metadata;
-            let table = table.with_metadata(Arc::new(metadata));
+            let table = table.with_metadata(Arc::new(metadata)).unwrap();
             let table = with_bucket_partition_spec(table).with_metadata_location(
                 "s3://bucket/test/location/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json".to_string(),
             );
@@ -1244,7 +1244,7 @@ mod tests {
             .times(2)
             .returning_st(move |commit| {
                 let s1 = apply_s1.clone();
-                Box::pin(async move { commit.apply(s1) })
+                Box::pin(async move { UpdateTableResult::from_table(&commit.apply(s1)?) })
             });
 
         // Writer A starts from S0.
