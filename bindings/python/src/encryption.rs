@@ -323,8 +323,24 @@ impl FileRead for StreamRead {
         Python::attach(|py| -> PyResult<Bytes> {
             let stream = stream.bind(py);
             stream.call_method1("seek", (range.start,))?;
-            let data = stream.call_method1("read", (range.end - range.start,))?;
-            Ok(Bytes::copy_from_slice(data.cast::<PyBytes>()?.as_bytes()))
+            let length = range.end - range.start;
+            let first = read_stream(stream, length)?;
+            // One read usually fills the range, so keep it without copying.
+            if first.is_empty() || first.len() as u64 >= length {
+                return Ok(first);
+            }
+
+            // Raw streams and pyarrow files can return fewer bytes than asked for.
+            let mut data = first.to_vec();
+            while (data.len() as u64) < length {
+                let more = read_stream(stream, length - data.len() as u64)?;
+                // End of stream: AesGcmFileRead reports the short read as truncation.
+                if more.is_empty() {
+                    break;
+                }
+                data.extend_from_slice(&more);
+            }
+            Ok(Bytes::from(data))
         })
         .map_err(|e| {
             iceberg::Error::new(
@@ -334,6 +350,17 @@ impl FileRead for StreamRead {
             .with_source(e)
         })
     }
+}
+
+fn read_stream(stream: &Bound<'_, PyAny>, size: u64) -> PyResult<Bytes> {
+    let data = stream.call_method1("read", (size,))?;
+    // Non-blocking raw streams return None when no data is ready.
+    if data.is_none() {
+        return Err(PyValueError::new_err(
+            "Encrypted stream returned None from read; non-blocking streams are not supported",
+        ));
+    }
+    Ok(Bytes::from_owner(data.extract::<PyBackedBytes>()?))
 }
 
 /// Collects what `AesGcmFileWrite` writes, which owns the writer it is given.

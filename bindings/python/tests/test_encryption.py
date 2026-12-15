@@ -359,3 +359,41 @@ def test_ags1_accepts_bytearray():
     )
 
     assert plaintext == PLAINTEXT
+
+
+class ShortReadStream(io.BytesIO):
+    def read(self, size=-1):
+        return super().read(min(size, 7))
+
+
+class BytearrayStream(io.BytesIO):
+    def read(self, size=-1):
+        return bytearray(super().read(size))
+
+
+class NonBlockingStream(io.BytesIO):
+    def read(self, size=-1):
+        return None
+
+
+@pytest.mark.parametrize("stream_type", [ShortReadStream, BytearrayStream])
+def test_file_reader_reads_from_streams_that_return_short_reads_or_bytearray(
+    stream_type,
+):
+    plaintext = patterned_plaintext(1000)
+    stream = encryption.encrypt_ags1(plaintext, AES128_KEY)
+    reader = encryption.AesGcmFileReader(
+        stream_type(stream), AES128_KEY, file_length=len(stream)
+    )
+
+    assert reader.read(0, len(plaintext)) == plaintext
+
+
+def test_file_reader_rejects_a_stream_that_returns_none():
+    stream = encryption.encrypt_ags1(PLAINTEXT, AES128_KEY)
+    reader = encryption.AesGcmFileReader(
+        NonBlockingStream(stream), AES128_KEY, file_length=len(stream)
+    )
+
+    with pytest.raises(ValueError, match="returned None from read"):
+        reader.read(0, 1)
