@@ -44,7 +44,7 @@ use iceberg_property_macro::Properties;
 use opendal::Operator;
 use opendal::layers::{RetryLayer, TimeoutLayer};
 use serde::{Deserialize, Serialize};
-use utils::from_opendal_error;
+use utils::{from_opendal_error, listed_location, listing_paths};
 
 cfg_if! {
     if #[cfg(feature = "opendal-azdls")] {
@@ -686,13 +686,7 @@ impl Storage for OpenDalStorage {
         recursive: bool,
     ) -> Result<BoxStream<'static, Result<DirectoryEntry>>> {
         let (operator, relative) = self.create_operator(&path)?;
-        let relative = relative.trim_start_matches('/');
-        let origin = path[..path.len() - relative.len()].to_owned();
-        let prefix = if relative.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", relative.trim_end_matches('/'))
-        };
+        let (origin, prefix) = listing_paths(path, relative);
         let entries = operator
             .lister_with(&prefix)
             .recursive(recursive)
@@ -702,11 +696,11 @@ impl Storage for OpenDalStorage {
             .filter_map(move |entry| {
                 let result = match entry {
                     Ok(entry) if entry.metadata().is_dir() => Some(Ok(DirectoryEntry::Directory {
-                        location: format!("{origin}{}", entry.path()),
+                        location: listed_location(&origin, entry.path()),
                     })),
                     Ok(entry) if entry.metadata().is_file() => {
                         Some(Ok(DirectoryEntry::File(FileInfo {
-                            location: format!("{origin}{}", entry.path()),
+                            location: listed_location(&origin, entry.path()),
                             size: entry.metadata().content_length(),
                             last_modified_millis: entry
                                 .metadata()

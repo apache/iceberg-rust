@@ -156,3 +156,19 @@ pub trait StorageFactory: Debug + Send + Sync {
     /// if the storage could not be created.
     fn build(&self, config: &StorageConfig) -> Result<Arc<dyn Storage>>;
 }
+
+pub(super) fn directory_prefix(path: &str) -> String {
+    if path.is_empty() || path.ends_with('/') {
+        path.to_owned()
+    } else {
+        format!("{path}/")
+    }
+}
+
+pub(super) fn child_location(prefix: &str, relative: &str) -> String {
+    format!("{prefix}{relative}")
+}
+
+pub(super) fn child_directory_prefix(relative: &str) -> Option<&str> {
+    relative.find('/').map(|separator| &relative[..=separator])
+}

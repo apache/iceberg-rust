@@ -32,6 +32,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
+use super::{child_directory_prefix, child_location, directory_prefix};
 use crate::error::invalid_data;
 use crate::io::{
     DirectoryEntry, FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage,
@@ -194,11 +195,7 @@ impl Storage for MemoryStorage {
             Directory,
         }
         let normalized = Self::normalize_path(path);
-        let prefix = if normalized.trim_end_matches('/').is_empty() {
-            String::new()
-        } else {
-            format!("{}/", normalized.trim_end_matches('/'))
-        };
+        let prefix = directory_prefix(normalized.trim_end_matches('/'));
         let snapshot: HashMap<String, Kind> = {
             let data = self
                 .data
@@ -207,22 +204,18 @@ impl Storage for MemoryStorage {
             data.iter()
                 .filter_map(|(location, bytes)| {
                     let relative = location.strip_prefix(&prefix)?;
-                    if !recursive && let Some(separator) = relative.find('/') {
-                        Some((relative[..=separator].to_owned(), Kind::Directory))
+                    if !recursive && let Some(directory) = child_directory_prefix(relative) {
+                        Some((directory.to_owned(), Kind::Directory))
                     } else {
                         Some((relative.to_owned(), Kind::File(bytes.len() as u64)))
                     }
                 })
                 .collect()
         };
-        let base = if path.ends_with('/') {
-            path.to_owned()
-        } else {
-            format!("{path}/")
-        };
+        let base = directory_prefix(path);
         Ok(futures::stream::iter(snapshot)
             .map(move |(relative, kind)| {
-                let location = format!("{base}{relative}");
+                let location = child_location(&base, &relative);
                 Ok(match kind {
                     Kind::File(size) => DirectoryEntry::File(FileInfo {
                         location,

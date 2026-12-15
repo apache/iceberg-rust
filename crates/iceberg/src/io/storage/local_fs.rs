@@ -33,6 +33,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
+use super::{child_location, directory_prefix};
 use crate::error::invalid_data;
 use crate::io::{
     DirectoryEntry, FileInfo, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage,
@@ -186,11 +187,7 @@ impl Storage for LocalFsStorage {
         let directory = fs::read_dir(&root).map_err(|error| {
             Error::new(ErrorKind::Unexpected, "Failed to list directory").with_source(error)
         })?;
-        let base = if path.ends_with('/') {
-            path.to_owned()
-        } else {
-            format!("{path}/")
-        };
+        let base = directory_prefix(path);
         Ok(futures::stream::try_unfold(
             (vec![directory], root, base),
             move |(mut directories, root, base)| async move {
@@ -225,7 +222,7 @@ impl Storage for LocalFsStorage {
                             })?);
                         }
                         DirectoryEntry::Directory {
-                            location: format!("{base}{relative}/"),
+                            location: directory_prefix(&child_location(&base, relative)),
                         }
                     } else {
                         let metadata = entry.metadata().map_err(|error| {
@@ -233,7 +230,7 @@ impl Storage for LocalFsStorage {
                                 .with_source(error)
                         })?;
                         DirectoryEntry::File(FileInfo {
-                            location: format!("{base}{relative}"),
+                            location: child_location(&base, relative),
                             size: metadata.len(),
                             last_modified_millis: metadata.modified().ok().map(|time| {
                                 chrono::DateTime::<chrono::Utc>::from(time).timestamp_millis()
