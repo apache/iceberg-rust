@@ -1195,7 +1195,7 @@ mod tests {
     }
 
     /// What the mock catalog does with one `update_table` call.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum CatalogReply {
         /// Applies the commit.
         Commit,
@@ -1363,16 +1363,24 @@ mod tests {
             Commit,
             Commit,
         ]] {
-            let (result, catalog_table, files) = commit_fast_append(replies).await;
+            let (result, catalog_table, files) = commit_fast_append(replies.clone()).await;
 
-            assert_eq!(result.unwrap().metadata(), catalog_table.metadata());
+            assert_eq!(
+                result.unwrap().metadata(),
+                catalog_table.metadata(),
+                "{replies:?}"
+            );
             let [_, second] = files.manifest_lists.as_slice() else {
-                panic!("expected two submissions, got {:?}", files.manifest_lists);
+                panic!(
+                    "{replies:?}: expected two submissions, got {:?}",
+                    files.manifest_lists
+                );
             };
-            assert_eq!(files.existing().await, vec![
-                second.clone(),
-                files.manifest.clone()
-            ]);
+            assert_eq!(
+                files.existing().await,
+                vec![second.clone(), files.manifest.clone()],
+                "{replies:?}"
+            );
         }
     }
 
@@ -1388,14 +1396,15 @@ mod tests {
                 1,
             ),
         ] {
-            let (result, _, files) = commit_fast_append(replies).await;
+            let (result, _, files) = commit_fast_append(replies.clone()).await;
 
             assert_eq!(
                 result.unwrap_err().kind(),
-                ErrorKind::CatalogCommitConflicts
+                ErrorKind::CatalogCommitConflicts,
+                "{replies:?}"
             );
-            assert_eq!(files.manifest_lists.len(), attempts);
-            assert_eq!(files.existing().await, Vec::<String>::new());
+            assert_eq!(files.manifest_lists.len(), attempts, "{replies:?}");
+            assert_eq!(files.existing().await, Vec::<String>::new(), "{replies:?}");
         }
     }
 
@@ -1428,12 +1437,16 @@ mod tests {
                 1,
             ),
         ] {
-            let (result, _, files) = commit_fast_append(replies).await;
+            let (result, _, files) = commit_fast_append(replies.clone()).await;
 
             let error = result.unwrap_err();
-            assert_eq!((error.kind(), error.message()), expected_error);
-            assert_eq!(files.manifest_lists.len(), attempts);
-            assert_eq!(files.existing().await, files.all());
+            assert_eq!(
+                (error.kind(), error.message()),
+                expected_error,
+                "{replies:?}"
+            );
+            assert_eq!(files.manifest_lists.len(), attempts, "{replies:?}");
+            assert_eq!(files.existing().await, files.all(), "{replies:?}");
         }
     }
 
