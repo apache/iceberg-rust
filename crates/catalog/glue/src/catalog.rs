@@ -23,6 +23,8 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use async_trait::async_trait;
 use aws_sdk_glue::operation::create_table::CreateTableError;
+use aws_sdk_glue::operation::delete_table::DeleteTableError;
+use aws_sdk_glue::operation::get_table::GetTableError;
 use aws_sdk_glue::operation::update_table::UpdateTableError;
 use aws_sdk_glue::types::TableInput;
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
@@ -40,7 +42,7 @@ use iceberg::{
 use iceberg_property_macro::Properties;
 use iceberg_storage_opendal::OpenDalStorageFactory;
 
-use crate::error::{from_aws_build_error, from_aws_sdk_error};
+use crate::error::{from_aws_build_error, from_aws_sdk_error, table_not_found};
 use crate::utils::{
     AttemptTracker, convert_to_database, convert_to_glue_table, convert_to_namespace,
     create_sdk_config, get_default_table_location, get_metadata_location, has_metadata_location,
@@ -228,6 +230,7 @@ impl GlueCatalog {
     /// # Errors
     /// This function may return an error in several scenarios, including:
     /// - Failure to validate the namespace.
+    /// - The table or its namespace does not exist (`TableNotFound`).
     /// - Failure to retrieve the table from the Glue Catalog.
     /// - Absence of metadata location information in the table's properties.
     /// - Issues reading or deserializing the table's metadata file.
@@ -246,16 +249,20 @@ impl GlueCatalog {
             .name(table_name);
         let builder = with_catalog_id!(builder, self.properties);
 
-        let glue_table_output = builder.send().await.map_err(from_aws_sdk_error)?;
-
-        let glue_table = glue_table_output.table().ok_or_else(|| {
-            Error::new(
-                ErrorKind::TableNotFound,
-                format!(
-                    "Table object for database: {db_name} and table: {table_name} does not exist"
-                ),
-            )
+        let glue_table_output = builder.send().await.map_err(|err| {
+            if err
+                .as_service_error()
+                .is_some_and(GetTableError::is_entity_not_found_exception)
+            {
+                table_not_found(&db_name, table_name)
+            } else {
+                from_aws_sdk_error(err)
+            }
         })?;
+
+        let glue_table = glue_table_output
+            .table()
+            .ok_or_else(|| table_not_found(&db_name, table_name))?;
 
         let version_id = glue_table.version_id.clone();
         let metadata_location = get_metadata_location(&glue_table.parameters)?;
@@ -642,6 +649,7 @@ impl Catalog for GlueCatalog {
     /// # Errors
     /// This function may return an error in several scenarios, including:
     /// - Failure to validate the namespace.
+    /// - The table or its namespace does not exist (`TableNotFound`).
     /// - Failure to retrieve the table from the Glue Catalog.
     /// - Absence of metadata location information in the table's properties.
     /// - Issues reading or deserializing the table's metadata file.
@@ -654,11 +662,10 @@ impl Catalog for GlueCatalog {
     ///
     /// # Errors
     /// Returns an error if:
-    /// - The namespace provided in `table` cannot be validated
-    /// or does not exist.
+    /// - The namespace provided in `table` cannot be validated.
+    /// - The table or its namespace does not exist (`TableNotFound`).
     /// - The underlying database client encounters an error while
-    /// attempting to drop the table. This includes scenarios where
-    /// the table does not exist.
+    /// attempting to drop the table.
     /// - Any network or communication error occurs with the database backend.
     async fn drop_table(&self, table: &TableIdent) -> Result<()> {
         let db_name = validate_namespace(table.namespace())?;
@@ -672,7 +679,16 @@ impl Catalog for GlueCatalog {
             .name(table_name);
         let builder = with_catalog_id!(builder, self.properties);
 
-        builder.send().await.map_err(from_aws_sdk_error)?;
+        builder.send().await.map_err(|err| {
+            if err
+                .as_service_error()
+                .is_some_and(DeleteTableError::is_entity_not_found_exception)
+            {
+                table_not_found(&db_name, table_name)
+            } else {
+                from_aws_sdk_error(err)
+            }
+        })?;
 
         Ok(())
     }
