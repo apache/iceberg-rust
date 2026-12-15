@@ -92,10 +92,8 @@ pub struct Transaction {
 /// A failed commit attempt.
 struct AttemptError {
     error: Error,
-    /// Whether the catalog may have applied the attempt's commit: its
-    /// `update_table` call succeeded, or failed with an error other than
-    /// [`ErrorKind::CatalogCommitConflicts`].
-    may_be_applied: bool,
+    /// [`CommitStatus::Failed`] or [`CommitStatus::Unknown`].
+    status: CommitStatus,
 }
 
 impl Transaction {
@@ -242,13 +240,12 @@ impl Transaction {
         .retry(backoff)
         .sleep(tokio::time::sleep)
         .context(tx)
-        .when(|e| e.error.retryable() && !e.may_be_applied)
+        .when(|e| e.error.retryable() && e.status == CommitStatus::Failed)
         .await;
 
         let (status, table) = match &result {
             Ok(committed) => (CommitStatus::Committed, committed),
-            Err(e) if e.may_be_applied => (CommitStatus::Unknown, &tx.table),
-            Err(_) => (CommitStatus::Failed, &tx.table),
+            Err(e) => (e.status, &tx.table),
         };
         for entry in tx.actions {
             entry.cleanup(table, status).await;
@@ -274,34 +271,36 @@ impl Transaction {
         &mut self,
         catalog: &dyn Catalog,
     ) -> std::result::Result<Table, AttemptError> {
-        let not_applied = |error| AttemptError {
-            error,
-            may_be_applied: false,
-        };
-        let may_be_applied = |error| AttemptError {
-            error,
-            may_be_applied: true,
-        };
-
-        let (table_commit, labels) = self.replay_actions(catalog).await.map_err(not_applied)?;
-        let result = match catalog.update_table(table_commit).await {
-            Err(error) if error.kind() == ErrorKind::CatalogCommitConflicts => {
-                return Err(not_applied(error));
-            }
-            result => result.map_err(may_be_applied)?,
-        };
+        let (table_commit, labels) =
+            self.refresh_and_apply(catalog)
+                .await
+                .map_err(|error| AttemptError {
+                    error,
+                    status: CommitStatus::Failed,
+                })?;
+        let result = catalog.update_table(table_commit).await.map_err(|error| {
+            let status = if error.kind() == ErrorKind::CatalogCommitConflicts {
+                CommitStatus::Failed
+            } else {
+                CommitStatus::Unknown
+            };
+            AttemptError { error, status }
+        })?;
         Ok(self
             .table
             .clone()
             .with_metadata(result.metadata_ref())
-            .map_err(may_be_applied)?
+            .map_err(|error| AttemptError {
+                error,
+                status: CommitStatus::Unknown,
+            })?
             .with_metadata_location(result.metadata_location().to_string())
             .with_labels(labels))
     }
 
-    /// Replays the actions on the catalog's current table, returning the
-    /// commit to submit and the current table's labels.
-    async fn replay_actions(
+    /// Loads the catalog's current table and applies the actions to it,
+    /// returning the commit to submit and the current table's labels.
+    async fn refresh_and_apply(
         &mut self,
         catalog: &dyn Catalog,
     ) -> Result<(TableCommit, Option<Labels>)> {

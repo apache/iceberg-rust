@@ -115,8 +115,8 @@ pub(crate) enum CommitStatus {
     /// The catalog confirmed that the commit was applied. Cleanup may remove
     /// owned artifacts not retained by the committed result.
     Committed,
-    /// The transaction definitively did not commit and will not retry.
-    /// Owned artifacts are deletable.
+    /// The commit was definitively not applied. Owned artifacts are
+    /// deletable.
     Failed,
     /// The commit request was submitted, but its outcome could not be
     /// resolved: the catalog may or may not have applied it. Cleanup must

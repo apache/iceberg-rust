@@ -1199,6 +1199,9 @@ mod tests {
         Conflict,
         /// Rejects it as a conflict, and the next `load_table` fails.
         ConflictThenLoadFails,
+        /// Rejects it as a conflict, and the next `load_table` fails once with
+        /// a retryable error.
+        ConflictThenLoadFailsOnce,
         /// Fails with an error of this kind, retryable or not, without
         /// applying the commit.
         Fail(ErrorKind, bool),
@@ -1259,18 +1262,20 @@ mod tests {
 
         let current = Arc::new(std::sync::Mutex::new(s0.clone()));
         let load_fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let load_fails_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut catalog = MockCatalog::new();
-        let (load, fail_load) = (current.clone(), load_fails.clone());
+        let (load, fail_load, fail_load_once) =
+            (current.clone(), load_fails.clone(), load_fails_once.clone());
         catalog.expect_load_table().returning_st(move |_| {
             let table = load.lock().unwrap().clone();
-            let fail = fail_load.load(Ordering::SeqCst);
-            Box::pin(async move {
-                if fail {
-                    Err(Error::new(ErrorKind::Unexpected, "Catalog is unreachable"))
-                } else {
-                    Ok(table)
-                }
-            })
+            let result = if fail_load.load(Ordering::SeqCst) {
+                Err(Error::new(ErrorKind::Unexpected, "Catalog is unreachable"))
+            } else if fail_load_once.swap(false, Ordering::SeqCst) {
+                Err(catalog_error(ErrorKind::Unexpected, true))
+            } else {
+                Ok(table)
+            };
+            Box::pin(async move { result })
         });
         let manifest_lists = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (submitted, base, calls) = (manifest_lists.clone(), current.clone(), AtomicU32::new(0));
@@ -1325,6 +1330,10 @@ mod tests {
                     CatalogReply::Conflict => {
                         Err(catalog_error(ErrorKind::CatalogCommitConflicts, true))
                     }
+                    CatalogReply::ConflictThenLoadFailsOnce => {
+                        load_fails_once.store(true, Ordering::SeqCst);
+                        Err(catalog_error(ErrorKind::CatalogCommitConflicts, true))
+                    }
                     CatalogReply::ConflictThenLoadFails => {
                         load_fails.store(true, Ordering::SeqCst);
                         Err(catalog_error(ErrorKind::CatalogCommitConflicts, true))
@@ -1352,6 +1361,28 @@ mod tests {
             manifest_lists,
         };
         (result, catalog_table, files)
+    }
+
+    /// A retryable `load_table` failure happens before the request is sent,
+    /// so the transaction retries it. The third reply covers the retry budget
+    /// of the failed load and is never used.
+    #[tokio::test]
+    async fn test_commit_retries_a_retryable_load_failure() {
+        let (result, catalog_table, files) = commit_fast_append(vec![
+            CatalogReply::ConflictThenLoadFailsOnce,
+            CatalogReply::Commit,
+            CatalogReply::Commit,
+        ])
+        .await;
+
+        assert_eq!(result.unwrap().metadata(), catalog_table.metadata());
+        let [_, second] = files.manifest_lists.as_slice() else {
+            panic!("expected two submissions, got {:?}", files.manifest_lists);
+        };
+        assert_eq!(files.existing().await, vec![
+            second.clone(),
+            files.manifest.clone()
+        ]);
     }
 
     #[tokio::test]
