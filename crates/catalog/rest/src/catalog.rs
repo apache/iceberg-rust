@@ -1950,19 +1950,18 @@ mod tests {
 
     #[cfg(feature = "sigv4")]
     fn test_sigv4_manager() -> crate::auth::SigV4AuthManager {
+        test_sigv4_manager_over(Arc::new(NoopAuthManager))
+    }
+
+    #[cfg(feature = "sigv4")]
+    fn test_sigv4_manager_over(delegate: Arc<dyn AuthManager>) -> crate::auth::SigV4AuthManager {
         use aws_credential_types::provider::SharedCredentialsProvider;
 
         use crate::auth::SigV4AuthManager;
 
-        SigV4AuthManager::new(Arc::new(NoopAuthManager)).with_credentials_provider(
-            SharedCredentialsProvider::new(aws_credential_types::Credentials::new(
-                "ak",
-                "sk",
-                None::<String>,
-                None,
-                "test",
-            )),
-        )
+        SigV4AuthManager::new(delegate).with_credentials_provider(SharedCredentialsProvider::new(
+            aws_credential_types::Credentials::new("ak", "sk", None::<String>, None, "test"),
+        ))
     }
 
     /// `pairs` plus a signing region.
@@ -2824,6 +2823,45 @@ mod tests {
             RestCatalogTestFixture::builder()
                 .uri(server.url())
                 .props(props)
+                .build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        catalog.list_namespaces(None).await.unwrap();
+        config_mock.assert_async().await;
+        list_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_token_overrides_basic_auth_from_the_uri() {
+        let mut server = Server::new_async().await;
+        let bearer = "Bearer some-oauth-token";
+        let config_mock = server
+            .mock("GET", "/v1/config")
+            .match_header("authorization", bearer)
+            .with_body(r#"{"overrides": {}, "defaults": {}}"#)
+            .create_async()
+            .await;
+        let list_ns_mock = server
+            .mock("GET", "/v1/namespaces")
+            .match_header("authorization", bearer)
+            .with_body(r#"{"namespaces": []}"#)
+            .create_async()
+            .await;
+
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogTestFixture::builder()
+                .uri(server.url().replace("http://", "http://user:pw@"))
+                .props(HashMap::from([(
+                    "token".to_string(),
+                    "some-oauth-token".to_string(),
+                )]))
                 .build(),
             None,
             Some(Arc::new(LocalFsStorageFactory)),
@@ -3845,7 +3883,7 @@ mod tests {
 
     #[cfg(feature = "sigv4")]
     #[tokio::test]
-    async fn test_configured_authorization_header_does_not_clobber_the_signature() {
+    async fn test_configured_authorization_header_overrides_the_token_but_not_the_signature() {
         use mockito::{Matcher, Mock};
 
         let mut server = Server::new_async().await;
@@ -3871,7 +3909,8 @@ mod tests {
                 "Bearer configured",
             )]))
             .build();
-        let catalog = test_catalog_with(config, test_sigv4_manager()).await;
+        let token = OAuth2Manager::new("http://localhost/unused").with_token("some-oauth-token");
+        let catalog = test_catalog_with(config, test_sigv4_manager_over(Arc::new(token))).await;
 
         catalog
             .list_namespaces(&SessionContext::empty(), None)
