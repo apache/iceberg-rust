@@ -298,9 +298,9 @@ mod tests {
     use crate::io::FileIO;
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, Literal, NullOrder, PartitionSpec,
-        PrimitiveType, SortDirection, SortField, Struct, TableMetadata, TableProperties, Transform,
-        Type,
+        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, NullOrder,
+        PartitionSpec, PrimitiveType, SortDirection, SortField, Struct, TableMetadata,
+        TableProperties, Transform, Type,
     };
     use crate::table::{StaticTable, Table};
     use crate::test_utils::{
@@ -902,7 +902,7 @@ mod tests {
         mock_catalog
     }
 
-    fn unpartitioned_data_file(table: &Table) -> crate::spec::DataFile {
+    fn unpartitioned_data_file(table: &Table) -> DataFile {
         DataFileBuilder::default()
             .content(DataContentType::Data)
             .file_path("memory:///table/data/00000.parquet".to_string())
@@ -940,7 +940,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert_eq!(
             err.message(),
-            "Cannot change encryption.key-id after a table is created"
+            "Cannot remove encryption.key-id from an encrypted table"
         );
     }
 
@@ -977,7 +977,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert_eq!(
             err.message(),
-            "Cannot change encryption.key-id after a table is created"
+            "Cannot change encryption.key-id of an encrypted table"
         );
     }
 

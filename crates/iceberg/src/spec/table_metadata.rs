@@ -755,13 +755,20 @@ pub(crate) fn check_encryption_key_id_unchanged(
     base: &TableMetadata,
     new: &TableMetadata,
 ) -> Result<()> {
-    if encryption_key_id(base) != encryption_key_id(new) {
-        return Err(invalid_data!(
-            "Cannot change {} after a table is created",
-            TableProperties::PROPERTY_ENCRYPTION_KEY_ID
-        ));
+    let key = TableProperties::PROPERTY_ENCRYPTION_KEY_ID;
+    match (encryption_key_id(base), encryption_key_id(new)) {
+        (Some(_), None) => Err(invalid_data!("Cannot remove {key} from an encrypted table")),
+        // Only a pre-v3 base can hold a key ID that `encryption_key_id` ignores.
+        (None, Some(_)) if base.properties.contains_key(key) => Err(invalid_data!(
+            "Cannot upgrade to {} while {key} is set, remove it first",
+            new.format_version
+        )),
+        (None, Some(_)) => Err(invalid_data!("Cannot add {key} to an existing table")),
+        (Some(base), Some(new)) if base != new => {
+            Err(invalid_data!("Cannot change {key} of an encrypted table"))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn encryption_key_id(metadata: &TableMetadata) -> Option<&String> {
@@ -4741,14 +4748,11 @@ mod tests {
         metadata
     }
 
-    fn assert_rejects_key_id_change(base: &TableMetadata, new: &TableMetadata) {
+    fn assert_rejects_key_id_change(base: &TableMetadata, new: &TableMetadata, message: &str) {
         let err = check_encryption_key_id_unchanged(base, new).unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert_eq!(
-            err.message(),
-            "Cannot change encryption.key-id after a table is created"
-        );
+        assert_eq!(err.message(), message);
     }
 
     #[test]
@@ -4763,7 +4767,11 @@ mod tests {
             .unwrap()
             .metadata;
 
-        assert_rejects_key_id_change(&base, &new);
+        assert_rejects_key_id_change(
+            &base,
+            &new,
+            "Cannot remove encryption.key-id from an encrypted table",
+        );
     }
 
     #[test]
@@ -4778,7 +4786,11 @@ mod tests {
             .unwrap()
             .metadata;
 
-        assert_rejects_key_id_change(&base, &new);
+        assert_rejects_key_id_change(
+            &base,
+            &new,
+            "Cannot change encryption.key-id of an encrypted table",
+        );
     }
 
     #[test]
@@ -4793,7 +4805,11 @@ mod tests {
             .unwrap()
             .metadata;
 
-        assert_rejects_key_id_change(&base, &new);
+        assert_rejects_key_id_change(
+            &base,
+            &new,
+            "Cannot add encryption.key-id to an existing table",
+        );
     }
 
     #[test]
@@ -4810,7 +4826,11 @@ mod tests {
             .unwrap()
             .metadata;
 
-        assert_rejects_key_id_change(&base, &new);
+        assert_rejects_key_id_change(
+            &base,
+            &new,
+            "Cannot add encryption.key-id to an existing table",
+        );
     }
 
     #[test]
@@ -4827,7 +4847,11 @@ mod tests {
             .unwrap()
             .metadata;
 
-        assert_rejects_key_id_change(&base, &new);
+        assert_rejects_key_id_change(
+            &base,
+            &new,
+            "Cannot add encryption.key-id to an existing table",
+        );
     }
 
     #[test]
@@ -4842,7 +4866,11 @@ mod tests {
             .unwrap()
             .metadata;
 
-        assert_rejects_key_id_change(&base, &new);
+        assert_rejects_key_id_change(
+            &base,
+            &new,
+            "Cannot upgrade to v3 while encryption.key-id is set, remove it first",
+        );
     }
 
     #[test]
