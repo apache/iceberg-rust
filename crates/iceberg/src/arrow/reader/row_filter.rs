@@ -2259,6 +2259,88 @@ mod tests {
         assert_eq!(eqd_collect_i64(&result, 0), vec![1, 2]);
     }
 
+    // A reader keeps the equality deletes it loaded across tasks, so a set loaded while the key
+    // columns were `int` must still apply once a later task's schema promoted them to `long`.
+    #[tokio::test]
+    async fn test_eq_delete_set_follows_key_promotion_across_tasks() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        // `k` is stored in the data file; `added` is not and reads as its `initial-default`.
+        let table_schema = |schema_id: i32, key_type: PrimitiveType, default: Literal| {
+            Arc::new(
+                Schema::builder()
+                    .with_schema_id(schema_id)
+                    .with_fields(vec![
+                        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                        NestedField::required(2, "k", Type::Primitive(key_type.clone())).into(),
+                        NestedField::required(3, "added", Type::Primitive(key_type))
+                            .with_initial_default(default)
+                            .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let int_keys = table_schema(1, PrimitiveType::Int, Literal::int(7));
+        let long_keys = table_schema(2, PrimitiveType::Long, Literal::long(7));
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("id", DataType::Int64, 1, false),
+                eqd_field("k", DataType::Int32, 2, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![10, 20, 30])) as ArrayRef,
+            ],
+        );
+        let int_delete = |name: &str, field_id: i32, value: i32| {
+            let path = format!("{loc}/{name}.parquet");
+            eqd_write(
+                &path,
+                Arc::new(ArrowSchema::new(vec![eqd_field(
+                    name,
+                    DataType::Int32,
+                    field_id,
+                    false,
+                )])),
+                vec![Arc::new(Int32Array::from(vec![value])) as ArrayRef],
+            );
+            eqd_delete_file(&path, vec![field_id])
+        };
+        let delete_k_20 = int_delete("k", 2, 20);
+        let delete_added_7 = int_delete("added", 3, 7);
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let read_ids = |schema: &SchemaRef, delete: &FileScanTaskDeleteFile| {
+            let task = FileScanTask::builder()
+                .with_file_size_in_bytes(std::fs::metadata(&data_path).unwrap().len())
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(data_path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(schema.clone())
+                .with_project_field_ids(vec![1])
+                .with_deletes(vec![delete.clone()])
+                .with_case_sensitive(false)
+                .build()
+                .unwrap();
+            let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+            let batches = reader.clone().read(tasks).unwrap().stream();
+            async move { eqd_collect_i64(&batches.try_collect::<Vec<_>>().await.unwrap(), 0) }
+        };
+
+        for schema in [&int_keys, &long_keys] {
+            assert_eq!(read_ids(schema, &delete_k_20).await, vec![1, 3]);
+        }
+        for schema in [&int_keys, &long_keys] {
+            assert_eq!(read_ids(schema, &delete_added_7).await, Vec::<i64>::new());
+        }
+    }
+
     // Arrow reads a `uuid` column as `FixedSizeBinary(16)`, with the `arrow.uuid` extension only
     // when the Parquet column carries the `UUID` annotation.
     #[tokio::test]

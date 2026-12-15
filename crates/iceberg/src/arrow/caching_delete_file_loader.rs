@@ -84,6 +84,39 @@ impl EqDeleteSet {
         self.keys.is_empty()
     }
 
+    /// Returns the set with its key columns typed as in `schema`. A reader keeps a loaded set
+    /// across tasks, and a later task's schema may have promoted a key column.
+    pub(crate) fn convert_to_schema(self: &Arc<Self>, schema: &Schema) -> Result<Arc<Self>> {
+        let fields = self
+            .fields
+            .iter()
+            .map(|(name, id, _)| {
+                let field = schema.field_by_id(*id).ok_or_else(|| {
+                    invalid_data!("Equality delete field id {id} is not in the scan schema")
+                })?;
+                Ok((name.clone(), *id, field.field_type.as_ref().clone()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if fields == self.fields {
+            return Ok(Arc::clone(self));
+        }
+
+        let keys = self
+            .keys
+            .iter()
+            .map(|key| {
+                let values = key
+                    .0
+                    .iter()
+                    .zip(&fields)
+                    .map(|(value, (_, _, ty))| value.clone().map(|datum| datum.to(ty)).transpose())
+                    .collect::<Result<_>>()?;
+                Ok(EqDeleteKey(values))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Arc::new(Self { keys, fields }))
+    }
+
     /// Check if the layout of `other` matches `self`'s layout by Id and Type.
     pub(crate) fn layout_matches(&self, other: &EqDeleteSet) -> bool {
         self.fields.len() == other.fields.len()
