@@ -934,8 +934,10 @@ mod test_row_lineage {
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, Struct,
     };
+    use crate::test_utils::data_file;
     use crate::transaction::tests::make_v3_minimal_table_in_catalog;
     use crate::transaction::{ApplyTransactionAction, Transaction};
+    use crate::{Catalog, ErrorKind};
 
     #[tokio::test]
     async fn test_fast_append_with_row_lineage() {
@@ -999,5 +1001,39 @@ mod test_row_lineage {
         assert_eq!(manifest_list.entries().len(), 2);
         let manifest_file = &manifest_list.entries()[1];
         assert_eq!(manifest_file.first_row_id, Some(30));
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_rejects_caller_first_row_id() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .fast_append()
+            .add_data_files(vec![data_file(&table, "test/a.parquet", 10)]);
+        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        // Row ids 0..10 already belong to a.parquet.
+        let tx = Transaction::new(&table);
+        let action = tx.fast_append().add_data_files(vec![DataFile {
+            first_row_id: Some(0),
+            ..data_file(&table, "test/b.parquet", 5)
+        }]);
+        let err = action
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .expect_err("a caller-set first_row_id must fail the commit");
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::DataInvalid,
+                "Cannot add data file test/b.parquet with first_row_id 0: first_row_id must not be assigned for added files"
+            )
+        );
+        let reloaded = catalog.load_table(table.identifier()).await.unwrap();
+        assert_eq!(reloaded.metadata(), table.metadata());
     }
 }

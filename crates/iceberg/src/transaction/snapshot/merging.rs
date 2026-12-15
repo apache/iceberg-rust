@@ -1038,6 +1038,64 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_added_data_file_with_first_row_id_fails() {
+        let table = make_v2_minimal_table();
+        let mut i = intent(Operation::Overwrite);
+        i.added_data_files = vec![DataFile {
+            first_row_id: Some(5),
+            ..data_file(&table, "test/a.parquet", 5)
+        }];
+        let err = MergingSnapshotProducer::new(i)
+            .apply(&table)
+            .await
+            .err()
+            .expect("a caller-set first_row_id on an added file must fail");
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::DataInvalid,
+                "Cannot add data file test/a.parquet with first_row_id 5: first_row_id must not be assigned for added files"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_added_file_inherits_first_row_id_on_v3() {
+        use crate::transaction::tests::make_v3_minimal_table;
+
+        let base = make_v3_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/a.parquet", 5)]).await;
+
+        let mut i = intent(Operation::Overwrite);
+        i.removed_data_files = vec![data_file(&base, "test/a.parquet", 5)];
+        i.added_data_files = vec![data_file(&base, "test/b.parquet", 5)];
+        let mut commit = MergingSnapshotProducer::new(i).apply(&table).await.unwrap();
+        let snapshot = added_snapshot(&mut commit);
+
+        let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+        let mut first_row_ids = Vec::new();
+        for manifest_file in list.entries() {
+            let manifest = table.manifest_reader().read(manifest_file).await.unwrap();
+            for entry in manifest.entries() {
+                first_row_ids.push((
+                    entry.status(),
+                    entry.file_path().to_string(),
+                    entry.data_file().first_row_id(),
+                ));
+            }
+        }
+        // a.parquet held row ids 0..5, so the snapshot's range starts at 5.
+        assert_eq!(first_row_ids, vec![
+            (
+                ManifestStatus::Deleted,
+                "test/a.parquet".to_string(),
+                Some(0)
+            ),
+            (ManifestStatus::Added, "test/b.parquet".to_string(), Some(5)),
+        ]);
+    }
+
     /// Every manifest the producer writes, including rewrites, is recorded as
     /// owned before the write starts.
     #[tokio::test]
