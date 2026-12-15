@@ -268,7 +268,7 @@ fn filter_schema(snapshot_schema: &Schema, leaf_ids: &[i32]) -> Result<Schema> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fs::File;
     use std::sync::Arc;
 
@@ -534,6 +534,33 @@ mod tests {
                 test_perform_read(predicate, schema.clone(), location.clone(), reader.clone())
                     .await;
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn time_set_filters_return_unsupported() {
+        let schema = value_schema(Type::Primitive(PrimitiveType::Time));
+        let file =
+            parse_message_type("message file { required int64 v (TIME(MICROS,false)) = 1; }")
+                .unwrap();
+        let parquet_schema = SchemaDescriptor::new(Arc::new(file));
+        let times = ["01:00:00", "02:00:00"].map(|s| Datum::time_from_str(s).unwrap());
+        let column = Reference::new("v");
+        for predicate in [column.clone().is_in(times.clone()), column.is_not_in(times)] {
+            let bound = predicate.bind(schema.clone(), true).unwrap();
+            let error = ArrowReader::get_row_filter(
+                &bound,
+                &parquet_schema,
+                &HashSet::from([1]),
+                &field_id_map(),
+                &schema,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                crate::ErrorKind::FeatureUnsupported,
+                "{bound}"
+            );
         }
     }
 
