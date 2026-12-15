@@ -21,10 +21,6 @@ ignore = [
   # Marvin Attack: potential key recovery through timing sidechannels
   # Issues: https://github.com/apache/iceberg-rust/issues/221
   "RUSTSEC-2023-0071",
-  # `paste` is unmaintained; consider using an alternative
-  #
-  # Introduced by hive_metastore, tracked at https://github.com/cloudwego/pilota/issues/293
-  "RUSTSEC-2024-0436",
   # `webpki-roots` < 1.0.10 bundles a distrusted emSign root.
   #
   # sqlx-core 0.8.6 pulls in webpki-roots 0.26.11, the final 0.26.x release.
