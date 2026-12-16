@@ -22,7 +22,8 @@ use iceberg_property_macro::properties_view;
 use crate::compression::CompressionCodec;
 use crate::encryption::AesKeySize;
 use crate::error::{Result, invalid_data};
-use crate::spec::NameMapping;
+use crate::spec::metrics_mode::parse_default;
+use crate::spec::{MetricsMode, NameMapping};
 use crate::util::location::strip_trailing_slash;
 
 fn parse_location_property(path: &str) -> Result<String> {
@@ -338,8 +339,12 @@ pub struct TableProperties {
         getter
     )]
     metadata_delete_after_commit_enabled: bool,
-    #[property(key = Self::PROPERTY_METRICS_DEFAULT, default = None)]
-    raw_metrics_default: Option<String>,
+    #[property(
+        key = Self::PROPERTY_METRICS_DEFAULT,
+        default = MetricsMode::Full,
+        parse_with = parse_default
+    )]
+    metrics_default: MetricsMode,
     #[property(prefix = Self::PROPERTY_METRICS_COLUMN_PREFIX)]
     raw_metrics_columns: HashMap<String, String>,
     /// The table's default name mapping, used to assign field ids when reading data files
@@ -360,10 +365,8 @@ impl TableProperties<'_> {
     pub(crate) const PROPERTY_METRICS_COLUMN_PREFIX: &'static str =
         "write.metadata.metrics.column.";
 
-    pub(crate) fn metrics_mode_properties(
-        &self,
-    ) -> Result<(Option<String>, HashMap<String, String>)> {
-        Ok((self.raw_metrics_default()?, self.raw_metrics_columns()?))
+    pub(crate) fn metrics_mode_properties(&self) -> Result<(MetricsMode, HashMap<String, String>)> {
+        Ok((self.metrics_default()?, self.raw_metrics_columns()?))
     }
 
     /// Reserved table property for table format version.

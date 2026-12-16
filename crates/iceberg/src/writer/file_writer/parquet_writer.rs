@@ -35,7 +35,6 @@ use parquet::file::statistics::Statistics;
 use parquet::geospatial::bounding_box::BoundingBox;
 use parquet_geospatial::interval::{Interval, IntervalTrait, WraparoundInterval};
 
-use super::metrics_modes::MetricsModes;
 use super::{FileWriter, FileWriterBuilder};
 use crate::arrow::{
     ArrowFileReader, DEFAULT_MAP_FIELD_NAME, FieldMatchMode, NanValueCountVisitor,
@@ -48,9 +47,9 @@ use crate::io::{FileIO, FileWrite, OutputFile};
 use crate::metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH;
 use crate::spec::{
     DataContentType, DataFileBuilder, DataFileFormat, Datum, ListType, Literal, MapType,
-    NestedFieldRef, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema, SchemaRef,
-    SchemaVisitor, Struct, StructType, TableMetadata, TableProperties, Type, VariantType,
-    visit_schema,
+    MetricsModes, NestedFieldRef, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema,
+    SchemaRef, SchemaVisitor, Struct, StructType, TableMetadata, TableProperties, Type,
+    VariantType, visit_schema,
 };
 use crate::transform::create_transform_function;
 use crate::writer::{CurrentFileStatus, DataFile};
