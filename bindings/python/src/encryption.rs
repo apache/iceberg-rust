@@ -181,11 +181,13 @@ pub fn encrypt_ags1<'py>(
         aad_prefix.unwrap_or_default(),
     );
     let plaintext = Bytes::from_owner(plaintext);
+    // One AGS1 block per write: AesGcmFileWrite drains each block from the front of its
+    // buffer, so a single write of the whole file would move the rest of it once per block.
+    const PLAIN_BLOCK_SIZE: usize = 1 << 20;
     py.detach(|| {
         block_on(async {
-            for start in (0..plaintext.len()).step_by(1 << 20) {
-                let end = plaintext.len().min(start + (1 << 20));
-                writer.write(plaintext.slice(start..end)).await?;
+            for chunk in plaintext.chunks(PLAIN_BLOCK_SIZE) {
+                writer.write(plaintext.slice_ref(chunk)).await?;
             }
             writer.close().await
         })
