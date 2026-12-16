@@ -15,14 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use super::Manifest;
+use bytes::Bytes;
+use futures::future::try_join_all;
+
+use super::{Manifest, ManifestMetadata};
+use crate::Error;
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::{Result, invalid_data};
 use crate::io::FileIO;
 use crate::io::object_cache::ObjectCache;
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, RuntimeHandle};
 use crate::spec::{ManifestContentType, ManifestEntry, ManifestFile};
 
 /// Reads a manifest file referenced by a manifest list entry, transparently
@@ -78,15 +82,14 @@ impl ManifestReader {
             None => input_file.read().await?,
         };
 
-        let location = manifest_file.manifest_path.clone();
-        let (metadata, mut entries) = self
-            .runtime
-            .cpu()
-            .spawn(async move { Manifest::try_from_avro_bytes(&bytes, Some(&location)) })
-            .await
-            // A `JoinError` (the parse panicked, or the cpu runtime shut down)
-            // names no manifest; a parse error already does.
-            .map_err(|err| err.with_context("manifest", &manifest_file.manifest_path))??;
+        let parts = parse_parts(bytes.len());
+        let (metadata, mut entries) = parse(
+            self.runtime.cpu(),
+            bytes,
+            &manifest_file.manifest_path,
+            parts,
+        )
+        .await?;
 
         for entry in &mut entries {
             entry.inherit_data(manifest_file);
@@ -158,6 +161,62 @@ impl ManifestReader {
 
         Ok(())
     }
+}
+
+/// The least of a manifest's bytes worth a parallel parse of their own.
+const PARSE_PART_BYTES: usize = 512 << 10;
+
+/// Parts a manifest of `len` bytes is parsed in: one per [`PARSE_PART_BYTES`], up
+/// to one per core.
+fn parse_parts(len: usize) -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    (len / PARSE_PART_BYTES).min(cores)
+}
+
+/// Parses the manifest `bytes` on `cpu`, in up to `parts` parts of its Avro blocks
+/// at once (see [`crate::avro::split`]), its entries kept in file order. If the
+/// parts don't parse to the entries their blocks hold, the whole file is parsed,
+/// as it is when it doesn't split.
+async fn parse(
+    cpu: &RuntimeHandle,
+    bytes: Bytes,
+    path: &str,
+    parts: usize,
+) -> Result<(ManifestMetadata, Vec<ManifestEntry>)> {
+    // A `JoinError` (the parse panicked, or the cpu runtime shut down) names no
+    // manifest; a parse error already does.
+    let named = |err: Error| err.with_context("manifest", path);
+    if let Some(parts) = crate::avro::split(&bytes, parts) {
+        let parses = parts.into_iter().map(|part| {
+            let path = path.to_string();
+            cpu.spawn(async move {
+                Manifest::try_from_avro_bytes(&part.bytes, Some(&path))
+                    .ok()
+                    .filter(|(_, entries)| entries.len() as u64 == part.objects)
+            })
+            .abort_on_drop()
+        });
+        let parsed: Option<Vec<_>> = try_join_all(parses)
+            .await
+            .map_err(named)?
+            .into_iter()
+            .collect();
+        if let Some(manifest) = parsed.and_then(|parts| {
+            parts
+                .into_iter()
+                .reduce(|(metadata, mut entries), (_, more)| {
+                    entries.extend(more);
+                    (metadata, entries)
+                })
+        }) {
+            return Ok(manifest);
+        }
+    }
+    let path = path.to_string();
+    cpu.spawn(async move { Manifest::try_from_avro_bytes(&bytes, Some(&path)) })
+        .await
+        .map_err(named)?
 }
 
 #[cfg(test)]
@@ -415,6 +474,43 @@ mod tests {
 
         assert_eq!(first.entries()[0].sequence_number(), Some(35));
         assert_eq!(second.entries()[0].sequence_number(), Some(36));
+    }
+
+    /// A manifest parsed in parts of its Avro blocks reads the same entries, in
+    /// order, as one parsed whole.
+    #[tokio::test]
+    async fn test_parse_in_parts_matches_whole_parse() {
+        let schema = test_schema();
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .build()
+            .unwrap();
+        let io = FileIO::new_with_memory();
+        let path = "memory:///table/metadata/big.avro";
+        let mut writer = ManifestWriterBuilder::new(
+            io.new_output(path).unwrap(),
+            Some(1),
+            schema.clone(),
+            partition_spec,
+        )
+        .build_v2_data();
+        for i in 0..3000 {
+            let mut entry = test_entry();
+            entry.data_file.file_path = format!("memory:///table/data/{i:05}.parquet");
+            entry.data_file.record_count = i;
+            writer.add_entry(entry).unwrap();
+        }
+        writer.write_manifest_file().await.unwrap();
+        let bytes = io.new_input(path).unwrap().read().await.unwrap();
+        assert!(crate::avro::split(&bytes, 4).is_some());
+
+        let parsed = parse(test_runtime().cpu(), bytes.clone(), path, 4)
+            .await
+            .unwrap();
+        assert_eq!(
+            parsed,
+            Manifest::try_from_avro_bytes(&bytes, Some(path)).unwrap()
+        );
     }
 
     fn test_schema() -> Arc<Schema> {
