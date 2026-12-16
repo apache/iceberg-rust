@@ -1406,10 +1406,10 @@ pub(super) mod _serde {
 
     /// The values of a map sorted by their keys.
     ///
-    /// Table metadata keeps schemas, partition specs, sort orders, statistics and
-    /// encryption keys in hash maps keyed by id. Writing them in the maps' iteration order
-    /// would produce a different metadata file for the same table on every write.
-    fn sorted_by_key<K: Ord, V>(map: HashMap<K, V>) -> Vec<V> {
+    /// Table and view metadata keep id-keyed collections such as schemas in hash maps.
+    /// Writing them in the maps' iteration order would produce a different metadata file
+    /// on every write.
+    pub(crate) fn sorted_by_key<K: Ord, V>(map: HashMap<K, V>) -> Vec<V> {
         let mut entries: Vec<(K, V)> = map.into_iter().collect();
         entries.sort_by(|(left, _), (right, _)| left.cmp(right));
         entries.into_iter().map(|(_, value)| value).collect()

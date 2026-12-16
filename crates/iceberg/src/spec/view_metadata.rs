@@ -245,7 +245,7 @@ pub(super) mod _serde {
     use super::{ViewFormatVersion, ViewVersionId, ViewVersionLog};
     use crate::Error;
     use crate::spec::schema::_serde::SchemaV2;
-    use crate::spec::table_metadata::_serde::VersionNumber;
+    use crate::spec::table_metadata::_serde::{VersionNumber, sorted_by_key};
     use crate::spec::view_version::_serde::ViewVersionV1;
     use crate::spec::{ViewMetadata, ViewVersion};
 
@@ -333,18 +333,16 @@ pub(super) mod _serde {
 
     impl From<ViewMetadata> for ViewMetadataV1 {
         fn from(v: ViewMetadata) -> Self {
-            let schemas = v
-                .schemas
-                .into_values()
+            let schemas = sorted_by_key(v.schemas)
+                .into_iter()
                 .map(|x| {
                     Arc::try_unwrap(x)
                         .unwrap_or_else(|schema| schema.as_ref().clone())
                         .into()
                 })
                 .collect();
-            let versions = v
-                .versions
-                .into_values()
+            let versions = sorted_by_key(v.versions)
+                .into_iter()
                 .map(|x| {
                     Arc::try_unwrap(x)
                         .unwrap_or_else(|version| version.as_ref().clone())
@@ -702,5 +700,35 @@ pub(crate) mod tests {
             desered.unwrap_err().to_string(),
             "data did not match any variant of untagged enum ViewMetadataEnum"
         )
+    }
+
+    #[test]
+    fn test_view_metadata_is_written_in_a_stable_order() {
+        let path = "testdata/view_metadata/ViewMetadataV1Valid.json";
+        let mut json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+
+        let with_ids = |template: &serde_json::Value, id_key: &str| -> Vec<serde_json::Value> {
+            (1..=10)
+                .map(|id| {
+                    let mut value = template.clone();
+                    value[id_key] = id.into();
+                    value
+                })
+                .collect()
+        };
+        let versions = with_ids(&json["versions"][0], "version-id");
+        let schemas = with_ids(&json["schemas"][0], "schema-id");
+        json["versions"] = versions.iter().rev().cloned().collect();
+        json["schemas"] = schemas.iter().rev().cloned().collect();
+
+        let metadata: ViewMetadata = serde_json::from_value(json).unwrap();
+        let written = serde_json::to_value(&metadata).unwrap();
+
+        assert_eq!(written["versions"], serde_json::Value::from(versions));
+        assert_eq!(written["schemas"], serde_json::Value::from(schemas));
+
+        let read_back: ViewMetadata = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read_back).unwrap(), written);
     }
 }
