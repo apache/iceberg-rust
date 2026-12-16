@@ -48,10 +48,10 @@ The same model can open data files, equality deletes, and position deletes.
   writers in `iceberg::formats`.
 - Provide Arrow models for Parquet and Avro in separate integration crates.
   Applications choose which models to register.
-- Share a registry from a catalog to its tables, scans, and delete loaders.
-  Allow a caller to supply a registry for an individual table, scan, or reader.
-- Support explicit format selection in the existing Arrow rolling writer API
-  through `iceberg::writer::file_writer::FormatFileWriterBuilder`.
+- Give each catalog its own registry and expose it through the same accessor
+  as a table. Tables, scans, and delete loaders share the catalog's models.
+- Provide a `RollingFileAppender` for data, equality deletes, and position
+  deletes that works with any model's record or batch type.
 - Carry encryption settings to the format that implements them.
 
 ### 1.3 Non-Goals
@@ -94,22 +94,20 @@ A second engine can register its own data type for the same format.
 
 ### 2.1 Registering Models
 
-Registration takes a concrete model by value. The registry infers the data
-and schema types and shares the model internally. This example configures
-a memory catalog whose tables use the two Arrow integrations.
+Each catalog creates an empty `FormatModelRegistry`. After loading the
+catalog, an application registers models through
+`Catalog::format_model_registry()`. The registry takes each concrete model
+by value and infers its data and schema types.
 
 ```rust
-use iceberg::formats::FormatModelRegistry;
-use iceberg::memory::MemoryCatalogBuilder;
-use iceberg::{CatalogBuilder, Result};
+use iceberg::{Catalog, Result};
 use iceberg_format_avro::AvroFormatModel;
 use iceberg_format_parquet::ParquetFormatModel;
 
-fn catalog_builder() -> Result<MemoryCatalogBuilder> {
-    let registry = FormatModelRegistry::new();
+fn register_formats(catalog: &dyn Catalog) -> Result<()> {
+    let registry = catalog.format_model_registry();
     registry.register(ParquetFormatModel)?;
-    registry.register(AvroFormatModel)?;
-    Ok(MemoryCatalogBuilder::default().with_format_model_registry(registry))
+    registry.register(AvroFormatModel)
 }
 ```
 
@@ -180,9 +178,9 @@ crates/
 │   │       ├── mod.rs              appenders, write context, and shared builders
 │   │       ├── data.rs
 │   │       ├── equality_delete.rs
-│   │       └── position_delete.rs
-│   ├── arrow/format.rs             ArrowBatchReader and Arrow conversions
-│   └── writer/file_writer/format_writer.rs
+│   │       ├── position_delete.rs
+│   │       └── rolling.rs          RollingFileAppender
+│   └── arrow/format.rs             ArrowBatchReader and Arrow conversions
 ├── integrations/format/
 │   ├── parquet/src/
 │   │   ├── lib.rs
@@ -385,11 +383,13 @@ unless the caller selected `overwrite()`.
 
 ### 3.6 Content Writers
 
-A content writer wraps `ModelWriteBuilder<D, S>` and returns a complete
-`DataFile` from `close().await`. Each builder exposes the options valid for
-its content type. The same model registration handles all three.
+A content builder wraps `ModelWriteBuilder<D, S>` and exposes the options
+valid for its content type. Its single-file writer returns a complete
+`DataFile` from `close().await`. Each writer also provides a `rolling`
+constructor that returns a `RollingFileAppender` for that content type
+(section 5.4). The same model registration handles all three.
 
-| Registry method | Builder | Output |
+| Registry method | Builder | Single-file writer |
 | --- | --- | --- |
 | `data_write_builder` | `DataWriteBuilder<D, S>` | `DataWriter<D>` |
 | `equality_delete_write_builder` | `EqualityDeleteWriteBuilder<D, S>` | `EqualityDeleteWriter<D>` |
@@ -414,9 +414,8 @@ writer uses the default spec ID and an empty tuple.
 ### 3.7 Registry Lookup and Dynamic Dispatch
 
 `FormatModelRegistry::new()` creates an empty registry. Clones share the same
-entries through an `Arc<RwLock<...>>`. Independently constructed registries
-are isolated. A caller can deliberately share one registry across catalogs
-by passing clones to their builders.
+entries through an `Arc<RwLock<...>>`. Each catalog creates its own registry,
+so registering a model in one catalog has no effect on another.
 
 `register<F: FormatModel>(&self, model: F) -> Result<()>` derives a private
 `FormatModelKey` from two fields.
@@ -554,13 +553,17 @@ Object Container Files (OCF).
 
 ### 5.1 Registry Ownership
 
-A catalog builder starts with its own empty registry.
-`CatalogBuilder::with_format_model_registry` supplies an explicit one.
-`CatalogLoader` forwards this option through `BoxedCatalogBuilder`. The
-memory, REST, Glue, HMS, SQL, and S3 Tables catalogs pass a clone to the
-tables they create, register, or load. A registration made through
-`Table::format_model_registry()` is visible to other tables sharing that
-registry, including tables loaded later.
+The `Catalog` trait exposes
+`fn format_model_registry(&self) -> &FormatModelRegistry`, matching
+`Table::format_model_registry`. The catalog owns the registry for its
+lifetime. Its builder and loader accept no registry argument. The accessor
+works on `&dyn Catalog`, so applications can register models after loading a
+catalog through `CatalogLoader` without knowing its concrete type.
+
+The memory, REST, Glue, HMS, SQL, and S3 Tables catalogs pass a clone of
+their registry to every table they create, register, or load. Registration
+through either accessor updates the same entries. A table loaded before a
+model was registered can use it on the next lookup without being reloaded.
 
 A standalone `TableBuilder` starts with an empty registry and accepts
 `format_model_registry(registry)`. Both `Table::scan()` and
@@ -608,30 +611,65 @@ the returned batches. It handles stored and inherited V3 `_row_id` and
 caller requested. These responsibilities stay with the scan even for a
 custom Parquet model.
 
-### 5.4 Rolling Writers
+### 5.4 Rolling File Appenders
 
-`FormatFileWriterBuilder` implements the existing Arrow `FileWriterBuilder`
-trait. Its constructor takes a format and an Iceberg schema and starts with
-an empty registry. Supply the table's registry explicitly before passing
-the adapter to `RollingFileWriterBuilder`.
+`DataWriter::rolling`, `EqualityDeleteWriter::rolling`, and
+`PositionDeleteWriter::rolling` each return an
+`iceberg::formats::RollingFileAppender`. Each constructor takes a target
+size in bytes and an async factory that opens a fresh writer of the
+corresponding type. The appender's `write(&mut self, data: &D)` accepts
+the same record or batch type as that writer.
+
+For example, the caller supplies a function that generates a distinct
+`OutputFile` for each file in an unpartitioned table.
 
 ```rust
-use iceberg::spec::DataFileFormat;
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef as ArrowSchemaRef;
+use iceberg::Result;
+use iceberg::formats::DataWriter;
+use iceberg::io::OutputFile;
+use iceberg::spec::{DataFile, DataFileFormat};
 use iceberg::table::Table;
-use iceberg::writer::file_writer::FormatFileWriterBuilder;
 
-fn rolling_file_adapter(table: &Table, format: DataFileFormat) -> FormatFileWriterBuilder {
-    FormatFileWriterBuilder::new(format, table.current_schema_ref())
-        .with_registry(table.format_model_registry().clone())
+async fn write_data_files(
+    table: &Table,
+    format: DataFileFormat,
+    target_bytes: usize,
+    next_output: impl Fn() -> Result<OutputFile> + Sync,
+    batches: &[RecordBatch],
+) -> Result<Vec<DataFile>> {
+    let mut appender = DataWriter::rolling(target_bytes, || async {
+        table
+            .format_model_registry()
+            .data_write_builder::<RecordBatch, ArrowSchemaRef>(format, next_output()?)?
+            .schema(table.current_schema_ref())
+            .build()
+            .await
+    });
+    for batch in batches {
+        appender.write(batch).await?;
+    }
+    appender.close().await
 }
 ```
 
-The adapter looks up a model for each output file and opens the appender
-on the first nonempty batch. Closing an unused writer produces no file.
-The adapter forwards the content type, engine schema, properties, metadata,
-and overwrite policy. An optional `EncryptionManager` generates key metadata
-per file. The existing rolling and higher-level writers retain responsibility
-for file rotation and finalizing content metadata.
+The appender calls the factory on the first write. After each successful
+write, it checks `current_written_size()`. Once the size reaches the target,
+the appender closes the current writer and saves its `DataFile`. The next
+write opens a new file. A record or batch stays intact, so the target is
+approximate. Opening, writing, and closing errors propagate to the caller.
+
+Each factory call reuses the content settings for the partition and
+generates a new output path and, when encrypted, fresh key metadata.
+Each writer finalizes its own file's statistics and content metadata.
+Equality delete files retain their equality IDs. Each position delete file
+derives its own `referenced_data_file` from its path bounds.
+
+`RollingFileAppender::close(self)` finishes any open writer and returns
+`Result<Vec<DataFile>>` in creation order. Closing before the first write
+returns an empty vector. Closing immediately after a roll creates no extra
+file. The physical `FileAppender` contract remains single-file.
 
 ---
 
@@ -670,7 +708,7 @@ asynchronous and separates concrete implementations from dynamic dispatch.
 | Builder configuration | Fluent builder interfaces | Fluent structs populate contexts consumed by reusable typed builders |
 | Reader output | `CloseableIterable<D>` | `FileReader` exposes an output schema and an async stream of results |
 | Projection | Iceberg projection required, engine projection optional | Both optional to support reading the file schema before evolving equality columns |
-| Content writers | Shared `FileWriterBuilder` interface | Each content type exposes its valid options through a distinct builder |
+| Content writers | Shared `FileWriterBuilder` interface | Each content type has a distinct builder and can return a `RollingFileAppender` |
 | Position deletes | Model for `PositionDelete<D>` | The same model as data files with the canonical position-delete schema |
 | Encryption | `EncryptedOutputFile` interface | `OutputFile` and encryption material in the write context |
 
@@ -689,10 +727,15 @@ configuration is deferred.
 ### 8.1 Compatibility Tests
 
 Core tests use a custom row and schema type to exercise reusable typed
-builders and the shared model without Arrow. Registry tests check that
-tables reloaded from a catalog share registrations and that separate
-catalogs remain isolated. The catalog loader tests cover forwarding an
-explicit registry through a boxed builder.
+builders and the shared model without Arrow. Registry tests should register
+a model through a dynamically loaded catalog, verify visibility through
+existing and reloaded tables, and check isolation from a second catalog.
+
+For all three content types, exercise `RollingFileAppender` with no writes,
+a file below the target, a roll on the final write, and multiple files.
+Check that every row appears once and that partition values, equality IDs,
+position-delete bounds, and encryption metadata are correct for each file.
+Include a non-Arrow model and propagate failures from the writer factory.
 
 The shared suite in `crates/integration_tests/tests/file_formats.rs` covers
 the following behavior.
@@ -709,23 +752,21 @@ the following behavior.
   overwrite policy, compression overrides, and custom metadata.
 - PME and AGS1 round trips, attempts to read encrypted files without keys,
   and rejection of AAD prefixes supplied without a key.
-- Rolling writers, stored and inherited Parquet row lineage, and mixed
-  Parquet and Avro scans with both the built-in and a registered Parquet
-  reader, including equality and position deletes.
+- Stored and inherited Parquet row lineage.
+- Mixed Parquet and Avro scans with both the built-in and a registered
+  Parquet reader, including equality and position deletes.
 
 ### 8.2 Compatibility and Rollout
 
-The initial implementation includes catalog propagation, the two integration
-crates, direct file builders, scan and delete dispatch, and the rolling writer
-adapter. Applications using the built-in Parquet reader can continue scanning
-without registering a model. Direct format API users register every model
-they use, including Parquet.
+The proposal includes catalog-owned registries, the two integration crates,
+direct file builders, scan and delete dispatch, and rolling file appenders.
+Applications using the built-in Parquet reader can continue scanning without
+registering a model. Direct format API users register every model they use,
+including Parquet.
 
-Custom `CatalogBuilder` implementations must implement
-`with_format_model_registry` and forward the registry to their tables.
-The catalog loader's blanket implementation covers these builders.
-Implementors of `BoxedCatalogBuilder` that bypass the blanket implementation
-must also provide the method.
+Custom `Catalog` implementations must own a registry, expose it through
+`format_model_registry(&self)`, and share it with their tables. Existing
+catalog builders and loaders keep their construction APIs.
 
 Follow-up work can use the table registry in `cow_rewrite` and table-level
 writer helpers to resolve `write.format.default` and
