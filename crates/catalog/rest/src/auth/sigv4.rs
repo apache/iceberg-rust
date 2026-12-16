@@ -638,7 +638,8 @@ impl AssumeRole {
 /// override the catalog session's; context credentials replace its credentials
 /// as a set, and so does a role that a context without them names in
 /// `client.assume-role.arn`, with its other `client.assume-role.*` values over
-/// the catalog's.
+/// the catalog's. Without `client.assume-role.region`, such a role is skipped
+/// with a warning, keeping the catalog session's credentials.
 ///
 /// As in Java, [`AuthManager::contextual_session`] accepts only a catalog
 /// session this manager created.
