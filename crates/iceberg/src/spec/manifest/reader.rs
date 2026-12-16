@@ -15,13 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::future::try_join_all;
 
 use super::{Manifest, ManifestMetadata};
 use crate::Error;
+use crate::avro::Part;
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::{Result, invalid_data};
 use crate::io::FileIO;
@@ -34,8 +35,8 @@ use crate::spec::{ManifestContentType, ManifestEntry, ManifestFile};
 #[derive(Debug)]
 pub struct ManifestReader {
     file_io: FileIO,
-    /// Manifests are parsed on this runtime's cpu handle, so the Avro decoding
-    /// of many manifests runs in parallel instead of on the calling task.
+    /// Manifests are parsed on this runtime's cpu handle, so many manifests, and
+    /// the parts of a large one, decode in parallel instead of on the calling task.
     runtime: Runtime,
     object_cache: Arc<ObjectCache>,
 }
@@ -82,14 +83,10 @@ impl ManifestReader {
             None => input_file.read().await?,
         };
 
-        let parts = parse_parts(bytes.len());
-        let (metadata, mut entries) = parse(
-            self.runtime.cpu(),
-            bytes,
-            &manifest_file.manifest_path,
-            parts,
-        )
-        .await?;
+        let cpu = self.runtime.cpu();
+        let parts = parse_parts(bytes.len(), cpu.workers());
+        let (metadata, mut entries) =
+            parse(cpu, bytes, &manifest_file.manifest_path, parts).await?;
 
         for entry in &mut entries {
             entry.inherit_data(manifest_file);
@@ -163,15 +160,13 @@ impl ManifestReader {
     }
 }
 
-/// The least of a manifest's bytes worth a parallel parse of their own.
+/// Minimum bytes per part when parsing a manifest in parallel.
 const PARSE_PART_BYTES: usize = 512 << 10;
 
-/// Parts a manifest of `len` bytes is parsed in: one per [`PARSE_PART_BYTES`], up
-/// to one per core.
-fn parse_parts(len: usize) -> usize {
-    static CORES: OnceLock<usize> = OnceLock::new();
-    let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    (len / PARSE_PART_BYTES).min(cores)
+/// Parts a manifest of `len` bytes is parsed in on `workers` threads: one per
+/// [`PARSE_PART_BYTES`], up to one per worker.
+fn parse_parts(len: usize, workers: usize) -> usize {
+    (len / PARSE_PART_BYTES).min(workers)
 }
 
 /// Parses the manifest `bytes` on `cpu`, in up to `parts` parts of its Avro blocks
@@ -187,15 +182,19 @@ async fn parse(
     // A `JoinError` (the parse panicked, or the cpu runtime shut down) names no
     // manifest; a parse error already does.
     let named = |err: Error| err.with_context("manifest", path);
-    if let Some(parts) = crate::avro::split(&bytes, parts) {
+    let split = if parts > 1 {
+        let bytes = bytes.clone();
+        cpu.spawn(async move { crate::avro::split(&bytes, parts) })
+            .await
+            .map_err(named)?
+    } else {
+        None
+    };
+    if let Some(parts) = split {
         let parses = parts.into_iter().map(|part| {
             let path = path.to_string();
-            cpu.spawn(async move {
-                Manifest::try_from_avro_bytes(&part.bytes, Some(&path))
-                    .ok()
-                    .filter(|(_, entries)| entries.len() as u64 == part.objects)
-            })
-            .abort_on_drop()
+            cpu.spawn(async move { parse_part(&part, &path) })
+                .abort_on_drop()
         });
         let parsed: Option<Vec<_>> = try_join_all(parses)
             .await
@@ -217,6 +216,13 @@ async fn parse(
     cpu.spawn(async move { Manifest::try_from_avro_bytes(&bytes, Some(&path)) })
         .await
         .map_err(named)?
+}
+
+/// `part` parsed, or `None` if it doesn't parse to the entries its blocks hold.
+fn parse_part(part: &Part, path: &str) -> Option<(ManifestMetadata, Vec<ManifestEntry>)> {
+    Manifest::try_from_avro_bytes(&part.bytes, Some(path))
+        .ok()
+        .filter(|(_, entries)| entries.len() as u64 == part.objects)
 }
 
 #[cfg(test)]
@@ -476,21 +482,20 @@ mod tests {
         assert_eq!(second.entries()[0].sequence_number(), Some(36));
     }
 
-    /// A manifest parsed in parts of its Avro blocks reads the same entries, in
-    /// order, as one parsed whole.
-    #[tokio::test]
-    async fn test_parse_in_parts_matches_whole_parse() {
+    const BIG_PATH: &str = "memory:///table/metadata/big.avro";
+
+    /// A v2 data manifest of 3,000 entries, which spans several Avro blocks.
+    async fn big_manifest() -> Bytes {
         let schema = test_schema();
         let partition_spec = PartitionSpec::builder(schema.clone())
             .with_spec_id(0)
             .build()
             .unwrap();
         let io = FileIO::new_with_memory();
-        let path = "memory:///table/metadata/big.avro";
         let mut writer = ManifestWriterBuilder::new(
-            io.new_output(path).unwrap(),
+            io.new_output(BIG_PATH).unwrap(),
             Some(1),
-            schema.clone(),
+            schema,
             partition_spec,
         )
         .build_v2_data();
@@ -501,16 +506,85 @@ mod tests {
             writer.add_entry(entry).unwrap();
         }
         writer.write_manifest_file().await.unwrap();
-        let bytes = io.new_input(path).unwrap().read().await.unwrap();
+        io.new_input(BIG_PATH).unwrap().read().await.unwrap()
+    }
+
+    #[test]
+    fn test_parse_parts() {
+        const MIB: usize = 1 << 20;
+        for (len, workers, parts) in [
+            (MIB - 1, 8, 1),
+            (MIB, 8, 2),
+            (64 * MIB, 8, 8),
+            (64 * MIB, 1, 1),
+        ] {
+            assert_eq!(
+                parse_parts(len, workers),
+                parts,
+                "{len} bytes, {workers} workers"
+            );
+        }
+    }
+
+    /// A manifest parsed in parts of its Avro blocks reads the same entries, in
+    /// order, as one parsed whole.
+    #[tokio::test]
+    async fn test_parse_in_parts_matches_whole_parse() {
+        let pyiceberg = std::fs::read(format!(
+            "{}/testdata/manifests/pyiceberg-v2-data.avro",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        for bytes in [big_manifest().await, Bytes::from(pyiceberg)] {
+            assert!(
+                crate::avro::split(&bytes, 4).is_some(),
+                "the manifest must split for this test to parse it in parts"
+            );
+            let parsed = parse(test_runtime().cpu(), bytes.clone(), BIG_PATH, 4)
+                .await
+                .unwrap();
+            assert_eq!(
+                parsed,
+                Manifest::try_from_avro_bytes(&bytes, Some(BIG_PATH)).unwrap()
+            );
+        }
+    }
+
+    /// When a part fails to parse, the whole file is parsed, and its error returned.
+    #[tokio::test]
+    async fn test_parse_falls_back_to_whole_parse_when_a_part_fails() {
+        let mut bytes = big_manifest().await.to_vec();
+        // Skip the object count and size of the second part's first block, and give
+        // its deflate data the reserved block type.
+        let mut at = crate::avro::split(&bytes, 4).unwrap()[0].bytes.len();
+        for _ in 0..2 {
+            while bytes[at] & 0x80 != 0 {
+                at += 1;
+            }
+            at += 1;
+        }
+        bytes[at] |= 0b110;
         assert!(crate::avro::split(&bytes, 4).is_some());
 
-        let parsed = parse(test_runtime().cpu(), bytes.clone(), path, 4)
-            .await
-            .unwrap();
-        assert_eq!(
-            parsed,
-            Manifest::try_from_avro_bytes(&bytes, Some(path)).unwrap()
-        );
+        let err = parse(
+            test_runtime().cpu(),
+            Bytes::from(bytes.clone()),
+            BIG_PATH,
+            4,
+        )
+        .await
+        .unwrap_err();
+        let whole = Manifest::try_from_avro_bytes(&bytes, Some(BIG_PATH)).unwrap_err();
+        assert_eq!(err.to_string(), whole.to_string());
+    }
+
+    #[tokio::test]
+    async fn test_parse_part_checks_entry_count() {
+        let bytes = big_manifest().await;
+        let mut part = crate::avro::split(&bytes, 4).unwrap().remove(0);
+        assert!(parse_part(&part, BIG_PATH).is_some());
+        part.objects += 1;
+        assert!(parse_part(&part, BIG_PATH).is_none());
     }
 
     fn test_schema() -> Arc<Schema> {

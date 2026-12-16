@@ -20,7 +20,8 @@
 //! file's sync marker, so the header followed by any run of blocks is itself a
 //! valid Avro file.
 
-const MAGIC: &[u8] = b"Obj\x01";
+use super::named_types::read_metadata;
+
 const SYNC_LEN: usize = 16;
 
 /// A part of a split Avro file: its header and a run of its blocks.
@@ -30,8 +31,9 @@ pub(crate) struct Part {
     pub(crate) objects: u64,
 }
 
-/// `bs` as up to `parts` Avro files of about equal size, in order. `None` if `bs`
-/// is not laid out as an Avro file, or would split into fewer than two parts.
+/// `bs` as up to `parts` Avro files, in order, each its header and a run of its blocks.
+/// Every part but the last holds at least an equal share of the blocks' bytes. `None` if
+/// `bs` is not laid out as an Avro file, or would split into fewer than two parts.
 pub(crate) fn split(bs: &[u8], parts: usize) -> Option<Vec<Part>> {
     let (header, blocks) = layout(bs)?;
     if blocks.len() < 2 || parts < 2 {
@@ -39,9 +41,9 @@ pub(crate) fn split(bs: &[u8], parts: usize) -> Option<Vec<Part>> {
     }
     let per_part = (bs.len() - header).div_ceil(parts);
     let mut out = Vec::with_capacity(parts);
-    let (mut start, mut objects) = (header, 0);
+    let (mut start, mut objects) = (header, 0u64);
     for (i, block) in blocks.iter().enumerate() {
-        objects += block.objects;
+        objects = objects.checked_add(block.objects)?;
         if block.end - start >= per_part || i == blocks.len() - 1 {
             out.push(Part {
                 bytes: [&bs[..header], &bs[start..block.end]].concat(),
@@ -61,33 +63,15 @@ struct Block {
 /// The end of the header of the Avro file `bs` (after its sync marker), and its
 /// data blocks; `None` if `bs` is not laid out as one.
 fn layout(bs: &[u8]) -> Option<(usize, Vec<Block>)> {
-    let mut at = MAGIC.len();
-    if !bs.starts_with(MAGIC) {
-        return None;
-    }
-    // The metadata: a `map<bytes>` in blocks of entries, ending with an empty one.
-    loop {
-        let count = long(bs, &mut at)?;
-        if count == 0 {
-            break;
-        }
-        // A negative count is followed by the block's size in bytes.
-        if count < 0 {
-            long(bs, &mut at)?;
-        }
-        for _ in 0..count.unsigned_abs() {
-            for _ in 0..2 {
-                let len = usize::try_from(long(bs, &mut at)?).ok()?;
-                at = at.checked_add(len)?;
-            }
-        }
-    }
+    let (_, rest) = read_metadata(bs).ok()?;
+    let mut at = bs.len() - rest.len();
     let sync = bs.get(at..at.checked_add(SYNC_LEN)?)?;
     at += SYNC_LEN;
     let header = at;
     let mut blocks = Vec::new();
     while at < bs.len() {
-        let objects = u64::try_from(long(bs, &mut at)?).ok()?;
+        // apache-avro stops reading at an empty block, so a file with one isn't split.
+        let objects = u64::try_from(long(bs, &mut at)?).ok().filter(|&n| n > 0)?;
         let size = usize::try_from(long(bs, &mut at)?).ok()?;
         at = at.checked_add(size)?;
         if bs.get(at..at.checked_add(SYNC_LEN)?)? != sync {
@@ -118,7 +102,7 @@ mod tests {
     use apache_avro::types::Value;
     use apache_avro::{Codec, Reader, Schema, Writer};
 
-    use super::split;
+    use super::{SYNC_LEN, layout, split};
 
     fn file(rows: i64, codec: Codec) -> Vec<u8> {
         let schema = Schema::parse_str(
@@ -172,6 +156,31 @@ mod tests {
         }
     }
 
+    fn zigzag(n: i64) -> Vec<u8> {
+        let mut v = ((n << 1) ^ (n >> 63)) as u64;
+        let mut out = Vec::new();
+        while v >= 0x80 {
+            out.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+        out
+    }
+
+    /// `bs`'s header followed by `blocks`, each its object count, its data and the sync
+    /// marker.
+    fn with_blocks(bs: &[u8], blocks: &[(i64, Vec<u8>)]) -> Vec<u8> {
+        let (header, _) = layout(bs).unwrap();
+        let mut out = bs[..header].to_vec();
+        for (objects, data) in blocks {
+            out.extend(zigzag(*objects));
+            out.extend(zigzag(data.len() as i64));
+            out.extend(data);
+            out.extend_from_slice(&bs[header - SYNC_LEN..header]);
+        }
+        out
+    }
+
     #[test]
     fn files_not_worth_or_not_safe_to_split_are_refused() {
         let bs = file(2000, Codec::Null);
@@ -184,5 +193,13 @@ mod tests {
         let last = bad_sync.len() - 1;
         bad_sync[last] ^= 1;
         assert!(split(&bad_sync, 4).is_none());
+        // Object counts in one part that add up past `u64::MAX`.
+        let mut blocks = vec![(i64::MAX, vec![]); 3];
+        blocks.extend(vec![(1, vec![0; 1000]); 2]);
+        assert!(split(&with_blocks(&bs, &blocks), 2).is_none());
+        // An empty block, at which apache-avro stops reading.
+        let empty = with_blocks(&bs, &[(1, zigzag(0)), (0, vec![]), (1, zigzag(1))]);
+        assert_eq!(rows(&empty), [0]);
+        assert!(split(&empty, 2).is_none());
     }
 }

@@ -55,26 +55,7 @@ fn rewrite_schema<T>(
     bs: &[u8],
     rewrite: impl FnOnce(&mut JsonValue) -> Option<T>,
 ) -> Result<Option<(Vec<u8>, T)>> {
-    let body = bs
-        .strip_prefix(MAGIC)
-        .ok_or_else(|| invalid_data!("Not an Avro object container file"))?;
-    // The header's metadata is an Avro `map<bytes>`, followed by the sync marker.
-    let metadata_schema = AvroSchema::Map(MapSchema {
-        types: Box::new(AvroSchema::Bytes),
-        attributes: Default::default(),
-    });
-    let mut cursor = Cursor::new(body);
-    let AvroValue::Map(mut metadata) = GenericDatumReader::builder(&metadata_schema)
-        .build()?
-        .read_value(&mut cursor)?
-    else {
-        return Err(invalid_data!("Avro file metadata is not a map"));
-    };
-    let rest = usize::try_from(cursor.position())
-        .ok()
-        .and_then(|position| body.get(position..))
-        .ok_or_else(|| invalid_data!("Avro file metadata extends past the end of the file"))?;
-
+    let (mut metadata, rest) = read_metadata(bs)?;
     let Some(AvroValue::Bytes(schema)) = metadata.get(SCHEMA_KEY) else {
         return Err(invalid_data!("Avro file metadata has no {SCHEMA_KEY}"));
     };
@@ -86,11 +67,39 @@ fn rewrite_schema<T>(
         SCHEMA_KEY.to_string(),
         AvroValue::Bytes(serde_json::to_vec(&schema)?),
     );
-    let metadata = GenericDatumWriter::builder(&metadata_schema)
+    let metadata = GenericDatumWriter::builder(&metadata_schema())
         .build()?
         .write_value_to_vec(AvroValue::Map(metadata))?;
 
     Ok(Some(([MAGIC, &metadata, rest].concat(), rewritten)))
+}
+
+/// The header metadata of the Avro object container file `bs`, and the bytes after it,
+/// starting with the sync marker.
+pub(crate) fn read_metadata(bs: &[u8]) -> Result<(HashMap<String, AvroValue>, &[u8])> {
+    let body = bs
+        .strip_prefix(MAGIC)
+        .ok_or_else(|| invalid_data!("Not an Avro object container file"))?;
+    let mut cursor = Cursor::new(body);
+    let AvroValue::Map(metadata) = GenericDatumReader::builder(&metadata_schema())
+        .build()?
+        .read_value(&mut cursor)?
+    else {
+        return Err(invalid_data!("Avro file metadata is not a map"));
+    };
+    let rest = usize::try_from(cursor.position())
+        .ok()
+        .and_then(|position| body.get(position..))
+        .ok_or_else(|| invalid_data!("Avro file metadata extends past the end of the file"))?;
+    Ok((metadata, rest))
+}
+
+/// The header's metadata is an Avro `map<bytes>`, followed by the sync marker.
+fn metadata_schema() -> AvroSchema {
+    AvroSchema::Map(MapSchema {
+        types: Box::new(AvroSchema::Bytes),
+        attributes: Default::default(),
+    })
 }
 
 /// Rewrites the header of an Avro object container file so that each reference
