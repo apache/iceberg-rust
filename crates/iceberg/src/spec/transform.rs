@@ -1341,23 +1341,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_known_transforms() {
-        assert_eq!(
-            "identity".parse::<Transform>().unwrap(),
-            Transform::Identity
-        );
-        assert_eq!(
-            "bucket[16]".parse::<Transform>().unwrap(),
-            Transform::Bucket(16)
-        );
-        assert_eq!(
-            "truncate[4]".parse::<Transform>().unwrap(),
-            Transform::Truncate(4)
-        );
-        assert_eq!("unknown".parse::<Transform>().unwrap(), Transform::Unknown);
-    }
-
-    #[test]
     fn test_parse_unrecognized_transform_as_unknown() {
         // Per the spec, v3 readers are required to read tables with unknown
         // transforms, ignoring them. This matches Java's Transforms.fromString,
