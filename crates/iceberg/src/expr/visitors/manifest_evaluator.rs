@@ -462,9 +462,6 @@ impl ManifestFilterVisitor<'_> {
     }
 
     /// Returns the partition field's single value if all partitions contain the same value.
-    ///
-    /// That is a field with no nulls, no NaNs (for floating-point types, an unknown NaN count
-    /// also disqualifies it), and a lower bound equal to its upper bound. Returns `None` otherwise.
     fn unique_value(&self, reference: &BoundReference) -> Option<Datum> {
         let field = self.field_summary_for_reference(reference);
         if field.contains_null {
@@ -1496,6 +1493,151 @@ mod test {
             !eval_not_in("single_value_no_nan", floats)?,
             "Should not read: manifest contains single float value with no NaNs"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_not_eq_and_not_in_with_single_value_signed_zero_and_double() -> Result<()> {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    Arc::new(NestedField::optional(
+                        1,
+                        "f",
+                        Type::Primitive(PrimitiveType::Float),
+                    )),
+                    Arc::new(NestedField::optional(
+                        2,
+                        "d",
+                        Type::Primitive(PrimitiveType::Double),
+                    )),
+                ])
+                .build()?,
+        );
+        let summary = |lower: Datum, upper: Datum, contains_nan: Option<bool>| FieldSummary {
+            contains_null: false,
+            contains_nan,
+            lower_bound: Some(lower.to_bytes().unwrap()),
+            upper_bound: Some(upper.to_bytes().unwrap()),
+        };
+        let any_double = summary(Datum::double(1.0), Datum::double(1.0), Some(true));
+        let any_float = summary(Datum::float(1.0_f32), Datum::float(1.0_f32), Some(true));
+        let eval = |partitions: Vec<FieldSummary>, filter: Predicate| -> Result<bool> {
+            let filter = filter.bind(schema.clone(), true)?;
+            ManifestEvaluator::builder(filter)
+                .build()
+                .eval(&create_manifest_file(partitions))
+        };
+        let check = |partitions: Vec<FieldSummary>,
+                     column: &str,
+                     target: Datum,
+                     other: Datum,
+                     expected: bool|
+         -> Result<()> {
+            let not_eq = Predicate::Binary(BinaryExpression::new(
+                PredicateOperator::NotEq,
+                Reference::new(column),
+                target.clone(),
+            ));
+            assert_eq!(
+                eval(partitions.clone(), not_eq)?,
+                expected,
+                "{column} != {target}"
+            );
+
+            let not_in = Predicate::Set(SetExpression::new(
+                PredicateOperator::NotIn,
+                Reference::new(column),
+                FnvHashSet::from_iter([target.clone(), other.clone()]),
+            ));
+            assert_eq!(
+                eval(partitions, not_in)?,
+                expected,
+                "{column} NOT IN ({target}, {other})"
+            );
+            Ok(())
+        };
+
+        check(
+            vec![
+                summary(Datum::float(-0.0_f32), Datum::float(0.0_f32), Some(false)),
+                any_double.clone(),
+            ],
+            "f",
+            Datum::float(0.0_f32),
+            Datum::float(1.0_f32),
+            true,
+        )?;
+        check(
+            vec![
+                summary(Datum::float(-0.0_f32), Datum::float(-0.0_f32), Some(false)),
+                any_double.clone(),
+            ],
+            "f",
+            Datum::float(0.0_f32),
+            Datum::float(1.0_f32),
+            true,
+        )?;
+        check(
+            vec![
+                summary(Datum::float(-0.0_f32), Datum::float(-0.0_f32), Some(false)),
+                any_double,
+            ],
+            "f",
+            Datum::float(-0.0_f32),
+            Datum::float(1.0_f32),
+            false,
+        )?;
+        check(
+            vec![
+                any_float.clone(),
+                summary(Datum::double(-0.0), Datum::double(0.0), Some(false)),
+            ],
+            "d",
+            Datum::double(0.0),
+            Datum::double(1.0),
+            true,
+        )?;
+        check(
+            vec![
+                any_float.clone(),
+                summary(Datum::double(-0.0), Datum::double(-0.0), Some(false)),
+            ],
+            "d",
+            Datum::double(0.0),
+            Datum::double(1.0),
+            true,
+        )?;
+        check(
+            vec![
+                any_float.clone(),
+                summary(Datum::double(-0.0), Datum::double(-0.0), Some(false)),
+            ],
+            "d",
+            Datum::double(-0.0),
+            Datum::double(1.0),
+            false,
+        )?;
+        check(
+            vec![
+                any_float.clone(),
+                summary(Datum::double(5.0), Datum::double(5.0), None),
+            ],
+            "d",
+            Datum::double(5.0),
+            Datum::double(10.0),
+            true,
+        )?;
+        check(
+            vec![
+                any_float,
+                summary(Datum::double(5.0), Datum::double(5.0), Some(false)),
+            ],
+            "d",
+            Datum::double(5.0),
+            Datum::double(10.0),
+            false,
+        )?;
         Ok(())
     }
 
