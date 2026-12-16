@@ -294,145 +294,148 @@
 <a href=#294 id=294 data-nosnippet>294</a>
 <a href=#295 id=295 data-nosnippet>295</a>    <span class="doccomment">/// Field ids whose column statistics each [`FileScanTask`] retains, or `None` to retain none.
 <a href=#296 id=296 data-nosnippet>296</a>    </span><span class="kw">pub </span>column_stats_columns: <span class="prelude-ty">Option</span>&lt;ColumnStatsColumns&gt;,
-<a href=#297 id=297 data-nosnippet>297</a>}
-<a href=#298 id=298 data-nosnippet>298</a>
-<a href=#299 id=299 data-nosnippet>299</a><span class="kw">impl </span>PlanContext {
-<a href=#300 id=300 data-nosnippet>300</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">async fn </span>get_manifest_list(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;Arc&lt;ManifestList&gt;&gt; {
-<a href=#301 id=301 data-nosnippet>301</a>        <span class="self">self</span>.manifest_list_reader.load().<span class="kw">await
-<a href=#302 id=302 data-nosnippet>302</a>    </span>}
-<a href=#303 id=303 data-nosnippet>303</a>
-<a href=#304 id=304 data-nosnippet>304</a>    <span class="doccomment">/// Returns the partition filter for a manifest. See [`PartitionFilterCache::get`] for the
-<a href=#305 id=305 data-nosnippet>305</a>    /// always-true fallback when the manifest's spec cannot be resolved against the scan schema.
-<a href=#306 id=306 data-nosnippet>306</a>    </span><span class="kw">fn </span>get_partition_filter(<span class="kw-2">&amp;</span><span class="self">self</span>, manifest_file: <span class="kw-2">&amp;</span>ManifestFile) -&gt; <span class="prelude-ty">Result</span>&lt;Arc&lt;BoundPredicate&gt;&gt; {
-<a href=#307 id=307 data-nosnippet>307</a>        <span class="kw">let </span>partition_spec_id = manifest_file.partition_spec_id;
-<a href=#308 id=308 data-nosnippet>308</a>
-<a href=#309 id=309 data-nosnippet>309</a>        <span class="kw">let </span>partition_filter = <span class="self">self</span>.partition_filter_cache.get(
-<a href=#310 id=310 data-nosnippet>310</a>            partition_spec_id,
-<a href=#311 id=311 data-nosnippet>311</a>            <span class="kw-2">&amp;</span><span class="self">self</span>.table_metadata,
-<a href=#312 id=312 data-nosnippet>312</a>            <span class="kw-2">&amp;</span><span class="self">self</span>.snapshot_schema,
-<a href=#313 id=313 data-nosnippet>313</a>            <span class="self">self</span>.case_sensitive,
-<a href=#314 id=314 data-nosnippet>314</a>            <span class="self">self</span>.predicate
-<a href=#315 id=315 data-nosnippet>315</a>                .as_ref()
-<a href=#316 id=316 data-nosnippet>316</a>                .ok_or(Error::new(
-<a href=#317 id=317 data-nosnippet>317</a>                    ErrorKind::Unexpected,
-<a href=#318 id=318 data-nosnippet>318</a>                    <span class="string">"Expected a predicate but none present"</span>,
-<a href=#319 id=319 data-nosnippet>319</a>                ))<span class="question-mark">?
-<a href=#320 id=320 data-nosnippet>320</a>                </span>.as_ref()
-<a href=#321 id=321 data-nosnippet>321</a>                .bind(<span class="self">self</span>.snapshot_schema.clone(), <span class="self">self</span>.case_sensitive)<span class="question-mark">?</span>,
-<a href=#322 id=322 data-nosnippet>322</a>        )<span class="question-mark">?</span>;
-<a href=#323 id=323 data-nosnippet>323</a>
-<a href=#324 id=324 data-nosnippet>324</a>        <span class="prelude-val">Ok</span>(partition_filter)
-<a href=#325 id=325 data-nosnippet>325</a>    }
+<a href=#297 id=297 data-nosnippet>297</a>
+<a href=#298 id=298 data-nosnippet>298</a>    <span class="doccomment">/// Whether planned delete files omit the file size recorded in their manifest entry.
+<a href=#299 id=299 data-nosnippet>299</a>    </span><span class="kw">pub </span>ignore_delete_file_sizes: bool,
+<a href=#300 id=300 data-nosnippet>300</a>}
+<a href=#301 id=301 data-nosnippet>301</a>
+<a href=#302 id=302 data-nosnippet>302</a><span class="kw">impl </span>PlanContext {
+<a href=#303 id=303 data-nosnippet>303</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">async fn </span>get_manifest_list(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;Arc&lt;ManifestList&gt;&gt; {
+<a href=#304 id=304 data-nosnippet>304</a>        <span class="self">self</span>.manifest_list_reader.load().<span class="kw">await
+<a href=#305 id=305 data-nosnippet>305</a>    </span>}
+<a href=#306 id=306 data-nosnippet>306</a>
+<a href=#307 id=307 data-nosnippet>307</a>    <span class="doccomment">/// Returns the partition filter for a manifest. See [`PartitionFilterCache::get`] for the
+<a href=#308 id=308 data-nosnippet>308</a>    /// always-true fallback when the manifest's spec cannot be resolved against the scan schema.
+<a href=#309 id=309 data-nosnippet>309</a>    </span><span class="kw">fn </span>get_partition_filter(<span class="kw-2">&amp;</span><span class="self">self</span>, manifest_file: <span class="kw-2">&amp;</span>ManifestFile) -&gt; <span class="prelude-ty">Result</span>&lt;Arc&lt;BoundPredicate&gt;&gt; {
+<a href=#310 id=310 data-nosnippet>310</a>        <span class="kw">let </span>partition_spec_id = manifest_file.partition_spec_id;
+<a href=#311 id=311 data-nosnippet>311</a>
+<a href=#312 id=312 data-nosnippet>312</a>        <span class="kw">let </span>partition_filter = <span class="self">self</span>.partition_filter_cache.get(
+<a href=#313 id=313 data-nosnippet>313</a>            partition_spec_id,
+<a href=#314 id=314 data-nosnippet>314</a>            <span class="kw-2">&amp;</span><span class="self">self</span>.table_metadata,
+<a href=#315 id=315 data-nosnippet>315</a>            <span class="kw-2">&amp;</span><span class="self">self</span>.snapshot_schema,
+<a href=#316 id=316 data-nosnippet>316</a>            <span class="self">self</span>.case_sensitive,
+<a href=#317 id=317 data-nosnippet>317</a>            <span class="self">self</span>.predicate
+<a href=#318 id=318 data-nosnippet>318</a>                .as_ref()
+<a href=#319 id=319 data-nosnippet>319</a>                .ok_or(Error::new(
+<a href=#320 id=320 data-nosnippet>320</a>                    ErrorKind::Unexpected,
+<a href=#321 id=321 data-nosnippet>321</a>                    <span class="string">"Expected a predicate but none present"</span>,
+<a href=#322 id=322 data-nosnippet>322</a>                ))<span class="question-mark">?
+<a href=#323 id=323 data-nosnippet>323</a>                </span>.as_ref()
+<a href=#324 id=324 data-nosnippet>324</a>                .bind(<span class="self">self</span>.snapshot_schema.clone(), <span class="self">self</span>.case_sensitive)<span class="question-mark">?</span>,
+<a href=#325 id=325 data-nosnippet>325</a>        )<span class="question-mark">?</span>;
 <a href=#326 id=326 data-nosnippet>326</a>
-<a href=#327 id=327 data-nosnippet>327</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>build_manifest_file_contexts(
-<a href=#328 id=328 data-nosnippet>328</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
-<a href=#329 id=329 data-nosnippet>329</a>        manifest_list: Arc&lt;ManifestList&gt;,
-<a href=#330 id=330 data-nosnippet>330</a>        tx_data: Sender&lt;ManifestEntryContext&gt;,
-<a href=#331 id=331 data-nosnippet>331</a>        delete_file_idx: DeleteFileIndex,
-<a href=#332 id=332 data-nosnippet>332</a>        delete_file_tx: Sender&lt;ManifestEntryContext&gt;,
-<a href=#333 id=333 data-nosnippet>333</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;Box&lt;<span class="kw">impl </span>Iterator&lt;Item = <span class="prelude-ty">Result</span>&lt;ManifestFileContext&gt;&gt; + <span class="lifetime">'static</span>&gt;&gt; {
-<a href=#334 id=334 data-nosnippet>334</a>        <span class="kw">let </span><span class="kw-2">mut </span>manifest_files = manifest_list.entries().iter().collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;();
-<a href=#335 id=335 data-nosnippet>335</a>        <span class="comment">// Sort manifest files to process delete manifests first.
-<a href=#336 id=336 data-nosnippet>336</a>        // This avoids a deadlock where the producer blocks on sending data manifest entries
-<a href=#337 id=337 data-nosnippet>337</a>        // (because the data channel is full) while the delete manifest consumer is waiting
-<a href=#338 id=338 data-nosnippet>338</a>        // for delete manifest entries (which haven't been produced yet).
-<a href=#339 id=339 data-nosnippet>339</a>        // By processing delete manifests first, we ensure the delete consumer can finish,
-<a href=#340 id=340 data-nosnippet>340</a>        // which then allows the data consumer to start draining the data channel.
-<a href=#341 id=341 data-nosnippet>341</a>        </span>manifest_files.sort_by_key(|m| <span class="kw">match </span>m.content {
-<a href=#342 id=342 data-nosnippet>342</a>            ManifestContentType::Deletes =&gt; <span class="number">0</span>,
-<a href=#343 id=343 data-nosnippet>343</a>            ManifestContentType::Data =&gt; <span class="number">1</span>,
-<a href=#344 id=344 data-nosnippet>344</a>        });
-<a href=#345 id=345 data-nosnippet>345</a>
-<a href=#346 id=346 data-nosnippet>346</a>        <span class="comment">// TODO: Ideally we could ditch this intermediate Vec as we return an iterator.
-<a href=#347 id=347 data-nosnippet>347</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>filtered_mfcs = <span class="macro">vec!</span>[];
-<a href=#348 id=348 data-nosnippet>348</a>        <span class="kw">for </span>manifest_file <span class="kw">in </span>manifest_files {
-<a href=#349 id=349 data-nosnippet>349</a>            <span class="kw">let </span>is_delete = manifest_file.content == ManifestContentType::Deletes;
-<a href=#350 id=350 data-nosnippet>350</a>            <span class="kw">let </span>has_live_files =
-<a href=#351 id=351 data-nosnippet>351</a>                manifest_file.has_added_files() || manifest_file.has_existing_files();
-<a href=#352 id=352 data-nosnippet>352</a>            <span class="kw">if </span>is_delete &amp;&amp; !has_live_files {
-<a href=#353 id=353 data-nosnippet>353</a>                <span class="kw">continue</span>;
-<a href=#354 id=354 data-nosnippet>354</a>            }
-<a href=#355 id=355 data-nosnippet>355</a>            <span class="kw">let </span>tx = <span class="kw">if </span>is_delete {
-<a href=#356 id=356 data-nosnippet>356</a>                delete_file_tx.clone()
-<a href=#357 id=357 data-nosnippet>357</a>            } <span class="kw">else </span>{
-<a href=#358 id=358 data-nosnippet>358</a>                tx_data.clone()
-<a href=#359 id=359 data-nosnippet>359</a>            };
-<a href=#360 id=360 data-nosnippet>360</a>
-<a href=#361 id=361 data-nosnippet>361</a>            <span class="kw">let </span>partition_bound_predicate = <span class="kw">if </span><span class="self">self</span>.predicate.is_some() {
-<a href=#362 id=362 data-nosnippet>362</a>                <span class="kw">let </span>partition_bound_predicate = <span class="self">self</span>.get_partition_filter(manifest_file)<span class="question-mark">?</span>;
+<a href=#327 id=327 data-nosnippet>327</a>        <span class="prelude-val">Ok</span>(partition_filter)
+<a href=#328 id=328 data-nosnippet>328</a>    }
+<a href=#329 id=329 data-nosnippet>329</a>
+<a href=#330 id=330 data-nosnippet>330</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>build_manifest_file_contexts(
+<a href=#331 id=331 data-nosnippet>331</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#332 id=332 data-nosnippet>332</a>        manifest_list: Arc&lt;ManifestList&gt;,
+<a href=#333 id=333 data-nosnippet>333</a>        tx_data: Sender&lt;ManifestEntryContext&gt;,
+<a href=#334 id=334 data-nosnippet>334</a>        delete_file_idx: DeleteFileIndex,
+<a href=#335 id=335 data-nosnippet>335</a>        delete_file_tx: Sender&lt;ManifestEntryContext&gt;,
+<a href=#336 id=336 data-nosnippet>336</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;Box&lt;<span class="kw">impl </span>Iterator&lt;Item = <span class="prelude-ty">Result</span>&lt;ManifestFileContext&gt;&gt; + <span class="lifetime">'static</span>&gt;&gt; {
+<a href=#337 id=337 data-nosnippet>337</a>        <span class="kw">let </span><span class="kw-2">mut </span>manifest_files = manifest_list.entries().iter().collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;();
+<a href=#338 id=338 data-nosnippet>338</a>        <span class="comment">// Sort manifest files to process delete manifests first.
+<a href=#339 id=339 data-nosnippet>339</a>        // This avoids a deadlock where the producer blocks on sending data manifest entries
+<a href=#340 id=340 data-nosnippet>340</a>        // (because the data channel is full) while the delete manifest consumer is waiting
+<a href=#341 id=341 data-nosnippet>341</a>        // for delete manifest entries (which haven't been produced yet).
+<a href=#342 id=342 data-nosnippet>342</a>        // By processing delete manifests first, we ensure the delete consumer can finish,
+<a href=#343 id=343 data-nosnippet>343</a>        // which then allows the data consumer to start draining the data channel.
+<a href=#344 id=344 data-nosnippet>344</a>        </span>manifest_files.sort_by_key(|m| <span class="kw">match </span>m.content {
+<a href=#345 id=345 data-nosnippet>345</a>            ManifestContentType::Deletes =&gt; <span class="number">0</span>,
+<a href=#346 id=346 data-nosnippet>346</a>            ManifestContentType::Data =&gt; <span class="number">1</span>,
+<a href=#347 id=347 data-nosnippet>347</a>        });
+<a href=#348 id=348 data-nosnippet>348</a>
+<a href=#349 id=349 data-nosnippet>349</a>        <span class="comment">// TODO: Ideally we could ditch this intermediate Vec as we return an iterator.
+<a href=#350 id=350 data-nosnippet>350</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>filtered_mfcs = <span class="macro">vec!</span>[];
+<a href=#351 id=351 data-nosnippet>351</a>        <span class="kw">for </span>manifest_file <span class="kw">in </span>manifest_files {
+<a href=#352 id=352 data-nosnippet>352</a>            <span class="kw">let </span>is_delete = manifest_file.content == ManifestContentType::Deletes;
+<a href=#353 id=353 data-nosnippet>353</a>            <span class="kw">let </span>has_live_files =
+<a href=#354 id=354 data-nosnippet>354</a>                manifest_file.has_added_files() || manifest_file.has_existing_files();
+<a href=#355 id=355 data-nosnippet>355</a>            <span class="kw">if </span>is_delete &amp;&amp; !has_live_files {
+<a href=#356 id=356 data-nosnippet>356</a>                <span class="kw">continue</span>;
+<a href=#357 id=357 data-nosnippet>357</a>            }
+<a href=#358 id=358 data-nosnippet>358</a>            <span class="kw">let </span>tx = <span class="kw">if </span>is_delete {
+<a href=#359 id=359 data-nosnippet>359</a>                delete_file_tx.clone()
+<a href=#360 id=360 data-nosnippet>360</a>            } <span class="kw">else </span>{
+<a href=#361 id=361 data-nosnippet>361</a>                tx_data.clone()
+<a href=#362 id=362 data-nosnippet>362</a>            };
 <a href=#363 id=363 data-nosnippet>363</a>
-<a href=#364 id=364 data-nosnippet>364</a>                <span class="comment">// evaluate the ManifestFile against the partition filter. Skip
-<a href=#365 id=365 data-nosnippet>365</a>                // if it cannot contain any matching rows
-<a href=#366 id=366 data-nosnippet>366</a>                </span><span class="kw">if </span>!<span class="self">self
-<a href=#367 id=367 data-nosnippet>367</a>                    </span>.manifest_evaluator_cache
-<a href=#368 id=368 data-nosnippet>368</a>                    .get(
-<a href=#369 id=369 data-nosnippet>369</a>                        manifest_file.partition_spec_id,
-<a href=#370 id=370 data-nosnippet>370</a>                        partition_bound_predicate.clone(),
-<a href=#371 id=371 data-nosnippet>371</a>                    )
-<a href=#372 id=372 data-nosnippet>372</a>                    .eval(manifest_file)<span class="question-mark">?
-<a href=#373 id=373 data-nosnippet>373</a>                </span>{
-<a href=#374 id=374 data-nosnippet>374</a>                    <span class="kw">continue</span>;
-<a href=#375 id=375 data-nosnippet>375</a>                }
-<a href=#376 id=376 data-nosnippet>376</a>
-<a href=#377 id=377 data-nosnippet>377</a>                <span class="prelude-val">Some</span>(partition_bound_predicate)
-<a href=#378 id=378 data-nosnippet>378</a>            } <span class="kw">else </span>{
-<a href=#379 id=379 data-nosnippet>379</a>                <span class="prelude-val">None
-<a href=#380 id=380 data-nosnippet>380</a>            </span>};
-<a href=#381 id=381 data-nosnippet>381</a>
-<a href=#382 id=382 data-nosnippet>382</a>            <span class="kw">if </span>!has_live_files {
-<a href=#383 id=383 data-nosnippet>383</a>                <span class="kw">continue</span>;
-<a href=#384 id=384 data-nosnippet>384</a>            }
-<a href=#385 id=385 data-nosnippet>385</a>            <span class="kw">let </span>mfc = <span class="self">self</span>.create_manifest_file_context(
-<a href=#386 id=386 data-nosnippet>386</a>                manifest_file,
-<a href=#387 id=387 data-nosnippet>387</a>                partition_bound_predicate,
-<a href=#388 id=388 data-nosnippet>388</a>                tx,
-<a href=#389 id=389 data-nosnippet>389</a>                delete_file_idx.clone(),
-<a href=#390 id=390 data-nosnippet>390</a>            );
-<a href=#391 id=391 data-nosnippet>391</a>
-<a href=#392 id=392 data-nosnippet>392</a>            filtered_mfcs.push(<span class="prelude-val">Ok</span>(mfc));
-<a href=#393 id=393 data-nosnippet>393</a>        }
+<a href=#364 id=364 data-nosnippet>364</a>            <span class="kw">let </span>partition_bound_predicate = <span class="kw">if </span><span class="self">self</span>.predicate.is_some() {
+<a href=#365 id=365 data-nosnippet>365</a>                <span class="kw">let </span>partition_bound_predicate = <span class="self">self</span>.get_partition_filter(manifest_file)<span class="question-mark">?</span>;
+<a href=#366 id=366 data-nosnippet>366</a>
+<a href=#367 id=367 data-nosnippet>367</a>                <span class="comment">// evaluate the ManifestFile against the partition filter. Skip
+<a href=#368 id=368 data-nosnippet>368</a>                // if it cannot contain any matching rows
+<a href=#369 id=369 data-nosnippet>369</a>                </span><span class="kw">if </span>!<span class="self">self
+<a href=#370 id=370 data-nosnippet>370</a>                    </span>.manifest_evaluator_cache
+<a href=#371 id=371 data-nosnippet>371</a>                    .get(
+<a href=#372 id=372 data-nosnippet>372</a>                        manifest_file.partition_spec_id,
+<a href=#373 id=373 data-nosnippet>373</a>                        partition_bound_predicate.clone(),
+<a href=#374 id=374 data-nosnippet>374</a>                    )
+<a href=#375 id=375 data-nosnippet>375</a>                    .eval(manifest_file)<span class="question-mark">?
+<a href=#376 id=376 data-nosnippet>376</a>                </span>{
+<a href=#377 id=377 data-nosnippet>377</a>                    <span class="kw">continue</span>;
+<a href=#378 id=378 data-nosnippet>378</a>                }
+<a href=#379 id=379 data-nosnippet>379</a>
+<a href=#380 id=380 data-nosnippet>380</a>                <span class="prelude-val">Some</span>(partition_bound_predicate)
+<a href=#381 id=381 data-nosnippet>381</a>            } <span class="kw">else </span>{
+<a href=#382 id=382 data-nosnippet>382</a>                <span class="prelude-val">None
+<a href=#383 id=383 data-nosnippet>383</a>            </span>};
+<a href=#384 id=384 data-nosnippet>384</a>
+<a href=#385 id=385 data-nosnippet>385</a>            <span class="kw">if </span>!has_live_files {
+<a href=#386 id=386 data-nosnippet>386</a>                <span class="kw">continue</span>;
+<a href=#387 id=387 data-nosnippet>387</a>            }
+<a href=#388 id=388 data-nosnippet>388</a>            <span class="kw">let </span>mfc = <span class="self">self</span>.create_manifest_file_context(
+<a href=#389 id=389 data-nosnippet>389</a>                manifest_file,
+<a href=#390 id=390 data-nosnippet>390</a>                partition_bound_predicate,
+<a href=#391 id=391 data-nosnippet>391</a>                tx,
+<a href=#392 id=392 data-nosnippet>392</a>                delete_file_idx.clone(),
+<a href=#393 id=393 data-nosnippet>393</a>            );
 <a href=#394 id=394 data-nosnippet>394</a>
-<a href=#395 id=395 data-nosnippet>395</a>        <span class="prelude-val">Ok</span>(Box::new(filtered_mfcs.into_iter()))
-<a href=#396 id=396 data-nosnippet>396</a>    }
+<a href=#395 id=395 data-nosnippet>395</a>            filtered_mfcs.push(<span class="prelude-val">Ok</span>(mfc));
+<a href=#396 id=396 data-nosnippet>396</a>        }
 <a href=#397 id=397 data-nosnippet>397</a>
-<a href=#398 id=398 data-nosnippet>398</a>    <span class="kw">fn </span>create_manifest_file_context(
-<a href=#399 id=399 data-nosnippet>399</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
-<a href=#400 id=400 data-nosnippet>400</a>        manifest_file: <span class="kw-2">&amp;</span>ManifestFile,
-<a href=#401 id=401 data-nosnippet>401</a>        partition_filter: <span class="prelude-ty">Option</span>&lt;Arc&lt;BoundPredicate&gt;&gt;,
-<a href=#402 id=402 data-nosnippet>402</a>        sender: Sender&lt;ManifestEntryContext&gt;,
-<a href=#403 id=403 data-nosnippet>403</a>        delete_file_index: DeleteFileIndex,
-<a href=#404 id=404 data-nosnippet>404</a>    ) -&gt; ManifestFileContext {
-<a href=#405 id=405 data-nosnippet>405</a>        <span class="kw">let </span>bound_predicates =
-<a href=#406 id=406 data-nosnippet>406</a>            <span class="kw">if let </span>(<span class="prelude-val">Some</span>(<span class="kw-2">ref </span>partition_bound_predicate), <span class="prelude-val">Some</span>(snapshot_bound_predicate)) =
-<a href=#407 id=407 data-nosnippet>407</a>                (partition_filter, <span class="kw-2">&amp;</span><span class="self">self</span>.snapshot_bound_predicate)
-<a href=#408 id=408 data-nosnippet>408</a>            {
-<a href=#409 id=409 data-nosnippet>409</a>                <span class="prelude-val">Some</span>(Arc::new(BoundPredicates {
-<a href=#410 id=410 data-nosnippet>410</a>                    partition_bound_predicate: partition_bound_predicate.as_ref().clone(),
-<a href=#411 id=411 data-nosnippet>411</a>                    snapshot_bound_predicate: snapshot_bound_predicate.as_ref().clone(),
-<a href=#412 id=412 data-nosnippet>412</a>                }))
-<a href=#413 id=413 data-nosnippet>413</a>            } <span class="kw">else </span>{
-<a href=#414 id=414 data-nosnippet>414</a>                <span class="prelude-val">None
-<a href=#415 id=415 data-nosnippet>415</a>            </span>};
-<a href=#416 id=416 data-nosnippet>416</a>
-<a href=#417 id=417 data-nosnippet>417</a>        ManifestFileContext {
-<a href=#418 id=418 data-nosnippet>418</a>            manifest_file: manifest_file.clone(),
-<a href=#419 id=419 data-nosnippet>419</a>            bound_predicates,
-<a href=#420 id=420 data-nosnippet>420</a>            sender,
-<a href=#421 id=421 data-nosnippet>421</a>            manifest_reader: <span class="self">self</span>.manifest_reader.clone(),
-<a href=#422 id=422 data-nosnippet>422</a>            snapshot_schema: <span class="self">self</span>.snapshot_schema.clone(),
-<a href=#423 id=423 data-nosnippet>423</a>            field_ids: <span class="self">self</span>.field_ids.clone(),
-<a href=#424 id=424 data-nosnippet>424</a>            expression_evaluator_cache: <span class="self">self</span>.expression_evaluator_cache.clone(),
-<a href=#425 id=425 data-nosnippet>425</a>            delete_file_index,
-<a href=#426 id=426 data-nosnippet>426</a>            name_mapping: <span class="self">self</span>.name_mapping.clone(),
-<a href=#427 id=427 data-nosnippet>427</a>            case_sensitive: <span class="self">self</span>.case_sensitive,
-<a href=#428 id=428 data-nosnippet>428</a>            partition_spec: <span class="self">self
-<a href=#429 id=429 data-nosnippet>429</a>                </span>.table_metadata
-<a href=#430 id=430 data-nosnippet>430</a>                .partition_spec_by_id(manifest_file.partition_spec_id)
-<a href=#431 id=431 data-nosnippet>431</a>                .cloned(),
-<a href=#432 id=432 data-nosnippet>432</a>            unified_partition_type: <span class="self">self</span>.unified_partition_type.clone(),
-<a href=#433 id=433 data-nosnippet>433</a>            sort_orders: <span class="self">self</span>.sort_orders.clone(),
-<a href=#434 id=434 data-nosnippet>434</a>            column_stats_columns: <span class="self">self</span>.column_stats_columns.clone(),
-<a href=#435 id=435 data-nosnippet>435</a>        }
-<a href=#436 id=436 data-nosnippet>436</a>    }
-<a href=#437 id=437 data-nosnippet>437</a>}
+<a href=#398 id=398 data-nosnippet>398</a>        <span class="prelude-val">Ok</span>(Box::new(filtered_mfcs.into_iter()))
+<a href=#399 id=399 data-nosnippet>399</a>    }
+<a href=#400 id=400 data-nosnippet>400</a>
+<a href=#401 id=401 data-nosnippet>401</a>    <span class="kw">fn </span>create_manifest_file_context(
+<a href=#402 id=402 data-nosnippet>402</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#403 id=403 data-nosnippet>403</a>        manifest_file: <span class="kw-2">&amp;</span>ManifestFile,
+<a href=#404 id=404 data-nosnippet>404</a>        partition_filter: <span class="prelude-ty">Option</span>&lt;Arc&lt;BoundPredicate&gt;&gt;,
+<a href=#405 id=405 data-nosnippet>405</a>        sender: Sender&lt;ManifestEntryContext&gt;,
+<a href=#406 id=406 data-nosnippet>406</a>        delete_file_index: DeleteFileIndex,
+<a href=#407 id=407 data-nosnippet>407</a>    ) -&gt; ManifestFileContext {
+<a href=#408 id=408 data-nosnippet>408</a>        <span class="kw">let </span>bound_predicates =
+<a href=#409 id=409 data-nosnippet>409</a>            <span class="kw">if let </span>(<span class="prelude-val">Some</span>(<span class="kw-2">ref </span>partition_bound_predicate), <span class="prelude-val">Some</span>(snapshot_bound_predicate)) =
+<a href=#410 id=410 data-nosnippet>410</a>                (partition_filter, <span class="kw-2">&amp;</span><span class="self">self</span>.snapshot_bound_predicate)
+<a href=#411 id=411 data-nosnippet>411</a>            {
+<a href=#412 id=412 data-nosnippet>412</a>                <span class="prelude-val">Some</span>(Arc::new(BoundPredicates {
+<a href=#413 id=413 data-nosnippet>413</a>                    partition_bound_predicate: partition_bound_predicate.as_ref().clone(),
+<a href=#414 id=414 data-nosnippet>414</a>                    snapshot_bound_predicate: snapshot_bound_predicate.as_ref().clone(),
+<a href=#415 id=415 data-nosnippet>415</a>                }))
+<a href=#416 id=416 data-nosnippet>416</a>            } <span class="kw">else </span>{
+<a href=#417 id=417 data-nosnippet>417</a>                <span class="prelude-val">None
+<a href=#418 id=418 data-nosnippet>418</a>            </span>};
+<a href=#419 id=419 data-nosnippet>419</a>
+<a href=#420 id=420 data-nosnippet>420</a>        ManifestFileContext {
+<a href=#421 id=421 data-nosnippet>421</a>            manifest_file: manifest_file.clone(),
+<a href=#422 id=422 data-nosnippet>422</a>            bound_predicates,
+<a href=#423 id=423 data-nosnippet>423</a>            sender,
+<a href=#424 id=424 data-nosnippet>424</a>            manifest_reader: <span class="self">self</span>.manifest_reader.clone(),
+<a href=#425 id=425 data-nosnippet>425</a>            snapshot_schema: <span class="self">self</span>.snapshot_schema.clone(),
+<a href=#426 id=426 data-nosnippet>426</a>            field_ids: <span class="self">self</span>.field_ids.clone(),
+<a href=#427 id=427 data-nosnippet>427</a>            expression_evaluator_cache: <span class="self">self</span>.expression_evaluator_cache.clone(),
+<a href=#428 id=428 data-nosnippet>428</a>            delete_file_index,
+<a href=#429 id=429 data-nosnippet>429</a>            name_mapping: <span class="self">self</span>.name_mapping.clone(),
+<a href=#430 id=430 data-nosnippet>430</a>            case_sensitive: <span class="self">self</span>.case_sensitive,
+<a href=#431 id=431 data-nosnippet>431</a>            partition_spec: <span class="self">self
+<a href=#432 id=432 data-nosnippet>432</a>                </span>.table_metadata
+<a href=#433 id=433 data-nosnippet>433</a>                .partition_spec_by_id(manifest_file.partition_spec_id)
+<a href=#434 id=434 data-nosnippet>434</a>                .cloned(),
+<a href=#435 id=435 data-nosnippet>435</a>            unified_partition_type: <span class="self">self</span>.unified_partition_type.clone(),
+<a href=#436 id=436 data-nosnippet>436</a>            sort_orders: <span class="self">self</span>.sort_orders.clone(),
+<a href=#437 id=437 data-nosnippet>437</a>            column_stats_columns: <span class="self">self</span>.column_stats_columns.clone(),
+<a href=#438 id=438 data-nosnippet>438</a>        }
+<a href=#439 id=439 data-nosnippet>439</a>    }
+<a href=#440 id=440 data-nosnippet>440</a>}
 </code></pre></div></section></main></body></html>
