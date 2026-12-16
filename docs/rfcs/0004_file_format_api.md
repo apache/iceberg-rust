@@ -122,7 +122,7 @@ including when the file has no rows.
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef as ArrowSchemaRef;
 use iceberg::Result;
-use iceberg::formats::BoxFileReader;
+use iceberg::formats::{BoxFileReader, FileAppender};
 use iceberg::spec::DataFileFormat;
 use iceberg::table::Table;
 
@@ -323,17 +323,37 @@ with `split`, `case_sensitive`, and `batch_size`.
 
 ### 3.5 Appenders and Writer Builders
 
-```rust
-pub trait FileAppender: Send + 'static {
-    type Data: Send + 'static;
+Physical appenders, content writers, and rolling appenders implement
+`FileAppender`. The associated `Output` type describes what `close` returns.
+The signatures below omit the default implementations of
+`FileAppender::rolling` and `FormatWriteBuilder::build_rolling`.
 
-    fn write(&mut self, data: &Self::Data) -> impl Future<Output = Result<()>> + Send;
+```rust
+pub trait FileAppender: Send {
+    type Data: Send + 'static;
+    type Output: Send;
+
+    fn rolling<F, Fut>(target_bytes: usize, open: F) -> RollingFileAppender<Self, F>
+    where
+        Self: Sized,
+        Self::Data: Sync,
+        F: FnMut() -> Fut + Send,
+        Fut: Future<Output = Result<Self>> + Send;
+
+    fn write<'a>(&'a mut self, data: &'a Self::Data) -> impl Future<Output = Result<()>> + Send;
 
     fn current_row_num(&self) -> usize;
 
     fn current_written_size(&self) -> usize;
 
-    fn close(self) -> impl Future<Output = Result<DataFileBuilder>> + Send;
+    fn close(self) -> impl Future<Output = Result<Self::Output>> + Send;
+}
+
+pub struct RollingFileAppender<W: FileAppender, F> {
+    target_bytes: usize,
+    open: F,
+    current: Option<W>,
+    files: Vec<W::Output>,
 }
 ```
 
@@ -341,19 +361,29 @@ pub trait FileAppender: Send + 'static {
 pub trait FormatWriteBuilder: Send + Sync + 'static {
     type Data: Send + 'static;
     type Schema: Send + Sync + 'static;
-    type Writer: FileAppender<Data = Self::Data>;
+    type Writer: FileAppender<Data = Self::Data, Output = DataFileBuilder> + 'static;
 
     fn build(
         &self,
         context: WriterBuilderContext<Self::Schema>,
     ) -> impl Future<Output = Result<Self::Writer>> + Send;
+
+    fn build_rolling<F, Fut>(
+        &self,
+        target_bytes: usize,
+        next_context: F,
+    ) -> impl FileAppender<Data = Self::Data, Output = Vec<DataFileBuilder>>
+    where
+        Self::Data: Sync,
+        F: FnMut() -> Fut + Send,
+        Fut: Future<Output = Result<WriterBuilderContext<Self::Schema>>> + Send;
 }
 ```
 
-The appender writes one physical file. Its counters report rows and bytes
-buffered or written so far. `close(self)` consumes the appender, flushes the
-file, and returns a `DataFileBuilder` with physical metadata and statistics.
-The content writer supplies the remaining Iceberg metadata.
+`build` opens one physical file. Its appender returns a `DataFileBuilder`
+with physical metadata and statistics. The content writer supplies the
+remaining Iceberg metadata and returns a `DataFile`. A rolling appender
+returns a vector of its inner appender's outputs in creation order.
 
 ```rust
 #[non_exhaustive]
@@ -384,10 +414,9 @@ unless the caller selected `overwrite()`.
 ### 3.6 Content Writers
 
 A content builder wraps `ModelWriteBuilder<D, S>` and exposes the options
-valid for its content type. Its single-file writer returns a complete
-`DataFile` from `close().await`. Each writer also provides a `rolling`
-constructor that returns a `RollingFileAppender` for that content type
-(section 5.4). The same model registration handles all three.
+valid for its content type. Each writer implements
+`FileAppender<Data = D, Output = DataFile>` and inherits the `rolling`
+constructor (section 5.4). The same model registration handles all three.
 
 | Registry method | Builder | Single-file writer |
 | --- | --- | --- |
@@ -437,9 +466,9 @@ type against `TypeId::of::<S>()`, and downcasts the stored value to a
 file I/O, so it never holds a registry lock across an await.
 
 The `iceberg::formats::dynamic` module exposes the two object-safe adapters
-and the shared model alias. Blanket implementations adapt every
-`FormatModel` and `FileAppender`. Format authors implement only the typed
-traits.
+and the shared model alias. Blanket implementations adapt each `FormatModel`
+and its physical `FileAppender<Output = DataFileBuilder>`. Format authors
+implement only the typed traits.
 
 ```rust
 pub trait DynFormatModel: Debug + Send + Sync + 'static {
@@ -613,12 +642,21 @@ custom Parquet model.
 
 ### 5.4 Rolling File Appenders
 
+`RollingFileAppender<W, F>` implements `FileAppender` with `Data = W::Data`
+and `Output = Vec<W::Output>`. It stores the active writer and factory by
+value. A concrete Parquet or Avro builder can return it directly through
+`build_rolling` given an async factory for the next `WriterBuilderContext`.
+This path uses static dispatch and returns a `Vec<DataFileBuilder>` on close.
+The registry path erases the physical writer for each file and keeps the
+rolling appender concrete.
+
 `DataWriter::rolling`, `EqualityDeleteWriter::rolling`, and
 `PositionDeleteWriter::rolling` each return an
 `iceberg::formats::RollingFileAppender`. Each constructor takes a target
 size in bytes and an async factory that opens a fresh writer of the
-corresponding type. The appender's `write(&mut self, data: &D)` accepts
-the same record or batch type as that writer.
+corresponding type. Import `FileAppender` to call `rolling`, `write`, and
+`close`. Rolling requires `D: Sync` because the appender holds a reference
+to the input while it awaits the next writer.
 
 For example, the caller supplies a function that generates a distinct
 `OutputFile` for each file in an unpartitioned table.
@@ -627,7 +665,7 @@ For example, the caller supplies a function that generates a distinct
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef as ArrowSchemaRef;
 use iceberg::Result;
-use iceberg::formats::DataWriter;
+use iceberg::formats::{DataWriter, FileAppender};
 use iceberg::io::OutputFile;
 use iceberg::spec::{DataFile, DataFileFormat};
 use iceberg::table::Table;
@@ -657,8 +695,10 @@ async fn write_data_files(
 The appender calls the factory on the first write. After each successful
 write, it checks `current_written_size()`. Once the size reaches the target,
 the appender closes the current writer and saves its `DataFile`. The next
-write opens a new file. A record or batch stays intact, so the target is
-approximate. Opening, writing, and closing errors propagate to the caller.
+write opens a new file. The row and byte counters describe the current file
+and return zero when no file is open. A record or batch stays intact, so
+the target is approximate. Opening, writing, and closing errors propagate
+to the caller.
 
 Each factory call reuses the content settings for the partition and
 generates a new output path and, when encrypted, fresh key metadata.
@@ -666,10 +706,9 @@ Each writer finalizes its own file's statistics and content metadata.
 Equality delete files retain their equality IDs. Each position delete file
 derives its own `referenced_data_file` from its path bounds.
 
-`RollingFileAppender::close(self)` finishes any open writer and returns
-`Result<Vec<DataFile>>` in creation order. Closing before the first write
-returns an empty vector. Closing immediately after a roll creates no extra
-file. The physical `FileAppender` contract remains single-file.
+For a content writer, `close().await` finishes any open file and returns
+`Result<Vec<DataFile>>`. Closing before the first write returns an empty
+vector. Closing immediately after a roll creates no extra file.
 
 ---
 
