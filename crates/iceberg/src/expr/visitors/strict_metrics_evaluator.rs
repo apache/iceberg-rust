@@ -104,11 +104,9 @@ impl<'a> StrictMetricsEvaluator<'a> {
         }
     }
 
-    /// Whether the column may hold a NaN.
-    ///
-    /// Only `float` and `double` columns can, and writers record NaN counts for those
-    /// columns alone, so a missing count says nothing about a column of any other type:
-    /// it has no NaNs. For a `float` or `double` column a missing count means unknown.
+    /// The spec says a missing NaN count is unknown, so a `float` or `double` column without
+    /// one may hold NaNs. Java's `canContainNaNs` treats a missing count as zero instead.
+    /// Columns of other types can't hold NaN, and the spec gives them no NaN count.
     fn may_contain_nan(&self, reference: &BoundReference) -> bool {
         let field = reference.field();
         match self.nan_count(field.id) {
