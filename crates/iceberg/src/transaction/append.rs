@@ -1250,8 +1250,15 @@ mod tests {
         replies: Vec<CatalogReply>,
     ) -> (crate::Result<Table>, Table, AppendFiles) {
         let retries = (replies.len() - 1).to_string();
+        // A runtime of its own, so that no task is alive on it once the
+        // cleanup `commit` spawned has finished.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let s0 = with_retry_properties(make_v2_minimal_table(), &retries)
             .into_builder()
+            .runtime(crate::Runtime::new(&runtime))
             .metadata_location(
                 "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json",
             )
@@ -1336,10 +1343,15 @@ mod tests {
             .add_data_files(vec![data_file(&s0, "test/a.parquet", 1)])
             .apply(tx)
             .unwrap();
-        let (result, cleanup) = tx.commit_and_spawn_cleanup(&catalog).await;
-        if let Some(cleanup) = cleanup {
-            cleanup.await.unwrap();
-        }
+        let result = tx.commit(&catalog).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while runtime.metrics().num_alive_tasks() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("cleanup did not finish");
+        runtime.shutdown_background();
 
         let manifest_lists = manifest_lists.lock().unwrap().clone();
         let catalog_table = current.lock().unwrap().clone();
