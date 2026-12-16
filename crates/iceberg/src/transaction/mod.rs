@@ -999,7 +999,7 @@ mod test_row_lineage {
         // Check written manifest for first_row_id
         let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();
         assert_eq!(manifest_list.entries().len(), 2);
-        let manifest_file = &manifest_list.entries()[1];
+        let manifest_file = &manifest_list.entries()[0];
         assert_eq!(manifest_file.first_row_id, Some(30));
     }
 
