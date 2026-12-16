@@ -16,20 +16,21 @@
 # under the License.
 
 [package]
-name = "iceberg-kms-aws"
+categories = ["database"]
+description = "Apache Iceberg AWS KMS support"
 edition = { workspace = true }
 homepage = { workspace = true }
+keywords = ["iceberg", "aws", "kms"]
+license = { workspace = true }
+name = "iceberg-kms-aws"
 publish = true
+repository = { workspace = true }
 rust-version = { workspace = true }
 version = { workspace = true }
-license = { workspace = true }
-repository = { workspace = true }
-description = "Apache Iceberg AWS KMS support"
-keywords = ["iceberg", "aws", "kms"]
-categories = ["database"]
 
 [dependencies]
 async-trait = { workspace = true }
+aws-config = { workspace = true }
 aws-sdk-kms = { workspace = true }
 iceberg = { workspace = true }
 

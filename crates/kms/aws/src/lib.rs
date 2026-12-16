@@ -17,10 +17,16 @@
 
 //! AWS KMS key management for encrypted Iceberg tables.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use aws_config::BehaviorVersion;
 use aws_sdk_kms::Client;
+use aws_sdk_kms::config::Region;
 use aws_sdk_kms::primitives::Blob;
 use aws_sdk_kms::types::{DataKeySpec, EncryptionAlgorithmSpec};
+use iceberg::encryption::kms::KmsClientFactory;
 use iceberg::encryption::{GeneratedKey, KeyManagementClient, SensitiveBytes};
 use iceberg::{Error, ErrorKind, Result};
 
@@ -28,12 +34,18 @@ use iceberg::{Error, ErrorKind, Result};
 #[derive(Debug, Clone)]
 pub struct AwsKeyManagementClient {
     client: Client,
+    encryption_algorithm: EncryptionAlgorithmSpec,
+    data_key_spec: DataKeySpec,
 }
 
 impl AwsKeyManagementClient {
     /// Uses the client's credentials, endpoint, transport, retries, and timeouts.
     pub fn new(client: Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            encryption_algorithm: EncryptionAlgorithmSpec::SymmetricDefault,
+            data_key_spec: DataKeySpec::Aes256,
+        }
     }
 }
 
@@ -44,7 +56,7 @@ impl KeyManagementClient for AwsKeyManagementClient {
             .client
             .encrypt()
             .key_id(wrapping_key_id)
-            .encryption_algorithm(EncryptionAlgorithmSpec::SymmetricDefault)
+            .encryption_algorithm(self.encryption_algorithm.clone())
             .plaintext(Blob::new(key))
             .send()
             .await
@@ -66,7 +78,7 @@ impl KeyManagementClient for AwsKeyManagementClient {
             .client
             .decrypt()
             .key_id(wrapping_key_id)
-            .encryption_algorithm(EncryptionAlgorithmSpec::SymmetricDefault)
+            .encryption_algorithm(self.encryption_algorithm.clone())
             .ciphertext_blob(Blob::new(wrapped_key))
             .send()
             .await
@@ -86,7 +98,7 @@ impl KeyManagementClient for AwsKeyManagementClient {
             .client
             .generate_data_key()
             .key_id(wrapping_key_id)
-            .key_spec(DataKeySpec::Aes256)
+            .key_spec(self.data_key_spec.clone())
             .send()
             .await
             .map_err(|_| Error::new(ErrorKind::Unexpected, "AWS KMS key generation failed"))?;
@@ -103,6 +115,76 @@ impl KeyManagementClient for AwsKeyManagementClient {
             )
         })?;
         Ok(GeneratedKey::new(plaintext, ciphertext.into_inner()))
+    }
+}
+
+/// Creates AWS KMS clients from Iceberg catalog properties and the SDK's default configuration.
+#[derive(Debug, Clone, Default)]
+pub struct AwsKmsClientFactory {
+    client: Option<Client>,
+}
+
+impl AwsKmsClientFactory {
+    /// Overrides SDK client configuration while retaining Iceberg's algorithm and key-size properties.
+    pub fn with_client(client: Client) -> Self {
+        Self {
+            client: Some(client),
+        }
+    }
+}
+
+#[async_trait]
+impl KmsClientFactory for AwsKmsClientFactory {
+    async fn create_kms_client(
+        &self,
+        properties: &HashMap<String, String>,
+    ) -> Result<Arc<dyn KeyManagementClient>> {
+        let encryption_algorithm = EncryptionAlgorithmSpec::try_parse(
+            properties
+                .get("kms.encryption-algorithm-spec")
+                .map(String::as_str)
+                .unwrap_or("SYMMETRIC_DEFAULT"),
+        )
+        .map_err(|_| {
+            Error::new(
+                ErrorKind::DataInvalid,
+                "Invalid kms.encryption-algorithm-spec",
+            )
+        })?;
+        let data_key_spec = DataKeySpec::try_parse(
+            properties
+                .get("kms.data-key-spec")
+                .map(String::as_str)
+                .unwrap_or("AES_256"),
+        )
+        .map_err(|_| Error::new(ErrorKind::DataInvalid, "Invalid kms.data-key-spec"))?;
+        let client = match &self.client {
+            Some(client) => client.clone(),
+            None => {
+                if properties.contains_key("client.factory")
+                    || properties.contains_key("client.credentials-provider")
+                {
+                    return Err(Error::new(
+                        ErrorKind::FeatureUnsupported,
+                        "Java AWS client factories and credential providers require a custom Rust AWS client",
+                    ));
+                }
+                let mut loader = aws_config::defaults(BehaviorVersion::latest());
+                if let Some(region) = properties.get("client.region") {
+                    loader = loader.region(Region::new(region.clone()));
+                }
+                let mut builder = aws_sdk_kms::config::Builder::from(&loader.load().await);
+                if let Some(endpoint) = properties.get("kms.endpoint") {
+                    builder = builder.endpoint_url(endpoint);
+                }
+                Client::from_conf(builder.build())
+            }
+        };
+        Ok(Arc::new(AwsKeyManagementClient {
+            client,
+            encryption_algorithm,
+            data_key_spec,
+        }))
     }
 }
 

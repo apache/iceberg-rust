@@ -94,6 +94,7 @@ pub use request::{HttpRequest, HttpRequestBody};
 mod response;
 pub use response::HttpResponse;
 mod endpoint;
+mod kms;
 mod types;
 
 pub use auth::*;

@@ -20,8 +20,14 @@
 # AWS KMS
 
 `AwsKeyManagementClient` implements Iceberg's `KeyManagementClient` with the AWS SDK.
-It supports symmetric key wrapping, unwrapping, and AES-256 data-key generation.
+It supports key wrapping, unwrapping, and data-key generation.
 
 Pass a configured `aws_sdk_kms::Client` to `AwsKeyManagementClient::new`. The SDK client
 owns credentials, endpoint selection, TLS, retries, and timeouts. Supply the resulting
 client through a catalog's `KmsClientFactory` or `TableBuilder::kms_client`.
+
+`AwsKmsClientFactory::default()` configures the SDK using Iceberg's `client.region` and `kms.endpoint`
+properties, falling back to the SDK's region and credential provider chains. Algorithm and key size
+come from `kms.encryption-algorithm-spec` and `kms.data-key-spec`, defaulting to `SYMMETRIC_DEFAULT`
+and `AES_256`. `AwsKmsClientFactory::with_client` preserves those Iceberg properties while using a
+caller-supplied SDK client. Java client and credential-provider classes require a custom Rust client.

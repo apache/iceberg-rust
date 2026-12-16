@@ -433,6 +433,7 @@ struct RestCatalogClient {
     config: RestCatalogConfig,
     /// Capabilities the server advertises (see [`RestSessionCatalog::supports_endpoint`]).
     endpoints: HashSet<Endpoint>,
+    kms_client: Option<Arc<dyn KeyManagementClient>>,
 }
 
 impl Debug for RestCatalogClient {
@@ -453,6 +454,7 @@ impl RestCatalogClient {
     async fn init(
         user_config: &RestCatalogConfig,
         auth_manager: Arc<dyn AuthManager>,
+        kms_client_factory: Option<&dyn KmsClientFactory>,
     ) -> Result<Self> {
         let http_client = HttpClient::new(user_config)?;
         // The init session lives only for the config handshake, so a
@@ -478,7 +480,11 @@ impl RestCatalogClient {
             .catalog_session(&http_client, &Self::auth_props(&config))
             .await?;
 
+        let kms_client =
+            crate::kms::create_client(kms_client_factory, &Self::auth_props(&config)).await?;
+
         Ok(Self {
+            kms_client,
             auth_manager,
             catalog_session,
             config,
@@ -575,14 +581,14 @@ impl RestCatalog {
         auth_manager: Option<Box<dyn AuthManager>>,
         storage_factory: Option<Arc<dyn StorageFactory>>,
         runtime: Runtime,
-        kms_client: Option<Arc<dyn KeyManagementClient>>,
+        kms_client_factory: Option<Arc<dyn KmsClientFactory>>,
     ) -> Self {
         let session_catalog = Arc::new(RestSessionCatalog::new(
             config,
             auth_manager,
             storage_factory,
             runtime,
-            kms_client,
+            kms_client_factory,
         ));
 
         Self::from_session_catalog(context, session_catalog)
@@ -725,8 +731,7 @@ pub struct RestSessionCatalog {
     /// Storage factory for creating FileIO instances.
     storage_factory: Option<Arc<dyn StorageFactory>>,
     runtime: Runtime,
-    /// Optional KMS client for encrypted tables.
-    kms_client: Option<Arc<dyn KeyManagementClient>>,
+    kms_client_factory: Option<Arc<dyn KmsClientFactory>>,
 }
 
 impl RestSessionCatalog {
@@ -736,7 +741,7 @@ impl RestSessionCatalog {
         auth_manager_override: Option<Box<dyn AuthManager>>,
         storage_factory: Option<Arc<dyn StorageFactory>>,
         runtime: Runtime,
-        kms_client: Option<Arc<dyn KeyManagementClient>>,
+        kms_client_factory: Option<Arc<dyn KmsClientFactory>>,
     ) -> Self {
         Self {
             auth_manager_override: auth_manager_override.map(Arc::from),
@@ -744,7 +749,7 @@ impl RestSessionCatalog {
             client: OnceCell::new(),
             storage_factory,
             runtime,
-            kms_client,
+            kms_client_factory,
         }
     }
 
@@ -838,7 +843,12 @@ impl RestSessionCatalog {
     async fn client(&self) -> Result<&RestCatalogClient> {
         self.client
             .get_or_try_init(|| async {
-                RestCatalogClient::init(&self.user_config, self.resolve_auth_manager()?).await
+                RestCatalogClient::init(
+                    &self.user_config,
+                    self.resolve_auth_manager()?,
+                    self.kms_client_factory.as_deref(),
+                )
+                .await
             })
             .await
     }
@@ -1228,7 +1238,7 @@ impl SessionCatalog for RestSessionCatalog {
             .file_io(file_io)
             .metadata(response.metadata)
             .runtime(self.runtime.clone());
-        if let Some(kms_client) = self.kms_client.clone() {
+        if let Some(kms_client) = client.kms_client.clone() {
             table_builder = table_builder.kms_client(kms_client);
         }
 
@@ -1292,7 +1302,7 @@ impl SessionCatalog for RestSessionCatalog {
             .file_io(file_io)
             .metadata(response.metadata)
             .runtime(self.runtime.clone());
-        if let Some(kms_client) = self.kms_client.clone() {
+        if let Some(kms_client) = client.kms_client.clone() {
             table_builder = table_builder.kms_client(kms_client);
         }
 
@@ -1431,7 +1441,7 @@ impl SessionCatalog for RestSessionCatalog {
             .metadata(response.metadata)
             .metadata_location(metadata_location.clone())
             .runtime(self.runtime.clone());
-        if let Some(kms_client) = self.kms_client.clone() {
+        if let Some(kms_client) = client.kms_client.clone() {
             table_builder = table_builder.kms_client(kms_client);
         }
         table_builder.build()
@@ -1511,7 +1521,7 @@ impl SessionCatalog for RestSessionCatalog {
             .metadata(response.metadata)
             .metadata_location(response.metadata_location)
             .runtime(self.runtime.clone());
-        if let Some(kms_client) = self.kms_client.clone() {
+        if let Some(kms_client) = client.kms_client.clone() {
             table_builder = table_builder.kms_client(kms_client);
         }
         table_builder.build()
@@ -1596,13 +1606,11 @@ impl RestSessionCatalogBuilder {
         self
     }
 
-    /// Set a [`KmsClientFactory`] to enable table encryption.
+    /// Overrides property-based KMS selection with a custom client factory.
     ///
-    /// When provided, the catalog calls the factory once during
-    /// [`load`](Self::load) with the catalog properties to create a shared
-    /// [`KeyManagementClient`].
-    /// That client is then passed to each table's `TableBuilder` so tables
-    /// with `encryption.key-id` set can construct an `EncryptionManager`.
+    /// The factory receives merged server and client properties after the lazy REST config
+    /// handshake. Its client is shared by the catalog's tables. Without an override, the
+    /// `aws-kms` feature supports `encryption.kms-type=aws`.
     ///
     /// # Example
     ///
@@ -1675,17 +1683,12 @@ impl RestSessionCatalogBuilder {
                 ))
             } else {
                 let runtime = self.runtime.unwrap_or_else(Runtime::current);
-                let kms_client = match self.kms_client_factory {
-                    Some(factory) => Some(factory.create_kms_client(&self.config.props).await?),
-                    None => None,
-                };
-
                 Ok(RestSessionCatalog::new(
                     self.config,
                     self.auth_manager,
                     self.storage_factory,
                     runtime,
-                    kms_client,
+                    self.kms_client_factory,
                 ))
             }
         }
@@ -1865,6 +1868,74 @@ mod tests {
         );
 
         config_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn kms_factory_receives_merged_config_after_handshake() {
+        use iceberg::encryption::kms::MemoryKeyManagementClient;
+
+        #[derive(Debug)]
+        struct RecordingFactory(Arc<Mutex<Vec<HashMap<String, String>>>>);
+        #[async_trait]
+        impl KmsClientFactory for RecordingFactory {
+            async fn create_kms_client(
+                &self,
+                properties: &HashMap<String, String>,
+            ) -> Result<Arc<dyn KeyManagementClient>> {
+                self.0.lock().unwrap().push(properties.clone());
+                Ok(Arc::new(MemoryKeyManagementClient::new()))
+            }
+        }
+        let mut server = Server::new_async().await;
+        let config = server.mock("GET", "/v1/config").with_body(serde_json::json!({
+            "defaults": {"kms.endpoint": "http://default", "client.region": "default-region"},
+            "overrides": {"kms.endpoint": "http://override", "encryption.kms-type": "custom"}
+        }).to_string()).expect(1).create_async().await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let catalog = RestSessionCatalogBuilder::default()
+            .with_kms_client_factory(Arc::new(RecordingFactory(calls.clone())))
+            .load(
+                "test",
+                HashMap::from([
+                    ("uri".to_owned(), server.url()),
+                    ("kms.endpoint".to_owned(), "http://client".to_owned()),
+                    ("client.region".to_owned(), "client-region".to_owned()),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(catalog.client().await.unwrap().kms_client.is_some());
+        assert!(catalog.client().await.unwrap().kms_client.is_some());
+        assert_eq!(*calls.lock().unwrap(), vec![HashMap::from([
+            ("uri".to_owned(), server.url()),
+            ("kms.endpoint".to_owned(), "http://override".to_owned()),
+            ("client.region".to_owned(), "client-region".to_owned()),
+            ("encryption.kms-type".to_owned(), "custom".to_owned()),
+        ])]);
+        config.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn server_config_selects_default_kms() {
+        let mut server = Server::new_async().await;
+        let config = server.mock("GET", "/v1/config").with_body(serde_json::json!({
+            "defaults": {}, "overrides": {"encryption.kms-type": "aws", "client.region": "us-east-1"}
+        }).to_string()).expect(1).create_async().await;
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let result = catalog.client().await;
+        #[cfg(feature = "aws-kms")]
+        assert!(
+            result
+                .unwrap()
+                .kms_client
+                .as_ref()
+                .unwrap()
+                .supports_key_generation()
+        );
+        #[cfg(not(feature = "aws-kms"))]
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::FeatureUnsupported);
+        config.assert_async().await;
     }
 
     async fn create_config_mock(server: &mut ServerGuard) -> Mock {

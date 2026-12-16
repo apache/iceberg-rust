@@ -11,3 +11,14 @@ pub fn iceberg_kms_aws::AwsKeyManagementClient::generate_key<'life0, 'life1, 'as
 pub fn iceberg_kms_aws::AwsKeyManagementClient::supports_key_generation(&self) -> bool
 pub fn iceberg_kms_aws::AwsKeyManagementClient::unwrap_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, wrapped_key: &'life1 [u8], wrapping_key_id: &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::error::Result<iceberg::sensitive::SensitiveBytes>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub fn iceberg_kms_aws::AwsKeyManagementClient::wrap_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, key: &'life1 [u8], wrapping_key_id: &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::error::Result<alloc::vec::Vec<u8>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub struct iceberg_kms_aws::AwsKmsClientFactory
+impl iceberg_kms_aws::AwsKmsClientFactory
+pub fn iceberg_kms_aws::AwsKmsClientFactory::with_client(client: aws_sdk_kms::client::Client) -> Self
+impl core::clone::Clone for iceberg_kms_aws::AwsKmsClientFactory
+pub fn iceberg_kms_aws::AwsKmsClientFactory::clone(&self) -> iceberg_kms_aws::AwsKmsClientFactory
+impl core::default::Default for iceberg_kms_aws::AwsKmsClientFactory
+pub fn iceberg_kms_aws::AwsKmsClientFactory::default() -> iceberg_kms_aws::AwsKmsClientFactory
+impl core::fmt::Debug for iceberg_kms_aws::AwsKmsClientFactory
+pub fn iceberg_kms_aws::AwsKmsClientFactory::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl iceberg::encryption::kms::factory::KmsClientFactory for iceberg_kms_aws::AwsKmsClientFactory
+pub fn iceberg_kms_aws::AwsKmsClientFactory::create_kms_client<'life0, 'life1, 'async_trait>(&'life0 self, properties: &'life1 std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::error::Result<alloc::sync::Arc<dyn iceberg::encryption::kms::client::KeyManagementClient>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait

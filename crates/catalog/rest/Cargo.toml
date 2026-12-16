@@ -29,11 +29,16 @@ keywords = ["iceberg", "rest", "catalog"]
 license = { workspace = true }
 repository = { workspace = true }
 
+[features]
+aws-kms = ["dep:iceberg-kms-aws"]
+default = []
+
 [dependencies]
 async-trait = { workspace = true }
 chrono = { workspace = true }
 http = { workspace = true }
 iceberg = { workspace = true }
+iceberg-kms-aws = { workspace = true, optional = true }
 itertools = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
