@@ -43,6 +43,7 @@ pub struct TableBuilder {
     readonly: bool,
     disable_cache: bool,
     cache_size_bytes: Option<u64>,
+    object_cache: Option<Arc<ObjectCache>>,
     runtime: Option<Runtime>,
     labels: Option<Labels>,
 }
@@ -58,6 +59,7 @@ impl TableBuilder {
             readonly: false,
             disable_cache: false,
             cache_size_bytes: None,
+            object_cache: None,
             runtime: None,
             labels: None,
         }
@@ -84,6 +86,7 @@ impl TableBuilder {
     /// required - passes in the TableIdent to use for the Table
     pub fn identifier(mut self, identifier: TableIdent) -> Self {
         self.identifier = Some(identifier);
+        self.object_cache = None;
         self
     }
 
@@ -98,12 +101,14 @@ impl TableBuilder {
     /// get cached.
     pub fn disable_cache(mut self) -> Self {
         self.disable_cache = true;
+        self.object_cache = None;
         self
     }
 
     /// optionally set a non-default metadata cache size
     pub fn cache_size_bytes(mut self, cache_size_bytes: u64) -> Self {
         self.cache_size_bytes = Some(cache_size_bytes);
+        self.object_cache = None;
         self
     }
 
@@ -140,6 +145,7 @@ impl TableBuilder {
             readonly,
             disable_cache,
             cache_size_bytes,
+            object_cache,
             runtime,
             labels,
         } = self;
@@ -171,7 +177,9 @@ impl TableBuilder {
         let encryption_manager =
             EncryptionManager::from_table_metadata(kms_client.as_ref(), &metadata)?;
 
-        let object_cache = if disable_cache {
+        let object_cache = if let Some(object_cache) = object_cache {
+            object_cache
+        } else if disable_cache {
             Arc::new(ObjectCache::with_disabled_cache())
         } else if let Some(cache_size_bytes) = cache_size_bytes {
             Arc::new(ObjectCache::new_with_capacity(cache_size_bytes))
@@ -208,25 +216,6 @@ pub struct Table {
 }
 
 impl Table {
-    /// Sets the [`Table`] metadata and returns an updated instance with the new metadata applied.
-    pub(crate) fn with_metadata(mut self, metadata: TableMetadataRef) -> Result<Self> {
-        // The new metadata may hold keys the old manager doesn't, such as keys
-        // another writer committed.
-        let encryption_manager = EncryptionManager::from_table_metadata(
-            self.encryption_manager.as_ref().map(|em| em.kms_client()),
-            &metadata,
-        )?;
-        self.encryption_manager = encryption_manager;
-        self.metadata = metadata;
-        Ok(self)
-    }
-
-    /// Sets the [`Table`] metadata location and returns an updated instance.
-    pub(crate) fn with_metadata_location(mut self, metadata_location: String) -> Self {
-        self.metadata_location = Some(metadata_location);
-        self
-    }
-
     /// Sets the [`Table`] labels and returns an updated instance.
     pub(crate) fn with_labels(mut self, labels: Option<Labels>) -> Self {
         self.labels = labels;
@@ -245,6 +234,30 @@ impl Table {
     /// Returns a TableBuilder to build a table
     pub fn builder() -> TableBuilder {
         TableBuilder::new()
+    }
+
+    /// Converts this [`Table`] into a [`TableBuilder`] pre-populated with its current state.
+    pub fn into_builder(self) -> TableBuilder {
+        let cache_size_bytes = self.object_cache.cache_size_bytes();
+        let (disable_cache, cache_size_bytes) = if cache_size_bytes == 0 {
+            (true, None)
+        } else {
+            (false, Some(cache_size_bytes))
+        };
+
+        TableBuilder {
+            file_io: Some(self.file_io),
+            metadata_location: self.metadata_location,
+            metadata: Some(self.metadata),
+            identifier: Some(self.identifier),
+            kms_client: self.encryption_manager.map(|em| em.kms_client().clone()),
+            readonly: self.readonly,
+            disable_cache,
+            cache_size_bytes,
+            object_cache: Some(self.object_cache),
+            runtime: Some(self.runtime),
+            labels: self.labels,
+        }
     }
 
     /// Returns table identifier.
@@ -760,7 +773,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn with_metadata_rebuilds_the_encryption_manager() {
+    async fn into_builder_rebuilds_the_encryption_manager() {
         let metadata = load_test_metadata("TableMetadataV3ValidEncryption.json");
         let mut loaded = metadata.clone();
         loaded.encryption_keys.clear();
@@ -773,12 +786,81 @@ mod tests {
             .build()
             .unwrap();
 
-        let table = table.with_metadata(Arc::new(metadata.clone())).unwrap();
+        let table = table
+            .into_builder()
+            .metadata(metadata.clone())
+            .build()
+            .unwrap();
 
         table
             .encryption_manager()
             .unwrap()
             .with_encryption_keys(|keys| assert_eq!(*keys, metadata.encryption_keys));
+    }
+
+    #[tokio::test]
+    async fn into_builder_preserves_table_state_and_cache_config() {
+        let metadata = load_test_metadata("TableMetadataV3ValidMinimal.json");
+        let runtime = Runtime::try_current().unwrap();
+        let labels = Labels {
+            object_labels: std::collections::HashMap::from([(
+                "owner".to_string(),
+                "finance".to_string(),
+            )]),
+            fields: vec![],
+        };
+
+        let custom_cache_table = Table::builder()
+            .file_io(FileIO::new_with_memory())
+            .metadata(metadata.clone())
+            .metadata_location("s3://bucket/metadata/v1.metadata.json")
+            .identifier(TableIdent::from_strs(["ns", "tbl"]).unwrap())
+            .readonly(true)
+            .cache_size_bytes(1024)
+            .labels(labels.clone())
+            .runtime(runtime.clone())
+            .build()
+            .unwrap();
+
+        let original_cache = Arc::clone(&custom_cache_table.object_cache);
+        let rebuilt = custom_cache_table
+            .into_builder()
+            .metadata_location("s3://bucket/metadata/v2.metadata.json")
+            .build()
+            .unwrap();
+        assert_eq!(
+            rebuilt.identifier(),
+            &TableIdent::from_strs(["ns", "tbl"]).unwrap()
+        );
+        assert_eq!(
+            rebuilt.metadata_location(),
+            Some("s3://bucket/metadata/v2.metadata.json")
+        );
+        assert!(rebuilt.readonly());
+        assert_eq!(rebuilt.labels(), Some(&labels));
+        assert_eq!(rebuilt.object_cache.cache_size_bytes(), 1024);
+        assert!(Arc::ptr_eq(&original_cache, &rebuilt.object_cache));
+
+        let resized = rebuilt
+            .into_builder()
+            .cache_size_bytes(2048)
+            .build()
+            .unwrap();
+        assert_eq!(resized.object_cache.cache_size_bytes(), 2048);
+        assert!(!Arc::ptr_eq(&original_cache, &resized.object_cache));
+
+        let disabled_cache_table = Table::builder()
+            .file_io(FileIO::new_with_memory())
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "disabled"]).unwrap())
+            .disable_cache()
+            .runtime(runtime)
+            .build()
+            .unwrap();
+
+        let rebuilt_disabled = disabled_cache_table.into_builder().build().unwrap();
+        assert_eq!(rebuilt_disabled.object_cache.cache_size_bytes(), 0);
+        assert!(!rebuilt_disabled.readonly());
     }
 
     #[tokio::test]

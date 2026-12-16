@@ -368,6 +368,7 @@ impl<'a> IncrementalAppendScanBuilder<'a> {
             unified_partition_type,
             sort_orders,
             column_stats_columns: None,
+            ignore_delete_file_sizes: false,
         };
 
         Ok(IncrementalAppendScan {
@@ -399,7 +400,12 @@ mod tests {
         metadata
             .sort_orders
             .insert(0, Arc::new(SortOrder::unsorted_order()));
-        fixture.table = fixture.table.with_metadata(Arc::new(metadata)).unwrap();
+        fixture.table = fixture
+            .table
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
         fixture
             .setup_manifest_files_with_sort_order_ids([Some(3), None, Some(99), Some(0)])
             .await;
