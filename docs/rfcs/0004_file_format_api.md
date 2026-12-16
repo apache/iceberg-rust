@@ -19,143 +19,143 @@
 
 # RFC: File Format API
 
-**Status:** Draft  
-**Target:** Apache Iceberg Rust (`iceberg-rust`)
+**Status** Draft
+
+**Target** Apache Iceberg Rust (`iceberg-rust`)
 
 ## 1. Motivation and Scope
 
 ### 1.1 Problem Statement
 
-The Iceberg specification supports multiple data and delete file formats (`parquet`,
-`avro`, `orc`), and new columnar formats such as Vortex and Lance are actively
-integrating with the Iceberg ecosystem. In `iceberg-rust` today, however, format
-handling is tightly coupled to Parquet:
+An Iceberg table can contain Parquet data files and Avro delete files in the
+same snapshot. Each manifest entry identifies the file's format. A scan must
+open each file with the right decoder, even when its format differs from the
+table's current write default.
 
-1. **Hard-wired read pipeline.** `TableScan::to_arrow` delegates to `ArrowReader`,
-   whose `FileScanTaskReader` unconditionally opens every `FileScanTask` with
-   `ParquetRecordBatchStreamBuilder`, ignoring `FileScanTask::data_file_format()`.
-   Likewise, `BasicDeleteFileLoader` reads every delete file through Parquet, so
-   tables containing Avro data or delete files cannot be scanned.
-2. **No format registry or unified read/write builder contract.** On the write
-   side, `writer::file_writer::FileWriterBuilder` is static-generic over Arrow
-   `RecordBatch` and implemented only by `ParquetWriterBuilder`. There is no
-   dynamic dispatch boundary for selecting a format at runtime from table
-   properties (`write.format.default`, `write.delete.format.default`) or manifest
-   entries, and no unified builder API for passing format properties, file-level
-   metadata, overwrite flags, or encryption keys across formats.
-3. **Closed in-memory representation.** Tying the lowest-level format boundary
-   exclusively to `arrow_array::RecordBatch` prevents engines with non-Arrow
-   internal row or batch representations (or engines pinned to a different Arrow
-   major version) from plugging into Iceberg file readers and writers without an
-   extra materialization step.
+Today, `TableScan::to_arrow` and `BasicDeleteFileLoader` open data and delete
+files through Parquet readers. The existing file writer interface accepts Arrow
+`RecordBatch` values. An engine that uses its own row type has to convert to
+Arrow to use that interface, even if the underlying format library already
+supports the engine's rows.
 
-Apache Iceberg Java addressed the analogous problem in Iceberg 1.11.0 via the File
-Format API (`org.apache.iceberg.formats`: `FormatModel<D, S>`,
-`FormatModelRegistry`, `ReadBuilder<D, S>`, `ModelWriteBuilder<D, S>`, and
-`FileWriterBuilder`). This RFC adapts that architecture to idiomatic, async Rust.
+This RFC adapts the [Iceberg Java File Format API][java-formats] to async Rust.
+A format model pairs a storage format with an engine's data and schema types.
+The same model can open data files, equality deletes, and position deletes.
 
 ### 1.2 Scope
 
-This RFC defines:
-
-- The `iceberg::formats` module: `FormatModel`, `FormatModelRegistry`,
-  `ReadBuilder<D, S>` (`FormatReadBuilder`), `ModelWriteBuilder<D, S>`
-  (`FormatWriteBuilder`), `FileAppender`, content-specific writer
-  builders (`DataWriteBuilder`, `EqualityDeleteWriteBuilder`,
-  `PositionDeleteWriteBuilder`), and `FormatFileWriterBuilder` bridging into
-  `RollingFileWriterBuilder`.
-- Arrow implementations for Parquet and Avro in the `iceberg-format-parquet` and
-  `iceberg-format-avro` integration crates. Each depends on the traits in `iceberg`.
-  Applications choose the crates they need and register their models.
-- Format-dispatched reading in `ArrowReader` (`TableScan::to_arrow`) and
-  `BasicDeleteFileLoader`, plus optional `FormatModelRegistry` injection on
-  `TableBuilder` and `ArrowReaderBuilder`.
-- Format-agnostic encryption configuration covering both native Parquet Modular
-  Encryption (PME) and Avro AES-GCM Stream (AGS1) encryption.
+- Define the engine-independent traits, per-file options, registry, and content
+  writers in `iceberg::formats`.
+- Provide Arrow models for Parquet and Avro in separate integration crates.
+  Applications choose which models to register.
+- Share a registry from a catalog to its tables, scans, and delete loaders.
+  Allow a caller to supply a registry for an individual table, scan, or reader.
+- Support explicit format selection in the existing Arrow rolling writer API
+  through `iceberg::writer::file_writer::FormatFileWriterBuilder`.
+- Carry encryption settings to the format that implements them.
 
 ### 1.3 Non-Goals
 
-- **ORC, Vortex, and Lance implementations.** External or follow-up crates can
-  implement `FormatModel` and register with `FormatModelRegistry` without changes
-  to core orchestration.
-- **Puffin files.** Puffin stores table statistics and V3 deletion vectors rather
-  than tabular records and continues to use `iceberg::puffin`, matching Java.
-- **Runtime shared-library loading (`dlopen`).** Format composition happens via
-  Rust crates and explicit registration into `FormatModelRegistry`.
-- **Variant shredding inference.** `engine_schema` and writer property hooks are
-  included on the builders; automatic variant shredding analysis is deferred.
+- Implementing ORC, Vortex, or Lance. Additional crates can implement the same
+  traits for the file formats represented by `DataFileFormat`.
+- Changing the encoding of manifests, Puffin statistics, or V3 deletion
+  vectors. The scan still applies deletion vectors to the rows it reads.
+- Loading shared libraries at runtime, inferring variant shredding, or
+  automatically choosing a write format from table properties.
+- Generalizing `TableScan::to_arrow` to arbitrary engine types. Engines with
+  their own representations can use the file API directly.
 
 ---
 
 ## 2. High-Level Architecture
 
-The File Format API separates **storage format** (`DataFileFormat`: Parquet, Avro,
-ORC, ...) from **in-memory data representation** (`D`, with engine schema `S`).
-`FormatModelRegistry` indexes models by `(DataFileFormat, TypeId::of::<D>())` and
-verifies `TypeId::of::<S>()` on lookup, providing type-safe dynamic dispatch at
-file boundaries without `unsafe` code.
+A caller that knows the model can use its concrete builders directly. When a
+manifest determines the format at runtime, the caller can select a model
+through `FormatModelRegistry`. Both paths use the same typed builders.
+Each call to `build(&self, context)` borrows the builder and takes ownership
+of one file and its options.
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│        TableScan / ArrowReader / DeleteFileLoader / RollingFileWriter       │
-│                         or Direct Engine Integration                        │
-└──────────────────────────────────────┬──────────────────────────────────────┘
-                                       │
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                             FormatModelRegistry                             │
-│   Key: (DataFileFormat, TypeId of Data)                                     │
-│   - Scoped instances (FormatModelRegistry::new)                             │
-│   - Process-wide default (FormatModelRegistry::default_registry)            │
-└──────────────────┬───────────────────────────────────────┬──────────────────┘
-                   │ read_builder                          │ data_write_builder
-                   │                                       │ equality_delete_write_builder
-                   ▼                                       │ position_delete_write_builder
-┌──────────────────────────────────┐                       ▼
-│         ReadBuilder<D, S>        │     ┌────────────────────────────────────┐
-│  Wraps the format reader builder │     │  DataWriteBuilder<D, S>            │
-│  - split(start, length)          │     │  EqualityDeleteWriteBuilder<D, S>  │
-│  - project(SchemaRef)            │     │  PositionDeleteWriteBuilder<D, S>  │
-│  - engine_projection(S)          │     └─────────────────┬──────────────────┘
-│  - filter(BoundPredicate)        │                       │ delegates physical config
-│  - case_sensitive(bool)          │                       ▼
-│  - batch_size(usize)             │     ┌────────────────────────────────────┐
-│  - id_to_constant(...)           │     │       ModelWriteBuilder<D, S>      │
-│  - with_name_mapping(...)        │     │ Wraps the format writer builder    │
-│  - with_key_metadata(...)        │     │ - schema / engine_schema / content │
-│  - set / set_all                 │     │ - set / meta / overwrite           │
-└──────────────────┬───────────────┘     │ - key_metadata / encryption key    │
-                   │ build().await       └─────────────────┬──────────────────┘
-                   ▼                                       │ build().await
-        BoxBatchStream<D>                                  ▼
-   (BoxStream<'static, Result<D>>)              Box<dyn FileAppender<Data = D>>
-                                                           │ close().await
-                                                           ▼
-                                                DataFileBuilder -> DataFile
+```text
+FormatModelRegistry
+├── read_builder(format, input_file)
+│   └── ReadBuilder<D, S>
+│       └── model.open_reader(context)
+│           └── FileReaderBuilder::build → FileReader → schema and stream
+└── write_builder(format, output_file)
+    └── ModelWriteBuilder<D, S>
+        └── model.open_writer(context)
+            └── FormatWriteBuilder::build → FileAppender → DataFileBuilder
 ```
 
-The two integration crates supply these models.
+Here `D` is one record or batch and `S` is its engine schema. Both Arrow
+integrations use `arrow_array::RecordBatch` and `arrow_schema::SchemaRef`.
+A second engine can register its own data type for the same format.
+`iceberg::spec::SchemaRef` always denotes an Iceberg schema.
 
-| Format | Associated `Data` | Associated `Schema` | Implementation |
-| --- | --- | --- | --- |
-| `DataFileFormat::Parquet` | `arrow_array::RecordBatch` | `arrow_schema::SchemaRef` | `ParquetFormatModel` |
-| `DataFileFormat::Avro` | `arrow_array::RecordBatch` | `arrow_schema::SchemaRef` | `AvroFormatModel` |
+### 2.1 Registering Models
 
-Each `FormatModel` implementation declares its own `Data` and `Schema`. An engine
-can register a model for its own batch type alongside an Arrow model for the same
-file format. The following registry can be supplied to a table, a reader, or a
-rolling writer adapter.
+Registration takes a concrete model by value. The registry infers the data
+and schema types and shares the model internally. This example configures
+a memory catalog whose tables use the two Arrow integrations.
 
 ```rust
-use std::sync::Arc;
 use iceberg::formats::FormatModelRegistry;
+use iceberg::memory::MemoryCatalogBuilder;
+use iceberg::{CatalogBuilder, Result};
 use iceberg_format_avro::AvroFormatModel;
 use iceberg_format_parquet::ParquetFormatModel;
 
-let registry = FormatModelRegistry::new();
-registry.register(Arc::new(ParquetFormatModel::new()))?;
-registry.register(Arc::new(AvroFormatModel::new()))?;
+fn catalog_builder() -> Result<MemoryCatalogBuilder> {
+    let registry = FormatModelRegistry::new();
+    registry.register(ParquetFormatModel)?;
+    registry.register(AvroFormatModel)?;
+    Ok(MemoryCatalogBuilder::default().with_format_model_registry(registry))
+}
 ```
+
+### 2.2 Using a Table's Registry
+
+The caller chooses the format for each file. The example writes one batch to
+an unpartitioned data file, then opens that file using the format recorded in
+its `DataFile`. The reader can report its output schema before the first poll,
+including when the file has no rows.
+
+```rust
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef as ArrowSchemaRef;
+use iceberg::Result;
+use iceberg::formats::BoxFileReader;
+use iceberg::spec::DataFileFormat;
+use iceberg::table::Table;
+
+async fn write_and_open(
+    table: &Table,
+    format: DataFileFormat,
+    path: &str,
+    batch: &RecordBatch,
+) -> Result<BoxFileReader<RecordBatch, ArrowSchemaRef>> {
+    let registry = table.format_model_registry();
+    let output = table.file_io().new_output(path)?;
+    let mut writer = registry
+        .data_write_builder::<RecordBatch, ArrowSchemaRef>(format, output)?
+        .schema(table.current_schema_ref())
+        .build()
+        .await?;
+    writer.write(batch).await?;
+    let file = writer.close().await?;
+
+    let input = table.file_io().new_input(file.file_path())?;
+    registry
+        .read_builder::<RecordBatch, ArrowSchemaRef>(file.file_format(), input)?
+        .project(table.current_schema_ref())
+        .build()
+        .await
+}
+```
+
+Closing a content writer returns the metadata needed for a commit. The caller
+decides when to add the file to a snapshot. A direct read of the file bypasses
+table-level filtering and delete application.
 
 ---
 
@@ -163,487 +163,571 @@ registry.register(Arc::new(AvroFormatModel::new()))?;
 
 ### 3.1 Module Layout
 
-```
+The core crate defines the contracts. Each integration crate depends on
+`iceberg` and exports its model, reader builder, writer builder, and appender
+from its crate root. The core crate has no dependency on either integration.
+
+```text
 crates/
-├── iceberg/src/formats/
-│   ├── mod.rs       # Public exports
-│   ├── model.rs     # FormatModel
-│   ├── read.rs      # FormatReadBuilder and ReadBuilder
-│   ├── write.rs     # FileAppender, FormatWriteBuilder and content writers
-│   ├── registry.rs  # FormatModelRegistry
-│   └── arrow.rs     # Shared Arrow projection and coercion helpers
+├── iceberg/src/
+│   ├── formats/
+│   │   ├── mod.rs                  public exports, including formats::dynamic
+│   │   ├── model.rs                FormatModel and DynFormatModel
+│   │   ├── registry.rs             FormatModelRegistry and lookup key
+│   │   ├── test_utils.rs           shared fixtures for non-Arrow models
+│   │   ├── read.rs                 readers, read context, and builders
+│   │   └── write/
+│   │       ├── mod.rs              appenders, write context, and shared builders
+│   │       ├── data.rs
+│   │       ├── equality_delete.rs
+│   │       └── position_delete.rs
+│   ├── arrow/format.rs             ArrowBatchReader and Arrow conversions
+│   └── writer/file_writer/format_writer.rs
 ├── integrations/format/
-│   ├── parquet/src/lib.rs   # iceberg-format-parquet
-│   └── avro/src/lib.rs      # iceberg-format-avro
+│   ├── parquet/src/
+│   │   ├── lib.rs
+│   │   ├── read.rs
+│   │   └── write.rs
+│   └── avro/src/
+│       ├── lib.rs
+│       ├── ocf.rs                  container headers and split boundaries
+│       ├── read/
+│       │   ├── mod.rs              reader
+│       │   └── rehydrate.rs        Iceberg field IDs and logical types
+│       └── write/
+│           ├── mod.rs              writer and appender
+│           └── convert.rs          Avro type conversion
 └── integration_tests/tests/file_formats.rs
 ```
 
 ### 3.2 `FormatModel`
 
+The model fixes the types of its data, schema, and two reusable builders.
+An engine that needs no separate schema representation can use `()` for
+`Schema`. The signatures below omit imports and use `iceberg::Result`.
+
 ```rust
 pub trait FormatModel: Debug + Send + Sync + 'static {
-    /// In-memory record or batch type.
     type Data: Send + 'static;
-    /// Engine schema for the in-memory data.
     type Schema: Send + Sync + 'static;
+    type ReaderBuilder: FileReaderBuilder<Data = Self::Data, Schema = Self::Schema>;
+    type WriterBuilder: FormatWriteBuilder<Data = Self::Data, Schema = Self::Schema>;
 
-    /// Physical file format read and written by this model.
     fn format(&self) -> DataFileFormat;
 
-    /// Allows table scans to use Iceberg's native scan path for this model's format.
-    fn supports_native_scan(&self) -> bool {
-        false
-    }
+    fn read_builder(&self) -> Self::ReaderBuilder;
 
-    /// Creates a reader builder for `input_file`.
-    fn read_builder(&self, input_file: InputFile) -> ReadBuilder<Self::Data, Self::Schema>;
-
-    /// Creates a physical writer builder for `output_file`.
-    fn write_builder(
-        &self,
-        output_file: OutputFile,
-    ) -> ModelWriteBuilder<Self::Data, Self::Schema>;
+    fn write_builder(&self) -> Self::WriterBuilder;
 }
 ```
 
-A model can use `()` for its engine schema. The registry derives its type
-identifiers from the model's associated types.
-For an Arrow model, the trait object is
-`dyn FormatModel<Data = RecordBatch, Schema = ArrowSchemaRef>`. The concrete
-fluent builders and the registry's lookup methods remain generic over the
-caller's data and schema types.
+The model's `read_builder()` and `write_builder()` take no file argument.
+For example, an engine can call `model.read_builder()` once and use that
+builder to open several files with independent projections.
 
-### 3.3 Separating Builder Wrapper Structs from Implementor Traits
+### 3.3 Per-File Contexts
 
-Directly exposing `Box<dyn FormatReadBuilder<Data = D, Schema = S>>` to callers has two drawbacks in
-Rust:
+`ReaderBuilderContext::new(input_file)` and
+`WriterBuilderContext::new(output_file)` initialize the required file and
+supply defaults for every option. Both structs are `#[non_exhaustive]`.
+Their public fields let callers set options directly and let implementors
+move owned values out with a destructuring pattern ending in `..`. New
+options can be added with defaults without changing the builder traits.
 
-1. Generic convenience methods such as `set(impl Into<String>, impl Into<String>)`
-   and `set_all(impl IntoIterator<...>)` are not dyn-compatible.
-2. Consuming receiver methods (`self: Box<Self> -> Box<dyn Trait>`) cannot provide
-   default trait implementations without requiring `Self: Sized`, which would make
-   adding new optional builder settings in minor releases a breaking change for
-   external `FormatModel` implementors.
-
-To avoid both issues, each builder is split into:
-
-- A dyn-compatible implementor trait (`FormatReadBuilder`,
-  `FormatWriteBuilder`) using `&mut self` configuration methods (allowing
-  non-breaking default methods in future releases) and `self: Box<Self>` only on
-  `async fn build`.
-- A concrete, consuming fluent struct (`ReadBuilder<D, S>`,
-  `ModelWriteBuilder<D, S>`) wrapping the corresponding trait object with its
-  associated types fixed for the caller.
-
-### 3.4 Read Path: `FormatReadBuilder` and `ReadBuilder<D, S>`
+For example, a caller that knows it is reading Avro can open a typed reader
+directly. This read uses the file schema and requests batches of 1,024 rows.
 
 ```rust
-pub type BoxBatchStream<D> = BoxStream<'static, Result<D>>;
+use iceberg::Result;
+use iceberg::arrow::ArrowBatchReader;
+use iceberg::formats::{FileReaderBuilder, FormatModel, ReaderBuilderContext};
+use iceberg::io::InputFile;
+use iceberg_format_avro::AvroFormatModel;
 
-#[async_trait]
-pub trait FormatReadBuilder: Send {
-    /// In-memory record or batch type.
+async fn open_avro(input: InputFile) -> Result<ArrowBatchReader> {
+    let builder = AvroFormatModel.read_builder();
+    let mut context = ReaderBuilderContext::new(input);
+    context.batch_size = Some(1024);
+    builder.build(context).await
+}
+```
+
+Registry callers configure a file through `ReadBuilder<D, S>` or
+`ModelWriteBuilder<D, S>`. Each setter takes ownership of the fluent builder,
+updates its context, and returns the builder for chaining. Calling
+`build().await` moves the context into the model. Keeping convenience
+methods on these structs lets `set_all` accept generic iterators. Format
+authors implement a single `build` method on each typed builder.
+
+### 3.4 Readers
+
+```rust
+pub trait FileReader: Stream<Item = Result<Self::Data>> + Send + 'static {
     type Data: Send + 'static;
-    /// Engine schema for the in-memory data.
     type Schema: Send + Sync + 'static;
 
-    /// Restricts the read to the byte range `[start, start + length)`.
-    fn split(&mut self, start: u64, length: u64);
-
-    /// Sets the projected Iceberg schema.
-    fn project(&mut self, schema: SchemaRef);
-
-    /// Sets the engine's projected schema representation.
-    fn engine_projection(&mut self, schema: Self::Schema);
-
-    /// Sets whether column matching and pushed-down filters are case-sensitive.
-    fn case_sensitive(&mut self, _case_sensitive: bool) {}
-
-    /// Pushes down a bound filter predicate on a best-effort basis.
-    ///
-    /// Readers may return unfiltered or partially filtered batches; callers that
-    /// require exact filtering must apply residual predicates themselves.
-    fn filter(&mut self, _predicate: BoundPredicate) {}
-
-    /// Sets a format-specific reader property. Unknown keys are ignored.
-    fn set(&mut self, _key: String, _value: String) {}
-
-    /// Sets the target number of records per output batch.
-    fn batch_size(&mut self, _batch_size: usize) {}
-
-    /// Supplies metadata-derived constant values keyed by Iceberg field ID.
-    fn id_to_constant(&mut self, constants: HashMap<i32, Literal>);
-
-    /// Sets the external-to-Iceberg field ID mapping for files lacking embedded field IDs.
-    fn name_mapping(&mut self, name_mapping: Arc<NameMapping>);
-
-    /// Sets encoded `StandardKeyMetadata` for decryption.
-    fn key_metadata(&mut self, key_metadata: Vec<u8>);
-
-    /// Opens the file and returns the output stream.
-    async fn build(self: Box<Self>) -> Result<BoxBatchStream<Self::Data>>;
+    fn schema(&self) -> &Self::Schema;
 }
 ```
 
-`ReadBuilder<D, S>` wraps `Box<dyn FormatReadBuilder<Data = D, Schema = S>>` and exposes consuming
-fluent methods (`split`, `project`, `engine_projection`, `case_sensitive`,
-`filter`, `set`, `set_all`, `batch_size`, `id_to_constant`, `with_constant`,
-`with_name_mapping`, `with_key_metadata`, and `async fn build(self)`).
+```rust
+pub trait FileReaderBuilder: Send + Sync + 'static {
+    type Data: Send + 'static;
+    type Schema: Send + Sync + 'static;
+    type Reader: FileReader<Data = Self::Data, Schema = Self::Schema>;
 
-### 3.5 Write Path: `FileAppender`, `FormatWriteBuilder`, and `ModelWriteBuilder<D, S>`
+    fn build(
+        &self,
+        context: ReaderBuilderContext<Self::Schema>,
+    ) -> impl Future<Output = Result<Self::Reader>> + Send;
+}
+```
 
-`FileAppender` is the format-level single-file writer analogous to Java's
-`org.apache.iceberg.io.FileAppender<D>`:
+`FileReader::schema()` describes the records or batches the stream yields.
+A reader determines that schema when opening the file, before decoding any
+data rows. The future returned by `build` reports errors opening the file.
+The stream yields decoding errors as `Err` items.
 
 ```rust
-#[async_trait]
+#[non_exhaustive]
+pub struct ReaderBuilderContext<S> {
+    pub input_file: InputFile,
+    pub split: Option<(u64, u64)>,
+    pub projected_schema: Option<SchemaRef>,
+    pub engine_projection: Option<S>,
+    pub case_sensitive: bool,
+    pub filter: Option<BoundPredicate>,
+    pub properties: HashMap<String, String>,
+    pub batch_size: Option<usize>,
+    pub id_to_constant: HashMap<i32, Literal>,
+    pub name_mapping: Option<Arc<NameMapping>>,
+    pub key_metadata: Option<SensitiveBytes>,
+}
+```
+
+By default the reader opens the full file, requests case-sensitive matching,
+and lets the format choose a batch size. Callers can override those defaults
+with `split`, `case_sensitive`, and `batch_size`.
+
+- `project` supplies an Iceberg schema for field selection and evolution.
+  Omitting it reads the file schema. The equality-delete loader uses that
+  behavior to evolve only the equality columns.
+- `engine_projection` optionally selects the engine representation of the
+  projected data. For example, an Arrow caller can request a wider integer
+  representation. `schema()` reports the resulting engine schema.
+- `split(start, length)` selects the format's read units for the byte range
+  `[start, start + length)`. Row positions remain relative to the whole file.
+- `id_to_constant` supplies values by Iceberg field ID. `with_name_mapping`
+  supplies a mapping for files without embedded IDs.
+- `filter` is a pushdown hint. A caller that requires exact results must
+  apply the residual predicate. `TableScan::to_arrow` handles this for scans.
+- `with_key_metadata` stores encoded key metadata in `SensitiveBytes`.
+
+### 3.5 Appenders and Writer Builders
+
+```rust
 pub trait FileAppender: Send + 'static {
-    /// In-memory record or batch accepted by this appender.
     type Data: Send + 'static;
 
-    /// Appends a batch or record to the open file.
-    async fn write(&mut self, data: &Self::Data) -> Result<()>;
+    fn write(&mut self, data: &Self::Data) -> impl Future<Output = Result<()>> + Send;
 
-    /// Number of rows written to this file so far.
     fn current_row_num(&self) -> usize;
 
-    /// Bytes buffered or flushed for this file so far.
     fn current_written_size(&self) -> usize;
 
-    /// Flushes and closes the file, returning its physical metadata and statistics.
-    async fn close(self: Box<Self>) -> Result<DataFileBuilder>;
+    fn close(self) -> impl Future<Output = Result<DataFileBuilder>> + Send;
 }
 ```
 
-Consuming `self: Box<Self>` in `close` enforces single-close semantics at compile
-time rather than through runtime state checks.
+```rust
+pub trait FormatWriteBuilder: Send + Sync + 'static {
+    type Data: Send + 'static;
+    type Schema: Send + Sync + 'static;
+    type Writer: FileAppender<Data = Self::Data>;
+
+    fn build(
+        &self,
+        context: WriterBuilderContext<Self::Schema>,
+    ) -> impl Future<Output = Result<Self::Writer>> + Send;
+}
+```
+
+The appender writes one physical file. Its counters report rows and bytes
+buffered or written so far. `close(self)` consumes the appender, flushes the
+file, and returns a `DataFileBuilder` with physical metadata and statistics.
+The content writer supplies the remaining Iceberg metadata.
 
 ```rust
-#[async_trait]
-pub trait FormatWriteBuilder: Send {
-    /// In-memory record or batch type.
+#[non_exhaustive]
+pub struct WriterBuilderContext<S> {
+    pub output_file: OutputFile,
+    pub schema: Option<SchemaRef>,
+    pub engine_schema: Option<S>,
+    pub content: DataContentType,
+    pub properties: HashMap<String, String>,
+    pub metadata: HashMap<String, String>,
+    pub overwrite: bool,
+    pub key_metadata: Option<StandardKeyMetadata>,
+    pub encryption_key: Option<SecureKey>,
+    pub aad_prefix: Option<Box<[u8]>>,
+}
+```
+
+The default content is `DataContentType::Data`. Overwrite is disabled and all
+maps are empty. `schema` describes the file and `engine_schema` describes
+incoming values. The Arrow models require an Iceberg schema for data and
+equality deletes. Position deletes use a fixed schema.
+
+`ModelWriteBuilder` distinguishes writer properties (`set`, `set_all`) from
+entries stored in the file (`meta`, `meta_all`). Both integrations check the
+target before writing and return `PreconditionFailed` if it already exists
+unless the caller selected `overwrite()`.
+
+### 3.6 Content Writers
+
+A content writer wraps `ModelWriteBuilder<D, S>` and returns a complete
+`DataFile` from `close().await`. Each builder exposes the options valid for
+its content type. The same model registration handles all three.
+
+| Registry method | Builder | Output |
+| --- | --- | --- |
+| `data_write_builder` | `DataWriteBuilder<D, S>` | `DataWriter<D>` |
+| `equality_delete_write_builder` | `EqualityDeleteWriteBuilder<D, S>` | `EqualityDeleteWriter<D>` |
+| `position_delete_write_builder` | `PositionDeleteWriteBuilder<D, S>` | `PositionDeleteWriter<D>` |
+
+All three builders validate partition metadata. A partitioned spec requires
+a tuple with one value per partition field. With no spec or partition, the
+writer uses the default spec ID and an empty tuple.
+
+- **Data files** require a schema and may record a sort order.
+- **Equality deletes** require a schema and a nonempty list of distinct
+  equality field IDs. Each ID must name a primitive field outside lists and
+  maps. Floating-point fields are ineligible. The writer sets the
+  `delete-type` and `delete-field-ids` metadata entries, records `equality_ids`
+  in the `DataFile`, and accepts an optional sort order.
+- **Position deletes** use `position_delete_schema()`, with `file_path`
+  (field ID 2147483546) and `pos` (field ID 2147483545). The builder sets
+  `delete-type` to `position` and exposes no schema, equality ID, or sort
+  order setters. If the exact lower and upper bounds of `file_path` identify
+  one path, the writer sets `referenced_data_file` to that path.
+
+### 3.7 Registry Lookup and Dynamic Dispatch
+
+`FormatModelRegistry::new()` creates an empty registry. Clones share the same
+entries through an `Arc<RwLock<...>>`. Independently constructed registries
+are isolated. A caller can deliberately share one registry across catalogs
+by passing clones to their builders.
+
+`register<F: FormatModel>(&self, model: F) -> Result<()>` derives a private
+`FormatModelKey` from two fields.
+
+| Field | Meaning |
+| --- | --- |
+| `file_format: DataFileFormat` | Physical format reported by `model.format()` |
+| `data_type_id: TypeId` | Rust type identity of `F::Data` |
+
+The entry stores the data and schema type IDs and a type-erased shared model.
+Each key admits exactly one schema type. Registering a second model for that
+key returns `ErrorKind::DataInvalid`, even if it uses a different schema type.
+
+`model::<D, S>(format)` looks up the key for `D`, checks the stored schema
+type against `TypeId::of::<S>()`, and downcasts the stored value to a
+`DynFormatModelRef<D, S>`. A missing entry returns
+`ErrorKind::FeatureUnsupported`. A mismatched schema returns
+`ErrorKind::DataInvalid`. The registry clones the shared handle before any
+file I/O, so it never holds a registry lock across an await.
+
+The `iceberg::formats::dynamic` module exposes the two object-safe adapters
+and the shared model alias. Blanket implementations adapt every
+`FormatModel` and `FileAppender`. Format authors implement only the typed
+traits.
+
+```rust
+pub trait DynFormatModel: Debug + Send + Sync + 'static {
     type Data: Send + 'static;
-    /// Engine schema for the in-memory data.
     type Schema: Send + Sync + 'static;
 
-    /// Sets the Iceberg schema of the file to write.
-    fn schema(&mut self, schema: SchemaRef);
+    fn format(&self) -> DataFileFormat;
+    fn open_reader(
+        &self,
+        context: ReaderBuilderContext<Self::Schema>,
+    ) -> BoxFuture<'_, Result<BoxFileReader<Self::Data, Self::Schema>>>;
 
-    /// Sets the engine-specific schema representation accepted by the writer.
-    fn engine_schema(&mut self, schema: Self::Schema);
-
-    /// Sets the target Iceberg file content type.
-    fn content(&mut self, content: DataContentType);
-
-    /// Sets a format-specific writer configuration property. Unknown keys are ignored.
-    fn set(&mut self, _key: String, _value: String) {}
-
-    /// Sets a key-value entry in the created file's metadata header or footer.
-    fn meta(&mut self, _key: String, _value: String) {}
-
-    /// Allows overwriting the target file if it already exists.
-    fn overwrite(&mut self);
-
-    /// Sets [`StandardKeyMetadata`] for encrypting the file.
-    fn key_metadata(&mut self, key_metadata: StandardKeyMetadata);
-
-    /// Sets the Data Encryption Key used to encrypt the file.
-    fn file_encryption_key(&mut self, encryption_key: SecureKey);
-
-    /// Sets the AAD prefix used when encrypting the file.
-    fn aad_prefix(&mut self, aad_prefix: Box<[u8]>);
-
-    /// Validates configuration and opens a [`FileAppender`].
-    async fn build(self: Box<Self>) -> Result<Box<dyn FileAppender<Data = Self::Data>>>;
+    fn open_writer(
+        &self,
+        context: WriterBuilderContext<Self::Schema>,
+    ) -> BoxFuture<'_, Result<Box<dyn DynFileAppender<Data = Self::Data>>>>;
 }
+
+pub type DynFormatModelRef<D, S> = Arc<dyn DynFormatModel<Data = D, Schema = S>>;
 ```
-
-### 3.6 Content Writers: `DataWriter`, `EqualityDeleteWriter`, `PositionDeleteWriter`
-
-On top of `ModelWriteBuilder<D, S>`, `FormatModelRegistry` provides three typed
-content writer builders corresponding to Java's
-`FormatModelRegistry.{dataWriteBuilder, equalityDeleteWriteBuilder, positionDeleteWriteBuilder}`:
-
-1. **`DataWriteBuilder<D, S>` -> `DataWriter<D>`**
-   - Configures `DataContentType::Data`, requires `schema`, validates `spec` and
-     `partition` compatibility (requiring a partition `Struct` when `spec` is
-     partitioned), optionally records `sort_order_id`, and finalizes `DataFile` on
-     `close(self) -> Result<DataFile>`.
-2. **`EqualityDeleteWriteBuilder<D, S>` -> `EqualityDeleteWriter<D>`**
-   - Configures `DataContentType::EqualityDeletes`, requires `schema` and
-     non-empty, non-duplicate `equality_field_ids` present in `schema`, writes
-     `"delete-type" = "equality"` and `"delete-field-ids"` into file metadata, and
-     finalizes `DataFile` with `equality_ids` on `close(self) -> Result<DataFile>`.
-3. **`PositionDeleteWriteBuilder<D, S>` -> `PositionDeleteWriter<D>`**
-   - Configures `DataContentType::PositionDeletes` with the canonical
-     `position_delete_schema()` (`file_path`: field ID `2147483546`, `pos`: field
-     ID `2147483545`) and `"delete-type" = "position"`.
-   - Does not expose `schema()`, `equality_field_ids()`, or `sort_order()` methods,
-     turning Java's runtime `UnsupportedOperationException` / `IllegalStateException`
-     checks into compile-time guarantees and keeping `sort_order_id = None` as
-     required by the Iceberg spec.
-   - Reuses the same `FormatModel` registration rather than requiring a
-     separate `PositionDelete<D>` wrapper model in the registry.
-
-### 3.7 `FormatModelRegistry`
-
-`FormatModelRegistry` supports both isolated instances (for per-table injection and
-hermetic unit tests) and a process-wide default. Both start empty. Applications
-may register models on the shared registry at startup or pass a scoped registry
-to `TableBuilder::format_model_registry`.
 
 ```rust
-#[derive(Clone, Debug, Default)]
-pub struct FormatModelRegistry {
-    models: Arc<RwLock<HashMap<(DataFileFormat, TypeId), RegisteredModel>>>,
-}
+pub trait DynFileAppender: Send + 'static {
+    type Data: Send + 'static;
 
-impl FormatModelRegistry {
-    /// Creates an empty registry with no registered models.
-    pub fn new() -> Self;
-
-    /// Returns the process-wide default registry.
-    pub fn default_registry() -> &'static Self;
-
-    /// Registers a `FormatModel`. Fails with `ErrorKind::DataInvalid` if a
-    /// model is already registered for `(model.format(), TypeId::of::<D>())`.
-    pub fn register<D, S>(&self, model: Arc<dyn FormatModel<Data = D, Schema = S>>) -> Result<()>
-    where
-        D: Send + 'static,
-        S: Send + Sync + 'static;
-
-    /// Looks up the `FormatModel` for `format`.
-    pub fn model<D, S>(&self, format: DataFileFormat) -> Result<Arc<dyn FormatModel<Data = D, Schema = S>>>
-    where
-        D: Send + 'static,
-        S: Send + Sync + 'static;
-
-    pub fn read_builder<D, S>(
-        &self,
-        format: DataFileFormat,
-        input_file: InputFile,
-    ) -> Result<ReadBuilder<D, S>>
-    where
-        D: Send + 'static,
-        S: Send + Sync + 'static;
-
-    pub fn write_builder<D, S>(
-        &self,
-        format: DataFileFormat,
-        output_file: OutputFile,
-    ) -> Result<ModelWriteBuilder<D, S>>
-    where
-        D: Send + 'static,
-        S: Send + Sync + 'static;
-
-    pub fn data_write_builder<D, S>(
-        &self,
-        format: DataFileFormat,
-        output_file: OutputFile,
-    ) -> Result<DataWriteBuilder<D, S>>
-    where
-        D: Send + 'static,
-        S: Send + Sync + 'static;
-
-    pub fn equality_delete_write_builder<D, S>(
-        &self,
-        format: DataFileFormat,
-        output_file: OutputFile,
-    ) -> Result<EqualityDeleteWriteBuilder<D, S>>
-    where
-        D: Send + 'static,
-        S: Send + Sync + 'static;
-
-    pub fn position_delete_write_builder<D, S>(
-        &self,
-        format: DataFileFormat,
-        output_file: OutputFile,
-    ) -> Result<PositionDeleteWriteBuilder<D, S>>
-    where
-        D: Send + 'static,
-        S: Send + Sync + 'static;
+    fn write<'a>(&'a mut self, data: &'a Self::Data) -> BoxFuture<'a, Result<()>>;
+    fn current_row_num(&self) -> usize;
+    fn current_written_size(&self) -> usize;
+    fn close(self: Box<Self>) -> BoxFuture<'static, Result<DataFileBuilder>>;
 }
 ```
+
+The registry performs one lookup when creating a fluent builder. Each
+builder holds a `DynFormatModelRef<D, S>` and calls the corresponding
+method on that model. The model uses its concrete builder internally.
+
+| Registry call | Operation on the shared model | Success value of `build().await` |
+| --- | --- | --- |
+| `read_builder::<D, S>(format, input_file)` | `open_reader` | `BoxFileReader<D, S>` |
+| `write_builder::<D, S>(format, output_file)` | `open_writer` | `Box<dyn DynFileAppender<Data = D>>` |
+
+The reader already has an object-safe interface. Its boxed form preserves
+both the stream and `schema()`.
+
+```rust
+pub type BoxFileReader<D, S> = Pin<Box<dyn FileReader<Data = D, Schema = S, Item = Result<D>>>>;
+```
+
+`BoxBatchStream<D>` remains available for consumers that need only a stream
+of `Result<D>`. On the write side, the typed appender returns
+implementation-specific futures and consumes itself on close.
+`DynFileAppender` boxes those futures and accepts `self: Box<Self>` on
+close, preserving single ownership after type erasure.
 
 ---
 
 ## 4. Format Integration Crates
 
+Both Arrow models return `iceberg::arrow::ArrowBatchReader`. At open time,
+the reader prepares a `RecordBatchTransformer` from the decoded schema,
+including any virtual columns. That plan handles field reordering, type
+promotion, missing columns, initial defaults, and constants. The reader then
+applies the optional engine projection. The same plan determines the
+schema for empty files and splits.
+
+Both writers convert incoming Arrow batches to the requested file schema,
+validate position-delete batches, and give delete-specific properties
+precedence over the corresponding data-file properties.
+
 ### 4.1 `ParquetFormatModel`
 
-`iceberg_format_parquet::ParquetFormatModel` implements `FormatModel` with
-`type Data = RecordBatch` and `type Schema = ArrowSchemaRef` for
-`DataFileFormat::Parquet`:
+`iceberg_format_parquet::ParquetFormatModel` supplies `ParquetReadBuilder`
+and `ParquetWriteBuilder` for `DataFileFormat::Parquet`.
 
-- **Reading:** Opens the file via `ArrowFileReader`, resolves field IDs from
-  embedded `PARQUET:field_id` metadata, `NameMapping`, or positional fallback,
-  applies byte-range row-group splitting (`split`), row-group statistics / bloom
-  filter / page-index pruning and Arrow `RowFilter` pushdown (`filter`),
-  synthesizes `_pos` when projected, transforms batches via
-  `RecordBatchTransformerBuilder` (type promotion, schema evolution defaults,
-  column reordering, `id_to_constant`), casts to `engine_projection` when supplied,
-  and decrypts PME-encrypted files from `StandardKeyMetadata`.
-- **Writing:** Configures `ParquetWriter` from `write.parquet.*` properties passed
-  via `set` / `set_all`, embeds custom footer key-value pairs passed via `meta` /
-  `meta_all`, enforces `overwrite` preconditions before opening the output stream,
-  disables string statistics truncation on position delete `file_path` columns so
-  exact bounds survive, validates position-delete batch shapes when writing
-  `PositionDeletes`, and configures PME `FileEncryptionProperties` when encryption
-  key material is supplied.
+- The reader uses embedded field IDs, a name mapping, or positional fallback.
+  It selects row groups by byte range, projects physical columns, and requests
+  the virtual row number when needed for `_pos`. With a projection and a
+  predicate it can use row-group statistics, page-index selection, and an
+  Arrow `RowFilter`.
+- `ParquetFileAppender` delegates to `ParquetWriter`. It uses
+  `write.parquet.*` settings and the supported `write.delete.parquet.*`
+  overrides, and stores custom entries in the footer. For position deletes
+  it preserves exact `file_path` bounds by disabling statistics truncation.
 
 ### 4.2 `AvroFormatModel`
 
-`iceberg_format_avro::AvroFormatModel` implements `FormatModel` with
-`type Data = RecordBatch` and `type Schema = ArrowSchemaRef` for
-`DataFileFormat::Avro` on top of `arrow-avro` and `iceberg`'s Avro schema
-utilities:
+`iceberg_format_avro::AvroFormatModel` supplies `AvroReadBuilder` and
+`AvroWriteBuilder` for `DataFileFormat::Avro`. It uses `arrow-avro` for
+Object Container Files (OCF).
 
-- **Reading:**
-  - Reads the `InputFile` (or transparently decrypts AGS1 AES-GCM streams via
-    `EncryptedInputFile` when `key_metadata` is provided).
-  - Parses the Avro Object Container File (OCF) header and extracts `avro.schema`
-    JSON, preserving Iceberg `field-id`, `element-id`, `key-id`, `value-id`, and
-    `logicalType: map` attributes.
-  - When `split(start, length)` is configured, scans OCF block headers using the
-    16-byte sync marker without decompressing skipped blocks, retaining only blocks
-    whose sync offset lies in `[first_sync >= start, start + length)` and tracking
-    the skipped row count so `_pos` reflects exact file-global row positions
-    (matching Java's `AvroRangeIterator` and `AvroIO.findStartingRowPos`).
-  - Resolves missing field IDs via `NameMapping` or name/positional fallback,
-    converts array-backed non-string maps back to Arrow `MapArray`, applies
-    `RecordBatchTransformerBuilder` (projection, type promotion, schema evolution
-    defaults, `id_to_constant`, `_pos`), and casts to `engine_projection` when set.
-  - Accepts `filter` and `case_sensitive` as best-effort hints per the
-    `ReadBuilder` contract.
-- **Writing:**
-  - Converts the Iceberg `Schema` via `schema_to_avro_schema` so all nested field
-    IDs, logical types (`date`, `time-micros`, `timestamp-micros`,
-    `timestamp-nanos`, `uuid` fixed-16, `decimal` fixed-N), and non-string
-    array-backed maps conform to the Iceberg Avro spec.
-  - Writes OCF files via `arrow-avro`'s `WriterBuilder` using a custom
-    `AvroFormat` header writer that records `avro.schema`, `avro.codec`
-    (`write.avro.compression-codec`, or `write.delete.avro.compression-codec` for
-    delete files; default `gzip`/`deflate`, plus `snappy`, `zstd`, and
-    `uncompressed`), `iceberg.schema`, and any `.meta()` entries (`delete-type`,
-    `delete-field-ids`, caller metadata).
-  - Enforces `overwrite` checks prior to writing.
-  - When encryption material is provided, streams the OCF output through
-    `EncryptedOutputFile` (AGS1), stamps the final ciphertext length onto
-    `StandardKeyMetadata::with_file_length` for truncation protection, and omits
-    `column_sizes` on `DataFileBuilder` as required by the spec for row-oriented
-    formats.
+- The reader loads the file into memory and parses the OCF header. For a
+  split it selects blocks whose preceding sync marker starts in the
+  requested range. Counting skipped rows keeps `_pos` relative to the file
+  without decompressing the skipped blocks.
+- The reader restores nested Iceberg field IDs and logical types from
+  `avro.schema`, converts array-backed maps with non-string keys to Arrow
+  maps, and applies a name mapping or positional fallback when IDs are
+  absent. The scan evaluates residual predicates.
+- The writer records the Avro and Iceberg schemas, codec, and custom entries
+  in the header. It preserves timestamp semantics with `adjust-to-utc` and
+  converts maps with non-string keys to arrays of key-value records.
+  `write.delete.avro.compression-codec` overrides
+  `write.avro.compression-codec` for deletes. The default is deflate.
+- `AvroFileAppender` buffers the OCF bytes until close. It tracks bounds for
+  position-delete paths and omits per-column sizes. The current read and
+  write paths therefore require memory proportional to the file size.
 
 ---
 
-## 5. Integration with Scan, Delete Loading, Table, and Rolling Writers
+## 5. Catalogs, Scans, and Rolling Writers
 
-1. **`Table` and `ArrowReaderBuilder`:**
-   - `TableBuilder::format_model_registry(FormatModelRegistry)` and
-     `ArrowReaderBuilder::with_format_model_registry(FormatModelRegistry)` allow
-     callers to supply a custom registry, defaulting to
-     `FormatModelRegistry::default_registry().clone()`.
-2. **`ArrowReader` (`TableScan::to_arrow`):**
-   - Parquet data and delete scans use the native reader when the registry has
-     no Arrow model for Parquet or the model opts in through `supports_native_scan`.
-     The Parquet integration opts in to preserve footer prefetch, range coalescing,
-     bloom and page-index pruning, and row lineage. Other registered models use
-     their own read builder. Looking up an unregistered format for a direct file
-     read or write returns `ErrorKind::FeatureUnsupported`.
-   - Because `ReadBuilder::filter` is best-effort, `FileScanTaskReader` evaluates
-     residual scan and equality-delete `BoundPredicate`s on the resulting
-     `RecordBatch` stream using Arrow kernels, applies positional delete / deletion
-     vector masks by `_pos`, and synthesizes V3 row-lineage columns (`_row_id`,
-     `_last_updated_sequence_number`).
-3. **`BasicDeleteFileLoader`:**
-   - Dispatches delete file reads through `FormatModelRegistry` based on
-     `FileScanTaskDeleteFile::file_format()`, enabling both Parquet and Avro
-     position-delete and equality-delete files during merge-on-read scans.
-4. **`FormatFileWriterBuilder` (`writer::file_writer::FileWriterBuilder`):**
-   - Adapts `FormatModelRegistry` + `(DataFileFormat, SchemaRef)` to the existing
-     `writer::file_writer::FileWriterBuilder` trait, allowing
-     `RollingFileWriterBuilder`, `DataFileWriterBuilder`,
-     `EqualityDeleteFileWriterBuilder`, `PositionDeleteFileWriterBuilder`,
-     `FanoutWriter`, and `ClusteredWriter` to write any registered format.
+### 5.1 Registry Ownership
+
+A catalog builder starts with its own empty registry.
+`CatalogBuilder::with_format_model_registry` supplies an explicit one.
+`CatalogLoader` forwards this option through `BoxedCatalogBuilder`. The
+memory, REST, Glue, HMS, SQL, and S3 Tables catalogs pass a clone to the
+tables they create, register, or load. A registration made through
+`Table::format_model_registry()` is visible to other tables sharing that
+registry, including tables loaded later.
+
+A standalone `TableBuilder` starts with an empty registry and accepts
+`format_model_registry(registry)`. Both `Table::scan()` and
+`Table::reader_builder()` inherit the table's registry.
+`TableScanBuilder::with_format_model_registry` and
+`ArrowReaderBuilder::with_format_model_registry` allow local overrides.
+The selected registry is also passed to the delete loader. A standalone
+`ArrowReaderBuilder` starts with an empty registry.
+
+### 5.2 Dispatch and Fallback
+
+An Arrow scan resolves each data and delete file independently using its
+manifest format and the Arrow data and schema types. The following rules
+apply equally to data and delete files.
+
+| Lookup result | Arrow scan | Direct registry read or write |
+| --- | --- | --- |
+| Matching model | Use the registered model, including for Parquet | Use the registered model |
+| No matching data type for Parquet | Use the built-in Parquet reader | `FeatureUnsupported` |
+| No matching data type for another tabular format | `FeatureUnsupported` | `FeatureUnsupported` |
+| Matching key with a different schema type | `DataInvalid` | `DataInvalid` |
+
+For example, registering only the Avro model lets a table read Avro deletes
+alongside data files handled by the built-in Parquet reader. Registering a
+Parquet model routes Parquet reads through that model. An error opening a
+registered reader propagates to the caller.
+
+### 5.3 Filtering, Deletes, and Row Lineage
+
+`BasicDeleteFileLoader` supplies the canonical schema to a registered reader
+for position deletes. For equality deletes it opens the file without an
+Iceberg projection, then evolves the columns identified by `equality_ids`
+against the table schema. This avoids requiring unrelated table columns in
+the delete file.
+
+For a registered data model, `FileScanTaskReader` expands the requested
+projection to include fields needed by scan and equality-delete predicates.
+It requests `_pos` when needed for position deletes, deletion vectors, or
+row ID inheritance. A model must preserve file-global positions even after
+split selection or predicate pushdown.
+
+The scan applies the position mask and evaluates residual predicates over
+the returned batches. It handles stored and inherited V3 `_row_id` and
+`_last_updated_sequence_number` values, then returns only the columns the
+caller requested. These responsibilities stay with the scan even for a
+custom Parquet model.
+
+### 5.4 Rolling Writers
+
+`FormatFileWriterBuilder` implements the existing Arrow `FileWriterBuilder`
+trait. Its constructor takes a format and an Iceberg schema and starts with
+an empty registry. Supply the table's registry explicitly before passing
+the adapter to `RollingFileWriterBuilder`.
+
+```rust
+use iceberg::spec::DataFileFormat;
+use iceberg::table::Table;
+use iceberg::writer::file_writer::FormatFileWriterBuilder;
+
+fn rolling_file_adapter(table: &Table, format: DataFileFormat) -> FormatFileWriterBuilder {
+    FormatFileWriterBuilder::new(format, table.current_schema_ref())
+        .with_registry(table.format_model_registry().clone())
+}
+```
+
+The adapter looks up a model for each output file and opens the appender
+on the first nonempty batch. Closing an unused writer produces no file.
+The adapter forwards the content type, engine schema, properties, metadata,
+and overwrite policy. An optional `EncryptionManager` generates key metadata
+per file. The existing rolling and higher-level writers retain responsibility
+for file rotation and finalizing content metadata.
 
 ---
 
-## 6. Encryption Model Across Formats
+## 6. Encryption Across Formats
 
-Iceberg uses two physical encryption schemes depending on the file format, both
-represented in manifest `key_metadata` by `StandardKeyMetadata` (containing the
-DEK, AAD prefix, and optional encrypted file length):
+A writer receives a plain `OutputFile` and separate encryption settings. This
+lets the format choose how to encrypt the bytes. The fluent API accepts
+`key_metadata(StandardKeyMetadata)` or `with_file_encryption_key(SecureKey)`
+and an optional `with_aad_prefix` for additional authenticated data (AAD).
 
-| Format | Encryption Mechanism | Write Behavior | Read Behavior |
-| --- | --- | --- | --- |
-| Parquet | Native Parquet Modular Encryption (PME) | Configures `FileEncryptionProperties` with DEK and AAD prefix; stores encoded `StandardKeyMetadata` on `DataFile` | Decodes `StandardKeyMetadata` into `FileDecryptionProperties` |
-| Avro | AES-GCM Stream (AGS1) | Wraps `OutputFile` in `EncryptedOutputFile`; updates `StandardKeyMetadata` with final ciphertext `file_length` | Decodes `StandardKeyMetadata` and wraps `InputFile` in `EncryptedInputFile` (verifying ciphertext length) |
+The integrations use `resolve_encryption_key_metadata` to combine these
+settings. An explicit key replaces the key in existing metadata. An explicit
+AAD prefix takes precedence over an existing prefix. Supplying a prefix
+without either a key or key metadata fails with `ErrorKind::DataInvalid`.
 
-In Java, `FormatModel.writeBuilder` accepts `org.apache.iceberg.encryption.EncryptedOutputFile`,
-which is an interface abstracting over both stream-encrypted files and
-`NativelyEncryptedFile` wrappers. In `iceberg-rust`,
-`crate::encryption::EncryptedOutputFile` is a concrete AGS1 stream wrapper. Passing
-plain `OutputFile` to `write_builder` and supplying encryption material via
-`key_metadata(StandardKeyMetadata)` or `file_encryption_key(SecureKey)` +
-`aad_prefix` keeps the builder interface uniform without conflating AGS1 stream
-encryption with native PME. Formats that do not support encryption return
-`ErrorKind::FeatureUnsupported` from `build()` when encryption keys are set.
+| Format | Write | Read |
+| --- | --- | --- |
+| Parquet Modular Encryption (PME) | Configure native Parquet encryption and store the encoded key metadata with the file entry | Build Parquet decryption properties from the metadata |
+| Avro AES-GCM Stream (AGS1) | Write the buffered OCF through `EncryptedOutputFile` and record the final ciphertext length in the key metadata | Use `EncryptedInputFile` to decrypt the stream and check the recorded length |
+
+The scan passes the encoded metadata from each file entry to the reader.
+An unencrypted file needs no key metadata. A format that cannot honor an
+encryption request should fail with `FeatureUnsupported`.
 
 ---
 
 ## 7. Differences from Iceberg Java
 
-| Aspect | Iceberg Java | Iceberg Rust (`iceberg::formats`) | Rationale |
-| --- | --- | --- | --- |
-| Reader output | `CloseableIterable<D>` (sync) | `BoxBatchStream<D>` (async `Stream`) | All `FileIO` operations in `iceberg-rust` are async |
-| Type tokens | `Class<? extends D>`, `Class<S>` with unchecked casts | Compile-time `TypeId::of::<D>()` and `TypeId::of::<S>()` | Type-safe dispatch with zero `unsafe` |
-| Builder surface | Single `ReadBuilder` / `ModelWriteBuilder` Java interfaces | Wrapper structs (`ReadBuilder`, `ModelWriteBuilder`) over `&mut self` traits | Enables generic `impl Into` helpers and non-breaking default trait methods |
-| Content write builders | Shared `FileWriterBuilder<W, S>` throwing runtime `UnsupportedOperationException` | Distinct `DataWriteBuilder`, `EqualityDeleteWriteBuilder`, `PositionDeleteWriteBuilder` | Invalid options (e.g., `schema` on position deletes) fail to compile |
-| Position delete model | Separate `PositionDelete<D>` `FormatModel` registration | Reuses the format's `FormatModel` with `position_delete_schema()` | Avoids duplicate registrations and raw-type erasure |
-| Registry scope | Process-wide mutable static map only | `FormatModelRegistry` value (`Clone`) + `default_registry()` | Supports per-table overrides and isolated concurrent tests |
-| Encryption input | `EncryptedOutputFile` interface | `OutputFile` + `StandardKeyMetadata` / `SecureKey` | Separates AGS1 stream wrapper from native PME |
-| Container reuse | `ReadBuilder.reuseContainers()` | Omitted | Rust ownership and `Arc`-sliced Arrow buffers make in-place row mutation across stream items unnecessary |
-| Metrics config | `metricsConfig(MetricsConfig)` | Deferred (properties passed via `set`/`set_all`) | `MetricsConfig` type does not yet exist in `iceberg-rust`; can be added as a defaulted method later |
+The [Java registry][java-registry] and [reader interface][java-read] provide
+the reference for lookup and projection. Rust keeps the per-file operations
+asynchronous and separates concrete implementations from dynamic dispatch.
+
+| Aspect | Iceberg Java | Iceberg Rust |
+| --- | --- | --- |
+| Registry | Static map keyed by file format and data class | Catalog-owned registry keyed by format and data type, with a checked schema type |
+| Builder configuration | Fluent builder interfaces | Fluent structs populate contexts consumed by reusable typed builders |
+| Reader output | `CloseableIterable<D>` | `FileReader` exposes an output schema and an async stream of results |
+| Projection | Iceberg projection required, engine projection optional | Both optional to support reading the file schema before evolving equality columns |
+| Content writers | Shared `FileWriterBuilder` interface | Each content type exposes its valid options through a distinct builder |
+| Position deletes | Model for `PositionDelete<D>` | The same model as data files with the canonical position-delete schema |
+| Encryption | `EncryptedOutputFile` interface | `OutputFile` and encryption material in the write context |
+
+The initial Rust API leaves container reuse to the engine and accepts
+format properties through `set` and `set_all`. A dedicated metrics
+configuration is deferred.
+
+[java-formats]: https://github.com/apache/iceberg/tree/cf57121ac3ee362ed7631660cda793b22c9b2244/core/src/main/java/org/apache/iceberg/formats
+[java-registry]: https://github.com/apache/iceberg/blob/cf57121ac3ee362ed7631660cda793b22c9b2244/core/src/main/java/org/apache/iceberg/formats/FormatModelRegistry.java
+[java-read]: https://github.com/apache/iceberg/blob/cf57121ac3ee362ed7631660cda793b22c9b2244/core/src/main/java/org/apache/iceberg/formats/ReadBuilder.java#L50-L65
 
 ---
 
 ## 8. Compatibility Testing and Rollout Plan
 
-### 8.1 Parameterized Format Compatibility Tests
+### 8.1 Compatibility Tests
 
-Following Java's `ReadFormatModelTests` and `BaseFormatModelTests`, format
-implementations are validated by a shared test suite parameterized over
-`[DataFileFormat::Parquet, DataFileFormat::Avro]`:
+Core tests use a custom row and schema type to exercise reusable typed
+builders and the shared model without Arrow. Registry tests check that
+tables reloaded from a catalog share registrations and that separate
+catalogs remain isolated. The catalog loader tests cover forwarding an
+explicit registry through a boxed builder.
 
-- `FormatModelRegistry` registration, duplicate rejection, engine-schema mismatch
-  rejection, and isolated vs default registry behavior.
-- Data file write/read round-trips across primitive and nested types (`struct`,
-  `list`, string-keyed and non-string-keyed `map`, `decimal`, `uuid`, temporal
-  types), with and without explicit `engine_schema` / `engine_projection`.
-- Column projection, schema evolution (added optional columns, `initial_default`,
-  reordered columns, `int -> long` and `float -> double` promotion), and
-  `id_to_constant` injection.
-- `EqualityDeleteWriter` and `PositionDeleteWriter` round-trips, metadata headers
-  (`delete-type`, `delete-field-ids`), and validation errors.
-- `overwrite` disabled (default failure when target exists) vs enabled.
-- Format configuration properties (`set` / `set_all`) and custom file metadata
-  (`meta` / `meta_all`).
-- Split reading (`split(start, length)`) and `NameMapping` resolution on files
-  written without field IDs.
-- Encrypted write/read round-trips (PME for Parquet, AGS1 for Avro) and rejection
-  of unauthenticated plaintext reads.
-- End-to-end `TableScan::to_arrow` over tables containing Parquet and Avro data
-  files and delete files.
+The shared suite in `crates/integration_tests/tests/file_formats.rs` covers
+the following behavior.
 
-### 8.2 Rollout Plan
+- Duplicate registrations, missing models, and mismatched engine schemas.
+- Parquet and Avro round trips for primitive and nested data, maps with
+  string and non-string keys, decimals, UUIDs, and timestamps.
+- Output schema availability before the first batch, including empty files,
+  engine projections, type promotion, defaults, reordered fields, and
+  constants.
+- Split reads with file-global row positions, name mapping, and positional
+  fallback for files without IDs.
+- Partition validation, equality ID checks, position-delete bounds,
+  overwrite policy, compression overrides, and custom metadata.
+- PME and AGS1 round trips, attempts to read encrypted files without keys,
+  and rejection of AAD prefixes supplied without a key.
+- Rolling writers, stored and inherited Parquet row lineage, and mixed
+  Parquet and Avro scans with both the built-in and a registered Parquet
+  reader, including equality and position deletes.
 
-1. **Phase 1 (Initial Implementation):** Land `iceberg::formats` with
-   `FormatModel`, `FormatModelRegistry`, `ReadBuilder`, `ModelWriteBuilder`,
-   content writers, and `FormatFileWriterBuilder`. Ship the two format crates,
-   scan and delete-loader dispatch, and the shared Parquet and Avro test suite. Existing `ParquetWriterBuilder` and `ArrowReader`
-   APIs remain intact.
-2. **Phase 2 (Write-Path & Catalog Wiring):** Wire `cow_rewrite` and table-level
-   writer helpers to resolve `write.format.default` and
-   `write.delete.format.default` through `Table::format_model_registry()`.
-3. **Phase 3 (Additional Formats):** Integrate additional
-   formats (ORC, Vortex, Lance) as external or optional crates registering
-   `FormatModel` implementations, and add `MetricsConfig` once available.
+### 8.2 Compatibility and Rollout
+
+The initial implementation includes catalog propagation, the two integration
+crates, direct file builders, scan and delete dispatch, and the rolling writer
+adapter. Applications using the built-in Parquet reader can continue scanning
+without registering a model. Direct format API users register every model
+they use, including Parquet.
+
+Custom `CatalogBuilder` implementations must implement
+`with_format_model_registry` and forward the registry to their tables.
+The catalog loader's blanket implementation covers these builders.
+Implementors of `BoxedCatalogBuilder` that bypass the blanket implementation
+must also provide the method.
+
+Follow-up work can use the table registry in `cow_rewrite` and table-level
+writer helpers to resolve `write.format.default` and
+`write.delete.format.default`. Additional format integrations can ship
+independently of the core traits.
