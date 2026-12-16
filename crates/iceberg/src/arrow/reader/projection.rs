@@ -28,11 +28,12 @@ use arrow_schema::{
     DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
+use parquet::basic::{ConvertedType, Repetition};
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
 use super::{ArrowReader, CollectFieldIdVisitor};
 use crate::arrow::schema::validate_variant_storage;
-use crate::arrow::{VariantExtensionType, arrow_schema_to_schema, arrow_type_to_type};
+use crate::arrow::{arrow_schema_to_schema, arrow_type_to_type};
 use crate::error::{Result, invalid_data};
 use crate::expr::BoundPredicate;
 use crate::expr::visitors::bound_predicate_visitor::visit;
@@ -45,7 +46,7 @@ use crate::{Error, ErrorKind};
 impl ArrowReader {
     pub(super) fn build_field_id_set_and_map(
         parquet_schema: &SchemaDescriptor,
-        arrow_schema: &ArrowSchemaRef,
+        name_mapping: Option<&NameMapping>,
         predicate: &BoundPredicate,
         use_position_fallback: bool,
     ) -> Result<(HashSet<i32>, HashMap<i32, usize>)> {
@@ -61,9 +62,9 @@ impl ArrowReader {
             Some(map) => map,
             // No embedded field IDs and no name mapping: position-based fallback
             None if use_position_fallback => build_fallback_field_id_map(parquet_schema),
-            // No embedded field IDs, but a name mapping assigned them to the Arrow
-            // schema: resolve columns through the mapped Arrow field-id metadata
-            None => build_field_id_map_from_arrow_schema(arrow_schema),
+            None => name_mapping
+                .map(|mapping| build_field_id_map_from_name_mapping(parquet_schema, mapping))
+                .unwrap_or_default(),
         };
 
         Ok((iceberg_field_ids, field_id_map))
@@ -74,6 +75,7 @@ impl ArrowReader {
         iceberg_schema_of_task: &Schema,
         parquet_schema: &SchemaDescriptor,
         arrow_schema: &ArrowSchemaRef,
+        name_mapping: Option<&NameMapping>,
         use_fallback: bool, // Position-based fallback: file lacks embedded field IDs and no name mapping assigned any
     ) -> Result<ProjectionMask> {
         fn type_promotion_is_valid(
@@ -84,6 +86,10 @@ impl ArrowReader {
                 (Some(lhs), Some(rhs)) if lhs == rhs => true,
                 (Some(PrimitiveType::Int), Some(PrimitiveType::Long)) => true,
                 (Some(PrimitiveType::Float), Some(PrimitiveType::Double)) => true,
+                (
+                    Some(PrimitiveType::Date),
+                    Some(PrimitiveType::Timestamp | PrimitiveType::TimestampNs),
+                ) => true,
                 // Not a spec type promotion. Migrated files (for example from `add_files`) can
                 // store `TIMESTAMP(NANOS)` under a microsecond field, and `RecordBatchTransformer`
                 // casts them to microseconds.
@@ -141,6 +147,7 @@ impl ArrowReader {
                 iceberg_schema_of_task,
                 parquet_schema,
                 arrow_schema,
+                name_mapping,
                 type_promotion_is_valid,
             )
         }
@@ -153,17 +160,12 @@ impl ArrowReader {
         iceberg_schema_of_task: &Schema,
         parquet_schema: &SchemaDescriptor,
         arrow_schema: &ArrowSchemaRef,
+        name_mapping: Option<&NameMapping>,
         type_promotion_is_valid: fn(Option<&PrimitiveType>, Option<&PrimitiveType>) -> bool,
     ) -> Result<ProjectionMask> {
         let leaf_field_ids = &projected.leaf_ids;
-        // Maps field_id → leaf column indices. `Vec` because all leaves of a variant group map
-        // to the field id of the variant.
-        let mut column_map: HashMap<i32, Vec<usize>> = HashMap::new();
         let fields = arrow_schema.fields();
-        // HashSet for O(1) membership checks instead of O(n) slice scans.
         let leaf_field_id_set: HashSet<i32> = leaf_field_ids.iter().copied().collect();
-        // Keep presence leaves here too, or a map whose value struct lost every child
-        // keeps only its key and fails conversion.
         let presence: BTreeSet<usize> =
             presence_leaves(fields, &projected.struct_ids, &leaf_field_id_set)
                 .into_iter()
@@ -180,86 +182,54 @@ impl ArrowReader {
             })
             .collect();
 
-        // A variant's metadata/value leaves carry no field id, so the field-id scan below
-        // never finds them. Like iceberg-java's `PruneColumns`, the whole variant group is
-        // projected: record, for every Arrow leaf inside a projected variant, the variant's
-        // field id (numbering matches `filter_leaves`).
-        //
-        // Tagging the projected variants with the `arrow.parquet.variant` extension lets
-        // `arrow_schema_to_schema` fold each storage struct into `Type::Variant` without
-        // descending into its id-less sub-fields.
-        let (variant_leaves, tagged_fields) = if projected_variant_ids.is_empty() {
-            (HashMap::new(), fields.clone())
-        } else {
-            let mut leaf_idx_to_variant_field_id = HashMap::new();
-            let mut leaf_idx = 0usize;
-            Self::collect_variant_leaves(
-                fields,
-                &mut leaf_idx,
-                None,
-                &projected_variant_ids,
-                &mut leaf_idx_to_variant_field_id,
-            )?;
-            (
-                leaf_idx_to_variant_field_id,
-                Self::attach_variant_extensions(fields, &projected_variant_ids),
-            )
-        };
-
-        // Pre-project only the fields that have been selected, possibly avoiding converting
-        // some Arrow types that are not yet supported. Variant leaves are included here too
-        // (they carry no field id) so nested containers — e.g. a map's key_value struct —
-        // stay well-formed for `arrow_schema_to_schema` below.
-        let projected_arrow_schema = ArrowSchema::new_with_metadata(
-            tagged_fields.filter_leaves(|idx, f| {
-                variant_leaves.contains_key(&idx)
-                    || presence.contains(&idx)
-                    || parquet_field_id(f)
-                        .is_some_and(|field_id| leaf_field_id_set.contains(&field_id))
-            }),
-            arrow_schema.metadata().clone(),
-        );
+        let mut collected_fields = Vec::with_capacity(leaf_field_ids.len());
+        collect_projected_leaves(
+            fields,
+            &leaf_field_id_set,
+            &projected_variant_ids,
+            &mut collected_fields,
+        )?;
+        let projected_arrow_schema =
+            ArrowSchema::new_with_metadata(collected_fields, arrow_schema.metadata().clone());
         let iceberg_schema = arrow_schema_to_schema(&projected_arrow_schema)?;
 
-        tagged_fields.filter_leaves(|idx, field| {
-            // Variant sub-fields: the parent group carries the field id, not the leaf, and
-            // `Type::Variant` is not a primitive, so skip the type-promotion check (matching
-            // iceberg-java, which projects the variant group whole with no type check).
-            if let Some(&variant_field_id) = variant_leaves.get(&idx) {
-                column_map.entry(variant_field_id).or_default().push(idx);
-                return true;
+        let mut column_map: HashMap<i32, Vec<usize>> = HashMap::new();
+        if let Some(map) = build_field_id_map(parquet_schema)? {
+            for (id, idx) in map {
+                column_map.entry(id).or_default().push(idx);
             }
-
-            let Some(field_id) = parquet_field_id(field) else {
-                return false;
-            };
-
-            let iceberg_field = iceberg_schema_of_task.field_by_id(field_id);
-            let parquet_iceberg_field = iceberg_schema.field_by_id(field_id);
-
-            if iceberg_field.is_none() || parquet_iceberg_field.is_none() {
-                return false;
-            }
-
-            if !type_promotion_is_valid(
-                parquet_iceberg_field
-                    .unwrap()
-                    .field_type
-                    .as_primitive_type(),
-                iceberg_field.unwrap().field_type.as_primitive_type(),
-            ) {
-                return false;
-            }
-
-            column_map.entry(field_id).or_default().push(idx);
-            true
-        });
+            collect_embedded_variant_leaves(
+                parquet_schema,
+                &projected_variant_ids,
+                &mut column_map,
+            );
+        } else if let Some(mapping) = name_mapping {
+            collect_field_ids_from_name_mapping(
+                parquet_schema,
+                mapping,
+                &projected_variant_ids,
+                &mut |id, idx| {
+                    column_map.entry(id).or_default().push(idx);
+                },
+            );
+        }
 
         // Schema evolution: New columns may not exist in old Parquet files.
         // We only project existing columns; RecordBatchTransformer adds default/NULL values.
         let mut indices = Vec::with_capacity(leaf_field_ids.len() + presence.len());
         for field_id in leaf_field_ids {
-            if let Some(col_indices) = column_map.get(field_id) {
+            if projected_variant_ids.contains(field_id) {
+                if let Some(col_indices) = column_map.get(field_id) {
+                    indices.extend_from_slice(col_indices);
+                }
+            } else if let Some(col_indices) = column_map.get(field_id)
+                && let Some(file_field) = iceberg_schema.field_by_id(*field_id)
+                && let Some(projected_field) = iceberg_schema_of_task.field_by_id(*field_id)
+                && type_promotion_is_valid(
+                    file_field.field_type.as_primitive_type(),
+                    projected_field.field_type.as_primitive_type(),
+                )
+            {
                 indices.extend_from_slice(col_indices);
             }
         }
@@ -267,174 +237,7 @@ impl ArrowReader {
         // Read only for struct validity; `RecordBatchTransformer` drops these leaves.
         indices.extend(presence);
 
-        if indices.is_empty() {
-            // Edge case: All requested columns are new (don't exist in file).
-            // Project all columns so RecordBatchTransformer has a batch to transform.
-            Ok(ProjectionMask::all())
-        } else {
-            Ok(ProjectionMask::leaves(parquet_schema, indices))
-        }
-    }
-
-    /// Walks an Arrow `Fields` tree, recording `leaf_idx → variant_field_id` for every
-    /// leaf that sits inside a projected variant column (top-level or nested in a
-    /// struct/list/map).
-    ///
-    /// The leaf numbering must match [`arrow_schema::Fields::filter_leaves`], since the
-    /// resulting map is consulted by index in the `filter_leaves` passes above. In
-    /// particular it mirrors `filter_leaves`' handling of `Dictionary`/`RunEndEncoded`
-    /// (unwrapped to their value type) and `Union` (each member counted) — otherwise a
-    /// mismatch would silently shift every variant leaf after it onto the wrong column.
-    fn collect_variant_leaves(
-        fields: &Fields,
-        leaf_idx: &mut usize,
-        variant_parent: Option<i32>,
-        projected_variant_ids: &HashSet<i32>,
-        leaf_idx_to_variant_field_id: &mut HashMap<usize, i32>,
-    ) -> Result<()> {
-        for field in fields {
-            Self::collect_variant_leaves_in_field(
-                field,
-                leaf_idx,
-                variant_parent,
-                projected_variant_ids,
-                leaf_idx_to_variant_field_id,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn collect_variant_leaves_in_field(
-        field: &FieldRef,
-        leaf_idx: &mut usize,
-        variant_parent: Option<i32>,
-        projected_variant_ids: &HashSet<i32>,
-        leaf_idx_to_variant_field_id: &mut HashMap<usize, i32>,
-    ) -> Result<()> {
-        // Once inside a variant, stay inside; otherwise check whether this field is itself
-        // a projected variant column.
-        let effective_variant = match variant_parent {
-            Some(variant_field_id) => Some(variant_field_id),
-            None => {
-                let entered = Self::variant_field_id(field, projected_variant_ids);
-                if let Some(variant_field_id) = entered {
-                    validate_variant_storage(field, variant_field_id)?;
-                }
-                entered
-            }
-        };
-
-        // Mirror `Fields::filter_leaves`: unwrap `Dictionary`/`RunEndEncoded` to their value
-        // type before deciding whether this is a leaf or a nested type to descend into.
-        let data_type = match field.data_type() {
-            DataType::Dictionary(_, value) => value.as_ref(),
-            DataType::RunEndEncoded(_, value) => value.data_type(),
-            other => other,
-        };
-
-        match data_type {
-            DataType::Struct(subfields) => {
-                Self::collect_variant_leaves(
-                    subfields,
-                    leaf_idx,
-                    effective_variant,
-                    projected_variant_ids,
-                    leaf_idx_to_variant_field_id,
-                )?;
-            }
-            DataType::List(inner_field)
-            | DataType::LargeList(inner_field)
-            | DataType::FixedSizeList(inner_field, _)
-            | DataType::Map(inner_field, _) => {
-                Self::collect_variant_leaves_in_field(
-                    inner_field,
-                    leaf_idx,
-                    effective_variant,
-                    projected_variant_ids,
-                    leaf_idx_to_variant_field_id,
-                )?;
-            }
-            DataType::Union(union_fields, _) => {
-                for (_, inner_field) in union_fields.iter() {
-                    Self::collect_variant_leaves_in_field(
-                        inner_field,
-                        leaf_idx,
-                        effective_variant,
-                        projected_variant_ids,
-                        leaf_idx_to_variant_field_id,
-                    )?;
-                }
-            }
-            _ => {
-                if let Some(variant_field_id) = effective_variant {
-                    leaf_idx_to_variant_field_id.insert(*leaf_idx, variant_field_id);
-                }
-                *leaf_idx += 1;
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns `field`'s field id, read from the file or assigned by name mapping, if it is one
-    /// of the projected variants.
-    fn variant_field_id(field: &Field, projected_variant_ids: &HashSet<i32>) -> Option<i32> {
-        parquet_field_id(field).filter(|id| projected_variant_ids.contains(id))
-    }
-
-    /// Returns `fields` with the canonical `arrow.parquet.variant` extension attached to every
-    /// projected variant (recursing into struct/list/map to reach nested variants).
-    ///
-    /// A group is a variant when its field id resolves to `Type::Variant` in the Iceberg schema,
-    /// so files without the Parquet `VARIANT` annotation are read too.
-    fn attach_variant_extensions(fields: &Fields, projected_variant_ids: &HashSet<i32>) -> Fields {
-        fields
-            .iter()
-            .map(|field| Self::attach_variant_extension(field, projected_variant_ids))
-            .collect()
-    }
-
-    fn attach_variant_extension(
-        field: &FieldRef,
-        projected_variant_ids: &HashSet<i32>,
-    ) -> FieldRef {
-        // A variant's storage is a struct; tag it and don't descend — its metadata/value
-        // children are not themselves variants.
-        if Self::variant_field_id(field, projected_variant_ids).is_some()
-            && matches!(field.data_type(), DataType::Struct(_))
-        {
-            return Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_extension_type(VariantExtensionType),
-            );
-        }
-        // Otherwise recurse into containers to reach nested variants.
-        let data_type = match field.data_type() {
-            DataType::Struct(children) => DataType::Struct(Self::attach_variant_extensions(
-                children,
-                projected_variant_ids,
-            )),
-            DataType::List(child) => {
-                DataType::List(Self::attach_variant_extension(child, projected_variant_ids))
-            }
-            DataType::LargeList(child) => {
-                DataType::LargeList(Self::attach_variant_extension(child, projected_variant_ids))
-            }
-            DataType::FixedSizeList(child, len) => DataType::FixedSizeList(
-                Self::attach_variant_extension(child, projected_variant_ids),
-                *len,
-            ),
-            DataType::Map(child, sorted) => DataType::Map(
-                Self::attach_variant_extension(child, projected_variant_ids),
-                *sorted,
-            ),
-            // `collect_variant_leaves` descends Dictionary, RunEndEncoded and Union only to keep
-            // leaf numbering in step with `filter_leaves`; Parquet-derived schemas never place a
-            // variant under them.
-            _ => return field.clone(),
-        };
-        Arc::new(field.as_ref().clone().with_data_type(data_type))
+        Ok(ProjectionMask::leaves(parquet_schema, indices))
     }
 
     /// Fallback projection for Parquet files without field IDs.
@@ -457,11 +260,7 @@ impl ArrowReader {
             // RecordBatchTransformer adds missing columns with NULL values
         }
 
-        if root_indices.is_empty() {
-            Ok(ProjectionMask::all())
-        } else {
-            Ok(ProjectionMask::roots(parquet_schema, root_indices))
-        }
+        Ok(ProjectionMask::roots(parquet_schema, root_indices))
     }
 }
 
@@ -482,6 +281,15 @@ fn type_contains_variant(field_type: &Type) -> bool {
     }
 }
 
+/// Returns whether any Parquet field carries an embedded field ID.
+pub(super) fn has_field_ids(parquet_schema: &SchemaDescriptor) -> bool {
+    fn has_id(field: &ParquetType) -> bool {
+        field.get_basic_info().has_id()
+            || (!field.is_primitive() && field.get_fields().iter().any(|child| has_id(child)))
+    }
+    has_id(parquet_schema.root_schema())
+}
+
 /// Build the map of parquet field id to Parquet column index in the schema.
 /// Returns None if the Parquet file doesn't have field IDs embedded (e.g., migrated tables).
 pub(super) fn build_field_id_map(
@@ -493,10 +301,9 @@ pub(super) fn build_field_id_map(
         let field_type = field.self_type();
         match field_type {
             ParquetType::PrimitiveType { basic_info, .. } => {
-                if !basic_info.has_id() {
-                    return Ok(None);
+                if basic_info.has_id() {
+                    column_map.insert(basic_info.id(), idx);
                 }
-                column_map.insert(basic_info.id(), idx);
             }
             ParquetType::GroupType { .. } => {
                 return Err(invalid_data!(
@@ -506,16 +313,10 @@ pub(super) fn build_field_id_map(
         };
     }
 
-    Ok(Some(column_map))
+    Ok(has_field_ids(parquet_schema).then_some(column_map))
 }
 
-/// Finds the Parquet leaf column index carrying `field_id` by its embedded id.
-///
-/// Unlike [`build_field_id_map`], a leaf without an embedded id does not abort the
-/// search -- it is simply skipped. This tolerates files that legitimately mix id-bearing
-/// and id-less leaves, e.g. a Variant column whose internal metadata/value leaves are
-/// required by the spec to have no field id, alongside a reserved metadata column that
-/// does carry its id.
+/// Finds the Parquet leaf column index carrying `field_id`, skipping id-less leaves.
 pub(super) fn find_leaf_by_field_id(
     parquet_schema: &SchemaDescriptor,
     field_id: i32,
@@ -567,24 +368,234 @@ pub(super) fn build_fallback_field_id_map(
     column_map
 }
 
-/// Builds a mapping from field IDs to leaf column indices using the field-id metadata
-/// carried by the Arrow schema.
-///
-/// Used for Parquet files without embedded field IDs when a name mapping has assigned
-/// IDs to the Arrow schema (see [`apply_name_mapping_to_arrow_schema`]): the Parquet
-/// schema descriptor itself still has no IDs, but the Arrow leaves are flattened in the
-/// same depth-first order as Parquet leaf columns, so the Arrow leaf index lines up with
-/// the Parquet column index. Columns the mapping did not match carry no field-id
-/// metadata and are simply absent from the map.
-fn build_field_id_map_from_arrow_schema(arrow_schema: &ArrowSchemaRef) -> HashMap<i32, usize> {
-    let mut column_map = HashMap::new();
-    arrow_schema.fields().filter_leaves(|idx, field| {
-        if let Some(field_id) = parquet_field_id(field) {
-            column_map.insert(field_id, idx);
+fn collect_embedded_variant_leaves(
+    parquet_schema: &SchemaDescriptor,
+    variant_ids: &HashSet<i32>,
+    column_map: &mut HashMap<i32, Vec<usize>>,
+) {
+    fn visit(
+        ty: &ParquetType,
+        variant_ids: &HashSet<i32>,
+        leaf_index: &mut usize,
+        column_map: &mut HashMap<i32, Vec<usize>>,
+    ) {
+        let basic_info = ty.get_basic_info();
+        if basic_info.has_id() && variant_ids.contains(&basic_info.id()) {
+            let count = leaf_count(ty);
+            column_map
+                .entry(basic_info.id())
+                .or_default()
+                .extend(*leaf_index..*leaf_index + count);
+            *leaf_index += count;
+            return;
         }
-        false
-    });
+        if ty.is_primitive() {
+            *leaf_index += 1;
+            return;
+        }
+        for child in ty.get_fields() {
+            visit(child, variant_ids, leaf_index, column_map);
+        }
+    }
+
+    if variant_ids.is_empty() {
+        return;
+    }
+    let mut leaf_index = 0;
+    for field in parquet_schema.root_schema().get_fields() {
+        visit(field, variant_ids, &mut leaf_index, column_map);
+    }
+}
+
+fn build_field_id_map_from_name_mapping(
+    parquet_schema: &SchemaDescriptor,
+    name_mapping: &NameMapping,
+) -> HashMap<i32, usize> {
+    let mut column_map = HashMap::new();
+    collect_field_ids_from_name_mapping(
+        parquet_schema,
+        name_mapping,
+        &HashSet::new(),
+        &mut |id, idx| {
+            column_map.insert(id, idx);
+        },
+    );
     column_map
+}
+
+fn collect_field_ids_from_name_mapping(
+    parquet_schema: &SchemaDescriptor,
+    name_mapping: &NameMapping,
+    variant_ids: &HashSet<i32>,
+    record: &mut impl FnMut(i32, usize),
+) {
+    fn visit(
+        ty: &ParquetType,
+        mapped: Option<&MappedField>,
+        list_element: bool,
+        variant_ids: &HashSet<i32>,
+        leaf_index: &mut usize,
+        record: &mut impl FnMut(i32, usize),
+    ) {
+        let Some(mapped) = mapped.filter(|field| field.field_id().is_some()) else {
+            *leaf_index += leaf_count(ty);
+            return;
+        };
+        let child_mapping = |name| find_mapped_field(mapped.fields().iter().map(Arc::as_ref), name);
+        // A repeated field outside a LIST or MAP group is a list of required elements, per
+        // Parquet's backward-compatibility rules for lists.
+        if !list_element
+            && ty.get_basic_info().repetition() == Repetition::REPEATED
+            && !matches!(
+                ty.get_basic_info().converted_type(),
+                ConvertedType::LIST | ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE
+            )
+        {
+            visit(
+                ty,
+                child_mapping(LIST_FIELD_NAME),
+                true,
+                variant_ids,
+                leaf_index,
+                record,
+            );
+            return;
+        }
+        let field_id = mapped.field_id().unwrap();
+        if ty.is_primitive() {
+            record(field_id, *leaf_index);
+            *leaf_index += 1;
+            return;
+        }
+        // A variant group's storage leaves have no entries in NameMapping;
+        // select every leaf under the group.
+        if variant_ids.contains(&field_id) {
+            let count = leaf_count(ty);
+            for idx in *leaf_index..*leaf_index + count {
+                record(field_id, idx);
+            }
+            *leaf_index += count;
+            return;
+        }
+        match ty.get_basic_info().converted_type() {
+            ConvertedType::LIST => {
+                let repeated = &ty.get_fields()[0];
+                // Parquet's backward-compatibility rules, as parquet-rs applies them in
+                // `visit_list`: a repeated primitive, a repeated group with several fields, or an
+                // unannotated one-field group named `array` or `<list>_tuple` whose field isn't
+                // repeated is itself the element. Otherwise its only field is the element.
+                let (element, is_two_level) = if repeated.is_primitive()
+                    || repeated.get_fields().len() != 1
+                    || (repeated.get_basic_info().converted_type() != ConvertedType::LIST
+                        && repeated.get_fields()[0].get_basic_info().repetition()
+                            != Repetition::REPEATED
+                        && (repeated.name() == "array"
+                            || repeated.name() == format!("{}_tuple", ty.name())))
+                {
+                    (repeated, true)
+                } else {
+                    (&repeated.get_fields()[0], false)
+                };
+                visit(
+                    element,
+                    child_mapping(LIST_FIELD_NAME),
+                    is_two_level,
+                    variant_ids,
+                    leaf_index,
+                    record,
+                );
+            }
+            ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE => {
+                let entries = if ty.get_basic_info().repetition() == Repetition::REPEATED {
+                    ty
+                } else {
+                    &ty.get_fields()[0]
+                };
+                for (child, name) in entries
+                    .get_fields()
+                    .iter()
+                    .zip([MAP_KEY_FIELD_NAME, MAP_VALUE_FIELD_NAME])
+                {
+                    visit(
+                        child,
+                        child_mapping(name),
+                        false,
+                        variant_ids,
+                        leaf_index,
+                        record,
+                    );
+                }
+            }
+            _ => {
+                for child in ty.get_fields() {
+                    visit(
+                        child,
+                        child_mapping(child.name()),
+                        false,
+                        variant_ids,
+                        leaf_index,
+                        record,
+                    );
+                }
+            }
+        }
+    }
+
+    let mut leaf_index = 0;
+    for field in parquet_schema.root_schema().get_fields() {
+        let mapped = find_mapped_field(name_mapping.fields(), field.name());
+        visit(field, mapped, false, variant_ids, &mut leaf_index, record);
+    }
+}
+
+fn collect_projected_leaves(
+    fields: &[FieldRef],
+    selected: &HashSet<i32>,
+    variant_ids: &HashSet<i32>,
+    leaves: &mut Vec<Field>,
+) -> Result<()> {
+    for field in fields {
+        if let Some(id) = parquet_field_id(field)
+            && variant_ids.contains(&id)
+        {
+            validate_variant_storage(field, id)?;
+            continue;
+        }
+        match field.data_type() {
+            DataType::Struct(fields) => {
+                collect_projected_leaves(fields, selected, variant_ids, leaves)?;
+            }
+            DataType::List(element)
+            | DataType::LargeList(element)
+            | DataType::FixedSizeList(element, _)
+            | DataType::ListView(element)
+            | DataType::LargeListView(element) => {
+                collect_projected_leaves(
+                    std::slice::from_ref(element),
+                    selected,
+                    variant_ids,
+                    leaves,
+                )?;
+            }
+            DataType::Map(entries, _) => {
+                collect_projected_leaves(
+                    std::slice::from_ref(entries),
+                    selected,
+                    variant_ids,
+                    leaves,
+                )?;
+            }
+            _ => {
+                if let Some(id) = parquet_field_id(field)
+                    && selected.contains(&id)
+                {
+                    // Flattened leaves from different structs can share a name.
+                    leaves.push(field.as_ref().clone().with_name(id.to_string()));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Returns the field ID in `field`'s `PARQUET:field_id` metadata, if it has a valid one.
@@ -628,7 +639,7 @@ impl ProjectedFields {
             }
             // A variant is an Iceberg leaf type but a Parquet group: only the parent
             // group carries the field id, so we project it like a primitive. Its
-            // metadata/value leaves are resolved later via `collect_variant_leaves`.
+            // storage leaves are resolved from the Parquet schema.
             Type::Variant(_) => {
                 self.leaf_ids.push(field.id);
             }
@@ -996,7 +1007,7 @@ pub(super) fn add_fallback_field_ids_to_arrow_schema(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::fs::File;
     use std::sync::Arc;
 
@@ -1024,6 +1035,332 @@ mod tests {
     };
     use crate::{ErrorKind, Runtime};
 
+    #[tokio::test]
+    async fn test_partial_field_ids_preserve_embedded_ids() {
+        use arrow_array::Int32Array;
+        use arrow_array::types::Int32Type;
+        use parquet::file::properties::EnabledStatistics;
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "missing", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(42, "salary", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let mapping = Arc::new(NameMapping::new(vec![
+            MappedField::new(Some(1), vec!["unannotated".to_string()], vec![]),
+            MappedField::new(Some(2), vec!["salary".to_string()], vec![]),
+        ]));
+        for annotated_first in [false, true] {
+            let mut fields = vec![
+                Field::new("unannotated", DataType::Int32, true),
+                Field::new("salary", DataType::Int32, true).with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    "42".to_string(),
+                )])),
+            ];
+            let mut columns: Vec<ArrayRef> = vec![
+                Arc::new(Int32Array::from(vec![100, 200, 300])),
+                Arc::new(Int32Array::from(vec![10, 20, 30])),
+            ];
+            if annotated_first {
+                fields.reverse();
+                columns.reverse();
+            }
+            let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("mixed.parquet");
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2))
+                .set_data_page_row_count_limit(1)
+                .set_write_batch_size(1)
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_bloom_filter_enabled(true)
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), Some(props))
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            for with_mapping in [false, true] {
+                for mode in 0..7 {
+                    let predicate = match mode {
+                        0 => None,
+                        5 => Some(Reference::new("missing").is_null()),
+                        6 => Some(Reference::new("missing").is_not_null()),
+                        _ => Some(Reference::new("salary").equal_to(Datum::int(20))),
+                    }
+                    .map(|predicate| predicate.bind(schema.clone(), true).unwrap());
+                    let task = FileScanTask::builder()
+                        .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+                        .with_start(0)
+                        .with_length(0)
+                        .with_data_file_path(path.to_str().unwrap().to_string())
+                        .with_data_file_format(DataFileFormat::Parquet)
+                        .with_schema(schema.clone())
+                        .with_project_field_ids(vec![1, 42])
+                        .with_name_mapping(with_mapping.then(|| mapping.clone()))
+                        .with_predicate(predicate)
+                        .with_case_sensitive(true)
+                        .build()
+                        .unwrap();
+                    let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                        .with_options(
+                            ReaderOptions::builder()
+                                .with_row_group_filtering_enabled(mode == 2)
+                                .with_bloom_filter_enabled(mode == 3)
+                                .with_row_selection_enabled(mode == 4)
+                                .build(),
+                        )
+                        .build();
+                    let tasks = Box::pin(futures::stream::iter([Ok(task)])) as FileScanTaskStream;
+                    let batches = reader
+                        .read(tasks)
+                        .unwrap()
+                        .stream()
+                        .try_collect::<Vec<RecordBatch>>()
+                        .await
+                        .unwrap();
+                    let actual: Vec<_> = batches
+                        .iter()
+                        .flat_map(|batch| {
+                            batch
+                                .column(0)
+                                .as_primitive::<Int32Type>()
+                                .iter()
+                                .zip(batch.column(1).as_primitive::<Int32Type>().iter())
+                        })
+                        .collect();
+                    let expected = match mode {
+                        0 | 5 => vec![(None, Some(10)), (None, Some(20)), (None, Some(30))],
+                        6 => vec![],
+                        _ => vec![(None, Some(20))],
+                    };
+                    assert_eq!(
+                        actual, expected,
+                        "annotated_first={annotated_first}, mapping={with_mapping}, mode={mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_embedded_group_ids_disable_fallback() {
+        let parquet_schema = SchemaDescriptor::new(Arc::new(parse_message_type(
+            "message schema { optional group data = 42 { optional int32 value; } optional int32 other; }",
+        ).unwrap()));
+        assert_eq!(
+            super::build_field_id_map(&parquet_schema).unwrap(),
+            Some(HashMap::new())
+        );
+    }
+
+    #[test]
+    fn test_name_mapping_legacy_map_encodings() {
+        let entry =
+            |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
+        let mapping = NameMapping::new(vec![
+            entry(1, "m", vec![
+                entry(2, "key", vec![]),
+                entry(3, "value", vec![]),
+            ]),
+            entry(4, "after", vec![]),
+        ]);
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "m",
+                        Type::Map(crate::spec::MapType::optional(
+                            2,
+                            Type::Primitive(PrimitiveType::String),
+                            3,
+                            Type::Primitive(PrimitiveType::Int),
+                        )),
+                    )
+                    .into(),
+                    NestedField::optional(4, "after", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(crate::arrow::schema_to_arrow_schema(&schema).unwrap());
+        let predicate = Reference::new("after")
+            .equal_to(Datum::int(2))
+            .bind(schema.clone(), true)
+            .unwrap();
+        for map in [
+            "repeated group m (MAP_KEY_VALUE) { required binary key (UTF8); optional int32 value; }",
+            "optional group m (MAP_KEY_VALUE) { repeated group pairs { required binary k (UTF8); optional int32 v; } }",
+            "optional group m (MAP) { repeated group pairs (MAP_KEY_VALUE) { required binary k (UTF8); optional int32 v; } }",
+        ] {
+            let parquet_schema = SchemaDescriptor::new(Arc::new(
+                parse_message_type(&format!("message schema {{ {map} optional int32 after; }}",))
+                    .unwrap(),
+            ));
+            let expected = HashMap::from([(2, 0), (3, 1), (4, 2)]);
+            assert_eq!(
+                super::build_field_id_map_from_name_mapping(&parquet_schema, &mapping),
+                expected,
+                "{map}"
+            );
+            assert_eq!(
+                ArrowReader::build_field_id_set_and_map(
+                    &parquet_schema,
+                    Some(&mapping),
+                    &predicate,
+                    false
+                )
+                .unwrap()
+                .1,
+                expected
+            );
+            assert_eq!(
+                ArrowReader::get_arrow_projection_mask(
+                    &[1],
+                    &schema,
+                    &parquet_schema,
+                    &arrow_schema,
+                    Some(&mapping),
+                    false
+                )
+                .unwrap(),
+                ProjectionMask::leaves(&parquet_schema, [0, 1])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_predicate_after_legacy_map() {
+        use arrow_array::types::Int32Type;
+        use parquet::data_type::{ByteArray, ByteArrayType, Int32Type as ParquetInt32Type};
+        use parquet::file::properties::EnabledStatistics;
+        use parquet::file::writer::SerializedFileWriter;
+
+        let entry =
+            |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
+        let mapping = Arc::new(NameMapping::new(vec![
+            entry(1, "m", vec![
+                entry(2, "key", vec![]),
+                entry(3, "value", vec![]),
+            ]),
+            entry(4, "after", vec![]),
+        ]));
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(4, "after", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        for map in [
+            "optional group m (MAP) { repeated group pairs { required binary k (UTF8); optional int32 v; } }",
+            "optional group m (MAP_KEY_VALUE) { repeated group pairs { required binary k (UTF8); optional int32 v; } }",
+            "optional group m (MAP) { repeated group pairs (MAP_KEY_VALUE) { required binary k (UTF8); optional int32 v; } }",
+        ] {
+            let parquet_schema = Arc::new(
+                parse_message_type(&format!("message schema {{ {map} optional int32 after; }}",))
+                    .unwrap(),
+            );
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("map.parquet");
+            let props = WriterProperties::builder()
+                .set_data_page_row_count_limit(1)
+                .set_write_batch_size(1)
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_bloom_filter_enabled(true)
+                .build();
+            let mut writer = SerializedFileWriter::new(
+                File::create(&path).unwrap(),
+                parquet_schema,
+                Arc::new(props),
+            )
+            .unwrap();
+            let mut group = writer.next_row_group().unwrap();
+            let mut column = group.next_column().unwrap().unwrap();
+            column
+                .typed::<ByteArrayType>()
+                .write_batch(
+                    &[
+                        ByteArray::from("a"),
+                        ByteArray::from("b"),
+                        ByteArray::from("c"),
+                    ],
+                    Some(&[2, 2, 2]),
+                    Some(&[0, 0, 0]),
+                )
+                .unwrap();
+            column.close().unwrap();
+            let mut column = group.next_column().unwrap().unwrap();
+            column
+                .typed::<ParquetInt32Type>()
+                .write_batch(&[10, 20, 30], Some(&[3, 3, 3]), Some(&[0, 0, 0]))
+                .unwrap();
+            column.close().unwrap();
+            let mut column = group.next_column().unwrap().unwrap();
+            column
+                .typed::<ParquetInt32Type>()
+                .write_batch(&[1, 2, 3], Some(&[1, 1, 1]), None)
+                .unwrap();
+            column.close().unwrap();
+            group.close().unwrap();
+            writer.close().unwrap();
+            for mode in 0..5 {
+                let task = FileScanTask::builder()
+                    .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+                    .with_start(0)
+                    .with_length(0)
+                    .with_data_file_path(path.to_str().unwrap().to_string())
+                    .with_data_file_format(DataFileFormat::Parquet)
+                    .with_schema(schema.clone())
+                    .with_project_field_ids(vec![4])
+                    .with_name_mapping(Some(mapping.clone()))
+                    .with_predicate((mode != 0).then(|| {
+                        Reference::new("after")
+                            .equal_to(Datum::int(2))
+                            .bind(schema.clone(), true)
+                            .unwrap()
+                    }))
+                    .with_case_sensitive(true)
+                    .build()
+                    .unwrap();
+                let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                    .with_options(
+                        ReaderOptions::builder()
+                            .with_row_group_filtering_enabled(mode == 2)
+                            .with_bloom_filter_enabled(mode == 3)
+                            .with_row_selection_enabled(mode == 4)
+                            .build(),
+                    )
+                    .build();
+                let tasks = Box::pin(futures::stream::iter([Ok(task)])) as FileScanTaskStream;
+                let batches = reader
+                    .read(tasks)
+                    .unwrap()
+                    .stream()
+                    .try_collect::<Vec<RecordBatch>>()
+                    .await
+                    .unwrap();
+                let actual: Vec<_> = batches
+                    .iter()
+                    .flat_map(|batch| batch.column(0).as_primitive::<Int32Type>().iter())
+                    .collect();
+                let expected = if mode == 0 {
+                    vec![Some(1), Some(2), Some(3)]
+                } else {
+                    vec![Some(2)]
+                };
+                assert_eq!(actual, expected, "{map}, mode={mode}");
+            }
+        }
+    }
+
     #[test]
     fn test_name_mapping_duplicate_alias_preserves_first_match() {
         let arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
@@ -1040,6 +1377,15 @@ mod tests {
             let mapped =
                 super::apply_name_mapping_to_arrow_schema(arrow_schema.clone(), &name_mapping)
                     .unwrap();
+            let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+                .convert(&arrow_schema)
+                .unwrap();
+            assert_eq!(
+                super::build_field_id_map_from_name_mapping(&parquet_schema, &name_mapping),
+                first_id
+                    .map(|id| HashMap::from([(id, 0)]))
+                    .unwrap_or_default()
+            );
 
             assert_eq!(
                 mapped.fields()[0]
@@ -1048,6 +1394,273 @@ mod tests {
                     .map(String::as_str),
                 expected,
                 "first matching field ID: {first_id:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_projection_after_nested_list_view() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{Int32Array, LargeListViewArray, ListViewArray, StructArray};
+        use arrow_buffer::ScalarBuffer;
+        use parquet::file::properties::EnabledStatistics;
+
+        use crate::spec::ListType;
+
+        for embedded_ids in [true, false] {
+            let field = |id: i32, name: &str, data_type| {
+                let field = Field::new(name, data_type, true);
+                if embedded_ids {
+                    field.with_metadata(HashMap::from([(
+                        PARQUET_FIELD_ID_META_KEY.to_string(),
+                        id.to_string(),
+                    )]))
+                } else {
+                    field
+                }
+            };
+            for (large, view) in [(false, false), (true, false), (false, true), (true, true)] {
+                let values = Arc::new(StructArray::new(
+                    vec![
+                        field(5, "a", DataType::Int32),
+                        field(6, "b", DataType::Int32),
+                    ]
+                    .into(),
+                    vec![
+                        Arc::new(Int32Array::from(vec![10, 20, 30])),
+                        Arc::new(Int32Array::from(vec![-10, -20, -30])),
+                    ],
+                    None,
+                ));
+                let element = Arc::new(field(4, "element", values.data_type().clone()));
+                let list: ArrayRef = if large {
+                    Arc::new(LargeListViewArray::new(
+                        element.clone(),
+                        ScalarBuffer::from(vec![0, 1, 2]),
+                        ScalarBuffer::from(vec![1, 1, 1]),
+                        values,
+                        None,
+                    ))
+                } else {
+                    Arc::new(ListViewArray::new(
+                        element.clone(),
+                        ScalarBuffer::from(vec![0, 1, 2]),
+                        ScalarBuffer::from(vec![1, 1, 1]),
+                        values,
+                        None,
+                    ))
+                };
+                let list = if view {
+                    list
+                } else {
+                    let ty = if large {
+                        DataType::LargeList(element)
+                    } else {
+                        DataType::List(element)
+                    };
+                    arrow_cast::cast(list.as_ref(), &ty).unwrap()
+                };
+                let nested = Arc::new(StructArray::new(
+                    vec![field(3, "lv", list.data_type().clone())].into(),
+                    vec![list],
+                    None,
+                ));
+                let file_schema = Arc::new(ArrowSchema::new(vec![
+                    field(2, "nested", nested.data_type().clone()),
+                    field(1, "id", DataType::Int32),
+                ]));
+                let batch = RecordBatch::try_new(file_schema.clone(), vec![
+                    nested,
+                    Arc::new(Int32Array::from(vec![1, 2, 3])),
+                ])
+                .unwrap();
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().join("list_view.parquet");
+                let props = WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(2))
+                    .set_data_page_row_count_limit(1)
+                    .set_write_batch_size(1)
+                    .set_statistics_enabled(EnabledStatistics::Page)
+                    .set_bloom_filter_enabled(true)
+                    .build();
+                let mut writer =
+                    ArrowWriter::try_new(File::create(&path).unwrap(), file_schema, Some(props))
+                        .unwrap();
+                writer.write(&batch).unwrap();
+                writer.close().unwrap();
+                let int = |id, name| {
+                    Arc::new(NestedField::optional(
+                        id,
+                        name,
+                        Type::Primitive(PrimitiveType::Int),
+                    ))
+                };
+                let schema = Arc::new(
+                    Schema::builder()
+                        .with_fields(vec![
+                            NestedField::optional(
+                                2,
+                                "nested",
+                                Type::Struct(StructType::new(vec![
+                                    NestedField::optional(
+                                        3,
+                                        "lv",
+                                        Type::List(ListType::new(
+                                            NestedField::list_element(
+                                                4,
+                                                Type::Struct(StructType::new(vec![
+                                                    int(5, "a"),
+                                                    int(6, "b"),
+                                                ])),
+                                                false,
+                                            )
+                                            .into(),
+                                        )),
+                                    )
+                                    .into(),
+                                ])),
+                            )
+                            .into(),
+                            int(1, "id"),
+                        ])
+                        .build()
+                        .unwrap(),
+                );
+                let entry = |id, name: &str, children| {
+                    MappedField::new(Some(id), vec![name.to_string()], children)
+                };
+                let mapping = Arc::new(NameMapping::new(vec![
+                    entry(2, "nested", vec![entry(3, "lv", vec![entry(
+                        4,
+                        "element",
+                        vec![entry(5, "a", vec![]), entry(6, "b", vec![])],
+                    )])]),
+                    entry(1, "id", vec![]),
+                ]));
+                let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+                    .convert(batch.schema_ref())
+                    .unwrap();
+                let file_arrow_schema = super::coerce_list_layouts(batch.schema_ref())
+                    .unwrap_or_else(|| batch.schema());
+                let mapped_schema = if embedded_ids {
+                    file_arrow_schema
+                } else {
+                    super::apply_name_mapping_to_arrow_schema(file_arrow_schema, &mapping).unwrap()
+                };
+                assert_eq!(
+                    ArrowReader::get_arrow_projection_mask(
+                        &[2],
+                        &schema,
+                        &parquet_schema,
+                        &mapped_schema,
+                        (!embedded_ids).then_some(mapping.as_ref()),
+                        false
+                    )
+                    .unwrap(),
+                    ProjectionMask::leaves(&parquet_schema, [0, 1])
+                );
+                for mode in 0..5 {
+                    let task = FileScanTask::builder()
+                        .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+                        .with_start(0)
+                        .with_length(0)
+                        .with_data_file_path(path.to_str().unwrap().to_string())
+                        .with_data_file_format(DataFileFormat::Parquet)
+                        .with_schema(schema.clone())
+                        .with_project_field_ids(vec![1])
+                        .with_name_mapping((!embedded_ids).then(|| mapping.clone()))
+                        .with_predicate((mode != 0).then(|| {
+                            Reference::new("id")
+                                .equal_to(Datum::int(2))
+                                .bind(schema.clone(), true)
+                                .unwrap()
+                        }))
+                        .with_case_sensitive(true)
+                        .build()
+                        .unwrap();
+                    let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                        .with_options(
+                            ReaderOptions::builder()
+                                .with_row_group_filtering_enabled(mode == 2)
+                                .with_bloom_filter_enabled(mode == 3)
+                                .with_row_selection_enabled(mode == 4)
+                                .build(),
+                        )
+                        .build();
+                    let tasks = Box::pin(futures::stream::iter([Ok(task)])) as FileScanTaskStream;
+                    let batches = reader
+                        .read(tasks)
+                        .unwrap()
+                        .stream()
+                        .try_collect::<Vec<RecordBatch>>()
+                        .await
+                        .unwrap();
+                    let actual: Vec<_> = batches
+                        .iter()
+                        .flat_map(|b| b.column(0).as_primitive::<Int32Type>().iter())
+                        .collect();
+                    let expected = if mode == 0 {
+                        vec![Some(1), Some(2), Some(3)]
+                    } else {
+                        vec![Some(2)]
+                    };
+                    assert_eq!(
+                        actual, expected,
+                        "embedded_ids={embedded_ids}, large={large}, view={view}, mode={mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_name_mapping_parquet_list_encodings() {
+        let entry =
+            |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
+        let mapping = NameMapping::new(vec![
+            entry(1, "l", vec![entry(2, "element", vec![
+                entry(3, "a", vec![]),
+                entry(4, "b", vec![]),
+            ])]),
+            entry(5, "after", vec![]),
+        ]);
+        for (list, expected) in [
+            ("repeated int32 l;", HashMap::from([(2, 0), (5, 1)])),
+            (
+                "optional group l (LIST) { repeated int32 item; }",
+                HashMap::from([(2, 0), (5, 1)]),
+            ),
+            (
+                "optional group l (LIST) { repeated group list { optional int32 element; } }",
+                HashMap::from([(2, 0), (5, 1)]),
+            ),
+            (
+                "optional group l (LIST) { repeated group array { optional int32 a; } }",
+                HashMap::from([(3, 0), (5, 1)]),
+            ),
+            (
+                "optional group l (LIST) { repeated group l_tuple { optional int32 a; } }",
+                HashMap::from([(3, 0), (5, 1)]),
+            ),
+            (
+                "optional group l (LIST) { repeated group item { optional int32 a; optional int32 b; } }",
+                HashMap::from([(3, 0), (4, 1), (5, 2)]),
+            ),
+            (
+                "repeated group l { optional int32 a; optional int32 b; }",
+                HashMap::from([(3, 0), (4, 1), (5, 2)]),
+            ),
+        ] {
+            let parquet_schema = SchemaDescriptor::new(Arc::new(
+                parse_message_type(&format!(
+                    "message schema {{ {list} optional int32 after; }}"
+                ))
+                .unwrap(),
+            ));
+            assert_eq!(
+                super::build_field_id_map_from_name_mapping(&parquet_schema, &mapping),
+                expected,
+                "{list}"
             );
         }
     }
@@ -1106,6 +1719,7 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
+            None,
             false,
         )
         .unwrap_err();
@@ -1122,6 +1736,7 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
+            None,
             false,
         )
         .unwrap_err();
@@ -1138,6 +1753,7 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
+            None,
             false,
         )
         .expect("Some ProjectionMask");
@@ -1202,6 +1818,7 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
+            None,
             false,
         )
         .unwrap();
@@ -1213,6 +1830,7 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
+            None,
             false,
         )
         .unwrap();
@@ -1227,6 +1845,7 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
+            None,
             false,
         )
         .unwrap();
@@ -1301,6 +1920,7 @@ message schema {
                 &schema,
                 &parquet_schema,
                 &arrow_schema,
+                None,
                 false,
             )
             .unwrap()
@@ -1351,6 +1971,7 @@ message schema {
                 &schema,
                 &parquet_schema,
                 &arrow_schema,
+                None,
                 false,
             )
             .map(|mask| (mask, parquet_schema))
@@ -1509,6 +2130,7 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
+            None,
             false,
         )
         .unwrap();
@@ -1524,6 +2146,7 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
+            None,
             false,
         )
         .unwrap();
@@ -1538,6 +2161,7 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
+            None,
             false,
         )
         .unwrap();
@@ -1604,6 +2228,7 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
+            None,
             false,
         )
         .unwrap();
@@ -1657,111 +2282,349 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
+            None,
             false,
         )
         .unwrap();
         assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![0, 1]));
     }
 
-    /// `collect_variant_leaves` must number leaves exactly like `Fields::filter_leaves`,
-    /// including `filter_leaves`' `Dictionary`/`RunEndEncoded` unwrapping and `Union` descent.
-    /// Otherwise a sibling of those kinds shifts every following variant leaf onto the wrong
-    /// column.
     #[test]
-    fn test_collect_variant_leaves_numbering_matches_filter_leaves() {
-        use arrow_schema::{UnionFields, UnionMode};
+    fn test_arrow_projection_mask_variant_uses_parquet_leaf_order() {
+        use crate::spec::ListType;
 
-        let union_fields: UnionFields = [
-            (0i8, Arc::new(Field::new("i", DataType::Int32, false))),
-            (1i8, Arc::new(Field::new("l", DataType::Int64, false))),
-        ]
-        .into_iter()
-        .collect();
-
-        // Siblings that each expand to multiple leaves under `filter_leaves`, placed before the
-        // variant: a Dictionary(Struct{a,b}), a Union{i32,i64}, and a RunEndEncoded(Struct{x,y})
-        // — 2 leaves each. `filter_leaves` unwraps Dictionary/RunEndEncoded to their value type
-        // and descends Union members; our walk must match.
-        let dict_struct = DataType::Dictionary(
-            Box::new(DataType::Int32),
-            Box::new(DataType::Struct(Fields::from(vec![
-                Field::new("a", DataType::Int32, false),
-                Field::new("b", DataType::Int32, false),
-            ]))),
-        );
-        let union = DataType::Union(union_fields, UnionMode::Sparse);
-        let run_end_encoded = DataType::RunEndEncoded(
-            Arc::new(Field::new("run_ends", DataType::Int32, false)),
-            Arc::new(Field::new(
-                "values",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("x", DataType::Int32, false),
-                    Field::new("y", DataType::Int32, false),
-                ])),
-                true,
-            )),
-        );
-        let int_item = || Arc::new(Field::new("item", DataType::Int32, false));
-        let list_of_struct = DataType::List(Arc::new(Field::new(
-            "item",
-            DataType::Struct(Fields::from(vec![
-                Field::new("p", DataType::Int32, false),
-                Field::new("q", DataType::Int32, false),
-            ])),
-            false,
-        )));
-        let map = DataType::Map(
-            Arc::new(Field::new(
-                "entries",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("keys", DataType::Utf8, false),
-                    Field::new("values", DataType::Int32, true),
-                ])),
-                false,
-            )),
-            false,
-        );
-        let fields = Fields::from(vec![
-            Field::new("d", dict_struct, false),
-            Field::new("u", union, false),
-            Field::new("r", run_end_encoded, false),
-            Field::new("ls", list_of_struct, false),
-            Field::new("ll", DataType::LargeList(int_item()), false),
-            Field::new("fl", DataType::FixedSizeList(int_item(), 2), false),
-            Field::new("m", map, false),
-            variant_arrow_field("v", 2),
+        let element_struct = DataType::Struct(Fields::from(vec![
+            Field::new("a", DataType::Int32, true).with_metadata(field_id_meta(3)),
+            Field::new("b", DataType::Int32, true).with_metadata(field_id_meta(4)),
+        ]));
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
             Field::new(
-                "w",
-                DataType::List(Arc::new(variant_arrow_field("element", 3))),
-                false,
-            ),
-        ]);
+                "lv",
+                DataType::ListView(Arc::new(
+                    Field::new("element", element_struct, true).with_metadata(field_id_meta(2)),
+                )),
+                true,
+            )
+            .with_metadata(field_id_meta(1)),
+            variant_arrow_field("v", 5),
+            Field::new(
+                "lv_var",
+                DataType::ListView(Arc::new(variant_arrow_field("element", 7))),
+                true,
+            )
+            .with_metadata(field_id_meta(6)),
+        ]));
+        let parquet_schema = SchemaDescriptor::new(Arc::new(
+            parse_message_type(
+                "
+                message schema {
+                  optional group lv (LIST) = 1 {
+                    repeated group list {
+                      optional group element = 2 {
+                        optional int32 a = 3;
+                        optional int32 b = 4;
+                      }
+                    }
+                  }
+                  required group v = 5 {
+                    required binary metadata;
+                    required binary value;
+                  }
+                  optional group lv_var (LIST) = 6 {
+                    repeated group list {
+                      required group element = 7 {
+                        required binary metadata;
+                        required binary value;
+                      }
+                    }
+                  }
+                }
+                ",
+            )
+            .unwrap(),
+        ));
+        let int = |id, name| NestedField::optional(id, name, Type::Primitive(PrimitiveType::Int));
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "lv",
+                        Type::List(ListType::new(
+                            NestedField::list_element(
+                                2,
+                                Type::Struct(StructType::new(vec![
+                                    int(3, "a").into(),
+                                    int(4, "b").into(),
+                                ])),
+                                false,
+                            )
+                            .into(),
+                        )),
+                    )
+                    .into(),
+                    NestedField::required(5, "v", Type::Variant(VariantType)).into(),
+                    NestedField::optional(
+                        6,
+                        "lv_var",
+                        Type::List(ListType::new(
+                            NestedField::list_element(7, Type::Variant(VariantType), true).into(),
+                        )),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
 
-        let mut leaf_idx_to_variant_field_id = HashMap::new();
-        let mut leaf_idx = 0usize;
-        ArrowReader::collect_variant_leaves(
-            &fields,
-            &mut leaf_idx,
+        let mask = ArrowReader::get_arrow_projection_mask(
+            &[5],
+            &schema,
+            &parquet_schema,
+            &arrow_schema,
             None,
-            &HashSet::from([2, 3]),
-            &mut leaf_idx_to_variant_field_id,
+            false,
         )
         .unwrap();
+        assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![2, 3]));
 
-        let mut arrow_leaf_names = vec![];
-        let _ = fields.filter_leaves(|idx, field| {
-            assert_eq!(idx, arrow_leaf_names.len());
-            arrow_leaf_names.push(field.name().clone());
-            false
-        });
-        assert_eq!(arrow_leaf_names, [
-            "a", "b", "i", "l", "x", "y", "p", "q", "item", "item", "keys", "values", "metadata",
-            "value", "metadata", "value",
-        ]);
-        assert_eq!(leaf_idx, arrow_leaf_names.len());
+        let nested_mask = ArrowReader::get_arrow_projection_mask(
+            &[6],
+            &schema,
+            &parquet_schema,
+            &arrow_schema,
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(
-            leaf_idx_to_variant_field_id,
-            HashMap::from([(12, 2), (13, 2), (14, 3), (15, 3)])
+            nested_mask,
+            ProjectionMask::leaves(&parquet_schema, vec![4, 5])
+        );
+
+        let invalid_arrow_schema = Arc::new(ArrowSchema::new(vec![
+            arrow_schema.field(0).clone(),
+            arrow_schema.field(1).clone(),
+            Field::new(
+                "lv_var",
+                DataType::ListView(Arc::new(
+                    Field::new("element", DataType::Binary, false).with_metadata(field_id_meta(7)),
+                )),
+                true,
+            )
+            .with_metadata(field_id_meta(6)),
+        ]));
+        let err = ArrowReader::get_arrow_projection_mask(
+            &[6],
+            &schema,
+            &parquet_schema,
+            &invalid_arrow_schema,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[test]
+    fn test_arrow_projection_mask_mapped_variant_after_legacy_map() {
+        use crate::spec::ListType;
+
+        let unannotated_variant =
+            |name: &str| Field::new(name, DataType::Struct(variant_arrow_fields()), true);
+        let arrow_entries = Field::new(
+            "pairs",
+            DataType::Struct(Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", DataType::Int32, true),
+            ])),
+            false,
+        );
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(
+                "pairs",
+                DataType::Map(Arc::new(arrow_entries), false),
+                false,
+            ),
+            Field::new("unmapped_col", DataType::Int32, true),
+            Field::new(
+                "nested",
+                DataType::Struct(Fields::from(vec![unannotated_variant("payload")])),
+                true,
+            ),
+            Field::new(
+                "l",
+                DataType::List(Arc::new(unannotated_variant("element"))),
+                true,
+            ),
+            Field::new(
+                "ll",
+                DataType::List(Arc::new(Field::new(
+                    "element",
+                    DataType::List(Arc::new(unannotated_variant("element"))),
+                    false,
+                ))),
+                true,
+            ),
+        ]));
+        let parquet_schema = SchemaDescriptor::new(Arc::new(
+            parse_message_type(
+                "
+                message schema {
+                  repeated group pairs (MAP_KEY_VALUE) {
+                    required binary key (STRING);
+                    optional int32 value;
+                  }
+                  optional int32 unmapped_col;
+                  optional group nested {
+                    optional group payload {
+                      required binary metadata;
+                      required binary value;
+                    }
+                  }
+                  optional group l (LIST) {
+                    repeated group list {
+                      optional group element {
+                        required binary metadata;
+                        required binary value;
+                      }
+                    }
+                  }
+                  optional group ll (LIST) {
+                    repeated group list {
+                      repeated group element {
+                        required binary metadata;
+                        required binary value;
+                      }
+                    }
+                  }
+                }
+                ",
+            )
+            .unwrap(),
+        ));
+        let entry =
+            |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
+        let mapping = NameMapping::new(vec![
+            entry(1, "pairs", vec![
+                entry(2, "key", vec![]),
+                entry(3, "value", vec![]),
+            ]),
+            entry(4, "nested", vec![entry(5, "payload", vec![])]),
+            entry(6, "l", vec![entry(7, "element", vec![])]),
+            entry(8, "ll", vec![entry(9, "element", vec![entry(
+                10,
+                "element",
+                vec![],
+            )])]),
+        ]);
+        let arrow_schema =
+            super::apply_name_mapping_to_arrow_schema(arrow_schema, &mapping).unwrap();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "pairs",
+                        Type::Map(crate::spec::MapType::optional(
+                            2,
+                            Type::Primitive(PrimitiveType::String),
+                            3,
+                            Type::Primitive(PrimitiveType::Int),
+                        )),
+                    )
+                    .into(),
+                    NestedField::optional(
+                        4,
+                        "nested",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(5, "payload", Type::Variant(VariantType)).into(),
+                        ])),
+                    )
+                    .into(),
+                    NestedField::optional(
+                        6,
+                        "l",
+                        Type::List(ListType::new(
+                            NestedField::list_element(7, Type::Variant(VariantType), false).into(),
+                        )),
+                    )
+                    .into(),
+                    NestedField::optional(
+                        8,
+                        "ll",
+                        Type::List(ListType::new(
+                            NestedField::list_element(
+                                9,
+                                Type::List(ListType::new(
+                                    NestedField::list_element(10, Type::Variant(VariantType), true)
+                                        .into(),
+                                )),
+                                false,
+                            )
+                            .into(),
+                        )),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let mask_struct_variant = ArrowReader::get_arrow_projection_mask(
+            &[4],
+            &schema,
+            &parquet_schema,
+            &arrow_schema,
+            Some(&mapping),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            mask_struct_variant,
+            ProjectionMask::leaves(&parquet_schema, vec![3, 4])
+        );
+
+        let mask_list_variant = ArrowReader::get_arrow_projection_mask(
+            &[6],
+            &schema,
+            &parquet_schema,
+            &arrow_schema,
+            Some(&mapping),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            mask_list_variant,
+            ProjectionMask::leaves(&parquet_schema, vec![5, 6])
+        );
+
+        let mask_nested_repeated_variant = ArrowReader::get_arrow_projection_mask(
+            &[8],
+            &schema,
+            &parquet_schema,
+            &arrow_schema,
+            Some(&mapping),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            mask_nested_repeated_variant,
+            ProjectionMask::leaves(&parquet_schema, vec![7, 8])
+        );
+
+        let mask_all = ArrowReader::get_arrow_projection_mask(
+            &[1, 4, 6, 8],
+            &schema,
+            &parquet_schema,
+            &arrow_schema,
+            Some(&mapping),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            mask_all,
+            ProjectionMask::leaves(&parquet_schema, vec![0, 1, 3, 4, 5, 6, 7, 8])
         );
     }
 
@@ -1772,15 +2635,18 @@ message schema {
     /// 2. RecordBatchTransformer adds missing column 'b' with NULL values
     #[tokio::test]
     async fn test_schema_evolution_add_column() {
-        use arrow_array::{Array, Int32Array};
+        use arrow_array::Int64Array;
 
         // New table schema: columns 'a' and 'b' (b was added later, file only has 'a')
         let new_schema = Arc::new(
             Schema::builder()
                 .with_schema_id(2)
                 .with_fields(vec![
-                    NestedField::required(1, "a", Type::Primitive(PrimitiveType::Int)).into(),
-                    NestedField::optional(2, "b", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(1, "a", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "b", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(3, "c", Type::Primitive(PrimitiveType::Long))
+                        .with_initial_default(crate::spec::Literal::long(42))
+                        .into(),
                 ])
                 .build()
                 .unwrap(),
@@ -1788,7 +2654,7 @@ message schema {
 
         // Create Arrow schema for old Parquet file (only has column 'a')
         let arrow_schema_old = Arc::new(ArrowSchema::new(vec![
-            Field::new("a", DataType::Int32, false).with_metadata(HashMap::from([(
+            Field::new("a", DataType::Int64, true).with_metadata(HashMap::from([(
                 PARQUET_FIELD_ID_META_KEY.to_string(),
                 "1".to_string(),
             )])),
@@ -1799,7 +2665,7 @@ message schema {
         let table_location = tmp_dir.path().to_str().unwrap().to_string();
         let file_io = FileIO::new_with_fs();
 
-        let data_a = Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef;
+        let data_a = Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef;
         let to_write = RecordBatch::try_new(arrow_schema_old.clone(), vec![data_a]).unwrap();
 
         let props = WriterProperties::builder()
@@ -1810,57 +2676,64 @@ message schema {
         writer.write(&to_write).expect("Writing batch");
         writer.close().unwrap();
 
-        // Read the old Parquet file using the NEW schema (with column 'b')
-        let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
-        let tasks = Box::pin(futures::stream::iter(
-            vec![Ok(FileScanTask::builder()
-                .with_file_size_in_bytes(
-                    std::fs::metadata(format!("{table_location}/old_file.parquet"))
-                        .unwrap()
-                        .len(),
-                )
-                .with_start(0)
-                .with_length(0)
-                .with_data_file_path(format!("{table_location}/old_file.parquet"))
-                .with_data_file_format(DataFileFormat::Parquet)
-                .with_schema(new_schema.clone())
-                .with_project_field_ids(vec![1, 2]) // Request both columns 'a' and 'b'
-                .with_case_sensitive(false)
-                .build()
-                .unwrap())]
-            .into_iter(),
-        )) as FileScanTaskStream;
+        for projection in [vec![1, 2], vec![2], vec![3], vec![2, 3]] {
+            let reader = ArrowReaderBuilder::new(file_io.clone(), Runtime::current()).build();
+            let tasks = Box::pin(futures::stream::iter(
+                vec![Ok(FileScanTask::builder()
+                    .with_file_size_in_bytes(
+                        std::fs::metadata(format!("{table_location}/old_file.parquet"))
+                            .unwrap()
+                            .len(),
+                    )
+                    .with_start(0)
+                    .with_length(0)
+                    .with_data_file_path(format!("{table_location}/old_file.parquet"))
+                    .with_data_file_format(DataFileFormat::Parquet)
+                    .with_schema(new_schema.clone())
+                    .with_project_field_ids(projection.clone())
+                    .with_case_sensitive(false)
+                    .build()
+                    .unwrap())]
+                .into_iter(),
+            )) as FileScanTaskStream;
 
-        let result = reader
-            .read(tasks)
-            .unwrap()
-            .stream()
-            .try_collect::<Vec<RecordBatch>>()
-            .await
-            .unwrap();
+            let result = reader
+                .read(tasks)
+                .unwrap()
+                .stream()
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+                .unwrap();
 
-        // Verify we got the correct data
-        assert_eq!(result.len(), 1);
-        let batch = &result[0];
+            // Verify we got the correct data
+            assert_eq!(result.len(), 1);
+            let batch = &result[0];
 
-        // Should have 2 columns now
-        assert_eq!(batch.num_columns(), 2);
-        assert_eq!(batch.num_rows(), 3);
+            assert_eq!(batch.num_columns(), projection.len());
+            assert_eq!(batch.num_rows(), 3);
 
-        // Column 'a' should have the original data
-        let col_a = batch
-            .column(0)
-            .as_primitive::<arrow_array::types::Int32Type>();
-        assert_eq!(col_a.values(), &[1, 2, 3]);
+            // Column 'a' should have the original data
+            if projection.contains(&1) {
+                assert_eq!(
+                    batch.column_by_name("a").unwrap().as_ref(),
+                    &Int64Array::from(vec![1, 2, 3])
+                );
+            }
 
-        // Column 'b' should be all NULLs (it didn't exist in the old file)
-        let col_b = batch
-            .column(1)
-            .as_primitive::<arrow_array::types::Int32Type>();
-        assert_eq!(col_b.null_count(), 3);
-        assert!(col_b.is_null(0));
-        assert!(col_b.is_null(1));
-        assert!(col_b.is_null(2));
+            // Column 'b' should be all NULLs (it didn't exist in the old file)
+            if projection.contains(&2) {
+                assert_eq!(
+                    batch.column_by_name("b").unwrap().as_ref(),
+                    &Int64Array::from(vec![None; 3])
+                );
+            }
+            if projection.contains(&3) {
+                assert_eq!(
+                    batch.column_by_name("c").unwrap().as_ref(),
+                    &Int64Array::from(vec![42; 3])
+                );
+            }
+        }
     }
 
     /// Test reading Parquet files without field ID metadata (e.g., migrated tables).
@@ -2323,7 +3196,15 @@ message schema {
             ]),
         ]);
 
-        let mapped = apply_name_mapping_to_arrow_schema(arrow_schema, &name_mapping).unwrap();
+        let mapped =
+            apply_name_mapping_to_arrow_schema(arrow_schema.clone(), &name_mapping).unwrap();
+        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&arrow_schema)
+            .unwrap();
+        assert_eq!(
+            super::build_field_id_map_from_name_mapping(&parquet_schema, &name_mapping),
+            HashMap::from([(1, 0), (3, 1), (5, 2), (7, 3), (10, 4), (12, 5), (13, 6)])
+        );
 
         // The list size and the map ordering carry over.
         assert!(matches!(
@@ -2362,7 +3243,7 @@ message schema {
     fn test_apply_name_mapping_skips_unmapped_fields() {
         use arrow_schema::Fields;
 
-        use super::{apply_name_mapping_to_arrow_schema, build_field_id_map_from_arrow_schema};
+        use super::{apply_name_mapping_to_arrow_schema, build_field_id_map_from_name_mapping};
 
         let int = |name: &str| Field::new(name, DataType::Int32, true);
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
@@ -2380,11 +3261,21 @@ message schema {
             entry(None, "t", vec![entry(Some(3), "c", vec![])]),
         ]);
 
-        let mapped = apply_name_mapping_to_arrow_schema(arrow_schema, &name_mapping).unwrap();
+        let mapped =
+            apply_name_mapping_to_arrow_schema(arrow_schema.clone(), &name_mapping).unwrap();
+        assert!(
+            mapped
+                .field(0)
+                .metadata()
+                .contains_key(PARQUET_FIELD_ID_META_KEY)
+        );
+        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&arrow_schema)
+            .unwrap();
 
         // Only `s.a`, leaf 0, resolves to an ID.
         assert_eq!(
-            build_field_id_map_from_arrow_schema(&mapped),
+            build_field_id_map_from_name_mapping(&parquet_schema, &name_mapping),
             HashMap::from([(2, 0)])
         );
     }
@@ -4241,8 +5132,15 @@ message schema {
                 .unwrap(),
         );
         let mask = |ids: &[i32]| {
-            ArrowReader::get_arrow_projection_mask(ids, &table, &parquet_schema, &file_arrow, false)
-                .unwrap()
+            ArrowReader::get_arrow_projection_mask(
+                ids,
+                &table,
+                &parquet_schema,
+                &file_arrow,
+                None,
+                false,
+            )
+            .unwrap()
         };
         assert_eq!(
             mask(&[1, 2]),
@@ -4348,6 +5246,7 @@ message schema {
                 &table,
                 &parquet_schema,
                 &file_arrow,
+                None,
                 false
             )
             .unwrap(),
