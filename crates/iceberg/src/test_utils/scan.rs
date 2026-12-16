@@ -1708,17 +1708,26 @@ impl TableTestFixture {
 
     /// Writes `mrg.parquet` with three 100-row row groups. Columns `x` (field
     /// id `1`) and `y` (field id `2`) both run 1000..1300, so row position `p`
-    /// carries `x = y = 1000 + p`. Returns `(path, file_size_in_bytes)`.
+    /// carries `x = y = 1000 + p`. The rest of the table's required columns are
+    /// filled so the whole schema can be read. Returns `(path, file_size_in_bytes)`.
     fn write_multi_row_group_data_file(&self) -> (String, u64) {
         fs::create_dir_all(&self.table_location).unwrap();
 
+        let field = |name: &str, data_type: arrow_schema::DataType, id: i32| {
+            arrow_schema::Field::new(name, data_type, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                id.to_string(),
+            )]))
+        };
         let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![
-            arrow_schema::Field::new("x", arrow_schema::DataType::Int64, false).with_metadata(
-                HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())]),
-            ),
-            arrow_schema::Field::new("y", arrow_schema::DataType::Int64, false).with_metadata(
-                HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "2".to_string())]),
-            ),
+            field("x", arrow_schema::DataType::Int64, 1),
+            field("y", arrow_schema::DataType::Int64, 2),
+            field("z", arrow_schema::DataType::Int64, 3),
+            field("a", arrow_schema::DataType::Utf8, 4),
+            field("dbl", arrow_schema::DataType::Float64, 5),
+            field("i32", arrow_schema::DataType::Int32, 6),
+            field("i64", arrow_schema::DataType::Int64, 7),
+            field("bool", arrow_schema::DataType::Boolean, 8),
         ]));
 
         let path = format!("{}/mrg.parquet", &self.table_location);
@@ -1735,7 +1744,18 @@ impl TableTestFixture {
             let col = Arc::new(Int64Array::from_iter_values(
                 base..base + max_row_group_row_count as i64,
             )) as ArrayRef;
-            let batch = RecordBatch::try_new(arrow_schema.clone(), vec![col.clone(), col]).unwrap();
+            let rows = max_row_group_row_count;
+            let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
+                col.clone(),
+                col.clone(),
+                col.clone(),
+                Arc::new(StringArray::from(vec!["Iceberg"; rows])),
+                Arc::new(Float64Array::from(vec![1.0; rows])),
+                Arc::new(Int32Array::from(vec![1; rows])),
+                col,
+                Arc::new(BooleanArray::from(vec![true; rows])),
+            ])
+            .unwrap();
             writer.write(&batch).unwrap();
         }
         writer.close().unwrap();
