@@ -245,14 +245,16 @@ mod tests {
 
         // The manifest list on disk is v1. The fixture table is v2, so a copy of it
         // with v1 metadata models the state before an in-place upgrade; the fixture
-        // table models the state after it. `with_metadata` keeps the cache, so both
+        // table models the state after it. `into_builder` keeps the cache, so both
         // drive lookups at the same location through one cache.
         let mut metadata_v1 = fixture.table.metadata().clone();
         metadata_v1.format_version = FormatVersion::V1;
         let table_v1 = fixture
             .table
             .clone()
-            .with_metadata(Arc::new(metadata_v1))
+            .into_builder()
+            .metadata(metadata_v1)
+            .build()
             .unwrap();
         assert_ne!(
             fixture.table.metadata().format_version,

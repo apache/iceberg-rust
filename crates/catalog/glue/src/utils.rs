@@ -16,11 +16,18 @@
 // under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use aws_config::{BehaviorVersion, Region, SdkConfig};
-use aws_sdk_glue::config::Credentials;
+use aws_sdk_glue::config::interceptors::{
+    BeforeTransmitInterceptorContextRef, FinalizerInterceptorContextRef,
+};
+use aws_sdk_glue::config::{ConfigBag, Credentials, Intercept, RuntimeComponents};
+use aws_sdk_glue::error::BoxError;
 use aws_sdk_glue::types::{Database, DatabaseInput, StorageDescriptor, TableInput};
 use iceberg::spec::TableMetadata;
+use iceberg::table::Table;
 use iceberg::{Error, ErrorKind, Namespace, NamespaceIdent, Result};
 
 use crate::error::from_aws_build_error;
@@ -88,6 +95,66 @@ pub(crate) async fn create_sdk_config(
     }
 
     config.load().await
+}
+
+/// Tracks whether the service rejected every attempt the SDK made for one
+/// request.
+///
+/// A client error (4xx) proves an attempt was not applied. An attempt that
+/// ended any other way, such as a timeout, a lost connection or a server
+/// error, may have been applied.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AttemptTracker {
+    unrejected: Arc<AtomicUsize>,
+}
+
+impl AttemptTracker {
+    pub(crate) fn all_rejected(&self) -> bool {
+        self.unrejected.load(Ordering::SeqCst) == 0
+    }
+}
+
+impl Intercept for AttemptTracker {
+    fn name(&self) -> &'static str {
+        "IcebergGlueAttemptTracker"
+    }
+
+    fn read_before_attempt(
+        &self,
+        _context: &BeforeTransmitInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        self.unrejected.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    // Not called for an attempt that times out, which leaves it unrejected.
+    fn read_after_attempt(
+        &self,
+        context: &FinalizerInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        if context
+            .response()
+            .is_some_and(|response| response.status().is_client_error())
+        {
+            self.unrejected.fetch_sub(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+/// Whether `table` is at `metadata_location`, or was at it before a later
+/// commit, according to its metadata log.
+pub(crate) fn has_metadata_location(table: &Table, metadata_location: &str) -> bool {
+    table.metadata_location() == Some(metadata_location)
+        || table
+            .metadata()
+            .metadata_log()
+            .iter()
+            .any(|entry| entry.metadata_file == metadata_location)
 }
 
 /// Create `DatabaseInput` from `NamespaceIdent` and properties
@@ -272,8 +339,9 @@ macro_rules! with_catalog_id {
 mod tests {
     use aws_sdk_glue::config::ProvideCredentials;
     use aws_sdk_glue::types::Column;
+    use iceberg::io::FileIO;
     use iceberg::spec::{NestedField, PrimitiveType, Schema, TableMetadataBuilder, Type};
-    use iceberg::{MetadataLocation, Namespace, Result, TableCreation};
+    use iceberg::{MetadataLocation, Namespace, Result, Runtime, TableCreation, TableIdent};
 
     use super::*;
     use crate::schema::{ICEBERG_FIELD_CURRENT, ICEBERG_FIELD_ID, ICEBERG_FIELD_OPTIONAL};
@@ -289,6 +357,31 @@ mod tests {
             .metadata;
 
         Ok(metadata)
+    }
+
+    #[tokio::test]
+    async fn test_has_metadata_location() -> Result<()> {
+        let metadata = create_metadata(Schema::builder().build()?)?;
+        let previous = MetadataLocation::try_new_with_metadata(&metadata)?;
+        let current = previous.with_next_version();
+        let metadata =
+            TableMetadataBuilder::new_from_metadata(metadata, Some(previous.to_string()))
+                .set_properties(HashMap::from([("key".to_string(), "value".to_string())]))?
+                .build()?
+                .metadata;
+        let table = Table::builder()
+            .identifier(TableIdent::from_strs(["db", "my_table"])?)
+            .metadata(metadata)
+            .metadata_location(current.to_string())
+            .file_io(FileIO::new_with_memory())
+            .runtime(Runtime::current())
+            .build()?;
+
+        let found = [&current, &previous, &current.with_next_version()]
+            .map(|location| has_metadata_location(&table, &location.to_string()));
+
+        assert_eq!(found, [true, true, false]);
+        Ok(())
     }
 
     #[test]
