@@ -704,31 +704,171 @@ pub(crate) mod tests {
 
     #[test]
     fn test_view_metadata_is_written_in_a_stable_order() {
-        let path = "testdata/view_metadata/ViewMetadataV1Valid.json";
-        let mut json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let data = r#"
+        {
+            "view-uuid": "fa6506c3-7681-40c8-86dc-e36561f83385",
+            "format-version": 1,
+            "location": "s3://bucket/warehouse/default.db/event_agg",
+            "current-version-id": 5,
+            "properties": {},
+            "versions": [
+                {
+                    "version-id": 5,
+                    "timestamp-ms": 1573518431295,
+                    "schema-id": 5,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 5 AS c5", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 4,
+                    "timestamp-ms": 1573518431294,
+                    "schema-id": 4,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 4 AS c4", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 3,
+                    "timestamp-ms": 1573518431293,
+                    "schema-id": 3,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 3 AS c3", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 2,
+                    "timestamp-ms": 1573518431292,
+                    "schema-id": 2,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 2 AS c2", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 1,
+                    "timestamp-ms": 1573518431291,
+                    "schema-id": 1,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 1 AS c1", "dialect": "spark"}]
+                }
+            ],
+            "schemas": [
+                {
+                    "schema-id": 5,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c5", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 4,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c4", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 3,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c3", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 2,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c2", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 1,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c1", "required": false, "type": "int"}]
+                }
+            ],
+            "version-log": [{"timestamp-ms": 1573518431295, "version-id": 5}]
+        }
+        "#;
 
-        let with_ids = |template: &serde_json::Value, id_key: &str| -> Vec<serde_json::Value> {
-            (1..=10)
-                .map(|id| {
-                    let mut value = template.clone();
-                    value[id_key] = id.into();
-                    value
-                })
-                .collect()
-        };
-        let versions = with_ids(&json["versions"][0], "version-id");
-        let schemas = with_ids(&json["schemas"][0], "schema-id");
-        json["versions"] = versions.iter().rev().cloned().collect();
-        json["schemas"] = schemas.iter().rev().cloned().collect();
+        let expected = r#"
+        {
+            "view-uuid": "fa6506c3-7681-40c8-86dc-e36561f83385",
+            "format-version": 1,
+            "location": "s3://bucket/warehouse/default.db/event_agg",
+            "current-version-id": 5,
+            "properties": {},
+            "versions": [
+                {
+                    "version-id": 1,
+                    "timestamp-ms": 1573518431291,
+                    "schema-id": 1,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 1 AS c1", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 2,
+                    "timestamp-ms": 1573518431292,
+                    "schema-id": 2,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 2 AS c2", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 3,
+                    "timestamp-ms": 1573518431293,
+                    "schema-id": 3,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 3 AS c3", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 4,
+                    "timestamp-ms": 1573518431294,
+                    "schema-id": 4,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 4 AS c4", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 5,
+                    "timestamp-ms": 1573518431295,
+                    "schema-id": 5,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 5 AS c5", "dialect": "spark"}]
+                }
+            ],
+            "schemas": [
+                {
+                    "schema-id": 1,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c1", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 2,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c2", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 3,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c3", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 4,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c4", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 5,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c5", "required": false, "type": "int"}]
+                }
+            ],
+            "version-log": [{"timestamp-ms": 1573518431295, "version-id": 5}]
+        }
+        "#;
 
-        let metadata: ViewMetadata = serde_json::from_value(json).unwrap();
-        let written = serde_json::to_value(&metadata).unwrap();
+        let metadata: ViewMetadata = serde_json::from_str(data).unwrap();
 
-        assert_eq!(written["versions"], serde_json::Value::from(versions));
-        assert_eq!(written["schemas"], serde_json::Value::from(schemas));
-
-        let read_back: ViewMetadata = serde_json::from_value(written.clone()).unwrap();
-        assert_eq!(serde_json::to_value(&read_back).unwrap(), written);
+        assert_eq!(
+            serde_json::to_value(&metadata).unwrap(),
+            serde_json::from_str::<serde_json::Value>(expected).unwrap()
+        );
     }
 }
