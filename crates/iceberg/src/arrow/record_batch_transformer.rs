@@ -25,6 +25,7 @@ use arrow_array::{
     RecordBatchOptions, RunArray, StructArray,
 };
 use arrow_cast::cast;
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use arrow_schema::{
     DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
     SchemaRef,
@@ -957,12 +958,11 @@ impl RecordBatchTransformer {
         virtual_fields: &HashSet<i32>,
         dictionary_field_ids: &BTreeSet<i32>,
     ) -> Result<BatchTransform> {
-        let mut mapped_unprojected_arrow_schema = schema_to_arrow_schema(snapshot_schema)?;
-        if !dictionary_field_ids.is_empty() {
-            mapped_unprojected_arrow_schema =
-                with_dictionary_fields(&mapped_unprojected_arrow_schema, dictionary_field_ids)?;
-        }
-        let mapped_unprojected_arrow_schema = Arc::new(mapped_unprojected_arrow_schema);
+        let mapped_unprojected_arrow_schema = schema_to_arrow_schema(snapshot_schema)?;
+        let mapped_unprojected_arrow_schema = Arc::new(
+            with_dictionary_fields(&mapped_unprojected_arrow_schema, dictionary_field_ids, None)?
+                .unwrap_or(mapped_unprojected_arrow_schema),
+        );
         let field_id_to_mapped_schema_map =
             Self::build_field_id_to_arrow_schema_map(&mapped_unprojected_arrow_schema)?;
 
@@ -1084,19 +1084,16 @@ impl RecordBatchTransformer {
     }
 
     /// Compares the source and target schemas to decide how much work the
-    /// transform must do. The checks are applied in this order:
-    ///  1. If the schemas have different numbers of fields, they are
-    ///     `Different`: we must rebuild both the schema AND the columns.
-    ///  2. If every field matches positionally in name, data type, and
-    ///     nullability, they are `Equivalent`: the original RecordBatch can be
-    ///     passed through unmodified.
-    ///  3. If they contain the same set of fields but in a different order
-    ///     (detected via set-equality, since field names are unique), they are
-    ///     `Different`: the columns must be rebuilt in the target order.
-    ///  4. Otherwise, the fields align positionally: if any differs in data
-    ///     type or nullability the schemas are `Different` (rebuild schema AND
-    ///     columns); if they differ only in names, it is `NameChangesOnly` and
-    ///     we can relabel the schema BUT keep the original column data.
+    /// transform must do.
+    ///  1. If the schemas have different numbers of fields, or any position
+    ///     differs in field ID, data type, or nullability, they are `Different`:
+    ///     we must rebuild both the schema and the columns.
+    ///  2. If every field also matches in name, dictionary ordering, and
+    ///     dictionary extension metadata, they are `Equivalent`: the original
+    ///     `RecordBatch` can be passed through unmodified (unless variant
+    ///     extensions need attaching).
+    ///  3. Otherwise only field names or dictionary field attributes differ, so
+    ///     we can relabel the schema while keeping the original column data.
     fn compare_schemas(
         source_schema: &ArrowSchemaRef,
         target_schema: &ArrowSchemaRef,
@@ -1105,37 +1102,41 @@ impl RecordBatchTransformer {
             return SchemaComparison::Different;
         }
 
-        let field_eq = |a: &FieldRef, b: &FieldRef| {
-            a.name() == b.name()
-                && a.data_type() == b.data_type()
-                && a.is_nullable() == b.is_nullable()
+        let same_field_id = |s: &FieldRef, t: &FieldRef| {
+            matches!(
+                (
+                    try_get_field_id_from_metadata(s),
+                    try_get_field_id_from_metadata(t),
+                ),
+                (Ok(Some(source_id)), Ok(Some(target_id))) if source_id == target_id
+            )
+        };
+        let has_extension_metadata = |f: &FieldRef| {
+            f.metadata().contains_key(EXTENSION_TYPE_NAME_KEY)
+                || f.metadata().contains_key(EXTENSION_TYPE_METADATA_KEY)
         };
 
-        let positional = || source_schema.fields().iter().zip(target_schema.fields());
-
-        // Field-by-field identical: nothing to do.
-        if positional().all(|(s, t)| field_eq(s, t)) {
-            return SchemaComparison::Equivalent;
+        let mut schema_only_change = false;
+        for (s, t) in source_schema.fields().iter().zip(target_schema.fields()) {
+            if !same_field_id(s, t)
+                || s.data_type() != t.data_type()
+                || s.is_nullable() != t.is_nullable()
+            {
+                return SchemaComparison::Different;
+            }
+            if s.name() != t.name()
+                || s.dict_is_ordered() != t.dict_is_ordered()
+                || (matches!(t.data_type(), DataType::Dictionary(_, _))
+                    && has_extension_metadata(s))
+            {
+                schema_only_change = true;
+            }
         }
 
-        // Same set of fields but reordered: rebuild in target (selection) order.
-        // Lengths are equal and field names are unique, so this is set-equality.
-        let reordered = target_schema
-            .fields()
-            .iter()
-            .all(|t| source_schema.fields().iter().any(|s| field_eq(s, t)));
-        if reordered {
-            return SchemaComparison::Different;
-        }
-
-        // Not a reordering: any type/nullability difference needs a full
-        // rebuild; otherwise only names differ and we can just relabel.
-        if positional()
-            .any(|(s, t)| s.data_type() != t.data_type() || s.is_nullable() != t.is_nullable())
-        {
-            SchemaComparison::Different
-        } else {
+        if schema_only_change {
             SchemaComparison::NameChangesOnly
+        } else {
+            SchemaComparison::Equivalent
         }
     }
 
@@ -4287,5 +4288,37 @@ mod test {
             .unwrap();
         assert!(month_col.is_null(0));
         assert!(month_col.is_null(1));
+    }
+
+    #[test]
+    fn dictionary_ordered_source_field_is_not_passed_through() {
+        use std::collections::BTreeSet;
+
+        use arrow_array::DictionaryArray;
+
+        use crate::arrow::schema::dictionary_string_type;
+
+        let snapshot_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let source_field =
+            field_with_id("name", dictionary_string_type(), true, 2).with_dict_is_ordered(true);
+        let source_schema = Arc::new(ArrowSchema::new(vec![source_field]));
+        let values: DictionaryArray<Int32Type> = [Some("a"), Some("b"), None].into_iter().collect();
+        let batch = RecordBatch::try_new(source_schema, vec![Arc::new(values)]).unwrap();
+
+        let mut transformer = RecordBatchTransformerBuilder::new(snapshot_schema, &[2])
+            .with_dictionary_field_ids(Arc::new(BTreeSet::from([2])))
+            .build();
+        let out = transformer.process_record_batch(batch).unwrap();
+
+        assert_eq!(out.schema().field(0).data_type(), &dictionary_string_type());
+        assert_eq!(out.schema().field(0).dict_is_ordered(), Some(false));
     }
 }

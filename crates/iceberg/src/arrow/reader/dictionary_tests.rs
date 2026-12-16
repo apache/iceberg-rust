@@ -25,11 +25,16 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Int8Type, Int32Type};
 use arrow_array::{ArrayRef, DictionaryArray, Int32Array, RecordBatch, StringArray};
 use arrow_cast::cast;
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
 use futures::TryStreamExt;
+use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+use parquet::basic::ConvertedType;
 use parquet::file::properties::WriterProperties;
+use parquet::schema::parser::parse_message_type;
+use parquet::schema::types::SchemaDescriptor;
 use rstest::rstest;
 use tempfile::TempDir;
 
@@ -109,8 +114,12 @@ fn write_data_file(dir: &TempDir, file: &str, dictionary: bool) -> String {
     path
 }
 
-fn task(path: &str, project: Vec<i32>, predicate: Option<Predicate>) -> FileScanTask {
-    let schema = table_schema();
+fn task_with_schema(
+    path: &str,
+    schema: SchemaRef,
+    project: Vec<i32>,
+    predicate: Option<Predicate>,
+) -> FileScanTask {
     FileScanTask::builder()
         .with_file_size_in_bytes(std::fs::metadata(path).unwrap().len())
         .with_start(0)
@@ -123,6 +132,10 @@ fn task(path: &str, project: Vec<i32>, predicate: Option<Predicate>) -> FileScan
         .with_case_sensitive(true)
         .build()
         .unwrap()
+}
+
+fn task(path: &str, project: Vec<i32>, predicate: Option<Predicate>) -> FileScanTask {
+    task_with_schema(path, table_schema(), project, predicate)
 }
 
 async fn read_batches(
@@ -176,15 +189,18 @@ fn column_types(batch: &RecordBatch) -> Vec<DataType> {
         .collect()
 }
 
-/// A dictionary-encoded file and a plain-encoded file, projecting `name` and the two
-/// absent string fields.
-fn mixed_encoding_tasks(dir: &TempDir) -> Vec<FileScanTask> {
+/// A dictionary-encoded file and a plain-encoded file with the given projection and predicate.
+fn mixed_encoding_tasks(
+    dir: &TempDir,
+    project: &[i32],
+    predicate: Option<&Predicate>,
+) -> Vec<FileScanTask> {
     [
         write_data_file(dir, "dict.parquet", true),
         write_data_file(dir, "plain.parquet", false),
     ]
     .iter()
-    .map(|f| task(f, vec![1, 2, 3, 4], None))
+    .map(|f| task(f, project.to_vec(), predicate.cloned()))
     .collect()
 }
 
@@ -216,9 +232,12 @@ async fn read_error(dictionary_field_ids: &[i32]) -> (ErrorKind, String) {
 #[tokio::test]
 async fn dictionary_type_is_the_same_in_every_batch() {
     let dir = TempDir::new().unwrap();
-    let batches = read_batches(options(&[2, 3, 4]), mixed_encoding_tasks(&dir))
-        .await
-        .unwrap();
+    let batches = read_batches(
+        options(&[2, 3, 4]),
+        mixed_encoding_tasks(&dir, &[1, 2, 3, 4], None),
+    )
+    .await
+    .unwrap();
 
     let types: HashSet<Vec<DataType>> = batches.iter().map(column_types).collect();
     assert_eq!(
@@ -235,9 +254,10 @@ async fn dictionary_type_is_the_same_in_every_batch() {
 #[tokio::test]
 async fn dictionary_values_match_a_utf8_read() {
     let dir = TempDir::new().unwrap();
+    let tasks = mixed_encoding_tasks(&dir, &[1, 2, 3, 4], None);
 
-    let utf8 = read(&[], mixed_encoding_tasks(&dir)).await.unwrap();
-    let dictionary = read(&[2, 3, 4], mixed_encoding_tasks(&dir)).await.unwrap();
+    let utf8 = read(&[], tasks.clone()).await.unwrap();
+    let dictionary = read(&[2, 3, 4], tasks).await.unwrap();
 
     assert_eq!(as_utf8(&dictionary), utf8.columns().to_vec());
 }
@@ -394,19 +414,10 @@ async fn dictionary_nested_field_id_is_rejected() {
 #[tokio::test]
 async fn dictionary_predicates_select_the_same_rows(#[case] predicate: Predicate) {
     let dir = TempDir::new().unwrap();
-    let files = [
-        write_data_file(&dir, "dict.parquet", true),
-        write_data_file(&dir, "plain.parquet", false),
-    ];
-    let tasks = || {
-        files
-            .iter()
-            .map(|f| task(f, vec![1, 2], Some(predicate.clone())))
-            .collect::<Vec<_>>()
-    };
+    let tasks = mixed_encoding_tasks(&dir, &[1, 2], Some(&predicate));
 
-    let utf8 = read(&[], tasks()).await.map(|b| b.columns().to_vec());
-    let dictionary_batch = read(&[2], tasks()).await;
+    let utf8 = read(&[], tasks.clone()).await.map(|b| b.columns().to_vec());
+    let dictionary_batch = read(&[2], tasks).await;
     if let Some(batch) = &dictionary_batch {
         assert_eq!(column_types(batch), vec![
             DataType::Int32,
@@ -420,21 +431,12 @@ async fn dictionary_predicates_select_the_same_rows(#[case] predicate: Predicate
 #[tokio::test]
 async fn dictionary_predicate_with_unreferenced_dictionary_field_ids() {
     let dir = TempDir::new().unwrap();
-    let files = [
-        write_data_file(&dir, "dict.parquet", true),
-        write_data_file(&dir, "plain.parquet", false),
-    ];
     let predicate = Reference::new("name").greater_than(Datum::string("name-2"));
-    let tasks = || {
-        files
-            .iter()
-            .map(|f| task(f, vec![1, 2, 3], Some(predicate.clone())))
-            .collect::<Vec<_>>()
-    };
+    let tasks = mixed_encoding_tasks(&dir, &[1, 2, 3], Some(&predicate));
 
-    let utf8 = read(&[], tasks()).await.unwrap();
+    let utf8 = read(&[], tasks.clone()).await.unwrap();
     // Fields 3 and 4 are not referenced by the predicate; field 4 is also not projected.
-    let dictionary = read(&[2, 3, 4], tasks()).await.unwrap();
+    let dictionary = read(&[2, 3, 4], tasks).await.unwrap();
 
     assert_eq!(column_types(&dictionary), vec![
         DataType::Int32,
@@ -447,7 +449,50 @@ async fn dictionary_predicate_with_unreferenced_dictionary_field_ids() {
 #[tokio::test]
 async fn dictionary_predicate_with_page_index_and_bloom_filters_selects_the_same_rows() {
     let dir = TempDir::new().unwrap();
-    let path = write_data_file(&dir, "dict.parquet", true);
+    let path = format!("{}/bloom.parquet", dir.path().to_str().unwrap());
+    let schema = Arc::new(ArrowSchema::new(vec![
+        field("id", DataType::Int32, false, 1),
+        field("name", DataType::Utf8, true, 2),
+    ]));
+    // Row group 0 spans ["name-0", "name-4"] without "name-3" so min/max cannot prune it,
+    // forcing the bloom filter to prune it; row group 1 holds the matching "name-3" rows.
+    let rg0 = RecordBatch::try_new(schema.clone(), vec![
+        Arc::new(Int32Array::from_iter_values(0..100)) as ArrayRef,
+        Arc::new(StringArray::from_iter_values(
+            (0..100).map(|i| if i % 2 == 0 { "name-0" } else { "name-4" }),
+        )),
+    ])
+    .unwrap();
+    let rg1 = RecordBatch::try_new(schema.clone(), vec![
+        Arc::new(Int32Array::from_iter_values(100..200)) as ArrayRef,
+        Arc::new(StringArray::from_iter_values((0..100).map(|i| {
+            match i % 3 {
+                0 => "name-0",
+                1 => "name-3",
+                _ => "name-4",
+            }
+        }))),
+    ])
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_bloom_filter_enabled(true)
+        .build();
+    let mut writer =
+        ArrowWriter::try_new(File::create(&path).unwrap(), schema, Some(props)).unwrap();
+    writer.write(&rg0).unwrap();
+    writer.flush().unwrap();
+    writer.write(&rg1).unwrap();
+    let metadata = writer.close().unwrap();
+    assert_eq!(metadata.num_row_groups(), 2);
+    assert!(
+        metadata
+            .row_groups()
+            .iter()
+            .all(|rg| rg.column(1).bloom_filter_offset().is_some()),
+        "fixture must write bloom filters for every row group"
+    );
+
     let predicate = Reference::new("name").equal_to(Datum::string("name-3"));
     let read_with = |dictionary_field_ids: &'static [i32]| {
         let options = ArrowReaderOptions::builder()
@@ -467,6 +512,11 @@ async fn dictionary_predicate_with_page_index_and_bloom_filters_selects_the_same
 
     let utf8 = concat_batches(&utf8[0].schema(), &utf8).unwrap();
     let dictionary = concat_batches(&dictionary[0].schema(), &dictionary).unwrap();
+    assert_eq!(dictionary.num_rows(), 33);
+    assert_eq!(column_types(&dictionary), vec![
+        DataType::Int32,
+        dictionary_string_type()
+    ]);
     assert_eq!(as_utf8(&dictionary), utf8.columns().to_vec());
 }
 
@@ -518,4 +568,264 @@ async fn dictionary_equality_deletes_on_a_string_column() {
     assert_eq!(as_utf8(&batch), vec![
         Arc::new(StringArray::from(expected)) as ArrayRef
     ]);
+}
+
+#[tokio::test]
+async fn dictionary_renamed_and_reordered_projection_matches_field_ids() {
+    let dir = TempDir::new().unwrap();
+    let path = format!("{}/reordered.parquet", dir.path().to_str().unwrap());
+    let int8_dict = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    let file_schema = Arc::new(ArrowSchema::new(vec![
+        field("a", int8_dict, true, 1),
+        field("b", DataType::Utf8, true, 2),
+    ]));
+    let a_values: DictionaryArray<Int8Type> = [Some("a0"), Some("a1"), None].into_iter().collect();
+    let b_values = StringArray::from(vec![Some("b0"), Some("b1"), Some("b2")]);
+    let batch = RecordBatch::try_new(file_schema, vec![
+        Arc::new(a_values) as ArrayRef,
+        Arc::new(b_values),
+    ])
+    .unwrap();
+    write_batch(&path, &batch, WriterProperties::builder().build());
+
+    let evolved_schema = Arc::new(
+        Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::optional(1, "renamed_a", Type::Primitive(PrimitiveType::String))
+                    .into(),
+                NestedField::optional(2, "b", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap(),
+    );
+
+    let out = read(&[1, 2], vec![task_with_schema(
+        &path,
+        evolved_schema,
+        vec![2, 1],
+        None,
+    )])
+    .await
+    .unwrap();
+
+    let field_names: Vec<&str> = out
+        .schema_ref()
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    assert_eq!(field_names, vec!["b", "renamed_a"]);
+    assert_eq!(column_types(&out), vec![
+        dictionary_string_type(),
+        dictionary_string_type()
+    ]);
+    assert_eq!(as_utf8(&out), vec![
+        Arc::new(StringArray::from(vec![Some("b0"), Some("b1"), Some("b2")])) as ArrayRef,
+        Arc::new(StringArray::from(vec![Some("a0"), Some("a1"), None])),
+    ]);
+}
+
+#[rstest]
+#[case::different_name("added")]
+#[case::reused_name("old_col")]
+#[tokio::test]
+async fn dictionary_absent_projected_column_uses_default_not_dropped_column(
+    #[case] added_name: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let path = format!("{}/dropped.parquet", dir.path().to_str().unwrap());
+    let file_schema = Arc::new(ArrowSchema::new(vec![field(
+        "old_col",
+        dictionary_string_type(),
+        true,
+        1,
+    )]));
+    let dropped: DictionaryArray<Int32Type> =
+        [Some("dropped-0"), Some("dropped-1"), Some("dropped-2")]
+            .into_iter()
+            .collect();
+    let batch = RecordBatch::try_new(file_schema, vec![Arc::new(dropped) as ArrayRef]).unwrap();
+    write_batch(&path, &batch, WriterProperties::builder().build());
+
+    let evolved_schema = Arc::new(
+        Schema::builder()
+            .with_schema_id(2)
+            .with_fields(vec![
+                NestedField::optional(3, added_name, Type::Primitive(PrimitiveType::String))
+                    .with_initial_default(Literal::string("d"))
+                    .into(),
+            ])
+            .build()
+            .unwrap(),
+    );
+
+    let out = read(&[3], vec![task_with_schema(
+        &path,
+        evolved_schema,
+        vec![3],
+        None,
+    )])
+    .await
+    .unwrap();
+
+    assert_eq!(out.schema().field(0).name(), added_name);
+    assert_eq!(column_types(&out), vec![dictionary_string_type()]);
+    assert_eq!(as_utf8(&out), vec![
+        Arc::new(StringArray::from(vec!["d", "d", "d"])) as ArrayRef
+    ]);
+}
+
+#[tokio::test]
+async fn dictionary_parquet_json_logical_type_decodes_as_utf8_dictionary() {
+    let dir = TempDir::new().unwrap();
+    let json_values = [
+        Some(r#"{"a":1}"#),
+        Some(r#"{"a":2}"#),
+        None,
+        Some(r#"{"a":1}"#),
+    ];
+    let dict_props = || {
+        WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .build()
+    };
+    let json_parquet_schema = || {
+        SchemaDescriptor::new(Arc::new(
+            parse_message_type("message schema { OPTIONAL BYTE_ARRAY name (JSON) = 2; }").unwrap(),
+        ))
+    };
+
+    let write_and_check = |file: &str,
+                           batch: &RecordBatch,
+                           options: ArrowWriterOptions,
+                           expected_converted_type: ConvertedType| {
+        let path = format!("{}/{file}", dir.path().to_str().unwrap());
+        let mut writer = ArrowWriter::try_new_with_options(
+            File::create(&path).unwrap(),
+            batch.schema(),
+            options,
+        )
+        .unwrap();
+        writer.write(batch).unwrap();
+        let meta = writer.close().unwrap();
+        assert_eq!(
+            meta.file_metadata()
+                .schema_descr()
+                .column(0)
+                .converted_type(),
+            expected_converted_type
+        );
+        path
+    };
+
+    // Case 1: Parquet LogicalType::Json without embedded Arrow metadata.
+    let plain_batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![field(
+            "name",
+            DataType::Utf8,
+            true,
+            2,
+        )])),
+        vec![Arc::new(StringArray::from(json_values.to_vec())) as ArrayRef],
+    )
+    .unwrap();
+    let json_path = write_and_check(
+        "json_logical.parquet",
+        &plain_batch,
+        ArrowWriterOptions::new()
+            .with_properties(dict_props())
+            .with_parquet_schema(json_parquet_schema())
+            .with_skip_arrow_metadata(true),
+        ConvertedType::JSON,
+    );
+
+    // Case 2: Parquet LogicalType::Json with embedded Arrow Dictionary(Int32, Utf8) schema.
+    let dict_array: DictionaryArray<Int32Type> = json_values.into_iter().collect();
+    let dict_batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![field(
+            "name",
+            dictionary_string_type(),
+            true,
+            2,
+        )])),
+        vec![Arc::new(dict_array) as ArrayRef],
+    )
+    .unwrap();
+    let embedded_dict_json_path = write_and_check(
+        "json_embedded_dict.parquet",
+        &dict_batch,
+        ArrowWriterOptions::new()
+            .with_properties(dict_props())
+            .with_parquet_schema(json_parquet_schema()),
+        ConvertedType::JSON,
+    );
+
+    // Case 3: Parquet UTF8 column with custom extension metadata on the direct UTF8-hint path.
+    let ext_field = Field::new("name", DataType::Utf8, true).with_metadata(HashMap::from([
+        (PARQUET_FIELD_ID_META_KEY.to_string(), "2".to_string()),
+        (
+            EXTENSION_TYPE_NAME_KEY.to_string(),
+            "custom.string_ext".to_string(),
+        ),
+        (EXTENSION_TYPE_METADATA_KEY.to_string(), "{}".to_string()),
+    ]));
+    let ext_batch =
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![ext_field])), vec![Arc::new(
+            StringArray::from(json_values.to_vec()),
+        )
+            as ArrayRef])
+        .unwrap();
+    let ext_path = write_and_check(
+        "utf8_ext.parquet",
+        &ext_batch,
+        ArrowWriterOptions::new().with_properties(dict_props()),
+        ConvertedType::UTF8,
+    );
+
+    let expected = Arc::new(StringArray::from(json_values.to_vec())) as ArrayRef;
+    for path in [json_path, embedded_dict_json_path, ext_path] {
+        let out = read(&[2], vec![task(&path, vec![2], None)]).await.unwrap();
+        let field = out.schema_ref().field(0);
+        assert_eq!(field.data_type(), &dictionary_string_type());
+        assert_eq!(out.column(0).data_type(), &dictionary_string_type());
+        assert_eq!(field.extension_type_name(), None);
+        assert_eq!(field.extension_type_metadata(), None);
+        assert_eq!(as_utf8(&out), vec![expected.clone()]);
+    }
+}
+
+#[tokio::test]
+async fn dictionary_embedded_ordered_dictionary_is_normalized_for_schema_merge() {
+    let dir = TempDir::new().unwrap();
+    let ordered_path = format!("{}/ordered.parquet", dir.path().to_str().unwrap());
+    let ordered_field = field("name", dictionary_string_type(), true, 2).with_dict_is_ordered(true);
+    let ordered_schema = Arc::new(ArrowSchema::new(vec![ordered_field]));
+    let dict_values: DictionaryArray<Int32Type> =
+        [Some("alpha"), Some("beta"), None].into_iter().collect();
+    let ordered_batch =
+        RecordBatch::try_new(ordered_schema, vec![Arc::new(dict_values) as ArrayRef]).unwrap();
+    write_batch(
+        &ordered_path,
+        &ordered_batch,
+        WriterProperties::builder().build(),
+    );
+
+    let plain_path = write_data_file(&dir, "plain.parquet", false);
+
+    let batches = read_batches(options(&[2]), vec![
+        task(&ordered_path, vec![2], None),
+        task(&plain_path, vec![2], None),
+    ])
+    .await
+    .unwrap();
+
+    assert!(batches.len() >= 2);
+    for batch in &batches {
+        let field = batch.schema_ref().field(0);
+        assert_eq!(field.data_type(), &dictionary_string_type());
+        assert_eq!(field.dict_is_ordered(), Some(false));
+    }
+    let merged = ArrowSchema::try_merge(batches.iter().map(|b| b.schema().as_ref().clone()));
+    assert!(merged.is_ok(), "schema merge failed: {merged:?}");
 }

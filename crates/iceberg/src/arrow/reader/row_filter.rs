@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use arrow_schema::ArrowError;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowFilter, RowSelection};
+use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter, RowSelection};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
@@ -50,15 +50,44 @@ impl ArrowReader {
         snapshot_schema: &Schema,
         dictionary_field_ids: &Arc<BTreeSet<i32>>,
     ) -> Result<RowFilter> {
-        let arrow_predicate = build_row_filter_predicate(
-            predicates,
+        // Collect Parquet column indices from field ids, keeping each column's field id.
+        // If the field id is not found in Parquet schema, it will be ignored due to schema evolution.
+        let mut columns = Vec::with_capacity(iceberg_field_ids.len());
+        columns.extend(
+            iceberg_field_ids
+                .iter()
+                .filter_map(|field_id| field_id_map.get(field_id).map(|&idx| (idx, *field_id))),
+        );
+        // Leaf order is the filter batch's column order, so the transformer below passes the
+        // batch through unchanged when no column needs converting.
+        columns.sort_unstable();
+        let (column_indices, field_ids): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+
+        // The converter that converts `BoundPredicates` to `ArrowPredicates`
+        let mut converter = PredicateConverter {
             parquet_schema,
-            iceberg_field_ids,
-            field_id_map,
-            snapshot_schema,
-            dictionary_field_ids,
-        )?;
-        Ok(RowFilter::new(vec![arrow_predicate]))
+            column_map: field_id_map,
+            column_indices: &column_indices,
+        };
+
+        // After collecting required leaf column indices used in the predicate,
+        // creates the projection mask for the Arrow predicates.
+        let projection_mask = ProjectionMask::leaves(parquet_schema, column_indices.clone());
+        let mut predicate_func = visit(&mut converter, predicates)?;
+        // Predicates are bound to the table schema, so convert the filter columns to it, as the
+        // reader does for its output (e.g. `int` read as `long`), while preserving configured
+        // dictionary string columns without expanding them back to `Utf8`.
+        let mut transformer =
+            filter_transformer(snapshot_schema, &field_ids, dictionary_field_ids)?;
+        Ok(RowFilter::new(vec![Box::new(ArrowPredicateFn::new(
+            projection_mask,
+            move |batch| {
+                let batch = transformer
+                    .process_record_batch(batch)
+                    .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
+                predicate_func(batch)
+            },
+        ))]))
     }
 
     pub(super) fn get_selected_row_group_indices(
@@ -234,53 +263,6 @@ fn filter_schema(snapshot_schema: &Schema, leaf_ids: &[i32]) -> Result<Schema> {
     Schema::builder()
         .with_fields(pruned.fields().to_vec())
         .build()
-}
-
-fn build_row_filter_predicate(
-    predicates: &BoundPredicate,
-    parquet_schema: &SchemaDescriptor,
-    iceberg_field_ids: &HashSet<i32>,
-    field_id_map: &HashMap<i32, usize>,
-    snapshot_schema: &Schema,
-    dictionary_field_ids: &Arc<BTreeSet<i32>>,
-) -> Result<Box<dyn ArrowPredicate>> {
-    // Collect Parquet column indices from field ids, keeping each column's field id.
-    // If the field id is not found in Parquet schema, it will be ignored due to schema evolution.
-    let mut columns = Vec::with_capacity(iceberg_field_ids.len());
-    columns.extend(
-        iceberg_field_ids
-            .iter()
-            .filter_map(|field_id| field_id_map.get(field_id).map(|&idx| (idx, *field_id))),
-    );
-    // Leaf order is the filter batch's column order, so the transformer below passes the
-    // batch through unchanged when no column needs converting.
-    columns.sort_unstable();
-    let (column_indices, field_ids): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
-
-    // The converter that converts `BoundPredicates` to `ArrowPredicates`
-    let mut converter = PredicateConverter {
-        parquet_schema,
-        column_map: field_id_map,
-        column_indices: &column_indices,
-    };
-
-    // After collecting required leaf column indices used in the predicate,
-    // creates the projection mask for the Arrow predicates.
-    let projection_mask = ProjectionMask::leaves(parquet_schema, column_indices.clone());
-    let mut predicate_func = visit(&mut converter, predicates)?;
-    // Predicates are bound to the table schema, so convert the filter columns to it, as the
-    // reader does for its output (e.g. `int` read as `long`), while preserving configured
-    // dictionary string columns without expanding them back to `Utf8`.
-    let mut transformer = filter_transformer(snapshot_schema, &field_ids, dictionary_field_ids)?;
-    Ok(Box::new(ArrowPredicateFn::new(
-        projection_mask,
-        move |batch| {
-            let batch = transformer
-                .process_record_batch(batch)
-                .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
-            predicate_func(batch)
-        },
-    )))
 }
 
 fn filter_transformer(
@@ -2431,59 +2413,40 @@ mod tests {
         .await;
     }
 
-    fn dictionary_filter_test_schema() -> SchemaRef {
-        Arc::new(
-            Schema::builder()
-                .with_schema_id(1)
-                .with_fields(vec![
-                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-                    NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String)).into(),
-                    NestedField::optional(3, "other", Type::Primitive(PrimitiveType::String))
-                        .into(),
-                ])
-                .build()
-                .unwrap(),
-        )
-    }
+    #[test]
+    fn test_filter_transformer_keeps_dictionary_column_as_pass_through() {
+        use std::collections::BTreeSet;
 
-    fn dictionary_name_batch() -> RecordBatch {
         use arrow_array::DictionaryArray;
         use arrow_array::types::Int32Type;
 
+        use super::filter_transformer;
         use crate::arrow::schema::dictionary_string_type;
 
+        let schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(3, "other", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             Field::new("name", dictionary_string_type(), true).with_metadata(HashMap::from([(
                 PARQUET_FIELD_ID_META_KEY.to_string(),
                 "2".to_string(),
             )])),
         ]));
-        let values: DictionaryArray<Int32Type> = [
-            Some("alpha"),
-            Some("beta"),
-            None,
-            Some("gamma"),
-            Some("alpha"),
-        ]
-        .into_iter()
-        .collect();
-        RecordBatch::try_new(arrow_schema, vec![Arc::new(values)]).unwrap()
-    }
-
-    #[test]
-    fn test_filter_transformer_keeps_dictionary_column_as_pass_through() {
-        use std::collections::BTreeSet;
-
-        use super::filter_transformer;
-        use crate::arrow::schema::dictionary_string_type;
-
-        let schema = dictionary_filter_test_schema();
-        let batch = dictionary_name_batch();
+        let values: DictionaryArray<Int32Type> = [Some("alpha"), Some("beta"), None, Some("alpha")]
+            .into_iter()
+            .collect();
+        let batch = RecordBatch::try_new(arrow_schema, vec![Arc::new(values)]).unwrap();
 
         // Configured dictionary field (plus an unrelated field ID absent from filter_schema):
         // transformer must pass the batch through without casting Dictionary(Int32, Utf8) to Utf8.
         let dict_ids = Arc::new(BTreeSet::from([2, 3]));
-        let mut transformer = filter_transformer(schema.as_ref(), &[2], &dict_ids).unwrap();
+        let mut transformer = filter_transformer(&schema, &[2], &dict_ids).unwrap();
         let out = transformer.process_record_batch(batch.clone()).unwrap();
         assert_eq!(out.schema().field(0).data_type(), &dictionary_string_type());
         assert!(
@@ -2497,90 +2460,9 @@ mod tests {
 
         // Empty dictionary set or only an unrelated field ID: transformer casts to Utf8.
         for ids in [BTreeSet::new(), BTreeSet::from([3])] {
-            let mut transformer =
-                filter_transformer(schema.as_ref(), &[2], &Arc::new(ids)).unwrap();
+            let mut transformer = filter_transformer(&schema, &[2], &Arc::new(ids)).unwrap();
             let out = transformer.process_record_batch(batch.clone()).unwrap();
             assert_eq!(out.schema().field(0).data_type(), &DataType::Utf8);
-        }
-    }
-
-    #[test]
-    fn test_get_row_filter_evaluates_predicates_on_dictionary_columns() {
-        use std::collections::{BTreeSet, HashSet};
-
-        use arrow_array::BooleanArray;
-
-        let schema = dictionary_filter_test_schema();
-        let parquet_schema = SchemaDescriptor::new(Arc::new(
-            parse_message_type(
-                "message schema {
-                    REQUIRED INT32 id = 1;
-                    OPTIONAL BYTE_ARRAY name (UTF8) = 2;
-                    OPTIONAL BYTE_ARRAY other (UTF8) = 3;
-                }",
-            )
-            .unwrap(),
-        ));
-        let field_id_map = HashMap::from([(1, 0), (2, 1), (3, 2)]);
-        let iceberg_field_ids = HashSet::from([2]);
-        // Includes field 3 (absent from the predicate) alongside field 2.
-        let dictionary_field_ids = Arc::new(BTreeSet::from([2, 3]));
-        let batch = dictionary_name_batch();
-
-        let cases: Vec<(Predicate, BooleanArray)> = vec![
-            (
-                Reference::new("name").equal_to(Datum::string("alpha")),
-                BooleanArray::from(vec![Some(true), Some(false), None, Some(false), Some(true)]),
-            ),
-            (
-                Reference::new("name").not_equal_to(Datum::string("alpha")),
-                BooleanArray::from(vec![Some(false), Some(true), None, Some(true), Some(false)]),
-            ),
-            (
-                Reference::new("name").is_in([Datum::string("alpha"), Datum::string("gamma")]),
-                BooleanArray::from(vec![Some(true), Some(false), None, Some(true), Some(true)]),
-            ),
-            (
-                Reference::new("name").starts_with(Datum::string("al")),
-                BooleanArray::from(vec![Some(true), Some(false), None, Some(false), Some(true)]),
-            ),
-            (
-                Reference::new("name").is_null(),
-                BooleanArray::from(vec![false, false, true, false, false]),
-            ),
-            (
-                Reference::new("name").is_not_null(),
-                BooleanArray::from(vec![true, true, false, true, true]),
-            ),
-            (
-                Reference::new("name").greater_than(Datum::string("beta")),
-                BooleanArray::from(vec![
-                    Some(false),
-                    Some(false),
-                    None,
-                    Some(true),
-                    Some(false),
-                ]),
-            ),
-            (
-                Reference::new("name").less_than(Datum::string("beta")),
-                BooleanArray::from(vec![Some(true), Some(false), None, Some(false), Some(true)]),
-            ),
-        ];
-
-        for (predicate, expected) in cases {
-            let bound = predicate.clone().bind(schema.clone(), true).unwrap();
-            let mut arrow_predicate = super::build_row_filter_predicate(
-                &bound,
-                &parquet_schema,
-                &iceberg_field_ids,
-                &field_id_map,
-                schema.as_ref(),
-                &dictionary_field_ids,
-            )
-            .unwrap();
-            let actual = arrow_predicate.evaluate(batch.clone()).unwrap();
-            assert_eq!(actual, expected, "predicate: {predicate}");
         }
     }
 }

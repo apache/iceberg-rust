@@ -2331,44 +2331,23 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    fn dictionary_options() -> ArrowReaderOptions {
-        ArrowReaderOptions::builder()
-            .with_dictionary_field_ids([4])
-            .build()
-    }
-
-    fn assert_dictionary_column(batches: &[RecordBatch]) {
-        assert!(!batches.is_empty());
-        for batch in batches {
-            assert_eq!(
-                batch.column(0).data_type(),
-                &crate::arrow::dictionary_string_type()
-            );
-        }
-    }
-
     #[tokio::test]
-    async fn to_arrow_reads_dictionary_field_ids() {
+    async fn to_arrow_reads_dictionary_field_ids_and_survives_serialization() {
         let mut fixture = TableTestFixture::new();
         fixture.setup_manifest_files().await;
         let scan = fixture.table.scan().select(["a"]).build().unwrap();
+        let options = ArrowReaderOptions::builder()
+            .with_data_file_concurrency_limit(1)
+            .with_dictionary_field_ids([4])
+            .build();
 
-        let batches: Vec<_> = scan
-            .to_arrow(dictionary_options())
+        let expected: Vec<_> = scan
+            .to_arrow(options.clone())
             .await
             .unwrap()
             .try_collect()
             .await
             .unwrap();
-
-        assert_dictionary_column(&batches);
-    }
-
-    #[tokio::test]
-    async fn dictionary_field_ids_survive_serialization_for_planned_reads() {
-        let mut fixture = TableTestFixture::new();
-        fixture.setup_manifest_files().await;
-        let scan = fixture.table.scan().select(["a"]).build().unwrap();
         let tasks: Vec<_> = scan
             .plan_files()
             .await
@@ -2377,10 +2356,10 @@ mod tests {
             .await
             .unwrap();
         drop(scan);
-        let options: ArrowReaderOptions =
-            serde_json::from_value(serde_json::to_value(dictionary_options()).unwrap()).unwrap();
 
-        let batches: Vec<_> =
+        let options: ArrowReaderOptions =
+            serde_json::from_value(serde_json::to_value(options).unwrap()).unwrap();
+        let actual: Vec<_> =
             ArrowReaderBuilder::new(fixture.table.file_io().clone(), test_runtime())
                 .with_options(options)
                 .build()
@@ -2391,7 +2370,13 @@ mod tests {
                 .await
                 .unwrap();
 
-        assert_dictionary_column(&batches);
+        assert!(!actual.is_empty());
+        assert!(
+            actual
+                .iter()
+                .all(|b| b.column(0).data_type() == &crate::arrow::dictionary_string_type())
+        );
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test]

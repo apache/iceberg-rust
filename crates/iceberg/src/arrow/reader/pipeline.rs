@@ -722,8 +722,9 @@ impl FileScanTaskReader {
         // Rewrite fixed-size lists and list views to lists first, so everything below,
         // including the emitted batches, sees `List` or `LargeList`.
         let coerced_lists = coerce_list_layouts(arrow_metadata.schema());
-        let file_schema = coerced_lists.as_ref().unwrap_or(arrow_metadata.schema());
-        let arrow_schema = if missing_field_ids {
+        let parquet_schema = arrow_metadata.parquet_schema();
+        let mut arrow_schema = if missing_field_ids {
+            let file_schema = coerced_lists.as_ref().unwrap_or(arrow_metadata.schema());
             let schema = if let Some(name_mapping) = task.name_mapping() {
                 apply_name_mapping_to_arrow_schema(Arc::clone(file_schema), name_mapping)?
             } else {
@@ -732,22 +733,24 @@ impl FileScanTaskReader {
             // Coerce INT96 timestamp columns before building the stream reader to avoid
             // i64 overflow in arrow-rs. Apply this after assigning any missing field IDs
             // so the final schema contains both changes.
-            coerce_int96_timestamps(&schema, task.schema(), arrow_metadata.parquet_schema())?
-                .unwrap_or(schema)
-        } else if let Some(coerced) =
-            coerce_int96_timestamps(file_schema, task.schema(), arrow_metadata.parquet_schema())?
-        {
-            coerced
-        } else if coerced_lists.is_some() || install_row_number || !dictionary_field_ids.is_empty()
-        {
-            Arc::clone(file_schema)
+            Some(coerce_int96_timestamps(&schema, task.schema(), parquet_schema)?.unwrap_or(schema))
         } else {
-            return Ok(arrow_metadata);
+            let file_schema = coerced_lists.as_ref().unwrap_or(arrow_metadata.schema());
+            coerce_int96_timestamps(file_schema, task.schema(), parquet_schema)?.or(coerced_lists)
         };
-        let arrow_schema = if dictionary_field_ids.is_empty() {
+        if let Some(dict_schema) = with_dictionary_fields(
             arrow_schema
-        } else {
-            Arc::new(with_dictionary_fields(&arrow_schema, dictionary_field_ids)?)
+                .as_deref()
+                .unwrap_or_else(|| arrow_metadata.schema()),
+            dictionary_field_ids,
+            Some(parquet_schema),
+        )? {
+            arrow_schema = Some(Arc::new(dict_schema));
+        }
+        let arrow_schema = match arrow_schema {
+            Some(schema) => schema,
+            None if install_row_number => Arc::clone(arrow_metadata.schema()),
+            None => return Ok(arrow_metadata),
         };
 
         let mut options = ArrowReaderOptions::new().with_schema(Arc::clone(&arrow_schema));

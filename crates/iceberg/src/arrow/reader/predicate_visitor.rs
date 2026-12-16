@@ -919,14 +919,11 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
-    use arrow_array::types::Int32Type;
     use arrow_array::{
-        Array, ArrayRef, BooleanArray, Datum as ArrowDatum, DictionaryArray, Int32Array,
-        RecordBatch, Scalar, StringArray,
+        Array, ArrayRef, BooleanArray, Datum as ArrowDatum, Int32Array, RecordBatch, Scalar,
+        StringArray,
     };
-    use arrow_ord::cmp::eq;
     use arrow_schema::{ArrowError, DataType, Field, Schema as ArrowSchema};
-    use arrow_string::like::starts_with;
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
 
@@ -1104,42 +1101,14 @@ mod tests {
         assert!(!result.is_null(2));
     }
 
-    fn dictionary_strings() -> ArrayRef {
-        Arc::new(
-            [Some("a"), Some("b"), None, Some("ab")]
-                .into_iter()
-                .collect::<DictionaryArray<Int32Type>>(),
-        )
-    }
-
-    fn string_literal(value: &str) -> Arc<dyn ArrowDatum + Send + Sync> {
-        Arc::new(Scalar::new(StringArray::from(vec![value])))
-    }
-
     #[test]
     fn test_dictionary_column_literal_keeps_value_type() {
-        let literal = try_cast_literal(&string_literal("a"), dictionary_strings().data_type());
+        let literal: Arc<dyn ArrowDatum + Send + Sync> =
+            Arc::new(Scalar::new(StringArray::from(vec!["a"])));
+        let dictionary_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let literal = try_cast_literal(&literal, &dictionary_type);
         assert_eq!(literal.unwrap().get().0.data_type(), &DataType::Utf8);
-    }
-
-    #[test]
-    fn test_dictionary_column_eq_accepts_value_type_literal() {
-        let column = dictionary_strings();
-        let literal = try_cast_literal(&string_literal("a"), column.data_type()).unwrap();
-        assert_eq!(
-            eq(&column, literal.as_ref()).unwrap(),
-            BooleanArray::from(vec![Some(true), Some(false), None, Some(false)])
-        );
-    }
-
-    #[test]
-    fn test_dictionary_column_starts_with_accepts_value_type_literal() {
-        let column = dictionary_strings();
-        let literal = try_cast_literal(&string_literal("a"), column.data_type()).unwrap();
-        assert_eq!(
-            starts_with(&column, literal.as_ref()).unwrap(),
-            BooleanArray::from(vec![Some(true), Some(false), None, Some(true)])
-        );
     }
 
     /// Returns the residual of `predicate` for a data file that stores only field 1.
