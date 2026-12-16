@@ -462,8 +462,9 @@ impl UnboundPartitionSpec {
 
     /// Bind this unbound partition spec to a schema.
     ///
-    /// Unlike [`PartitionSpecBuilder::add_unbound_field`], this accepts redundant fields, such
-    /// as two time granularities of one column, because spec evolution produces them.
+    /// Unlike [`PartitionSpecBuilder::add_unbound_field`], this accepts what spec evolution
+    /// produces: redundant fields, such as two time granularities of one column, and a field of
+    /// any transform named after its source column.
     pub fn bind(self, schema: impl Into<SchemaRef>) -> Result<PartitionSpec> {
         PartitionSpecBuilder::new_from_unbound(self, schema)?.build()
     }
@@ -659,19 +660,22 @@ impl PartitionSpecBuilder {
     /// Otherwise, a new `field_id` is assigned.
     ///
     /// Rejects a field that is redundant with an existing one, such as a second time
-    /// granularity of the same column. [`UnboundPartitionSpec::bind`] accepts such fields.
+    /// granularity of the same column, and a field named after its source column unless its
+    /// transform is identity or void. [`UnboundPartitionSpec::bind`] accepts both.
     pub fn add_unbound_field(self, field: UnboundPartitionField) -> Result<Self> {
         self.check_name_set_and_unique(&field.name)?;
         self.check_for_redundant_partitions(&field.source_ids, &field.transform)?;
+        Self::check_name_does_not_collide_with_schema(&field, &self.schema)?;
         self.add_field_allowing_redundancy(field)
     }
 
-    /// Same as [`Self::add_unbound_field`] without the redundancy check, as Java's
-    /// `PartitionSpec.Builder.add` does. Used to bind persisted specs, where evolution can leave
-    /// several time granularities or void fields for one column.
+    /// Same as [`Self::add_unbound_field`] with the checks of Java's `PartitionSpec.Builder.add`:
+    /// no redundancy check, and a field of any transform may be named after its source column.
+    /// Used to bind persisted specs, which spec evolution can give several time granularities or
+    /// void fields of one column, or a field named after its source column.
     fn add_field_allowing_redundancy(mut self, field: UnboundPartitionField) -> Result<Self> {
         self.check_name_set_and_unique(&field.name)?;
-        Self::check_name_does_not_collide_with_schema(&field, &self.schema)?;
+        Self::check_name_is_of_source_column(&field, &self.schema)?;
         Self::check_transform_compatibility(&field, &self.schema)?;
         if let Some(partition_field_id) = field.field_id {
             self.check_partition_id_unique(partition_field_id)?;
@@ -773,6 +777,23 @@ impl PartitionSpecBuilder {
                 }
             }
             None => Ok(()),
+        }
+    }
+
+    /// Ensure that a partition field named like a column in the schema is sourced from that
+    /// column, whatever its transform.
+    fn check_name_is_of_source_column(
+        field: &UnboundPartitionField,
+        schema: &Schema,
+    ) -> Result<()> {
+        match schema.field_by_name(field.name.as_str()) {
+            Some(schema_field) if schema_field.id != field.source_id()? => Err(invalid_data!(
+                "Cannot create partition sourced from different field in schema. Field name '{}' has id `{}` in schema but partition source id is `{}`",
+                field.name,
+                schema_field.id,
+                field.source_id()?
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -1672,6 +1693,44 @@ mod tests {
 
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.message().contains("Field name 'id'"));
+    }
+
+    #[test]
+    fn test_bind_accepts_fields_named_after_their_source_columns() {
+        let fields = vec![
+            ts_field(1000, "ts", Transform::Day),
+            UnboundPartitionField {
+                source_ids: vec![2],
+                field_id: Some(1001),
+                name: "id".to_string(),
+                transform: Transform::Bucket(4),
+            },
+        ];
+        let unbound = UnboundPartitionSpec {
+            spec_id: Some(1),
+            fields,
+        };
+
+        let spec = unbound.bind(ts_schema()).unwrap();
+
+        let expected = PartitionSpec {
+            spec_id: 1,
+            fields: vec![
+                PartitionField {
+                    source_id: 1,
+                    field_id: 1000,
+                    name: "ts".to_string(),
+                    transform: Transform::Day,
+                },
+                PartitionField {
+                    source_id: 2,
+                    field_id: 1001,
+                    name: "id".to_string(),
+                    transform: Transform::Bucket(4),
+                },
+            ],
+        };
+        assert_eq!(spec, expected);
     }
 
     #[test]
