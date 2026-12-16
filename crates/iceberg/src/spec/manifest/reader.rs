@@ -530,29 +530,35 @@ mod tests {
     /// order, as one parsed whole.
     #[tokio::test]
     async fn test_parse_in_parts_matches_whole_parse() {
-        let pyiceberg = std::fs::read(format!(
+        let pyiceberg = format!(
             "{}/testdata/manifests/pyiceberg-v2-data.avro",
             env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap();
-        for bytes in [big_manifest().await, Bytes::from(pyiceberg)] {
+        );
+        let manifests = [
+            (BIG_PATH, big_manifest().await),
+            (
+                pyiceberg.as_str(),
+                std::fs::read(&pyiceberg).unwrap().into(),
+            ),
+        ];
+        for (path, bytes) in manifests {
             assert!(
                 crate::avro::split(&bytes, 4).is_some(),
-                "the manifest must split for this test to parse it in parts"
+                "{path} must split for this test to parse it in parts"
             );
-            let parsed = parse(test_runtime().cpu(), bytes.clone(), BIG_PATH, 4)
+            let parsed = parse(test_runtime().cpu(), bytes.clone(), path, 4)
                 .await
                 .unwrap();
             assert_eq!(
                 parsed,
-                Manifest::try_from_avro_bytes(&bytes, Some(BIG_PATH)).unwrap()
+                Manifest::try_from_avro_bytes(&bytes, Some(path)).unwrap()
             );
         }
     }
 
-    /// When a part fails to parse, the whole file is parsed, and its error returned.
+    /// A part that fails to parse fails the read with the whole file's parse error.
     #[tokio::test]
-    async fn test_parse_falls_back_to_whole_parse_when_a_part_fails() {
+    async fn test_parse_returns_whole_file_error_when_a_part_fails() {
         let mut bytes = big_manifest().await.to_vec();
         // Skip the object count and size of the second part's first block, and give
         // its deflate data the reserved block type.

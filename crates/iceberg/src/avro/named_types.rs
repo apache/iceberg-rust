@@ -76,7 +76,7 @@ fn rewrite_schema<T>(
 
 /// The header metadata of the Avro object container file `bs`, and the bytes after it,
 /// starting with the sync marker.
-pub(crate) fn read_metadata(bs: &[u8]) -> Result<(HashMap<String, AvroValue>, &[u8])> {
+pub(super) fn read_metadata(bs: &[u8]) -> Result<(HashMap<String, AvroValue>, &[u8])> {
     let body = bs
         .strip_prefix(MAGIC)
         .ok_or_else(|| invalid_data!("Not an Avro object container file"))?;
