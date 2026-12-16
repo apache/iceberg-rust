@@ -1,0 +1,13 @@
+pub mod iceberg_kms_aws
+pub struct iceberg_kms_aws::AwsKeyManagementClient
+impl iceberg_kms_aws::AwsKeyManagementClient
+pub fn iceberg_kms_aws::AwsKeyManagementClient::new(client: aws_sdk_kms::client::Client) -> Self
+impl core::clone::Clone for iceberg_kms_aws::AwsKeyManagementClient
+pub fn iceberg_kms_aws::AwsKeyManagementClient::clone(&self) -> iceberg_kms_aws::AwsKeyManagementClient
+impl core::fmt::Debug for iceberg_kms_aws::AwsKeyManagementClient
+pub fn iceberg_kms_aws::AwsKeyManagementClient::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl iceberg::encryption::kms::client::KeyManagementClient for iceberg_kms_aws::AwsKeyManagementClient
+pub fn iceberg_kms_aws::AwsKeyManagementClient::generate_key<'life0, 'life1, 'async_trait>(&'life0 self, wrapping_key_id: &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::error::Result<iceberg::encryption::kms::client::GeneratedKey>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn iceberg_kms_aws::AwsKeyManagementClient::supports_key_generation(&self) -> bool
+pub fn iceberg_kms_aws::AwsKeyManagementClient::unwrap_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, wrapped_key: &'life1 [u8], wrapping_key_id: &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::error::Result<iceberg::sensitive::SensitiveBytes>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn iceberg_kms_aws::AwsKeyManagementClient::wrap_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, key: &'life1 [u8], wrapping_key_id: &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::error::Result<alloc::vec::Vec<u8>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
