@@ -527,12 +527,25 @@ impl FileWrite for AesGcmFileWrite {
             self.write_header().await?;
         }
 
-        self.buffer.extend_from_slice(&bs);
+        let block_size = PLAIN_BLOCK_SIZE as usize;
+        let mut rest: &[u8] = &bs;
 
-        // Flush full blocks
-        while self.buffer.len() >= PLAIN_BLOCK_SIZE as usize {
-            self.encrypt_and_drain_block().await?;
+        if !self.buffer.is_empty() {
+            let take = (block_size - self.buffer.len()).min(rest.len());
+            self.buffer.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.buffer.len() == block_size {
+                self.encrypt_and_drain_block().await?;
+            }
         }
+
+        while rest.len() >= block_size {
+            let (block, tail) = rest.split_at(block_size);
+            self.encrypt_and_write_block(block).await?;
+            rest = tail;
+        }
+
+        self.buffer.extend_from_slice(rest);
 
         Ok(())
     }
@@ -1279,6 +1292,53 @@ mod tests {
 
         assert_eq!(reader.plaintext_length(), plaintext.len() as u64);
         let result = reader.read(0..plaintext.len() as u64).await.unwrap();
+        assert_eq!(&result[..], &plaintext[..]);
+    }
+
+    #[rstest]
+    #[case::single_write_with_tail(&[2 * PLAIN_BLOCK_SIZE as usize + 7])]
+    #[case::split_inside_block(&[PLAIN_BLOCK_SIZE as usize / 2, PLAIN_BLOCK_SIZE as usize + PLAIN_BLOCK_SIZE as usize / 2 + 7])]
+    #[case::split_around_block_boundary(&[PLAIN_BLOCK_SIZE as usize - 1, 2, PLAIN_BLOCK_SIZE as usize, 6])]
+    #[case::block_aligned_with_tail(&[PLAIN_BLOCK_SIZE as usize, PLAIN_BLOCK_SIZE as usize, 7])]
+    #[case::block_aligned(&[PLAIN_BLOCK_SIZE as usize, PLAIN_BLOCK_SIZE as usize])]
+    #[case::empty_writes(&[0, PLAIN_BLOCK_SIZE as usize / 2, 0, PLAIN_BLOCK_SIZE as usize / 2, 0, 7])]
+    #[tokio::test]
+    async fn test_write_chunking_roundtrip(#[case] chunk_sizes: &[usize]) {
+        let key = b"0123456789abcdef";
+        let aad_prefix = b"chunking-aad-pfx";
+
+        let total: usize = chunk_sizes.iter().sum();
+        let plaintext: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inner: Box<dyn FileWrite> = Box::new(SharedMemoryWrite {
+            buffer: buffer.clone(),
+        });
+        let mut writer =
+            AesGcmFileWrite::new(inner, Arc::new(make_cipher(key)), aad_prefix.to_vec());
+        let mut offset = 0;
+        for &size in chunk_sizes {
+            writer
+                .write(Bytes::copy_from_slice(&plaintext[offset..offset + size]))
+                .await
+                .unwrap();
+            offset += size;
+        }
+        writer.close().await.unwrap();
+
+        let encrypted = buffer.lock().unwrap().clone();
+        let reference = encrypt_ags1(&plaintext, &make_cipher(key), aad_prefix);
+        assert_eq!(encrypted.len(), reference.len());
+
+        let reader = AesGcmFileRead::new(
+            memory_reader(encrypted.clone()),
+            Arc::new(make_cipher(key)),
+            aad_prefix.as_slice().into(),
+            encrypted.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(reader.plaintext_length(), total as u64);
+        let result = reader.read(0..total as u64).await.unwrap();
         assert_eq!(&result[..], &plaintext[..]);
     }
 
