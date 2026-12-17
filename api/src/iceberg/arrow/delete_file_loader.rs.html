@@ -158,9 +158,9 @@
 <a href=#158 id=158 data-nosnippet>158</a><span class="doccomment">/// Reads an equality delete file as `schema` pruned to its equality fields, the way Java's
 <a href=#159 id=159 data-nosnippet>159</a>/// `DeleteFilter` selects them, so a field nested in a struct keeps its parent struct.
 <a href=#160 id=160 data-nosnippet>160</a>///
-<a href=#161 id=161 data-nosnippet>161</a>/// Java writes a nested equality field under its parent structs, while `EqualityDeleteWriter`
-<a href=#162 id=162 data-nosnippet>162</a>/// writes it as a top-level column. Such a column is put back under its parents before schema
-<a href=#163 id=163 data-nosnippet>163</a>/// evolution, so both layouts read the same way.
+<a href=#161 id=161 data-nosnippet>161</a>/// Java writes a nested equality field under its parent structs, while earlier versions of
+<a href=#162 id=162 data-nosnippet>162</a>/// `EqualityDeleteWriter` wrote it as a top-level column. Such a column is put back under its
+<a href=#163 id=163 data-nosnippet>163</a>/// parents before schema evolution, so both layouts read the same way.
 <a href=#164 id=164 data-nosnippet>164</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>evolve_equality_delete_stream(
 <a href=#165 id=165 data-nosnippet>165</a>    record_batch_stream: ArrowRecordBatchStream,
 <a href=#166 id=166 data-nosnippet>166</a>    schema: <span class="kw-2">&amp;</span>Schema,

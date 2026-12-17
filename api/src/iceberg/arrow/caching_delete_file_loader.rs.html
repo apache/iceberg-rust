@@ -2715,8 +2715,8 @@
 <a href=#2715 id=2715 data-nosnippet>2715</a>        .unwrap()
 <a href=#2716 id=2716 data-nosnippet>2716</a>    }
 <a href=#2717 id=2717 data-nosnippet>2717</a>
-<a href=#2718 id=2718 data-nosnippet>2718</a>    <span class="doccomment">/// Writes `rows` as an equality delete file on `equality_ids` with `EqualityDeleteWriter`,
-<a href=#2719 id=2719 data-nosnippet>2719</a>    /// which writes a nested field as a top-level column, and returns its path.
+<a href=#2718 id=2718 data-nosnippet>2718</a>    <span class="doccomment">/// Writes `rows` as an equality delete file on `equality_ids` with `EqualityDeleteWriter`
+<a href=#2719 id=2719 data-nosnippet>2719</a>    /// and returns its path.
 <a href=#2720 id=2720 data-nosnippet>2720</a>    </span><span class="kw">async fn </span>write_eq_delete_with_writer(
 <a href=#2721 id=2721 data-nosnippet>2721</a>        dir: <span class="kw-2">&amp;</span>TempDir,
 <a href=#2722 id=2722 data-nosnippet>2722</a>        schema: SchemaRef,
@@ -2764,471 +2764,500 @@
 <a href=#2764 id=2764 data-nosnippet>2764</a>        assert_keeps_rows_unless_nested_f_is_7(predicate, schema);
 <a href=#2765 id=2765 data-nosnippet>2765</a>    }
 <a href=#2766 id=2766 data-nosnippet>2766</a>
-<a href=#2767 id=2767 data-nosnippet>2767</a>    <span class="doccomment">/// A delete file from `EqualityDeleteWriter`, which writes `s.f` as a top-level column.
-<a href=#2768 id=2768 data-nosnippet>2768</a>    </span><span class="attr">#[tokio::test]
-<a href=#2769 id=2769 data-nosnippet>2769</a>    </span><span class="kw">async fn </span>test_nested_field_equality_delete_from_equality_delete_writer() {
-<a href=#2770 id=2770 data-nosnippet>2770</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
-<a href=#2771 id=2771 data-nosnippet>2771</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
-<a href=#2772 id=2772 data-nosnippet>2772</a>        <span class="kw">let </span>rows = nested_rows_batch(<span class="kw-2">&amp;</span>schema, <span class="kw-2">&amp;</span>[(<span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="prelude-val">Some</span>((<span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="number">0</span>)))]);
-<a href=#2773 id=2773 data-nosnippet>2773</a>        <span class="kw">let </span>path = write_eq_delete_with_writer(<span class="kw-2">&amp;</span>tmp_dir, schema.clone(), <span class="macro">vec!</span>[<span class="number">3</span>], rows).<span class="kw">await</span>;
-<a href=#2774 id=2774 data-nosnippet>2774</a>
-<a href=#2775 id=2775 data-nosnippet>2775</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">3</span>], schema.clone())
-<a href=#2776 id=2776 data-nosnippet>2776</a>            .<span class="kw">await
-<a href=#2777 id=2777 data-nosnippet>2777</a>            </span>.unwrap();
-<a href=#2778 id=2778 data-nosnippet>2778</a>        assert_keeps_rows_unless_nested_f_is_7(predicate, schema);
-<a href=#2779 id=2779 data-nosnippet>2779</a>    }
-<a href=#2780 id=2780 data-nosnippet>2780</a>
-<a href=#2781 id=2781 data-nosnippet>2781</a>    <span class="doccomment">/// A delete row with a null `s` on the required `s.g`. The file stores 0 for `g` under the
-<a href=#2782 id=2782 data-nosnippet>2782</a>    /// null `s`, which loads as `s.g IS NOT NULL`, not as `s.g != 0`.
-<a href=#2783 id=2783 data-nosnippet>2783</a>    </span><span class="attr">#[tokio::test]
-<a href=#2784 id=2784 data-nosnippet>2784</a>    </span><span class="kw">async fn </span>test_required_nested_field_under_null_struct_loads_as_null() {
-<a href=#2785 id=2785 data-nosnippet>2785</a>        <span class="kw">use </span><span class="kw">crate</span>::expr::Bind;
-<a href=#2786 id=2786 data-nosnippet>2786</a>
-<a href=#2787 id=2787 data-nosnippet>2787</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
-<a href=#2788 id=2788 data-nosnippet>2788</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
-<a href=#2789 id=2789 data-nosnippet>2789</a>        <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{}/eq-delete.parquet"</span>, tmp_dir.path().to_str().unwrap());
-<a href=#2790 id=2790 data-nosnippet>2790</a>        write_struct_layout_eq_delete(<span class="kw-2">&amp;</span>path, <span class="string">"g"</span>, <span class="string">"4"</span>, <span class="bool-val">false</span>, <span class="macro">vec!</span>[<span class="number">0</span>], <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[<span class="bool-val">false</span>]));
-<a href=#2791 id=2791 data-nosnippet>2791</a>
-<a href=#2792 id=2792 data-nosnippet>2792</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">4</span>], schema.clone())
-<a href=#2793 id=2793 data-nosnippet>2793</a>            .<span class="kw">await
-<a href=#2794 id=2794 data-nosnippet>2794</a>            </span>.unwrap();
-<a href=#2795 id=2795 data-nosnippet>2795</a>        <span class="kw">let </span>expected = Reference::new(<span class="string">"s.g"</span>)
-<a href=#2796 id=2796 data-nosnippet>2796</a>            .is_not_null()
-<a href=#2797 id=2797 data-nosnippet>2797</a>            .bind(schema, <span class="bool-val">true</span>)
-<a href=#2798 id=2798 data-nosnippet>2798</a>            .unwrap();
-<a href=#2799 id=2799 data-nosnippet>2799</a>        <span class="macro">assert_eq!</span>(predicate, <span class="prelude-val">Some</span>(expected));
-<a href=#2800 id=2800 data-nosnippet>2800</a>    }
-<a href=#2801 id=2801 data-nosnippet>2801</a>
-<a href=#2802 id=2802 data-nosnippet>2802</a>    <span class="doccomment">/// The nesting worked out for the first batch of a file is reused for the next ones.
-<a href=#2803 id=2803 data-nosnippet>2803</a>    </span><span class="attr">#[tokio::test]
-<a href=#2804 id=2804 data-nosnippet>2804</a>    </span><span class="kw">async fn </span>test_equality_delete_stream_nests_every_batch() {
-<a href=#2805 id=2805 data-nosnippet>2805</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
-<a href=#2806 id=2806 data-nosnippet>2806</a>        <span class="kw">let </span>flat_schema = Arc::new(arrow_schema::Schema::new(<span class="macro">vec!</span>[simple_field(
-<a href=#2807 id=2807 data-nosnippet>2807</a>            <span class="string">"f"</span>,
-<a href=#2808 id=2808 data-nosnippet>2808</a>            DataType::Int64,
-<a href=#2809 id=2809 data-nosnippet>2809</a>            <span class="bool-val">true</span>,
-<a href=#2810 id=2810 data-nosnippet>2810</a>            <span class="string">"3"</span>,
-<a href=#2811 id=2811 data-nosnippet>2811</a>        )]));
-<a href=#2812 id=2812 data-nosnippet>2812</a>        <span class="kw">let </span>batch = |value: i64| {
-<a href=#2813 id=2813 data-nosnippet>2813</a>            RecordBatch::try_new(flat_schema.clone(), <span class="macro">vec!</span>[
-<a href=#2814 id=2814 data-nosnippet>2814</a>                Arc::new(Int64Array::from(<span class="macro">vec!</span>[value])) <span class="kw">as </span>ArrayRef,
-<a href=#2815 id=2815 data-nosnippet>2815</a>            ])
-<a href=#2816 id=2816 data-nosnippet>2816</a>            .unwrap()
-<a href=#2817 id=2817 data-nosnippet>2817</a>        };
-<a href=#2818 id=2818 data-nosnippet>2818</a>        <span class="kw">let </span>input = Box::pin(futures::stream::iter(<span class="macro">vec!</span>[<span class="prelude-val">Ok</span>(batch(<span class="number">7</span>)), <span class="prelude-val">Ok</span>(batch(<span class="number">8</span>))]))
-<a href=#2819 id=2819 data-nosnippet>2819</a>            <span class="kw">as </span>ArrowRecordBatchStream;
+<a href=#2767 id=2767 data-nosnippet>2767</a>    <span class="doccomment">/// A delete file in the layout earlier versions of `EqualityDeleteWriter` wrote: `s.f` as
+<a href=#2768 id=2768 data-nosnippet>2768</a>    /// a top-level column.
+<a href=#2769 id=2769 data-nosnippet>2769</a>    </span><span class="attr">#[tokio::test]
+<a href=#2770 id=2770 data-nosnippet>2770</a>    </span><span class="kw">async fn </span>test_nested_field_equality_delete_in_top_level_layout() {
+<a href=#2771 id=2771 data-nosnippet>2771</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
+<a href=#2772 id=2772 data-nosnippet>2772</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
+<a href=#2773 id=2773 data-nosnippet>2773</a>        <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{}/eq-delete.parquet"</span>, tmp_dir.path().to_str().unwrap());
+<a href=#2774 id=2774 data-nosnippet>2774</a>        <span class="kw">let </span>delete_schema = Arc::new(arrow_schema::Schema::new(<span class="macro">vec!</span>[simple_field(
+<a href=#2775 id=2775 data-nosnippet>2775</a>            <span class="string">"f"</span>,
+<a href=#2776 id=2776 data-nosnippet>2776</a>            DataType::Int64,
+<a href=#2777 id=2777 data-nosnippet>2777</a>            <span class="bool-val">true</span>,
+<a href=#2778 id=2778 data-nosnippet>2778</a>            <span class="string">"3"</span>,
+<a href=#2779 id=2779 data-nosnippet>2779</a>        )]));
+<a href=#2780 id=2780 data-nosnippet>2780</a>        <span class="kw">let </span>batch =
+<a href=#2781 id=2781 data-nosnippet>2781</a>            RecordBatch::try_new(delete_schema.clone(), <span class="macro">vec!</span>[
+<a href=#2782 id=2782 data-nosnippet>2782</a>                Arc::new(Int64Array::from(<span class="macro">vec!</span>[<span class="number">7</span>])) <span class="kw">as </span>ArrayRef,
+<a href=#2783 id=2783 data-nosnippet>2783</a>            ])
+<a href=#2784 id=2784 data-nosnippet>2784</a>            .unwrap();
+<a href=#2785 id=2785 data-nosnippet>2785</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer =
+<a href=#2786 id=2786 data-nosnippet>2786</a>            ArrowWriter::try_new(File::create(<span class="kw-2">&amp;</span>path).unwrap(), delete_schema, <span class="prelude-val">None</span>).unwrap();
+<a href=#2787 id=2787 data-nosnippet>2787</a>        writer.write(<span class="kw-2">&amp;</span>batch).unwrap();
+<a href=#2788 id=2788 data-nosnippet>2788</a>        writer.close().unwrap();
+<a href=#2789 id=2789 data-nosnippet>2789</a>
+<a href=#2790 id=2790 data-nosnippet>2790</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">3</span>], schema.clone())
+<a href=#2791 id=2791 data-nosnippet>2791</a>            .<span class="kw">await
+<a href=#2792 id=2792 data-nosnippet>2792</a>            </span>.unwrap();
+<a href=#2793 id=2793 data-nosnippet>2793</a>        assert_keeps_rows_unless_nested_f_is_7(predicate, schema);
+<a href=#2794 id=2794 data-nosnippet>2794</a>    }
+<a href=#2795 id=2795 data-nosnippet>2795</a>
+<a href=#2796 id=2796 data-nosnippet>2796</a>    <span class="doccomment">/// A delete file from `EqualityDeleteWriter`, which writes `s.f` under `s`.
+<a href=#2797 id=2797 data-nosnippet>2797</a>    </span><span class="attr">#[tokio::test]
+<a href=#2798 id=2798 data-nosnippet>2798</a>    </span><span class="kw">async fn </span>test_nested_field_equality_delete_from_equality_delete_writer() {
+<a href=#2799 id=2799 data-nosnippet>2799</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
+<a href=#2800 id=2800 data-nosnippet>2800</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
+<a href=#2801 id=2801 data-nosnippet>2801</a>        <span class="kw">let </span>rows = nested_rows_batch(<span class="kw-2">&amp;</span>schema, <span class="kw-2">&amp;</span>[(<span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="prelude-val">Some</span>((<span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="number">0</span>)))]);
+<a href=#2802 id=2802 data-nosnippet>2802</a>        <span class="kw">let </span>path = write_eq_delete_with_writer(<span class="kw-2">&amp;</span>tmp_dir, schema.clone(), <span class="macro">vec!</span>[<span class="number">3</span>], rows).<span class="kw">await</span>;
+<a href=#2803 id=2803 data-nosnippet>2803</a>
+<a href=#2804 id=2804 data-nosnippet>2804</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">3</span>], schema.clone())
+<a href=#2805 id=2805 data-nosnippet>2805</a>            .<span class="kw">await
+<a href=#2806 id=2806 data-nosnippet>2806</a>            </span>.unwrap();
+<a href=#2807 id=2807 data-nosnippet>2807</a>        assert_keeps_rows_unless_nested_f_is_7(predicate, schema);
+<a href=#2808 id=2808 data-nosnippet>2808</a>    }
+<a href=#2809 id=2809 data-nosnippet>2809</a>
+<a href=#2810 id=2810 data-nosnippet>2810</a>    <span class="doccomment">/// A delete row with a null `s` on the required `s.g`. The file stores 0 for `g` under the
+<a href=#2811 id=2811 data-nosnippet>2811</a>    /// null `s`, which loads as `s.g IS NOT NULL`, not as `s.g != 0`.
+<a href=#2812 id=2812 data-nosnippet>2812</a>    </span><span class="attr">#[tokio::test]
+<a href=#2813 id=2813 data-nosnippet>2813</a>    </span><span class="kw">async fn </span>test_required_nested_field_under_null_struct_loads_as_null() {
+<a href=#2814 id=2814 data-nosnippet>2814</a>        <span class="kw">use </span><span class="kw">crate</span>::expr::Bind;
+<a href=#2815 id=2815 data-nosnippet>2815</a>
+<a href=#2816 id=2816 data-nosnippet>2816</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
+<a href=#2817 id=2817 data-nosnippet>2817</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
+<a href=#2818 id=2818 data-nosnippet>2818</a>        <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{}/eq-delete.parquet"</span>, tmp_dir.path().to_str().unwrap());
+<a href=#2819 id=2819 data-nosnippet>2819</a>        write_struct_layout_eq_delete(<span class="kw-2">&amp;</span>path, <span class="string">"g"</span>, <span class="string">"4"</span>, <span class="bool-val">false</span>, <span class="macro">vec!</span>[<span class="number">0</span>], <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[<span class="bool-val">false</span>]));
 <a href=#2820 id=2820 data-nosnippet>2820</a>
-<a href=#2821 id=2821 data-nosnippet>2821</a>        <span class="kw">let </span>batches: Vec&lt;RecordBatch&gt; = evolve_equality_delete_stream(input, <span class="kw-2">&amp;</span>schema, <span class="kw-2">&amp;</span>[<span class="number">3</span>])
-<a href=#2822 id=2822 data-nosnippet>2822</a>            .unwrap()
-<a href=#2823 id=2823 data-nosnippet>2823</a>            .try_collect()
-<a href=#2824 id=2824 data-nosnippet>2824</a>            .<span class="kw">await
-<a href=#2825 id=2825 data-nosnippet>2825</a>            </span>.unwrap();
-<a href=#2826 id=2826 data-nosnippet>2826</a>        <span class="kw">let </span>values: Vec&lt;i64&gt; = batches
-<a href=#2827 id=2827 data-nosnippet>2827</a>            .iter()
-<a href=#2828 id=2828 data-nosnippet>2828</a>            .map(|batch| {
-<a href=#2829 id=2829 data-nosnippet>2829</a>                batch
-<a href=#2830 id=2830 data-nosnippet>2830</a>                    .column(<span class="number">0</span>)
-<a href=#2831 id=2831 data-nosnippet>2831</a>                    .as_struct()
-<a href=#2832 id=2832 data-nosnippet>2832</a>                    .column(<span class="number">0</span>)
-<a href=#2833 id=2833 data-nosnippet>2833</a>                    .as_primitive::&lt;arrow_array::types::Int64Type&gt;()
-<a href=#2834 id=2834 data-nosnippet>2834</a>                    .value(<span class="number">0</span>)
-<a href=#2835 id=2835 data-nosnippet>2835</a>            })
-<a href=#2836 id=2836 data-nosnippet>2836</a>            .collect();
-<a href=#2837 id=2837 data-nosnippet>2837</a>        <span class="macro">assert_eq!</span>(values, <span class="macro">vec!</span>[<span class="number">7</span>, <span class="number">8</span>]);
-<a href=#2838 id=2838 data-nosnippet>2838</a>    }
-<a href=#2839 id=2839 data-nosnippet>2839</a>
-<a href=#2840 id=2840 data-nosnippet>2840</a>    <span class="doccomment">/// A batch with a different schema gets its own nesting: a flat `s.f`, then `s.f` under `s`,
-<a href=#2841 id=2841 data-nosnippet>2841</a>    /// then a flat one again.
-<a href=#2842 id=2842 data-nosnippet>2842</a>    </span><span class="attr">#[tokio::test]
-<a href=#2843 id=2843 data-nosnippet>2843</a>    </span><span class="kw">async fn </span>test_equality_delete_stream_renests_on_schema_change() {
-<a href=#2844 id=2844 data-nosnippet>2844</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
-<a href=#2845 id=2845 data-nosnippet>2845</a>        <span class="kw">let </span>flat_schema = Arc::new(arrow_schema::Schema::new(<span class="macro">vec!</span>[simple_field(
-<a href=#2846 id=2846 data-nosnippet>2846</a>            <span class="string">"f"</span>,
-<a href=#2847 id=2847 data-nosnippet>2847</a>            DataType::Int64,
-<a href=#2848 id=2848 data-nosnippet>2848</a>            <span class="bool-val">true</span>,
-<a href=#2849 id=2849 data-nosnippet>2849</a>            <span class="string">"3"</span>,
-<a href=#2850 id=2850 data-nosnippet>2850</a>        )]));
-<a href=#2851 id=2851 data-nosnippet>2851</a>        <span class="kw">let </span>flat = |value: i64| {
-<a href=#2852 id=2852 data-nosnippet>2852</a>            RecordBatch::try_new(flat_schema.clone(), <span class="macro">vec!</span>[
-<a href=#2853 id=2853 data-nosnippet>2853</a>                Arc::new(Int64Array::from(<span class="macro">vec!</span>[value])) <span class="kw">as </span>ArrayRef,
-<a href=#2854 id=2854 data-nosnippet>2854</a>            ])
-<a href=#2855 id=2855 data-nosnippet>2855</a>            .unwrap()
-<a href=#2856 id=2856 data-nosnippet>2856</a>        };
-<a href=#2857 id=2857 data-nosnippet>2857</a>        <span class="kw">let </span>s_fields = Fields::from(<span class="macro">vec!</span>[simple_field(<span class="string">"f"</span>, DataType::Int64, <span class="bool-val">true</span>, <span class="string">"3"</span>)]);
-<a href=#2858 id=2858 data-nosnippet>2858</a>        <span class="kw">let </span>struct_schema = Arc::new(arrow_schema::Schema::new(<span class="macro">vec!</span>[simple_field(
-<a href=#2859 id=2859 data-nosnippet>2859</a>            <span class="string">"s"</span>,
-<a href=#2860 id=2860 data-nosnippet>2860</a>            DataType::Struct(s_fields.clone()),
-<a href=#2861 id=2861 data-nosnippet>2861</a>            <span class="bool-val">true</span>,
-<a href=#2862 id=2862 data-nosnippet>2862</a>            <span class="string">"2"</span>,
-<a href=#2863 id=2863 data-nosnippet>2863</a>        )]));
-<a href=#2864 id=2864 data-nosnippet>2864</a>        <span class="kw">let </span>nested = |value: i64| {
-<a href=#2865 id=2865 data-nosnippet>2865</a>            <span class="kw">let </span>s = StructArray::new(
-<a href=#2866 id=2866 data-nosnippet>2866</a>                s_fields.clone(),
-<a href=#2867 id=2867 data-nosnippet>2867</a>                <span class="macro">vec!</span>[Arc::new(Int64Array::from(<span class="macro">vec!</span>[value])) <span class="kw">as </span>ArrayRef],
-<a href=#2868 id=2868 data-nosnippet>2868</a>                <span class="prelude-val">None</span>,
-<a href=#2869 id=2869 data-nosnippet>2869</a>            );
-<a href=#2870 id=2870 data-nosnippet>2870</a>            RecordBatch::try_new(struct_schema.clone(), <span class="macro">vec!</span>[Arc::new(s) <span class="kw">as </span>ArrayRef]).unwrap()
-<a href=#2871 id=2871 data-nosnippet>2871</a>        };
-<a href=#2872 id=2872 data-nosnippet>2872</a>        <span class="kw">let </span>input = Box::pin(futures::stream::iter(<span class="macro">vec!</span>[
-<a href=#2873 id=2873 data-nosnippet>2873</a>            <span class="prelude-val">Ok</span>(flat(<span class="number">7</span>)),
-<a href=#2874 id=2874 data-nosnippet>2874</a>            <span class="prelude-val">Ok</span>(nested(<span class="number">8</span>)),
-<a href=#2875 id=2875 data-nosnippet>2875</a>            <span class="prelude-val">Ok</span>(flat(<span class="number">9</span>)),
-<a href=#2876 id=2876 data-nosnippet>2876</a>        ])) <span class="kw">as </span>ArrowRecordBatchStream;
-<a href=#2877 id=2877 data-nosnippet>2877</a>
-<a href=#2878 id=2878 data-nosnippet>2878</a>        <span class="kw">let </span>batches: Vec&lt;RecordBatch&gt; = evolve_equality_delete_stream(input, <span class="kw-2">&amp;</span>schema, <span class="kw-2">&amp;</span>[<span class="number">3</span>])
-<a href=#2879 id=2879 data-nosnippet>2879</a>            .unwrap()
-<a href=#2880 id=2880 data-nosnippet>2880</a>            .try_collect()
-<a href=#2881 id=2881 data-nosnippet>2881</a>            .<span class="kw">await
-<a href=#2882 id=2882 data-nosnippet>2882</a>            </span>.unwrap();
-<a href=#2883 id=2883 data-nosnippet>2883</a>        <span class="kw">let </span>values: Vec&lt;i64&gt; = batches
-<a href=#2884 id=2884 data-nosnippet>2884</a>            .iter()
-<a href=#2885 id=2885 data-nosnippet>2885</a>            .map(|batch| {
-<a href=#2886 id=2886 data-nosnippet>2886</a>                batch
-<a href=#2887 id=2887 data-nosnippet>2887</a>                    .column(<span class="number">0</span>)
-<a href=#2888 id=2888 data-nosnippet>2888</a>                    .as_struct()
-<a href=#2889 id=2889 data-nosnippet>2889</a>                    .column(<span class="number">0</span>)
-<a href=#2890 id=2890 data-nosnippet>2890</a>                    .as_primitive::&lt;arrow_array::types::Int64Type&gt;()
-<a href=#2891 id=2891 data-nosnippet>2891</a>                    .value(<span class="number">0</span>)
-<a href=#2892 id=2892 data-nosnippet>2892</a>            })
-<a href=#2893 id=2893 data-nosnippet>2893</a>            .collect();
-<a href=#2894 id=2894 data-nosnippet>2894</a>        <span class="macro">assert_eq!</span>(values, <span class="macro">vec!</span>[<span class="number">7</span>, <span class="number">8</span>, <span class="number">9</span>]);
-<a href=#2895 id=2895 data-nosnippet>2895</a>    }
-<a href=#2896 id=2896 data-nosnippet>2896</a>
-<a href=#2897 id=2897 data-nosnippet>2897</a>    <span class="doccomment">/// `s.f` and `s.g` from `EqualityDeleteWriter` are two top-level columns that go back under
-<a href=#2898 id=2898 data-nosnippet>2898</a>    /// one `s`.
-<a href=#2899 id=2899 data-nosnippet>2899</a>    </span><span class="attr">#[tokio::test]
-<a href=#2900 id=2900 data-nosnippet>2900</a>    </span><span class="kw">async fn </span>test_two_equality_fields_under_one_parent_from_equality_delete_writer() {
-<a href=#2901 id=2901 data-nosnippet>2901</a>        <span class="kw">use </span><span class="kw">crate</span>::expr::Bind;
-<a href=#2902 id=2902 data-nosnippet>2902</a>
-<a href=#2903 id=2903 data-nosnippet>2903</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
-<a href=#2904 id=2904 data-nosnippet>2904</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
-<a href=#2905 id=2905 data-nosnippet>2905</a>        <span class="kw">let </span>rows = nested_rows_batch(<span class="kw-2">&amp;</span>schema, <span class="kw-2">&amp;</span>[(<span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="prelude-val">Some</span>((<span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="number">5</span>)))]);
-<a href=#2906 id=2906 data-nosnippet>2906</a>        <span class="kw">let </span>path = write_eq_delete_with_writer(<span class="kw-2">&amp;</span>tmp_dir, schema.clone(), <span class="macro">vec!</span>[<span class="number">3</span>, <span class="number">4</span>], rows).<span class="kw">await</span>;
-<a href=#2907 id=2907 data-nosnippet>2907</a>
-<a href=#2908 id=2908 data-nosnippet>2908</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">3</span>, <span class="number">4</span>], schema.clone())
-<a href=#2909 id=2909 data-nosnippet>2909</a>            .<span class="kw">await
-<a href=#2910 id=2910 data-nosnippet>2910</a>            </span>.unwrap();
-<a href=#2911 id=2911 data-nosnippet>2911</a>        <span class="kw">let </span>s_f = Reference::new(<span class="string">"s.f"</span>);
-<a href=#2912 id=2912 data-nosnippet>2912</a>        <span class="kw">let </span>s_g = Reference::new(<span class="string">"s.g"</span>);
-<a href=#2913 id=2913 data-nosnippet>2913</a>        <span class="kw">let </span>expected = s_f
-<a href=#2914 id=2914 data-nosnippet>2914</a>            .clone()
-<a href=#2915 id=2915 data-nosnippet>2915</a>            .is_null()
-<a href=#2916 id=2916 data-nosnippet>2916</a>            .or(s_f.not_equal_to(Datum::long(<span class="number">7</span>)))
-<a href=#2917 id=2917 data-nosnippet>2917</a>            .or(s_g.clone().is_null().or(s_g.not_equal_to(Datum::long(<span class="number">5</span>))))
-<a href=#2918 id=2918 data-nosnippet>2918</a>            .bind(schema, <span class="bool-val">true</span>)
-<a href=#2919 id=2919 data-nosnippet>2919</a>            .unwrap();
-<a href=#2920 id=2920 data-nosnippet>2920</a>        <span class="macro">assert_eq!</span>(predicate, <span class="prelude-val">Some</span>(expected));
-<a href=#2921 id=2921 data-nosnippet>2921</a>    }
-<a href=#2922 id=2922 data-nosnippet>2922</a>
-<a href=#2923 id=2923 data-nosnippet>2923</a>    <span class="doccomment">/// `f` (id 1) and the required `a.b.c` (id 4, in `b` with id 3, in `a` with id 2).
-<a href=#2924 id=2924 data-nosnippet>2924</a>    </span><span class="kw">fn </span>two_level_eq_delete_table_schema() -&gt; SchemaRef {
-<a href=#2925 id=2925 data-nosnippet>2925</a>        Arc::new(
-<a href=#2926 id=2926 data-nosnippet>2926</a>            Schema::builder()
-<a href=#2927 id=2927 data-nosnippet>2927</a>                .with_fields(<span class="macro">vec!</span>[
-<a href=#2928 id=2928 data-nosnippet>2928</a>                    NestedField::optional(<span class="number">1</span>, <span class="string">"f"</span>, Type::Primitive(PrimitiveType::Long)).into(),
-<a href=#2929 id=2929 data-nosnippet>2929</a>                    NestedField::optional(
-<a href=#2930 id=2930 data-nosnippet>2930</a>                        <span class="number">2</span>,
-<a href=#2931 id=2931 data-nosnippet>2931</a>                        <span class="string">"a"</span>,
-<a href=#2932 id=2932 data-nosnippet>2932</a>                        Type::Struct(StructType::new(<span class="macro">vec!</span>[
-<a href=#2933 id=2933 data-nosnippet>2933</a>                            NestedField::optional(
-<a href=#2934 id=2934 data-nosnippet>2934</a>                                <span class="number">3</span>,
-<a href=#2935 id=2935 data-nosnippet>2935</a>                                <span class="string">"b"</span>,
-<a href=#2936 id=2936 data-nosnippet>2936</a>                                Type::Struct(StructType::new(<span class="macro">vec!</span>[
-<a href=#2937 id=2937 data-nosnippet>2937</a>                                    NestedField::required(
-<a href=#2938 id=2938 data-nosnippet>2938</a>                                        <span class="number">4</span>,
-<a href=#2939 id=2939 data-nosnippet>2939</a>                                        <span class="string">"c"</span>,
-<a href=#2940 id=2940 data-nosnippet>2940</a>                                        Type::Primitive(PrimitiveType::Long),
-<a href=#2941 id=2941 data-nosnippet>2941</a>                                    )
-<a href=#2942 id=2942 data-nosnippet>2942</a>                                    .into(),
-<a href=#2943 id=2943 data-nosnippet>2943</a>                                ])),
-<a href=#2944 id=2944 data-nosnippet>2944</a>                            )
-<a href=#2945 id=2945 data-nosnippet>2945</a>                            .into(),
-<a href=#2946 id=2946 data-nosnippet>2946</a>                        ])),
-<a href=#2947 id=2947 data-nosnippet>2947</a>                    )
-<a href=#2948 id=2948 data-nosnippet>2948</a>                    .into(),
-<a href=#2949 id=2949 data-nosnippet>2949</a>                ])
-<a href=#2950 id=2950 data-nosnippet>2950</a>                .build()
-<a href=#2951 id=2951 data-nosnippet>2951</a>                .unwrap(),
-<a href=#2952 id=2952 data-nosnippet>2952</a>        )
-<a href=#2953 id=2953 data-nosnippet>2953</a>    }
-<a href=#2954 id=2954 data-nosnippet>2954</a>
-<a href=#2955 id=2955 data-nosnippet>2955</a>    <span class="doccomment">/// A batch of `two_level_eq_delete_table_schema` holding `c`, with `a` and `b` valid where
-<a href=#2956 id=2956 data-nosnippet>2956</a>    /// `a_valid` and `b_valid` say so.
-<a href=#2957 id=2957 data-nosnippet>2957</a>    </span><span class="kw">fn </span>two_level_rows_batch(c: Vec&lt;i64&gt;, a_valid: Vec&lt;bool&gt;, b_valid: Vec&lt;bool&gt;) -&gt; RecordBatch {
-<a href=#2958 id=2958 data-nosnippet>2958</a>        <span class="kw">let </span>schema = two_level_eq_delete_table_schema();
-<a href=#2959 id=2959 data-nosnippet>2959</a>        <span class="kw">let </span>arrow_schema = Arc::new(<span class="kw">crate</span>::arrow::schema_to_arrow_schema(<span class="kw-2">&amp;</span>schema).unwrap());
-<a href=#2960 id=2960 data-nosnippet>2960</a>        <span class="kw">let </span>DataType::Struct(a_fields) = arrow_schema.field(<span class="number">1</span>).data_type().clone() <span class="kw">else </span>{
-<a href=#2961 id=2961 data-nosnippet>2961</a>            <span class="macro">unreachable!</span>()
-<a href=#2962 id=2962 data-nosnippet>2962</a>        };
-<a href=#2963 id=2963 data-nosnippet>2963</a>        <span class="kw">let </span>DataType::Struct(b_fields) = a_fields[<span class="number">0</span>].data_type().clone() <span class="kw">else </span>{
-<a href=#2964 id=2964 data-nosnippet>2964</a>            <span class="macro">unreachable!</span>()
-<a href=#2965 id=2965 data-nosnippet>2965</a>        };
-<a href=#2966 id=2966 data-nosnippet>2966</a>        <span class="kw">let </span>rows = c.len();
-<a href=#2967 id=2967 data-nosnippet>2967</a>        <span class="kw">let </span>b = StructArray::new(
-<a href=#2968 id=2968 data-nosnippet>2968</a>            b_fields,
-<a href=#2969 id=2969 data-nosnippet>2969</a>            <span class="macro">vec!</span>[Arc::new(Int64Array::from(c)) <span class="kw">as </span>ArrayRef],
-<a href=#2970 id=2970 data-nosnippet>2970</a>            <span class="prelude-val">Some</span>(b_valid.into()),
-<a href=#2971 id=2971 data-nosnippet>2971</a>        );
-<a href=#2972 id=2972 data-nosnippet>2972</a>        <span class="kw">let </span>a = StructArray::new(
-<a href=#2973 id=2973 data-nosnippet>2973</a>            a_fields,
-<a href=#2974 id=2974 data-nosnippet>2974</a>            <span class="macro">vec!</span>[Arc::new(b) <span class="kw">as </span>ArrayRef],
-<a href=#2975 id=2975 data-nosnippet>2975</a>            <span class="prelude-val">Some</span>(a_valid.into()),
-<a href=#2976 id=2976 data-nosnippet>2976</a>        );
-<a href=#2977 id=2977 data-nosnippet>2977</a>        RecordBatch::try_new(arrow_schema, <span class="macro">vec!</span>[
-<a href=#2978 id=2978 data-nosnippet>2978</a>            Arc::new(Int64Array::from(<span class="macro">vec!</span>[<span class="number">0</span>; rows])) <span class="kw">as </span>ArrayRef,
-<a href=#2979 id=2979 data-nosnippet>2979</a>            Arc::new(a) <span class="kw">as </span>ArrayRef,
-<a href=#2980 id=2980 data-nosnippet>2980</a>        ])
-<a href=#2981 id=2981 data-nosnippet>2981</a>        .unwrap()
+<a href=#2821 id=2821 data-nosnippet>2821</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">4</span>], schema.clone())
+<a href=#2822 id=2822 data-nosnippet>2822</a>            .<span class="kw">await
+<a href=#2823 id=2823 data-nosnippet>2823</a>            </span>.unwrap();
+<a href=#2824 id=2824 data-nosnippet>2824</a>        <span class="kw">let </span>expected = Reference::new(<span class="string">"s.g"</span>)
+<a href=#2825 id=2825 data-nosnippet>2825</a>            .is_not_null()
+<a href=#2826 id=2826 data-nosnippet>2826</a>            .bind(schema, <span class="bool-val">true</span>)
+<a href=#2827 id=2827 data-nosnippet>2827</a>            .unwrap();
+<a href=#2828 id=2828 data-nosnippet>2828</a>        <span class="macro">assert_eq!</span>(predicate, <span class="prelude-val">Some</span>(expected));
+<a href=#2829 id=2829 data-nosnippet>2829</a>    }
+<a href=#2830 id=2830 data-nosnippet>2830</a>
+<a href=#2831 id=2831 data-nosnippet>2831</a>    <span class="doccomment">/// The nesting worked out for the first batch of a file is reused for the next ones.
+<a href=#2832 id=2832 data-nosnippet>2832</a>    </span><span class="attr">#[tokio::test]
+<a href=#2833 id=2833 data-nosnippet>2833</a>    </span><span class="kw">async fn </span>test_equality_delete_stream_nests_every_batch() {
+<a href=#2834 id=2834 data-nosnippet>2834</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
+<a href=#2835 id=2835 data-nosnippet>2835</a>        <span class="kw">let </span>flat_schema = Arc::new(arrow_schema::Schema::new(<span class="macro">vec!</span>[simple_field(
+<a href=#2836 id=2836 data-nosnippet>2836</a>            <span class="string">"f"</span>,
+<a href=#2837 id=2837 data-nosnippet>2837</a>            DataType::Int64,
+<a href=#2838 id=2838 data-nosnippet>2838</a>            <span class="bool-val">true</span>,
+<a href=#2839 id=2839 data-nosnippet>2839</a>            <span class="string">"3"</span>,
+<a href=#2840 id=2840 data-nosnippet>2840</a>        )]));
+<a href=#2841 id=2841 data-nosnippet>2841</a>        <span class="kw">let </span>batch = |value: i64| {
+<a href=#2842 id=2842 data-nosnippet>2842</a>            RecordBatch::try_new(flat_schema.clone(), <span class="macro">vec!</span>[
+<a href=#2843 id=2843 data-nosnippet>2843</a>                Arc::new(Int64Array::from(<span class="macro">vec!</span>[value])) <span class="kw">as </span>ArrayRef,
+<a href=#2844 id=2844 data-nosnippet>2844</a>            ])
+<a href=#2845 id=2845 data-nosnippet>2845</a>            .unwrap()
+<a href=#2846 id=2846 data-nosnippet>2846</a>        };
+<a href=#2847 id=2847 data-nosnippet>2847</a>        <span class="kw">let </span>input = Box::pin(futures::stream::iter(<span class="macro">vec!</span>[<span class="prelude-val">Ok</span>(batch(<span class="number">7</span>)), <span class="prelude-val">Ok</span>(batch(<span class="number">8</span>))]))
+<a href=#2848 id=2848 data-nosnippet>2848</a>            <span class="kw">as </span>ArrowRecordBatchStream;
+<a href=#2849 id=2849 data-nosnippet>2849</a>
+<a href=#2850 id=2850 data-nosnippet>2850</a>        <span class="kw">let </span>batches: Vec&lt;RecordBatch&gt; = evolve_equality_delete_stream(input, <span class="kw-2">&amp;</span>schema, <span class="kw-2">&amp;</span>[<span class="number">3</span>])
+<a href=#2851 id=2851 data-nosnippet>2851</a>            .unwrap()
+<a href=#2852 id=2852 data-nosnippet>2852</a>            .try_collect()
+<a href=#2853 id=2853 data-nosnippet>2853</a>            .<span class="kw">await
+<a href=#2854 id=2854 data-nosnippet>2854</a>            </span>.unwrap();
+<a href=#2855 id=2855 data-nosnippet>2855</a>        <span class="kw">let </span>values: Vec&lt;i64&gt; = batches
+<a href=#2856 id=2856 data-nosnippet>2856</a>            .iter()
+<a href=#2857 id=2857 data-nosnippet>2857</a>            .map(|batch| {
+<a href=#2858 id=2858 data-nosnippet>2858</a>                batch
+<a href=#2859 id=2859 data-nosnippet>2859</a>                    .column(<span class="number">0</span>)
+<a href=#2860 id=2860 data-nosnippet>2860</a>                    .as_struct()
+<a href=#2861 id=2861 data-nosnippet>2861</a>                    .column(<span class="number">0</span>)
+<a href=#2862 id=2862 data-nosnippet>2862</a>                    .as_primitive::&lt;arrow_array::types::Int64Type&gt;()
+<a href=#2863 id=2863 data-nosnippet>2863</a>                    .value(<span class="number">0</span>)
+<a href=#2864 id=2864 data-nosnippet>2864</a>            })
+<a href=#2865 id=2865 data-nosnippet>2865</a>            .collect();
+<a href=#2866 id=2866 data-nosnippet>2866</a>        <span class="macro">assert_eq!</span>(values, <span class="macro">vec!</span>[<span class="number">7</span>, <span class="number">8</span>]);
+<a href=#2867 id=2867 data-nosnippet>2867</a>    }
+<a href=#2868 id=2868 data-nosnippet>2868</a>
+<a href=#2869 id=2869 data-nosnippet>2869</a>    <span class="doccomment">/// A batch with a different schema gets its own nesting: a flat `s.f`, then `s.f` under `s`,
+<a href=#2870 id=2870 data-nosnippet>2870</a>    /// then a flat one again.
+<a href=#2871 id=2871 data-nosnippet>2871</a>    </span><span class="attr">#[tokio::test]
+<a href=#2872 id=2872 data-nosnippet>2872</a>    </span><span class="kw">async fn </span>test_equality_delete_stream_renests_on_schema_change() {
+<a href=#2873 id=2873 data-nosnippet>2873</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
+<a href=#2874 id=2874 data-nosnippet>2874</a>        <span class="kw">let </span>flat_schema = Arc::new(arrow_schema::Schema::new(<span class="macro">vec!</span>[simple_field(
+<a href=#2875 id=2875 data-nosnippet>2875</a>            <span class="string">"f"</span>,
+<a href=#2876 id=2876 data-nosnippet>2876</a>            DataType::Int64,
+<a href=#2877 id=2877 data-nosnippet>2877</a>            <span class="bool-val">true</span>,
+<a href=#2878 id=2878 data-nosnippet>2878</a>            <span class="string">"3"</span>,
+<a href=#2879 id=2879 data-nosnippet>2879</a>        )]));
+<a href=#2880 id=2880 data-nosnippet>2880</a>        <span class="kw">let </span>flat = |value: i64| {
+<a href=#2881 id=2881 data-nosnippet>2881</a>            RecordBatch::try_new(flat_schema.clone(), <span class="macro">vec!</span>[
+<a href=#2882 id=2882 data-nosnippet>2882</a>                Arc::new(Int64Array::from(<span class="macro">vec!</span>[value])) <span class="kw">as </span>ArrayRef,
+<a href=#2883 id=2883 data-nosnippet>2883</a>            ])
+<a href=#2884 id=2884 data-nosnippet>2884</a>            .unwrap()
+<a href=#2885 id=2885 data-nosnippet>2885</a>        };
+<a href=#2886 id=2886 data-nosnippet>2886</a>        <span class="kw">let </span>s_fields = Fields::from(<span class="macro">vec!</span>[simple_field(<span class="string">"f"</span>, DataType::Int64, <span class="bool-val">true</span>, <span class="string">"3"</span>)]);
+<a href=#2887 id=2887 data-nosnippet>2887</a>        <span class="kw">let </span>struct_schema = Arc::new(arrow_schema::Schema::new(<span class="macro">vec!</span>[simple_field(
+<a href=#2888 id=2888 data-nosnippet>2888</a>            <span class="string">"s"</span>,
+<a href=#2889 id=2889 data-nosnippet>2889</a>            DataType::Struct(s_fields.clone()),
+<a href=#2890 id=2890 data-nosnippet>2890</a>            <span class="bool-val">true</span>,
+<a href=#2891 id=2891 data-nosnippet>2891</a>            <span class="string">"2"</span>,
+<a href=#2892 id=2892 data-nosnippet>2892</a>        )]));
+<a href=#2893 id=2893 data-nosnippet>2893</a>        <span class="kw">let </span>nested = |value: i64| {
+<a href=#2894 id=2894 data-nosnippet>2894</a>            <span class="kw">let </span>s = StructArray::new(
+<a href=#2895 id=2895 data-nosnippet>2895</a>                s_fields.clone(),
+<a href=#2896 id=2896 data-nosnippet>2896</a>                <span class="macro">vec!</span>[Arc::new(Int64Array::from(<span class="macro">vec!</span>[value])) <span class="kw">as </span>ArrayRef],
+<a href=#2897 id=2897 data-nosnippet>2897</a>                <span class="prelude-val">None</span>,
+<a href=#2898 id=2898 data-nosnippet>2898</a>            );
+<a href=#2899 id=2899 data-nosnippet>2899</a>            RecordBatch::try_new(struct_schema.clone(), <span class="macro">vec!</span>[Arc::new(s) <span class="kw">as </span>ArrayRef]).unwrap()
+<a href=#2900 id=2900 data-nosnippet>2900</a>        };
+<a href=#2901 id=2901 data-nosnippet>2901</a>        <span class="kw">let </span>input = Box::pin(futures::stream::iter(<span class="macro">vec!</span>[
+<a href=#2902 id=2902 data-nosnippet>2902</a>            <span class="prelude-val">Ok</span>(flat(<span class="number">7</span>)),
+<a href=#2903 id=2903 data-nosnippet>2903</a>            <span class="prelude-val">Ok</span>(nested(<span class="number">8</span>)),
+<a href=#2904 id=2904 data-nosnippet>2904</a>            <span class="prelude-val">Ok</span>(flat(<span class="number">9</span>)),
+<a href=#2905 id=2905 data-nosnippet>2905</a>        ])) <span class="kw">as </span>ArrowRecordBatchStream;
+<a href=#2906 id=2906 data-nosnippet>2906</a>
+<a href=#2907 id=2907 data-nosnippet>2907</a>        <span class="kw">let </span>batches: Vec&lt;RecordBatch&gt; = evolve_equality_delete_stream(input, <span class="kw-2">&amp;</span>schema, <span class="kw-2">&amp;</span>[<span class="number">3</span>])
+<a href=#2908 id=2908 data-nosnippet>2908</a>            .unwrap()
+<a href=#2909 id=2909 data-nosnippet>2909</a>            .try_collect()
+<a href=#2910 id=2910 data-nosnippet>2910</a>            .<span class="kw">await
+<a href=#2911 id=2911 data-nosnippet>2911</a>            </span>.unwrap();
+<a href=#2912 id=2912 data-nosnippet>2912</a>        <span class="kw">let </span>values: Vec&lt;i64&gt; = batches
+<a href=#2913 id=2913 data-nosnippet>2913</a>            .iter()
+<a href=#2914 id=2914 data-nosnippet>2914</a>            .map(|batch| {
+<a href=#2915 id=2915 data-nosnippet>2915</a>                batch
+<a href=#2916 id=2916 data-nosnippet>2916</a>                    .column(<span class="number">0</span>)
+<a href=#2917 id=2917 data-nosnippet>2917</a>                    .as_struct()
+<a href=#2918 id=2918 data-nosnippet>2918</a>                    .column(<span class="number">0</span>)
+<a href=#2919 id=2919 data-nosnippet>2919</a>                    .as_primitive::&lt;arrow_array::types::Int64Type&gt;()
+<a href=#2920 id=2920 data-nosnippet>2920</a>                    .value(<span class="number">0</span>)
+<a href=#2921 id=2921 data-nosnippet>2921</a>            })
+<a href=#2922 id=2922 data-nosnippet>2922</a>            .collect();
+<a href=#2923 id=2923 data-nosnippet>2923</a>        <span class="macro">assert_eq!</span>(values, <span class="macro">vec!</span>[<span class="number">7</span>, <span class="number">8</span>, <span class="number">9</span>]);
+<a href=#2924 id=2924 data-nosnippet>2924</a>    }
+<a href=#2925 id=2925 data-nosnippet>2925</a>
+<a href=#2926 id=2926 data-nosnippet>2926</a>    <span class="doccomment">/// `s.f` and `s.g` from `EqualityDeleteWriter` are two top-level columns that go back under
+<a href=#2927 id=2927 data-nosnippet>2927</a>    /// one `s`.
+<a href=#2928 id=2928 data-nosnippet>2928</a>    </span><span class="attr">#[tokio::test]
+<a href=#2929 id=2929 data-nosnippet>2929</a>    </span><span class="kw">async fn </span>test_two_equality_fields_under_one_parent_from_equality_delete_writer() {
+<a href=#2930 id=2930 data-nosnippet>2930</a>        <span class="kw">use </span><span class="kw">crate</span>::expr::Bind;
+<a href=#2931 id=2931 data-nosnippet>2931</a>
+<a href=#2932 id=2932 data-nosnippet>2932</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
+<a href=#2933 id=2933 data-nosnippet>2933</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
+<a href=#2934 id=2934 data-nosnippet>2934</a>        <span class="kw">let </span>rows = nested_rows_batch(<span class="kw-2">&amp;</span>schema, <span class="kw-2">&amp;</span>[(<span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="prelude-val">Some</span>((<span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="number">5</span>)))]);
+<a href=#2935 id=2935 data-nosnippet>2935</a>        <span class="kw">let </span>path = write_eq_delete_with_writer(<span class="kw-2">&amp;</span>tmp_dir, schema.clone(), <span class="macro">vec!</span>[<span class="number">3</span>, <span class="number">4</span>], rows).<span class="kw">await</span>;
+<a href=#2936 id=2936 data-nosnippet>2936</a>
+<a href=#2937 id=2937 data-nosnippet>2937</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">3</span>, <span class="number">4</span>], schema.clone())
+<a href=#2938 id=2938 data-nosnippet>2938</a>            .<span class="kw">await
+<a href=#2939 id=2939 data-nosnippet>2939</a>            </span>.unwrap();
+<a href=#2940 id=2940 data-nosnippet>2940</a>        <span class="kw">let </span>s_f = Reference::new(<span class="string">"s.f"</span>);
+<a href=#2941 id=2941 data-nosnippet>2941</a>        <span class="kw">let </span>s_g = Reference::new(<span class="string">"s.g"</span>);
+<a href=#2942 id=2942 data-nosnippet>2942</a>        <span class="kw">let </span>expected = s_f
+<a href=#2943 id=2943 data-nosnippet>2943</a>            .clone()
+<a href=#2944 id=2944 data-nosnippet>2944</a>            .is_null()
+<a href=#2945 id=2945 data-nosnippet>2945</a>            .or(s_f.not_equal_to(Datum::long(<span class="number">7</span>)))
+<a href=#2946 id=2946 data-nosnippet>2946</a>            .or(s_g.clone().is_null().or(s_g.not_equal_to(Datum::long(<span class="number">5</span>))))
+<a href=#2947 id=2947 data-nosnippet>2947</a>            .bind(schema, <span class="bool-val">true</span>)
+<a href=#2948 id=2948 data-nosnippet>2948</a>            .unwrap();
+<a href=#2949 id=2949 data-nosnippet>2949</a>        <span class="macro">assert_eq!</span>(predicate, <span class="prelude-val">Some</span>(expected));
+<a href=#2950 id=2950 data-nosnippet>2950</a>    }
+<a href=#2951 id=2951 data-nosnippet>2951</a>
+<a href=#2952 id=2952 data-nosnippet>2952</a>    <span class="doccomment">/// `f` (id 1) and the required `a.b.c` (id 4, in `b` with id 3, in `a` with id 2).
+<a href=#2953 id=2953 data-nosnippet>2953</a>    </span><span class="kw">fn </span>two_level_eq_delete_table_schema() -&gt; SchemaRef {
+<a href=#2954 id=2954 data-nosnippet>2954</a>        Arc::new(
+<a href=#2955 id=2955 data-nosnippet>2955</a>            Schema::builder()
+<a href=#2956 id=2956 data-nosnippet>2956</a>                .with_fields(<span class="macro">vec!</span>[
+<a href=#2957 id=2957 data-nosnippet>2957</a>                    NestedField::optional(<span class="number">1</span>, <span class="string">"f"</span>, Type::Primitive(PrimitiveType::Long)).into(),
+<a href=#2958 id=2958 data-nosnippet>2958</a>                    NestedField::optional(
+<a href=#2959 id=2959 data-nosnippet>2959</a>                        <span class="number">2</span>,
+<a href=#2960 id=2960 data-nosnippet>2960</a>                        <span class="string">"a"</span>,
+<a href=#2961 id=2961 data-nosnippet>2961</a>                        Type::Struct(StructType::new(<span class="macro">vec!</span>[
+<a href=#2962 id=2962 data-nosnippet>2962</a>                            NestedField::optional(
+<a href=#2963 id=2963 data-nosnippet>2963</a>                                <span class="number">3</span>,
+<a href=#2964 id=2964 data-nosnippet>2964</a>                                <span class="string">"b"</span>,
+<a href=#2965 id=2965 data-nosnippet>2965</a>                                Type::Struct(StructType::new(<span class="macro">vec!</span>[
+<a href=#2966 id=2966 data-nosnippet>2966</a>                                    NestedField::required(
+<a href=#2967 id=2967 data-nosnippet>2967</a>                                        <span class="number">4</span>,
+<a href=#2968 id=2968 data-nosnippet>2968</a>                                        <span class="string">"c"</span>,
+<a href=#2969 id=2969 data-nosnippet>2969</a>                                        Type::Primitive(PrimitiveType::Long),
+<a href=#2970 id=2970 data-nosnippet>2970</a>                                    )
+<a href=#2971 id=2971 data-nosnippet>2971</a>                                    .into(),
+<a href=#2972 id=2972 data-nosnippet>2972</a>                                ])),
+<a href=#2973 id=2973 data-nosnippet>2973</a>                            )
+<a href=#2974 id=2974 data-nosnippet>2974</a>                            .into(),
+<a href=#2975 id=2975 data-nosnippet>2975</a>                        ])),
+<a href=#2976 id=2976 data-nosnippet>2976</a>                    )
+<a href=#2977 id=2977 data-nosnippet>2977</a>                    .into(),
+<a href=#2978 id=2978 data-nosnippet>2978</a>                ])
+<a href=#2979 id=2979 data-nosnippet>2979</a>                .build()
+<a href=#2980 id=2980 data-nosnippet>2980</a>                .unwrap(),
+<a href=#2981 id=2981 data-nosnippet>2981</a>        )
 <a href=#2982 id=2982 data-nosnippet>2982</a>    }
 <a href=#2983 id=2983 data-nosnippet>2983</a>
-<a href=#2984 id=2984 data-nosnippet>2984</a>    <span class="kw">fn </span>keep_unless_a_b_c_is(value: i64) -&gt; Predicate {
-<a href=#2985 id=2985 data-nosnippet>2985</a>        <span class="kw">let </span>c = Reference::new(<span class="string">"a.b.c"</span>);
-<a href=#2986 id=2986 data-nosnippet>2986</a>        c.clone().is_null().or(c.not_equal_to(Datum::long(value)))
-<a href=#2987 id=2987 data-nosnippet>2987</a>    }
-<a href=#2988 id=2988 data-nosnippet>2988</a>
-<a href=#2989 id=2989 data-nosnippet>2989</a>    <span class="doccomment">/// `a.b.c` from `EqualityDeleteWriter`, a top-level column that goes back under `b` and `a`.
-<a href=#2990 id=2990 data-nosnippet>2990</a>    </span><span class="attr">#[tokio::test]
-<a href=#2991 id=2991 data-nosnippet>2991</a>    </span><span class="kw">async fn </span>test_two_level_nested_equality_delete_from_equality_delete_writer() {
-<a href=#2992 id=2992 data-nosnippet>2992</a>        <span class="kw">use </span><span class="kw">crate</span>::expr::Bind;
-<a href=#2993 id=2993 data-nosnippet>2993</a>
-<a href=#2994 id=2994 data-nosnippet>2994</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
-<a href=#2995 id=2995 data-nosnippet>2995</a>        <span class="kw">let </span>schema = two_level_eq_delete_table_schema();
-<a href=#2996 id=2996 data-nosnippet>2996</a>        <span class="kw">let </span>rows = two_level_rows_batch(<span class="macro">vec!</span>[<span class="number">7</span>], <span class="macro">vec!</span>[<span class="bool-val">true</span>], <span class="macro">vec!</span>[<span class="bool-val">true</span>]);
-<a href=#2997 id=2997 data-nosnippet>2997</a>        <span class="kw">let </span>path = write_eq_delete_with_writer(<span class="kw-2">&amp;</span>tmp_dir, schema.clone(), <span class="macro">vec!</span>[<span class="number">4</span>], rows).<span class="kw">await</span>;
-<a href=#2998 id=2998 data-nosnippet>2998</a>
-<a href=#2999 id=2999 data-nosnippet>2999</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">4</span>], schema.clone())
-<a href=#3000 id=3000 data-nosnippet>3000</a>            .<span class="kw">await
-<a href=#3001 id=3001 data-nosnippet>3001</a>            </span>.unwrap();
-<a href=#3002 id=3002 data-nosnippet>3002</a>        <span class="kw">let </span>expected = keep_unless_a_b_c_is(<span class="number">7</span>).bind(schema, <span class="bool-val">true</span>).unwrap();
-<a href=#3003 id=3003 data-nosnippet>3003</a>        <span class="macro">assert_eq!</span>(predicate, <span class="prelude-val">Some</span>(expected));
-<a href=#3004 id=3004 data-nosnippet>3004</a>    }
-<a href=#3005 id=3005 data-nosnippet>3005</a>
-<a href=#3006 id=3006 data-nosnippet>3006</a>    <span class="doccomment">/// `a.b.c` under its parents, the way Java writes it. The required `c` reads back as a
-<a href=#3007 id=3007 data-nosnippet>3007</a>    /// value under a null `a` and under a null `b`, and loads as null there, so those rows give
-<a href=#3008 id=3008 data-nosnippet>3008</a>    /// `a.b.c IS NOT NULL`.
-<a href=#3009 id=3009 data-nosnippet>3009</a>    </span><span class="attr">#[tokio::test]
-<a href=#3010 id=3010 data-nosnippet>3010</a>    </span><span class="kw">async fn </span>test_two_level_nested_equality_delete_in_struct_layout_with_null_parents() {
-<a href=#3011 id=3011 data-nosnippet>3011</a>        <span class="kw">use </span><span class="kw">crate</span>::expr::Bind;
+<a href=#2984 id=2984 data-nosnippet>2984</a>    <span class="doccomment">/// A batch of `two_level_eq_delete_table_schema` holding `c`, with `a` and `b` valid where
+<a href=#2985 id=2985 data-nosnippet>2985</a>    /// `a_valid` and `b_valid` say so.
+<a href=#2986 id=2986 data-nosnippet>2986</a>    </span><span class="kw">fn </span>two_level_rows_batch(c: Vec&lt;i64&gt;, a_valid: Vec&lt;bool&gt;, b_valid: Vec&lt;bool&gt;) -&gt; RecordBatch {
+<a href=#2987 id=2987 data-nosnippet>2987</a>        <span class="kw">let </span>schema = two_level_eq_delete_table_schema();
+<a href=#2988 id=2988 data-nosnippet>2988</a>        <span class="kw">let </span>arrow_schema = Arc::new(<span class="kw">crate</span>::arrow::schema_to_arrow_schema(<span class="kw-2">&amp;</span>schema).unwrap());
+<a href=#2989 id=2989 data-nosnippet>2989</a>        <span class="kw">let </span>DataType::Struct(a_fields) = arrow_schema.field(<span class="number">1</span>).data_type().clone() <span class="kw">else </span>{
+<a href=#2990 id=2990 data-nosnippet>2990</a>            <span class="macro">unreachable!</span>()
+<a href=#2991 id=2991 data-nosnippet>2991</a>        };
+<a href=#2992 id=2992 data-nosnippet>2992</a>        <span class="kw">let </span>DataType::Struct(b_fields) = a_fields[<span class="number">0</span>].data_type().clone() <span class="kw">else </span>{
+<a href=#2993 id=2993 data-nosnippet>2993</a>            <span class="macro">unreachable!</span>()
+<a href=#2994 id=2994 data-nosnippet>2994</a>        };
+<a href=#2995 id=2995 data-nosnippet>2995</a>        <span class="kw">let </span>rows = c.len();
+<a href=#2996 id=2996 data-nosnippet>2996</a>        <span class="kw">let </span>b = StructArray::new(
+<a href=#2997 id=2997 data-nosnippet>2997</a>            b_fields,
+<a href=#2998 id=2998 data-nosnippet>2998</a>            <span class="macro">vec!</span>[Arc::new(Int64Array::from(c)) <span class="kw">as </span>ArrayRef],
+<a href=#2999 id=2999 data-nosnippet>2999</a>            <span class="prelude-val">Some</span>(b_valid.into()),
+<a href=#3000 id=3000 data-nosnippet>3000</a>        );
+<a href=#3001 id=3001 data-nosnippet>3001</a>        <span class="kw">let </span>a = StructArray::new(
+<a href=#3002 id=3002 data-nosnippet>3002</a>            a_fields,
+<a href=#3003 id=3003 data-nosnippet>3003</a>            <span class="macro">vec!</span>[Arc::new(b) <span class="kw">as </span>ArrayRef],
+<a href=#3004 id=3004 data-nosnippet>3004</a>            <span class="prelude-val">Some</span>(a_valid.into()),
+<a href=#3005 id=3005 data-nosnippet>3005</a>        );
+<a href=#3006 id=3006 data-nosnippet>3006</a>        RecordBatch::try_new(arrow_schema, <span class="macro">vec!</span>[
+<a href=#3007 id=3007 data-nosnippet>3007</a>            Arc::new(Int64Array::from(<span class="macro">vec!</span>[<span class="number">0</span>; rows])) <span class="kw">as </span>ArrayRef,
+<a href=#3008 id=3008 data-nosnippet>3008</a>            Arc::new(a) <span class="kw">as </span>ArrayRef,
+<a href=#3009 id=3009 data-nosnippet>3009</a>        ])
+<a href=#3010 id=3010 data-nosnippet>3010</a>        .unwrap()
+<a href=#3011 id=3011 data-nosnippet>3011</a>    }
 <a href=#3012 id=3012 data-nosnippet>3012</a>
-<a href=#3013 id=3013 data-nosnippet>3013</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
-<a href=#3014 id=3014 data-nosnippet>3014</a>        <span class="kw">let </span>schema = two_level_eq_delete_table_schema();
-<a href=#3015 id=3015 data-nosnippet>3015</a>        <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{}/eq-delete.parquet"</span>, tmp_dir.path().to_str().unwrap());
-<a href=#3016 id=3016 data-nosnippet>3016</a>        <span class="kw">let </span>rows = two_level_rows_batch(<span class="macro">vec!</span>[<span class="number">5</span>, <span class="number">6</span>, <span class="number">7</span>], <span class="macro">vec!</span>[<span class="bool-val">false</span>, <span class="bool-val">true</span>, <span class="bool-val">true</span>], <span class="macro">vec!</span>[
-<a href=#3017 id=3017 data-nosnippet>3017</a>            <span class="bool-val">true</span>, <span class="bool-val">false</span>, <span class="bool-val">true</span>,
-<a href=#3018 id=3018 data-nosnippet>3018</a>        ]);
-<a href=#3019 id=3019 data-nosnippet>3019</a>        <span class="kw">let </span>batch = rows.project(<span class="kw-2">&amp;</span>[<span class="number">1</span>]).unwrap();
-<a href=#3020 id=3020 data-nosnippet>3020</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer =
-<a href=#3021 id=3021 data-nosnippet>3021</a>            ArrowWriter::try_new(File::create(<span class="kw-2">&amp;</span>path).unwrap(), batch.schema(), <span class="prelude-val">None</span>).unwrap();
-<a href=#3022 id=3022 data-nosnippet>3022</a>        writer.write(<span class="kw-2">&amp;</span>batch).unwrap();
-<a href=#3023 id=3023 data-nosnippet>3023</a>        writer.close().unwrap();
-<a href=#3024 id=3024 data-nosnippet>3024</a>
-<a href=#3025 id=3025 data-nosnippet>3025</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">4</span>], schema.clone())
-<a href=#3026 id=3026 data-nosnippet>3026</a>            .<span class="kw">await
-<a href=#3027 id=3027 data-nosnippet>3027</a>            </span>.unwrap();
-<a href=#3028 id=3028 data-nosnippet>3028</a>        <span class="kw">let </span>c_is_not_null = Reference::new(<span class="string">"a.b.c"</span>).is_not_null();
-<a href=#3029 id=3029 data-nosnippet>3029</a>        <span class="kw">let </span>expected = c_is_not_null
-<a href=#3030 id=3030 data-nosnippet>3030</a>            .clone()
-<a href=#3031 id=3031 data-nosnippet>3031</a>            .and(c_is_not_null)
-<a href=#3032 id=3032 data-nosnippet>3032</a>            .and(keep_unless_a_b_c_is(<span class="number">7</span>))
-<a href=#3033 id=3033 data-nosnippet>3033</a>            .bind(schema, <span class="bool-val">true</span>)
-<a href=#3034 id=3034 data-nosnippet>3034</a>            .unwrap();
-<a href=#3035 id=3035 data-nosnippet>3035</a>        <span class="macro">assert_eq!</span>(predicate, <span class="prelude-val">Some</span>(expected));
-<a href=#3036 id=3036 data-nosnippet>3036</a>    }
-<a href=#3037 id=3037 data-nosnippet>3037</a>
-<a href=#3038 id=3038 data-nosnippet>3038</a>    <span class="doccomment">/// `s.f` under a required `s`: the `s` put back over a flat `s.f` is required too, and the
-<a href=#3039 id=3039 data-nosnippet>3039</a>    /// delete loads the same as under an optional `s`.
-<a href=#3040 id=3040 data-nosnippet>3040</a>    </span><span class="attr">#[tokio::test]
-<a href=#3041 id=3041 data-nosnippet>3041</a>    </span><span class="kw">async fn </span>test_nested_equality_delete_under_required_parent() {
-<a href=#3042 id=3042 data-nosnippet>3042</a>        <span class="kw">use </span><span class="kw">crate</span>::expr::Bind;
-<a href=#3043 id=3043 data-nosnippet>3043</a>
-<a href=#3044 id=3044 data-nosnippet>3044</a>        <span class="kw">let </span>schema = Arc::new(
-<a href=#3045 id=3045 data-nosnippet>3045</a>            Schema::builder()
-<a href=#3046 id=3046 data-nosnippet>3046</a>                .with_fields(<span class="macro">vec!</span>[
-<a href=#3047 id=3047 data-nosnippet>3047</a>                    NestedField::optional(<span class="number">1</span>, <span class="string">"f"</span>, Type::Primitive(PrimitiveType::Long)).into(),
-<a href=#3048 id=3048 data-nosnippet>3048</a>                    NestedField::required(
-<a href=#3049 id=3049 data-nosnippet>3049</a>                        <span class="number">2</span>,
-<a href=#3050 id=3050 data-nosnippet>3050</a>                        <span class="string">"s"</span>,
-<a href=#3051 id=3051 data-nosnippet>3051</a>                        Type::Struct(StructType::new(<span class="macro">vec!</span>[
-<a href=#3052 id=3052 data-nosnippet>3052</a>                            NestedField::optional(<span class="number">3</span>, <span class="string">"f"</span>, Type::Primitive(PrimitiveType::Long))
-<a href=#3053 id=3053 data-nosnippet>3053</a>                                .into(),
-<a href=#3054 id=3054 data-nosnippet>3054</a>                        ])),
-<a href=#3055 id=3055 data-nosnippet>3055</a>                    )
-<a href=#3056 id=3056 data-nosnippet>3056</a>                    .into(),
-<a href=#3057 id=3057 data-nosnippet>3057</a>                ])
-<a href=#3058 id=3058 data-nosnippet>3058</a>                .build()
-<a href=#3059 id=3059 data-nosnippet>3059</a>                .unwrap(),
-<a href=#3060 id=3060 data-nosnippet>3060</a>        );
-<a href=#3061 id=3061 data-nosnippet>3061</a>        <span class="kw">let </span>flat_schema = Arc::new(arrow_schema::Schema::new(<span class="macro">vec!</span>[simple_field(
-<a href=#3062 id=3062 data-nosnippet>3062</a>            <span class="string">"f"</span>,
-<a href=#3063 id=3063 data-nosnippet>3063</a>            DataType::Int64,
-<a href=#3064 id=3064 data-nosnippet>3064</a>            <span class="bool-val">true</span>,
-<a href=#3065 id=3065 data-nosnippet>3065</a>            <span class="string">"3"</span>,
-<a href=#3066 id=3066 data-nosnippet>3066</a>        )]));
-<a href=#3067 id=3067 data-nosnippet>3067</a>        <span class="kw">let </span>flat = RecordBatch::try_new(flat_schema, <span class="macro">vec!</span>[
-<a href=#3068 id=3068 data-nosnippet>3068</a>            Arc::new(Int64Array::from(<span class="macro">vec!</span>[<span class="number">7</span>])) <span class="kw">as </span>ArrayRef
-<a href=#3069 id=3069 data-nosnippet>3069</a>        ])
-<a href=#3070 id=3070 data-nosnippet>3070</a>        .unwrap();
-<a href=#3071 id=3071 data-nosnippet>3071</a>        <span class="kw">let </span>input = Box::pin(futures::stream::iter(<span class="macro">vec!</span>[<span class="prelude-val">Ok</span>(flat)])) <span class="kw">as </span>ArrowRecordBatchStream;
-<a href=#3072 id=3072 data-nosnippet>3072</a>        <span class="kw">let </span>batches: Vec&lt;RecordBatch&gt; = evolve_equality_delete_stream(input, <span class="kw-2">&amp;</span>schema, <span class="kw-2">&amp;</span>[<span class="number">3</span>])
-<a href=#3073 id=3073 data-nosnippet>3073</a>            .unwrap()
-<a href=#3074 id=3074 data-nosnippet>3074</a>            .try_collect()
-<a href=#3075 id=3075 data-nosnippet>3075</a>            .<span class="kw">await
-<a href=#3076 id=3076 data-nosnippet>3076</a>            </span>.unwrap();
-<a href=#3077 id=3077 data-nosnippet>3077</a>        <span class="macro">assert!</span>(!batches[<span class="number">0</span>].schema().field(<span class="number">0</span>).is_nullable());
-<a href=#3078 id=3078 data-nosnippet>3078</a>
-<a href=#3079 id=3079 data-nosnippet>3079</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
-<a href=#3080 id=3080 data-nosnippet>3080</a>        <span class="kw">let </span>s_fields = Fields::from(<span class="macro">vec!</span>[simple_field(<span class="string">"f"</span>, DataType::Int64, <span class="bool-val">true</span>, <span class="string">"3"</span>)]);
-<a href=#3081 id=3081 data-nosnippet>3081</a>        <span class="kw">let </span>s = StructArray::new(
-<a href=#3082 id=3082 data-nosnippet>3082</a>            s_fields.clone(),
-<a href=#3083 id=3083 data-nosnippet>3083</a>            <span class="macro">vec!</span>[Arc::new(Int64Array::from(<span class="macro">vec!</span>[<span class="number">7</span>])) <span class="kw">as </span>ArrayRef],
-<a href=#3084 id=3084 data-nosnippet>3084</a>            <span class="prelude-val">None</span>,
-<a href=#3085 id=3085 data-nosnippet>3085</a>        );
-<a href=#3086 id=3086 data-nosnippet>3086</a>        <span class="kw">let </span>arrow_schema = Arc::new(arrow_schema::Schema::new(<span class="macro">vec!</span>[
-<a href=#3087 id=3087 data-nosnippet>3087</a>            simple_field(<span class="string">"f"</span>, DataType::Int64, <span class="bool-val">true</span>, <span class="string">"1"</span>),
-<a href=#3088 id=3088 data-nosnippet>3088</a>            simple_field(<span class="string">"s"</span>, DataType::Struct(s_fields), <span class="bool-val">false</span>, <span class="string">"2"</span>),
-<a href=#3089 id=3089 data-nosnippet>3089</a>        ]));
-<a href=#3090 id=3090 data-nosnippet>3090</a>        <span class="kw">let </span>rows = RecordBatch::try_new(arrow_schema, <span class="macro">vec!</span>[
-<a href=#3091 id=3091 data-nosnippet>3091</a>            Arc::new(Int64Array::from(<span class="macro">vec!</span>[<span class="number">1</span>])) <span class="kw">as </span>ArrayRef,
-<a href=#3092 id=3092 data-nosnippet>3092</a>            Arc::new(s) <span class="kw">as </span>ArrayRef,
-<a href=#3093 id=3093 data-nosnippet>3093</a>        ])
-<a href=#3094 id=3094 data-nosnippet>3094</a>        .unwrap();
-<a href=#3095 id=3095 data-nosnippet>3095</a>        <span class="kw">let </span>path = write_eq_delete_with_writer(<span class="kw-2">&amp;</span>tmp_dir, schema.clone(), <span class="macro">vec!</span>[<span class="number">3</span>], rows).<span class="kw">await</span>;
-<a href=#3096 id=3096 data-nosnippet>3096</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">3</span>], schema.clone())
-<a href=#3097 id=3097 data-nosnippet>3097</a>            .<span class="kw">await
-<a href=#3098 id=3098 data-nosnippet>3098</a>            </span>.unwrap();
-<a href=#3099 id=3099 data-nosnippet>3099</a>        <span class="kw">let </span>s_f = Reference::new(<span class="string">"s.f"</span>);
-<a href=#3100 id=3100 data-nosnippet>3100</a>        <span class="kw">let </span>expected = s_f
-<a href=#3101 id=3101 data-nosnippet>3101</a>            .clone()
-<a href=#3102 id=3102 data-nosnippet>3102</a>            .is_null()
-<a href=#3103 id=3103 data-nosnippet>3103</a>            .or(s_f.not_equal_to(Datum::long(<span class="number">7</span>)))
-<a href=#3104 id=3104 data-nosnippet>3104</a>            .bind(schema, <span class="bool-val">true</span>)
-<a href=#3105 id=3105 data-nosnippet>3105</a>            .unwrap();
-<a href=#3106 id=3106 data-nosnippet>3106</a>        <span class="macro">assert_eq!</span>(predicate, <span class="prelude-val">Some</span>(expected));
-<a href=#3107 id=3107 data-nosnippet>3107</a>    }
-<a href=#3108 id=3108 data-nosnippet>3108</a>
-<a href=#3109 id=3109 data-nosnippet>3109</a>    <span class="doccomment">/// An equality id the scan schema does not have is an error, not a column to skip. The check
-<a href=#3110 id=3110 data-nosnippet>3110</a>    /// runs before the load of the file is claimed, so loading it again through the same loader
-<a href=#3111 id=3111 data-nosnippet>3111</a>    /// fails the same way instead of waiting on the first load.
-<a href=#3112 id=3112 data-nosnippet>3112</a>    </span><span class="attr">#[tokio::test]
-<a href=#3113 id=3113 data-nosnippet>3113</a>    </span><span class="kw">async fn </span>test_equality_delete_with_id_missing_from_schema_fails() {
-<a href=#3114 id=3114 data-nosnippet>3114</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
-<a href=#3115 id=3115 data-nosnippet>3115</a>        <span class="comment">// Columns y (id 2) and z (id 3).
-<a href=#3116 id=3116 data-nosnippet>3116</a>        </span><span class="kw">let </span>path = setup_write_equality_delete_file_1(tmp_dir.path().to_str().unwrap());
-<a href=#3117 id=3117 data-nosnippet>3117</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
-<a href=#3118 id=3118 data-nosnippet>3118</a>        <span class="kw">let </span>eq_del = eq_delete_task(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">1</span>, <span class="number">9</span>]);
-<a href=#3119 id=3119 data-nosnippet>3119</a>        <span class="kw">let </span>loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), <span class="number">10</span>, Runtime::current());
-<a href=#3120 id=3120 data-nosnippet>3120</a>
-<a href=#3121 id=3121 data-nosnippet>3121</a>        <span class="kw">for _ in </span><span class="number">0</span>..<span class="number">2 </span>{
-<a href=#3122 id=3122 data-nosnippet>3122</a>            <span class="kw">let </span>loaded = tokio::time::timeout(
-<a href=#3123 id=3123 data-nosnippet>3123</a>                std::time::Duration::from_secs(<span class="number">5</span>),
-<a href=#3124 id=3124 data-nosnippet>3124</a>                loader.load_deletes(std::slice::from_ref(<span class="kw-2">&amp;</span>eq_del), schema.clone()),
-<a href=#3125 id=3125 data-nosnippet>3125</a>            )
+<a href=#3013 id=3013 data-nosnippet>3013</a>    <span class="kw">fn </span>keep_unless_a_b_c_is(value: i64) -&gt; Predicate {
+<a href=#3014 id=3014 data-nosnippet>3014</a>        <span class="kw">let </span>c = Reference::new(<span class="string">"a.b.c"</span>);
+<a href=#3015 id=3015 data-nosnippet>3015</a>        c.clone().is_null().or(c.not_equal_to(Datum::long(value)))
+<a href=#3016 id=3016 data-nosnippet>3016</a>    }
+<a href=#3017 id=3017 data-nosnippet>3017</a>
+<a href=#3018 id=3018 data-nosnippet>3018</a>    <span class="doccomment">/// `a.b.c` from `EqualityDeleteWriter`, a top-level column that goes back under `b` and `a`.
+<a href=#3019 id=3019 data-nosnippet>3019</a>    </span><span class="attr">#[tokio::test]
+<a href=#3020 id=3020 data-nosnippet>3020</a>    </span><span class="kw">async fn </span>test_two_level_nested_equality_delete_from_equality_delete_writer() {
+<a href=#3021 id=3021 data-nosnippet>3021</a>        <span class="kw">use </span><span class="kw">crate</span>::expr::Bind;
+<a href=#3022 id=3022 data-nosnippet>3022</a>
+<a href=#3023 id=3023 data-nosnippet>3023</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
+<a href=#3024 id=3024 data-nosnippet>3024</a>        <span class="kw">let </span>schema = two_level_eq_delete_table_schema();
+<a href=#3025 id=3025 data-nosnippet>3025</a>        <span class="kw">let </span>rows = two_level_rows_batch(<span class="macro">vec!</span>[<span class="number">7</span>], <span class="macro">vec!</span>[<span class="bool-val">true</span>], <span class="macro">vec!</span>[<span class="bool-val">true</span>]);
+<a href=#3026 id=3026 data-nosnippet>3026</a>        <span class="kw">let </span>path = write_eq_delete_with_writer(<span class="kw-2">&amp;</span>tmp_dir, schema.clone(), <span class="macro">vec!</span>[<span class="number">4</span>], rows).<span class="kw">await</span>;
+<a href=#3027 id=3027 data-nosnippet>3027</a>
+<a href=#3028 id=3028 data-nosnippet>3028</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">4</span>], schema.clone())
+<a href=#3029 id=3029 data-nosnippet>3029</a>            .<span class="kw">await
+<a href=#3030 id=3030 data-nosnippet>3030</a>            </span>.unwrap();
+<a href=#3031 id=3031 data-nosnippet>3031</a>        <span class="kw">let </span>expected = keep_unless_a_b_c_is(<span class="number">7</span>).bind(schema, <span class="bool-val">true</span>).unwrap();
+<a href=#3032 id=3032 data-nosnippet>3032</a>        <span class="macro">assert_eq!</span>(predicate, <span class="prelude-val">Some</span>(expected));
+<a href=#3033 id=3033 data-nosnippet>3033</a>    }
+<a href=#3034 id=3034 data-nosnippet>3034</a>
+<a href=#3035 id=3035 data-nosnippet>3035</a>    <span class="doccomment">/// `a.b.c` under its parents, the way Java writes it. The required `c` reads back as a
+<a href=#3036 id=3036 data-nosnippet>3036</a>    /// value under a null `a` and under a null `b`, and loads as null there, so those rows give
+<a href=#3037 id=3037 data-nosnippet>3037</a>    /// `a.b.c IS NOT NULL`.
+<a href=#3038 id=3038 data-nosnippet>3038</a>    </span><span class="attr">#[tokio::test]
+<a href=#3039 id=3039 data-nosnippet>3039</a>    </span><span class="kw">async fn </span>test_two_level_nested_equality_delete_in_struct_layout_with_null_parents() {
+<a href=#3040 id=3040 data-nosnippet>3040</a>        <span class="kw">use </span><span class="kw">crate</span>::expr::Bind;
+<a href=#3041 id=3041 data-nosnippet>3041</a>
+<a href=#3042 id=3042 data-nosnippet>3042</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
+<a href=#3043 id=3043 data-nosnippet>3043</a>        <span class="kw">let </span>schema = two_level_eq_delete_table_schema();
+<a href=#3044 id=3044 data-nosnippet>3044</a>        <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{}/eq-delete.parquet"</span>, tmp_dir.path().to_str().unwrap());
+<a href=#3045 id=3045 data-nosnippet>3045</a>        <span class="kw">let </span>rows = two_level_rows_batch(<span class="macro">vec!</span>[<span class="number">5</span>, <span class="number">6</span>, <span class="number">7</span>], <span class="macro">vec!</span>[<span class="bool-val">false</span>, <span class="bool-val">true</span>, <span class="bool-val">true</span>], <span class="macro">vec!</span>[
+<a href=#3046 id=3046 data-nosnippet>3046</a>            <span class="bool-val">true</span>, <span class="bool-val">false</span>, <span class="bool-val">true</span>,
+<a href=#3047 id=3047 data-nosnippet>3047</a>        ]);
+<a href=#3048 id=3048 data-nosnippet>3048</a>        <span class="kw">let </span>batch = rows.project(<span class="kw-2">&amp;</span>[<span class="number">1</span>]).unwrap();
+<a href=#3049 id=3049 data-nosnippet>3049</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer =
+<a href=#3050 id=3050 data-nosnippet>3050</a>            ArrowWriter::try_new(File::create(<span class="kw-2">&amp;</span>path).unwrap(), batch.schema(), <span class="prelude-val">None</span>).unwrap();
+<a href=#3051 id=3051 data-nosnippet>3051</a>        writer.write(<span class="kw-2">&amp;</span>batch).unwrap();
+<a href=#3052 id=3052 data-nosnippet>3052</a>        writer.close().unwrap();
+<a href=#3053 id=3053 data-nosnippet>3053</a>
+<a href=#3054 id=3054 data-nosnippet>3054</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">4</span>], schema.clone())
+<a href=#3055 id=3055 data-nosnippet>3055</a>            .<span class="kw">await
+<a href=#3056 id=3056 data-nosnippet>3056</a>            </span>.unwrap();
+<a href=#3057 id=3057 data-nosnippet>3057</a>        <span class="kw">let </span>c_is_not_null = Reference::new(<span class="string">"a.b.c"</span>).is_not_null();
+<a href=#3058 id=3058 data-nosnippet>3058</a>        <span class="kw">let </span>expected = c_is_not_null
+<a href=#3059 id=3059 data-nosnippet>3059</a>            .clone()
+<a href=#3060 id=3060 data-nosnippet>3060</a>            .and(c_is_not_null)
+<a href=#3061 id=3061 data-nosnippet>3061</a>            .and(keep_unless_a_b_c_is(<span class="number">7</span>))
+<a href=#3062 id=3062 data-nosnippet>3062</a>            .bind(schema, <span class="bool-val">true</span>)
+<a href=#3063 id=3063 data-nosnippet>3063</a>            .unwrap();
+<a href=#3064 id=3064 data-nosnippet>3064</a>        <span class="macro">assert_eq!</span>(predicate, <span class="prelude-val">Some</span>(expected));
+<a href=#3065 id=3065 data-nosnippet>3065</a>    }
+<a href=#3066 id=3066 data-nosnippet>3066</a>
+<a href=#3067 id=3067 data-nosnippet>3067</a>    <span class="doccomment">/// `s.f` under a required `s`: the `s` put back over a flat `s.f` is required too, and the
+<a href=#3068 id=3068 data-nosnippet>3068</a>    /// delete loads the same as under an optional `s`.
+<a href=#3069 id=3069 data-nosnippet>3069</a>    </span><span class="attr">#[tokio::test]
+<a href=#3070 id=3070 data-nosnippet>3070</a>    </span><span class="kw">async fn </span>test_nested_equality_delete_under_required_parent() {
+<a href=#3071 id=3071 data-nosnippet>3071</a>        <span class="kw">use </span><span class="kw">crate</span>::expr::Bind;
+<a href=#3072 id=3072 data-nosnippet>3072</a>
+<a href=#3073 id=3073 data-nosnippet>3073</a>        <span class="kw">let </span>schema = Arc::new(
+<a href=#3074 id=3074 data-nosnippet>3074</a>            Schema::builder()
+<a href=#3075 id=3075 data-nosnippet>3075</a>                .with_fields(<span class="macro">vec!</span>[
+<a href=#3076 id=3076 data-nosnippet>3076</a>                    NestedField::optional(<span class="number">1</span>, <span class="string">"f"</span>, Type::Primitive(PrimitiveType::Long)).into(),
+<a href=#3077 id=3077 data-nosnippet>3077</a>                    NestedField::required(
+<a href=#3078 id=3078 data-nosnippet>3078</a>                        <span class="number">2</span>,
+<a href=#3079 id=3079 data-nosnippet>3079</a>                        <span class="string">"s"</span>,
+<a href=#3080 id=3080 data-nosnippet>3080</a>                        Type::Struct(StructType::new(<span class="macro">vec!</span>[
+<a href=#3081 id=3081 data-nosnippet>3081</a>                            NestedField::optional(<span class="number">3</span>, <span class="string">"f"</span>, Type::Primitive(PrimitiveType::Long))
+<a href=#3082 id=3082 data-nosnippet>3082</a>                                .into(),
+<a href=#3083 id=3083 data-nosnippet>3083</a>                        ])),
+<a href=#3084 id=3084 data-nosnippet>3084</a>                    )
+<a href=#3085 id=3085 data-nosnippet>3085</a>                    .into(),
+<a href=#3086 id=3086 data-nosnippet>3086</a>                ])
+<a href=#3087 id=3087 data-nosnippet>3087</a>                .build()
+<a href=#3088 id=3088 data-nosnippet>3088</a>                .unwrap(),
+<a href=#3089 id=3089 data-nosnippet>3089</a>        );
+<a href=#3090 id=3090 data-nosnippet>3090</a>        <span class="kw">let </span>flat_schema = Arc::new(arrow_schema::Schema::new(<span class="macro">vec!</span>[simple_field(
+<a href=#3091 id=3091 data-nosnippet>3091</a>            <span class="string">"f"</span>,
+<a href=#3092 id=3092 data-nosnippet>3092</a>            DataType::Int64,
+<a href=#3093 id=3093 data-nosnippet>3093</a>            <span class="bool-val">true</span>,
+<a href=#3094 id=3094 data-nosnippet>3094</a>            <span class="string">"3"</span>,
+<a href=#3095 id=3095 data-nosnippet>3095</a>        )]));
+<a href=#3096 id=3096 data-nosnippet>3096</a>        <span class="kw">let </span>flat = RecordBatch::try_new(flat_schema, <span class="macro">vec!</span>[
+<a href=#3097 id=3097 data-nosnippet>3097</a>            Arc::new(Int64Array::from(<span class="macro">vec!</span>[<span class="number">7</span>])) <span class="kw">as </span>ArrayRef
+<a href=#3098 id=3098 data-nosnippet>3098</a>        ])
+<a href=#3099 id=3099 data-nosnippet>3099</a>        .unwrap();
+<a href=#3100 id=3100 data-nosnippet>3100</a>        <span class="kw">let </span>input = Box::pin(futures::stream::iter(<span class="macro">vec!</span>[<span class="prelude-val">Ok</span>(flat)])) <span class="kw">as </span>ArrowRecordBatchStream;
+<a href=#3101 id=3101 data-nosnippet>3101</a>        <span class="kw">let </span>batches: Vec&lt;RecordBatch&gt; = evolve_equality_delete_stream(input, <span class="kw-2">&amp;</span>schema, <span class="kw-2">&amp;</span>[<span class="number">3</span>])
+<a href=#3102 id=3102 data-nosnippet>3102</a>            .unwrap()
+<a href=#3103 id=3103 data-nosnippet>3103</a>            .try_collect()
+<a href=#3104 id=3104 data-nosnippet>3104</a>            .<span class="kw">await
+<a href=#3105 id=3105 data-nosnippet>3105</a>            </span>.unwrap();
+<a href=#3106 id=3106 data-nosnippet>3106</a>        <span class="macro">assert!</span>(!batches[<span class="number">0</span>].schema().field(<span class="number">0</span>).is_nullable());
+<a href=#3107 id=3107 data-nosnippet>3107</a>
+<a href=#3108 id=3108 data-nosnippet>3108</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
+<a href=#3109 id=3109 data-nosnippet>3109</a>        <span class="kw">let </span>s_fields = Fields::from(<span class="macro">vec!</span>[simple_field(<span class="string">"f"</span>, DataType::Int64, <span class="bool-val">true</span>, <span class="string">"3"</span>)]);
+<a href=#3110 id=3110 data-nosnippet>3110</a>        <span class="kw">let </span>s = StructArray::new(
+<a href=#3111 id=3111 data-nosnippet>3111</a>            s_fields.clone(),
+<a href=#3112 id=3112 data-nosnippet>3112</a>            <span class="macro">vec!</span>[Arc::new(Int64Array::from(<span class="macro">vec!</span>[<span class="number">7</span>])) <span class="kw">as </span>ArrayRef],
+<a href=#3113 id=3113 data-nosnippet>3113</a>            <span class="prelude-val">None</span>,
+<a href=#3114 id=3114 data-nosnippet>3114</a>        );
+<a href=#3115 id=3115 data-nosnippet>3115</a>        <span class="kw">let </span>arrow_schema = Arc::new(arrow_schema::Schema::new(<span class="macro">vec!</span>[
+<a href=#3116 id=3116 data-nosnippet>3116</a>            simple_field(<span class="string">"f"</span>, DataType::Int64, <span class="bool-val">true</span>, <span class="string">"1"</span>),
+<a href=#3117 id=3117 data-nosnippet>3117</a>            simple_field(<span class="string">"s"</span>, DataType::Struct(s_fields), <span class="bool-val">false</span>, <span class="string">"2"</span>),
+<a href=#3118 id=3118 data-nosnippet>3118</a>        ]));
+<a href=#3119 id=3119 data-nosnippet>3119</a>        <span class="kw">let </span>rows = RecordBatch::try_new(arrow_schema, <span class="macro">vec!</span>[
+<a href=#3120 id=3120 data-nosnippet>3120</a>            Arc::new(Int64Array::from(<span class="macro">vec!</span>[<span class="number">1</span>])) <span class="kw">as </span>ArrayRef,
+<a href=#3121 id=3121 data-nosnippet>3121</a>            Arc::new(s) <span class="kw">as </span>ArrayRef,
+<a href=#3122 id=3122 data-nosnippet>3122</a>        ])
+<a href=#3123 id=3123 data-nosnippet>3123</a>        .unwrap();
+<a href=#3124 id=3124 data-nosnippet>3124</a>        <span class="kw">let </span>path = write_eq_delete_with_writer(<span class="kw-2">&amp;</span>tmp_dir, schema.clone(), <span class="macro">vec!</span>[<span class="number">3</span>], rows).<span class="kw">await</span>;
+<a href=#3125 id=3125 data-nosnippet>3125</a>        <span class="kw">let </span>predicate = load_eq_delete_predicate(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">3</span>], schema.clone())
 <a href=#3126 id=3126 data-nosnippet>3126</a>            .<span class="kw">await
-<a href=#3127 id=3127 data-nosnippet>3127</a>            </span>.expect(<span class="string">"the load waited on an earlier failed load"</span>)
-<a href=#3128 id=3128 data-nosnippet>3128</a>            .unwrap();
-<a href=#3129 id=3129 data-nosnippet>3129</a>            <span class="kw">let </span><span class="prelude-val">Err</span>(err) = loaded <span class="kw">else </span>{
-<a href=#3130 id=3130 data-nosnippet>3130</a>                <span class="macro">panic!</span>(<span class="string">"expected an error for field id 9"</span>);
-<a href=#3131 id=3131 data-nosnippet>3131</a>            };
-<a href=#3132 id=3132 data-nosnippet>3132</a>            <span class="macro">assert_eq!</span>(err.kind(), ErrorKind::DataInvalid);
-<a href=#3133 id=3133 data-nosnippet>3133</a>            <span class="macro">assert!</span>(err.message().contains(<span class="string">"field id 9"</span>), <span class="string">"{err}"</span>);
-<a href=#3134 id=3134 data-nosnippet>3134</a>        }
-<a href=#3135 id=3135 data-nosnippet>3135</a>    }
-<a href=#3136 id=3136 data-nosnippet>3136</a>
-<a href=#3137 id=3137 data-nosnippet>3137</a>    <span class="doccomment">/// `s.f = 7` matches only the first row: the second has a top-level `f` of 7 and the third
-<a href=#3138 id=3138 data-nosnippet>3138</a>    /// a null `s`.
-<a href=#3139 id=3139 data-nosnippet>3139</a>    </span><span class="kw">const </span>NESTED_ROWS: <span class="kw-2">&amp;</span>[NestedRow] = <span class="kw-2">&amp;</span>[
-<a href=#3140 id=3140 data-nosnippet>3140</a>        (<span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="prelude-val">Some</span>((<span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="number">0</span>))),
-<a href=#3141 id=3141 data-nosnippet>3141</a>        (<span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="prelude-val">Some</span>((<span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="number">1</span>))),
-<a href=#3142 id=3142 data-nosnippet>3142</a>        (<span class="prelude-val">Some</span>(<span class="number">2</span>), <span class="prelude-val">None</span>),
-<a href=#3143 id=3143 data-nosnippet>3143</a>        (<span class="prelude-val">Some</span>(<span class="number">3</span>), <span class="prelude-val">Some</span>((<span class="prelude-val">Some</span>(<span class="number">8</span>), <span class="number">2</span>))),
-<a href=#3144 id=3144 data-nosnippet>3144</a>    ];
-<a href=#3145 id=3145 data-nosnippet>3145</a>
-<a href=#3146 id=3146 data-nosnippet>3146</a>    <span class="doccomment">/// Scans a data file of `nested_eq_delete_table_schema` holding `NESTED_ROWS` with `deletes`
-<a href=#3147 id=3147 data-nosnippet>3147</a>    /// applied, and returns the top-level `f` of the rows left.
-<a href=#3148 id=3148 data-nosnippet>3148</a>    </span><span class="kw">async fn </span>scan_nested_rows(
-<a href=#3149 id=3149 data-nosnippet>3149</a>        dir: <span class="kw-2">&amp;</span>TempDir,
-<a href=#3150 id=3150 data-nosnippet>3150</a>        deletes: Vec&lt;FileScanTaskDeleteFile&gt;,
-<a href=#3151 id=3151 data-nosnippet>3151</a>    ) -&gt; Vec&lt;<span class="prelude-ty">Option</span>&lt;i64&gt;&gt; {
-<a href=#3152 id=3152 data-nosnippet>3152</a>        <span class="kw">use </span><span class="kw">crate</span>::arrow::ArrowReaderBuilder;
-<a href=#3153 id=3153 data-nosnippet>3153</a>        <span class="kw">use </span><span class="kw">crate</span>::scan::{FileScanTask, FileScanTaskStream};
-<a href=#3154 id=3154 data-nosnippet>3154</a>
-<a href=#3155 id=3155 data-nosnippet>3155</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
-<a href=#3156 id=3156 data-nosnippet>3156</a>        <span class="kw">let </span>batch = nested_rows_batch(<span class="kw-2">&amp;</span>schema, NESTED_ROWS);
-<a href=#3157 id=3157 data-nosnippet>3157</a>        <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{}/data.parquet"</span>, dir.path().to_str().unwrap());
-<a href=#3158 id=3158 data-nosnippet>3158</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer =
-<a href=#3159 id=3159 data-nosnippet>3159</a>            ArrowWriter::try_new(File::create(<span class="kw-2">&amp;</span>path).unwrap(), batch.schema(), <span class="prelude-val">None</span>).unwrap();
-<a href=#3160 id=3160 data-nosnippet>3160</a>        writer.write(<span class="kw-2">&amp;</span>batch).unwrap();
-<a href=#3161 id=3161 data-nosnippet>3161</a>        writer.close().unwrap();
-<a href=#3162 id=3162 data-nosnippet>3162</a>
-<a href=#3163 id=3163 data-nosnippet>3163</a>        <span class="kw">let </span>task = FileScanTask::builder()
-<a href=#3164 id=3164 data-nosnippet>3164</a>            .with_file_size_in_bytes(std::fs::metadata(<span class="kw-2">&amp;</span>path).unwrap().len())
-<a href=#3165 id=3165 data-nosnippet>3165</a>            .with_start(<span class="number">0</span>)
-<a href=#3166 id=3166 data-nosnippet>3166</a>            .with_length(<span class="number">0</span>)
-<a href=#3167 id=3167 data-nosnippet>3167</a>            .with_data_file_path(path)
-<a href=#3168 id=3168 data-nosnippet>3168</a>            .with_data_file_format(DataFileFormat::Parquet)
-<a href=#3169 id=3169 data-nosnippet>3169</a>            .with_schema(schema)
-<a href=#3170 id=3170 data-nosnippet>3170</a>            .with_project_field_ids(<span class="macro">vec!</span>[<span class="number">1</span>, <span class="number">2</span>])
-<a href=#3171 id=3171 data-nosnippet>3171</a>            .with_deletes(deletes)
-<a href=#3172 id=3172 data-nosnippet>3172</a>            .with_case_sensitive(<span class="bool-val">true</span>)
-<a href=#3173 id=3173 data-nosnippet>3173</a>            .build()
-<a href=#3174 id=3174 data-nosnippet>3174</a>            .unwrap();
-<a href=#3175 id=3175 data-nosnippet>3175</a>        <span class="kw">let </span>tasks = Box::pin(futures::stream::iter(<span class="macro">vec!</span>[<span class="prelude-val">Ok</span>(task)])) <span class="kw">as </span>FileScanTaskStream;
-<a href=#3176 id=3176 data-nosnippet>3176</a>        <span class="kw">let </span>batches: Vec&lt;RecordBatch&gt; =
-<a href=#3177 id=3177 data-nosnippet>3177</a>            ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
-<a href=#3178 id=3178 data-nosnippet>3178</a>                .build()
-<a href=#3179 id=3179 data-nosnippet>3179</a>                .read(tasks)
-<a href=#3180 id=3180 data-nosnippet>3180</a>                .unwrap()
-<a href=#3181 id=3181 data-nosnippet>3181</a>                .stream()
-<a href=#3182 id=3182 data-nosnippet>3182</a>                .try_collect()
-<a href=#3183 id=3183 data-nosnippet>3183</a>                .<span class="kw">await
-<a href=#3184 id=3184 data-nosnippet>3184</a>                </span>.unwrap();
-<a href=#3185 id=3185 data-nosnippet>3185</a>        batches
-<a href=#3186 id=3186 data-nosnippet>3186</a>            .iter()
-<a href=#3187 id=3187 data-nosnippet>3187</a>            .flat_map(|batch| {
-<a href=#3188 id=3188 data-nosnippet>3188</a>                batch
-<a href=#3189 id=3189 data-nosnippet>3189</a>                    .column(<span class="number">0</span>)
-<a href=#3190 id=3190 data-nosnippet>3190</a>                    .as_primitive::&lt;arrow_array::types::Int64Type&gt;()
-<a href=#3191 id=3191 data-nosnippet>3191</a>                    .iter()
-<a href=#3192 id=3192 data-nosnippet>3192</a>                    .collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;()
-<a href=#3193 id=3193 data-nosnippet>3193</a>            })
-<a href=#3194 id=3194 data-nosnippet>3194</a>            .collect()
-<a href=#3195 id=3195 data-nosnippet>3195</a>    }
-<a href=#3196 id=3196 data-nosnippet>3196</a>
-<a href=#3197 id=3197 data-nosnippet>3197</a>    <span class="attr">#[tokio::test]
-<a href=#3198 id=3198 data-nosnippet>3198</a>    #[ignore = <span class="string">"applying a nested equality delete on scan needs #2906"</span>]
-<a href=#3199 id=3199 data-nosnippet>3199</a>    </span><span class="kw">async fn </span>test_scan_applies_nested_equality_delete_in_struct_layout() {
-<a href=#3200 id=3200 data-nosnippet>3200</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
-<a href=#3201 id=3201 data-nosnippet>3201</a>        <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{}/eq-delete.parquet"</span>, tmp_dir.path().to_str().unwrap());
-<a href=#3202 id=3202 data-nosnippet>3202</a>        write_struct_layout_eq_delete(<span class="kw-2">&amp;</span>path, <span class="string">"f"</span>, <span class="string">"3"</span>, <span class="bool-val">true</span>, <span class="macro">vec!</span>[<span class="number">7</span>], <span class="prelude-val">None</span>);
-<a href=#3203 id=3203 data-nosnippet>3203</a>
-<a href=#3204 id=3204 data-nosnippet>3204</a>        <span class="kw">let </span>left = scan_nested_rows(<span class="kw-2">&amp;</span>tmp_dir, <span class="macro">vec!</span>[eq_delete_task(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">3</span>])]).<span class="kw">await</span>;
-<a href=#3205 id=3205 data-nosnippet>3205</a>        <span class="macro">assert_eq!</span>(left, <span class="macro">vec!</span>[<span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="prelude-val">Some</span>(<span class="number">2</span>), <span class="prelude-val">Some</span>(<span class="number">3</span>)]);
-<a href=#3206 id=3206 data-nosnippet>3206</a>    }
-<a href=#3207 id=3207 data-nosnippet>3207</a>
-<a href=#3208 id=3208 data-nosnippet>3208</a>    <span class="attr">#[tokio::test]
-<a href=#3209 id=3209 data-nosnippet>3209</a>    #[ignore = <span class="string">"applying a nested equality delete on scan needs #2906"</span>]
-<a href=#3210 id=3210 data-nosnippet>3210</a>    </span><span class="kw">async fn </span>test_scan_applies_nested_equality_delete_from_equality_delete_writer() {
-<a href=#3211 id=3211 data-nosnippet>3211</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
-<a href=#3212 id=3212 data-nosnippet>3212</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
-<a href=#3213 id=3213 data-nosnippet>3213</a>        <span class="kw">let </span>rows = nested_rows_batch(<span class="kw-2">&amp;</span>schema, <span class="kw-2">&amp;</span>NESTED_ROWS[..<span class="number">1</span>]);
-<a href=#3214 id=3214 data-nosnippet>3214</a>        <span class="kw">let </span>path = write_eq_delete_with_writer(<span class="kw-2">&amp;</span>tmp_dir, schema, <span class="macro">vec!</span>[<span class="number">3</span>], rows).<span class="kw">await</span>;
-<a href=#3215 id=3215 data-nosnippet>3215</a>
-<a href=#3216 id=3216 data-nosnippet>3216</a>        <span class="kw">let </span>left = scan_nested_rows(<span class="kw-2">&amp;</span>tmp_dir, <span class="macro">vec!</span>[eq_delete_task(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">3</span>])]).<span class="kw">await</span>;
-<a href=#3217 id=3217 data-nosnippet>3217</a>        <span class="macro">assert_eq!</span>(left, <span class="macro">vec!</span>[<span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="prelude-val">Some</span>(<span class="number">2</span>), <span class="prelude-val">Some</span>(<span class="number">3</span>)]);
-<a href=#3218 id=3218 data-nosnippet>3218</a>    }
-<a href=#3219 id=3219 data-nosnippet>3219</a>
-<a href=#3220 id=3220 data-nosnippet>3220</a>    <span class="doccomment">/// A delete row with a null `s` on `s.g`, which is required inside the optional `s`, deletes
-<a href=#3221 id=3221 data-nosnippet>3221</a>    /// the data rows whose `s` is null. Until #3306, the `s.g IS NOT NULL` it loads as binds to
-<a href=#3222 id=3222 data-nosnippet>3222</a>    /// `AlwaysTrue` (#3292) and the scan keeps those rows.
-<a href=#3223 id=3223 data-nosnippet>3223</a>    </span><span class="attr">#[tokio::test]
-<a href=#3224 id=3224 data-nosnippet>3224</a>    #[ignore = <span class="string">"needs #2906 to apply nested equality deletes and #3306 to bind IS NULL on s.g"</span>]
-<a href=#3225 id=3225 data-nosnippet>3225</a>    </span><span class="kw">async fn </span>test_scan_applies_null_parent_equality_delete_on_required_nested_field() {
-<a href=#3226 id=3226 data-nosnippet>3226</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
-<a href=#3227 id=3227 data-nosnippet>3227</a>        <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{}/eq-delete.parquet"</span>, tmp_dir.path().to_str().unwrap());
-<a href=#3228 id=3228 data-nosnippet>3228</a>        write_struct_layout_eq_delete(<span class="kw-2">&amp;</span>path, <span class="string">"g"</span>, <span class="string">"4"</span>, <span class="bool-val">false</span>, <span class="macro">vec!</span>[<span class="number">0</span>], <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[<span class="bool-val">false</span>]));
-<a href=#3229 id=3229 data-nosnippet>3229</a>
-<a href=#3230 id=3230 data-nosnippet>3230</a>        <span class="kw">let </span>left = scan_nested_rows(<span class="kw-2">&amp;</span>tmp_dir, <span class="macro">vec!</span>[eq_delete_task(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">4</span>])]).<span class="kw">await</span>;
-<a href=#3231 id=3231 data-nosnippet>3231</a>        <span class="macro">assert_eq!</span>(left, <span class="macro">vec!</span>[<span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="prelude-val">Some</span>(<span class="number">3</span>)]);
-<a href=#3232 id=3232 data-nosnippet>3232</a>    }
-<a href=#3233 id=3233 data-nosnippet>3233</a>}
+<a href=#3127 id=3127 data-nosnippet>3127</a>            </span>.unwrap();
+<a href=#3128 id=3128 data-nosnippet>3128</a>        <span class="kw">let </span>s_f = Reference::new(<span class="string">"s.f"</span>);
+<a href=#3129 id=3129 data-nosnippet>3129</a>        <span class="kw">let </span>expected = s_f
+<a href=#3130 id=3130 data-nosnippet>3130</a>            .clone()
+<a href=#3131 id=3131 data-nosnippet>3131</a>            .is_null()
+<a href=#3132 id=3132 data-nosnippet>3132</a>            .or(s_f.not_equal_to(Datum::long(<span class="number">7</span>)))
+<a href=#3133 id=3133 data-nosnippet>3133</a>            .bind(schema, <span class="bool-val">true</span>)
+<a href=#3134 id=3134 data-nosnippet>3134</a>            .unwrap();
+<a href=#3135 id=3135 data-nosnippet>3135</a>        <span class="macro">assert_eq!</span>(predicate, <span class="prelude-val">Some</span>(expected));
+<a href=#3136 id=3136 data-nosnippet>3136</a>    }
+<a href=#3137 id=3137 data-nosnippet>3137</a>
+<a href=#3138 id=3138 data-nosnippet>3138</a>    <span class="doccomment">/// An equality id the scan schema does not have is an error, not a column to skip. The check
+<a href=#3139 id=3139 data-nosnippet>3139</a>    /// runs before the load of the file is claimed, so loading it again through the same loader
+<a href=#3140 id=3140 data-nosnippet>3140</a>    /// fails the same way instead of waiting on the first load.
+<a href=#3141 id=3141 data-nosnippet>3141</a>    </span><span class="attr">#[tokio::test]
+<a href=#3142 id=3142 data-nosnippet>3142</a>    </span><span class="kw">async fn </span>test_equality_delete_with_id_missing_from_schema_fails() {
+<a href=#3143 id=3143 data-nosnippet>3143</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
+<a href=#3144 id=3144 data-nosnippet>3144</a>        <span class="comment">// Columns y (id 2) and z (id 3).
+<a href=#3145 id=3145 data-nosnippet>3145</a>        </span><span class="kw">let </span>path = setup_write_equality_delete_file_1(tmp_dir.path().to_str().unwrap());
+<a href=#3146 id=3146 data-nosnippet>3146</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
+<a href=#3147 id=3147 data-nosnippet>3147</a>        <span class="kw">let </span>eq_del = eq_delete_task(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">1</span>, <span class="number">9</span>]);
+<a href=#3148 id=3148 data-nosnippet>3148</a>        <span class="kw">let </span>loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), <span class="number">10</span>, Runtime::current());
+<a href=#3149 id=3149 data-nosnippet>3149</a>
+<a href=#3150 id=3150 data-nosnippet>3150</a>        <span class="kw">for _ in </span><span class="number">0</span>..<span class="number">2 </span>{
+<a href=#3151 id=3151 data-nosnippet>3151</a>            <span class="kw">let </span>loaded = tokio::time::timeout(
+<a href=#3152 id=3152 data-nosnippet>3152</a>                std::time::Duration::from_secs(<span class="number">5</span>),
+<a href=#3153 id=3153 data-nosnippet>3153</a>                loader.load_deletes(std::slice::from_ref(<span class="kw-2">&amp;</span>eq_del), schema.clone()),
+<a href=#3154 id=3154 data-nosnippet>3154</a>            )
+<a href=#3155 id=3155 data-nosnippet>3155</a>            .<span class="kw">await
+<a href=#3156 id=3156 data-nosnippet>3156</a>            </span>.expect(<span class="string">"the load waited on an earlier failed load"</span>)
+<a href=#3157 id=3157 data-nosnippet>3157</a>            .unwrap();
+<a href=#3158 id=3158 data-nosnippet>3158</a>            <span class="kw">let </span><span class="prelude-val">Err</span>(err) = loaded <span class="kw">else </span>{
+<a href=#3159 id=3159 data-nosnippet>3159</a>                <span class="macro">panic!</span>(<span class="string">"expected an error for field id 9"</span>);
+<a href=#3160 id=3160 data-nosnippet>3160</a>            };
+<a href=#3161 id=3161 data-nosnippet>3161</a>            <span class="macro">assert_eq!</span>(err.kind(), ErrorKind::DataInvalid);
+<a href=#3162 id=3162 data-nosnippet>3162</a>            <span class="macro">assert!</span>(err.message().contains(<span class="string">"field id 9"</span>), <span class="string">"{err}"</span>);
+<a href=#3163 id=3163 data-nosnippet>3163</a>        }
+<a href=#3164 id=3164 data-nosnippet>3164</a>    }
+<a href=#3165 id=3165 data-nosnippet>3165</a>
+<a href=#3166 id=3166 data-nosnippet>3166</a>    <span class="doccomment">/// `s.f = 7` matches only the first row: the second has a top-level `f` of 7 and the third
+<a href=#3167 id=3167 data-nosnippet>3167</a>    /// a null `s`.
+<a href=#3168 id=3168 data-nosnippet>3168</a>    </span><span class="kw">const </span>NESTED_ROWS: <span class="kw-2">&amp;</span>[NestedRow] = <span class="kw-2">&amp;</span>[
+<a href=#3169 id=3169 data-nosnippet>3169</a>        (<span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="prelude-val">Some</span>((<span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="number">0</span>))),
+<a href=#3170 id=3170 data-nosnippet>3170</a>        (<span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="prelude-val">Some</span>((<span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="number">1</span>))),
+<a href=#3171 id=3171 data-nosnippet>3171</a>        (<span class="prelude-val">Some</span>(<span class="number">2</span>), <span class="prelude-val">None</span>),
+<a href=#3172 id=3172 data-nosnippet>3172</a>        (<span class="prelude-val">Some</span>(<span class="number">3</span>), <span class="prelude-val">Some</span>((<span class="prelude-val">Some</span>(<span class="number">8</span>), <span class="number">2</span>))),
+<a href=#3173 id=3173 data-nosnippet>3173</a>    ];
+<a href=#3174 id=3174 data-nosnippet>3174</a>
+<a href=#3175 id=3175 data-nosnippet>3175</a>    <span class="doccomment">/// Scans a data file of `nested_eq_delete_table_schema` holding `NESTED_ROWS` with `deletes`
+<a href=#3176 id=3176 data-nosnippet>3176</a>    /// applied, and returns the top-level `f` of the rows left.
+<a href=#3177 id=3177 data-nosnippet>3177</a>    </span><span class="kw">async fn </span>scan_nested_rows(
+<a href=#3178 id=3178 data-nosnippet>3178</a>        dir: <span class="kw-2">&amp;</span>TempDir,
+<a href=#3179 id=3179 data-nosnippet>3179</a>        deletes: Vec&lt;FileScanTaskDeleteFile&gt;,
+<a href=#3180 id=3180 data-nosnippet>3180</a>    ) -&gt; Vec&lt;<span class="prelude-ty">Option</span>&lt;i64&gt;&gt; {
+<a href=#3181 id=3181 data-nosnippet>3181</a>        <span class="kw">use </span><span class="kw">crate</span>::arrow::ArrowReaderBuilder;
+<a href=#3182 id=3182 data-nosnippet>3182</a>        <span class="kw">use </span><span class="kw">crate</span>::scan::{FileScanTask, FileScanTaskStream};
+<a href=#3183 id=3183 data-nosnippet>3183</a>
+<a href=#3184 id=3184 data-nosnippet>3184</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
+<a href=#3185 id=3185 data-nosnippet>3185</a>        <span class="kw">let </span>batch = nested_rows_batch(<span class="kw-2">&amp;</span>schema, NESTED_ROWS);
+<a href=#3186 id=3186 data-nosnippet>3186</a>        <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{}/data.parquet"</span>, dir.path().to_str().unwrap());
+<a href=#3187 id=3187 data-nosnippet>3187</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer =
+<a href=#3188 id=3188 data-nosnippet>3188</a>            ArrowWriter::try_new(File::create(<span class="kw-2">&amp;</span>path).unwrap(), batch.schema(), <span class="prelude-val">None</span>).unwrap();
+<a href=#3189 id=3189 data-nosnippet>3189</a>        writer.write(<span class="kw-2">&amp;</span>batch).unwrap();
+<a href=#3190 id=3190 data-nosnippet>3190</a>        writer.close().unwrap();
+<a href=#3191 id=3191 data-nosnippet>3191</a>
+<a href=#3192 id=3192 data-nosnippet>3192</a>        <span class="kw">let </span>task = FileScanTask::builder()
+<a href=#3193 id=3193 data-nosnippet>3193</a>            .with_file_size_in_bytes(std::fs::metadata(<span class="kw-2">&amp;</span>path).unwrap().len())
+<a href=#3194 id=3194 data-nosnippet>3194</a>            .with_start(<span class="number">0</span>)
+<a href=#3195 id=3195 data-nosnippet>3195</a>            .with_length(<span class="number">0</span>)
+<a href=#3196 id=3196 data-nosnippet>3196</a>            .with_data_file_path(path)
+<a href=#3197 id=3197 data-nosnippet>3197</a>            .with_data_file_format(DataFileFormat::Parquet)
+<a href=#3198 id=3198 data-nosnippet>3198</a>            .with_schema(schema)
+<a href=#3199 id=3199 data-nosnippet>3199</a>            .with_project_field_ids(<span class="macro">vec!</span>[<span class="number">1</span>, <span class="number">2</span>])
+<a href=#3200 id=3200 data-nosnippet>3200</a>            .with_deletes(deletes)
+<a href=#3201 id=3201 data-nosnippet>3201</a>            .with_case_sensitive(<span class="bool-val">true</span>)
+<a href=#3202 id=3202 data-nosnippet>3202</a>            .build()
+<a href=#3203 id=3203 data-nosnippet>3203</a>            .unwrap();
+<a href=#3204 id=3204 data-nosnippet>3204</a>        <span class="kw">let </span>tasks = Box::pin(futures::stream::iter(<span class="macro">vec!</span>[<span class="prelude-val">Ok</span>(task)])) <span class="kw">as </span>FileScanTaskStream;
+<a href=#3205 id=3205 data-nosnippet>3205</a>        <span class="kw">let </span>batches: Vec&lt;RecordBatch&gt; =
+<a href=#3206 id=3206 data-nosnippet>3206</a>            ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+<a href=#3207 id=3207 data-nosnippet>3207</a>                .build()
+<a href=#3208 id=3208 data-nosnippet>3208</a>                .read(tasks)
+<a href=#3209 id=3209 data-nosnippet>3209</a>                .unwrap()
+<a href=#3210 id=3210 data-nosnippet>3210</a>                .stream()
+<a href=#3211 id=3211 data-nosnippet>3211</a>                .try_collect()
+<a href=#3212 id=3212 data-nosnippet>3212</a>                .<span class="kw">await
+<a href=#3213 id=3213 data-nosnippet>3213</a>                </span>.unwrap();
+<a href=#3214 id=3214 data-nosnippet>3214</a>        batches
+<a href=#3215 id=3215 data-nosnippet>3215</a>            .iter()
+<a href=#3216 id=3216 data-nosnippet>3216</a>            .flat_map(|batch| {
+<a href=#3217 id=3217 data-nosnippet>3217</a>                batch
+<a href=#3218 id=3218 data-nosnippet>3218</a>                    .column(<span class="number">0</span>)
+<a href=#3219 id=3219 data-nosnippet>3219</a>                    .as_primitive::&lt;arrow_array::types::Int64Type&gt;()
+<a href=#3220 id=3220 data-nosnippet>3220</a>                    .iter()
+<a href=#3221 id=3221 data-nosnippet>3221</a>                    .collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;()
+<a href=#3222 id=3222 data-nosnippet>3222</a>            })
+<a href=#3223 id=3223 data-nosnippet>3223</a>            .collect()
+<a href=#3224 id=3224 data-nosnippet>3224</a>    }
+<a href=#3225 id=3225 data-nosnippet>3225</a>
+<a href=#3226 id=3226 data-nosnippet>3226</a>    <span class="attr">#[tokio::test]
+<a href=#3227 id=3227 data-nosnippet>3227</a>    #[ignore = <span class="string">"applying a nested equality delete on scan needs #2906"</span>]
+<a href=#3228 id=3228 data-nosnippet>3228</a>    </span><span class="kw">async fn </span>test_scan_applies_nested_equality_delete_in_struct_layout() {
+<a href=#3229 id=3229 data-nosnippet>3229</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
+<a href=#3230 id=3230 data-nosnippet>3230</a>        <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{}/eq-delete.parquet"</span>, tmp_dir.path().to_str().unwrap());
+<a href=#3231 id=3231 data-nosnippet>3231</a>        write_struct_layout_eq_delete(<span class="kw-2">&amp;</span>path, <span class="string">"f"</span>, <span class="string">"3"</span>, <span class="bool-val">true</span>, <span class="macro">vec!</span>[<span class="number">7</span>], <span class="prelude-val">None</span>);
+<a href=#3232 id=3232 data-nosnippet>3232</a>
+<a href=#3233 id=3233 data-nosnippet>3233</a>        <span class="kw">let </span>left = scan_nested_rows(<span class="kw-2">&amp;</span>tmp_dir, <span class="macro">vec!</span>[eq_delete_task(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">3</span>])]).<span class="kw">await</span>;
+<a href=#3234 id=3234 data-nosnippet>3234</a>        <span class="macro">assert_eq!</span>(left, <span class="macro">vec!</span>[<span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="prelude-val">Some</span>(<span class="number">2</span>), <span class="prelude-val">Some</span>(<span class="number">3</span>)]);
+<a href=#3235 id=3235 data-nosnippet>3235</a>    }
+<a href=#3236 id=3236 data-nosnippet>3236</a>
+<a href=#3237 id=3237 data-nosnippet>3237</a>    <span class="attr">#[tokio::test]
+<a href=#3238 id=3238 data-nosnippet>3238</a>    #[ignore = <span class="string">"applying a nested equality delete on scan needs #2906"</span>]
+<a href=#3239 id=3239 data-nosnippet>3239</a>    </span><span class="kw">async fn </span>test_scan_applies_nested_equality_delete_from_equality_delete_writer() {
+<a href=#3240 id=3240 data-nosnippet>3240</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
+<a href=#3241 id=3241 data-nosnippet>3241</a>        <span class="kw">let </span>schema = nested_eq_delete_table_schema();
+<a href=#3242 id=3242 data-nosnippet>3242</a>        <span class="kw">let </span>rows = nested_rows_batch(<span class="kw-2">&amp;</span>schema, <span class="kw-2">&amp;</span>NESTED_ROWS[..<span class="number">1</span>]);
+<a href=#3243 id=3243 data-nosnippet>3243</a>        <span class="kw">let </span>path = write_eq_delete_with_writer(<span class="kw-2">&amp;</span>tmp_dir, schema, <span class="macro">vec!</span>[<span class="number">3</span>], rows).<span class="kw">await</span>;
+<a href=#3244 id=3244 data-nosnippet>3244</a>
+<a href=#3245 id=3245 data-nosnippet>3245</a>        <span class="kw">let </span>left = scan_nested_rows(<span class="kw-2">&amp;</span>tmp_dir, <span class="macro">vec!</span>[eq_delete_task(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">3</span>])]).<span class="kw">await</span>;
+<a href=#3246 id=3246 data-nosnippet>3246</a>        <span class="macro">assert_eq!</span>(left, <span class="macro">vec!</span>[<span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="prelude-val">Some</span>(<span class="number">2</span>), <span class="prelude-val">Some</span>(<span class="number">3</span>)]);
+<a href=#3247 id=3247 data-nosnippet>3247</a>    }
+<a href=#3248 id=3248 data-nosnippet>3248</a>
+<a href=#3249 id=3249 data-nosnippet>3249</a>    <span class="doccomment">/// A delete row with a null `s` on `s.g`, which is required inside the optional `s`, deletes
+<a href=#3250 id=3250 data-nosnippet>3250</a>    /// the data rows whose `s` is null. Until #3306, the `s.g IS NOT NULL` it loads as binds to
+<a href=#3251 id=3251 data-nosnippet>3251</a>    /// `AlwaysTrue` (#3292) and the scan keeps those rows.
+<a href=#3252 id=3252 data-nosnippet>3252</a>    </span><span class="attr">#[tokio::test]
+<a href=#3253 id=3253 data-nosnippet>3253</a>    #[ignore = <span class="string">"needs #2906 to apply nested equality deletes and #3306 to bind IS NULL on s.g"</span>]
+<a href=#3254 id=3254 data-nosnippet>3254</a>    </span><span class="kw">async fn </span>test_scan_applies_null_parent_equality_delete_on_required_nested_field() {
+<a href=#3255 id=3255 data-nosnippet>3255</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
+<a href=#3256 id=3256 data-nosnippet>3256</a>        <span class="kw">let </span>path = <span class="macro">format!</span>(<span class="string">"{}/eq-delete.parquet"</span>, tmp_dir.path().to_str().unwrap());
+<a href=#3257 id=3257 data-nosnippet>3257</a>        write_struct_layout_eq_delete(<span class="kw-2">&amp;</span>path, <span class="string">"g"</span>, <span class="string">"4"</span>, <span class="bool-val">false</span>, <span class="macro">vec!</span>[<span class="number">0</span>], <span class="prelude-val">Some</span>(<span class="macro">vec!</span>[<span class="bool-val">false</span>]));
+<a href=#3258 id=3258 data-nosnippet>3258</a>
+<a href=#3259 id=3259 data-nosnippet>3259</a>        <span class="kw">let </span>left = scan_nested_rows(<span class="kw-2">&amp;</span>tmp_dir, <span class="macro">vec!</span>[eq_delete_task(<span class="kw-2">&amp;</span>path, <span class="macro">vec!</span>[<span class="number">4</span>])]).<span class="kw">await</span>;
+<a href=#3260 id=3260 data-nosnippet>3260</a>        <span class="macro">assert_eq!</span>(left, <span class="macro">vec!</span>[<span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="prelude-val">Some</span>(<span class="number">7</span>), <span class="prelude-val">Some</span>(<span class="number">3</span>)]);
+<a href=#3261 id=3261 data-nosnippet>3261</a>    }
+<a href=#3262 id=3262 data-nosnippet>3262</a>}
 </code></pre></div></section></main></body></html>
