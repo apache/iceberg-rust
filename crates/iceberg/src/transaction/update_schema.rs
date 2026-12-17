@@ -724,6 +724,50 @@ mod tests {
             .unwrap()
     }
 
+    /// Build the V2 test table plus a struct inside a struct, which
+    /// `make_v2_table_with_nested` doesn't have:
+    ///
+    ///   outer(4, opt, struct)
+    ///     inner(5, opt, struct)
+    ///       leaf(6, opt, string)
+    fn make_v2_table_with_struct_in_struct() -> Table {
+        let table = make_v2_table();
+        let outer = NestedField::optional(
+            4,
+            "outer",
+            Type::Struct(StructType::new(vec![
+                NestedField::optional(
+                    5,
+                    "inner",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(6, "leaf", Type::Primitive(PrimitiveType::String))
+                            .into(),
+                    ])),
+                )
+                .into(),
+            ])),
+        );
+        let schema = table
+            .metadata()
+            .current_schema()
+            .as_ref()
+            .clone()
+            .into_builder()
+            .with_fields([outer.into()])
+            .build()
+            .unwrap();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_current_schema(schema)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.into_builder().metadata(metadata).build().unwrap()
+    }
+
     // -----------------------------------------------------------------------
     // Existing root-level tests
     // -----------------------------------------------------------------------
@@ -1589,6 +1633,30 @@ mod tests {
                 format!("Cannot add to a column that will be deleted: {parent}")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_add_column_under_deleted_ancestor_struct_fails() {
+        let table = make_v2_table_with_struct_in_struct();
+        let tx = Transaction::new(&table);
+
+        let action = tx.update_schema().delete_column("outer").add_column(
+            AddColumn::builder()
+                .name("extra")
+                .field_type(Type::Primitive(PrimitiveType::Int))
+                .parent("outer.inner")
+                .build(),
+        );
+
+        let err = match commit_with_fresh_state(action, &table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject adding under a struct inside a deleted struct"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert_eq!(
+            err.message(),
+            "Cannot add to a column that will be deleted: outer.inner"
+        );
     }
 
     #[tokio::test]
