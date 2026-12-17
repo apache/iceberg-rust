@@ -56,14 +56,40 @@ The same model can open data files, equality deletes, and position deletes.
 
 ### 1.3 Non-Goals
 
-- Implementing ORC, Vortex, or Lance. Additional crates can implement the same
-  traits for the file formats represented by `DataFileFormat`.
+- Implementing ORC or adding formats to the Iceberg specification. ORC
+  already has a [`file_format` value in manifests][file-formats]. A prototype
+  can extend `DataFileFormat` locally to benchmark Vortex or Lance. To use
+  a new identifier in interoperable tables, start a proposal on the
+  [Iceberg dev list][dev-list] and agree on a specification change.
 - Changing the encoding of manifests, Puffin statistics, or V3 deletion
   vectors. The scan still applies deletion vectors to the rows it reads.
 - Loading shared libraries at runtime, inferring variant shredding, or
   automatically choosing a write format from table properties.
 - Generalizing `TableScan::to_arrow` to arbitrary engine types. Engines with
   their own representations can use the file API directly.
+
+### 1.4 Dependency Boundaries
+
+This RFC lets a scan choose a decoder per file. Core still contains the
+built-in Parquet fallback. The companion Parquet model also calls six
+`ArrowReader` helpers whose public signatures expose Parquet types. Those
+signatures tie callers to the version of `parquet` used by `iceberg`.
+
+Moving the Parquet reader out of core would require moving those helpers
+with it and providing the default Parquet reader outside core. The scan
+would retain column planning, deletes, residuals, and row lineage. A
+separate RFC can address the crate split and fallback compatibility.
+
+Manifest planning remains independent of application registrations.
+Core reads [Avro manifests through V3][manifest-formats]. The V4 draft
+specifies Parquet for root and leaf manifests and allows roots to reference
+older manifests. Metadata readers must therefore remain available even
+with an empty registry. They cannot call integration crates that depend
+on `iceberg`. Section 4.2 describes a shared upstream fix for Avro field IDs.
+
+[file-formats]: https://github.com/apache/iceberg/blob/1206dce6e7ce2deedeb511b5db12a4e9561ca2a9/format/spec.md?plain=1#L935
+[dev-list]: https://iceberg.apache.org/community/
+[manifest-formats]: https://github.com/apache/iceberg/blob/1206dce6e7ce2deedeb511b5db12a4e9561ca2a9/format/spec.md?plain=1#L864-L873
 
 ---
 
@@ -100,12 +126,16 @@ catalog, an application registers models through
 by value and infers its data and schema types.
 
 ```rust
+use iceberg::formats::FormatModelRegistry;
 use iceberg::{Catalog, Result};
 use iceberg_format_avro::AvroFormatModel;
 use iceberg_format_parquet::ParquetFormatModel;
 
 fn register_formats(catalog: &dyn Catalog) -> Result<()> {
-    let registry = catalog.format_model_registry();
+    register_models(catalog.format_model_registry())
+}
+
+fn register_models(registry: &FormatModelRegistry) -> Result<()> {
     registry.register(ParquetFormatModel)?;
     registry.register(AvroFormatModel)
 }
@@ -321,6 +351,27 @@ with `split`, `case_sensitive`, and `batch_size`.
   apply the residual predicate. `TableScan::to_arrow` handles this for scans.
 - `with_key_metadata` stores encoded key metadata in `SensitiveBytes`.
 
+#### V4 column files
+
+Each model opens one physical file. The current `FileScanTask` names one
+data file. Supporting [column files in the V4 draft][column-files] would
+extend the task with the column files and their field IDs. For each
+requested leaf, the scan would first look for a column file listing its
+ID, then look for its nearest listed ancestor, and finally fall back to
+the base file. Column files require embedded field IDs and the same row
+count as the base file. The scan would open each file with its own model
+and join the projected columns by original row position.
+
+For example, a Parquet split covering rows `[1000, 2000)` needs those
+same rows from an Avro column file. Its byte offsets and batch boundaries
+can differ. A future optional row range on `ReaderBuilderContext` would
+express this interval in file-global positions. Until a model can seek by
+row, it can read and trim to the interval. The scan must preserve alignment
+through deleted rows and apply deletes and residuals to the assembled rows.
+It cannot independently filter rows from each input before assembly.
+
+[column-files]: https://github.com/apache/iceberg/blob/1206dce6e7ce2deedeb511b5db12a4e9561ca2a9/format/spec.md?plain=1#L1903-L1933
+
 ### 3.5 Appenders and Writer Builders
 
 Physical appenders, content writers, and rolling appenders implement
@@ -439,6 +490,26 @@ writer uses the default spec ID and an empty tuple.
   `delete-type` to `position` and exposes no schema, equality ID, or sort
   order setters. If the exact lower and upper bounds of `file_path` identify
   one path, the writer sets `referenced_data_file` to that path.
+
+#### Existing writers and partitioned writes
+
+The `writer` module stays supported. `FileWriterBuilder`, `RollingFileWriter`,
+and the three `writer::base_writer` types (`DataFileWriter`,
+`EqualityDeleteFileWriter`, and `PositionDeleteFileWriter`) keep their
+existing contracts. `FanoutWriter` and `ClusteredWriter` still take an
+`IcebergWriterBuilder`. This RFC introduces no deprecations.
+
+With the format API, the caller groups input by partition and opens a
+content writer per partition. For example, a fanout write keeps one
+rolling appender per active partition. Each factory call passes the same
+`spec` and `partition` to a fresh content builder and chooses a new path.
+A clustered write can close the appender when the partition changes.
+The caller collects the completed files across partitions for the commit.
+
+A future `IcebergWriterBuilder` adapter could translate its `PartitionKey`
+into those builder arguments and return the completed files on close.
+That would let the existing partitioning writers use the format API
+without duplicating their routing logic.
 
 ### 3.7 Registry Lookup and Dynamic Dispatch
 
@@ -576,6 +647,45 @@ Object Container Files (OCF).
   position-delete paths and omits per-column sizes. The current read and
   write paths therefore require memory proportional to the file size.
 
+#### Replacing the Avro workarounds
+
+The target for unencrypted splits is the async
+[`with_range` reader][avro-range]. The companion uses `arrow-avro` with
+the `async` feature disabled. Before replacing `slice_ocf_by_byte_range`,
+enable that feature in the integration crate and verify that adjacent
+ranges return every block exactly once, even when the boundary falls
+[inside a sync marker][avro-marker]. A byte offset alone does not give
+the first row's `_pos`. Retain the count of preceding rows from block
+headers until an equivalent offset is available. Encrypted reads also
+need authenticated access to the corresponding plaintext range.
+
+- **Writing headers.** Retire the custom OCF writer when the dependency
+  preserves the [supplied schema][avro-schema] ([proposed fix][avro-verbatim])
+  and accepts [custom metadata][avro-metadata]. Verify the Iceberg schema,
+  delete metadata, and user entries survive a round trip.
+- **Reading schemas.** Once the decoder preserves [field attributes][avro-ids],
+  the data and [manifest readers][manifest-reads] can both drop field-ID
+  recovery from `avro.schema`. Keep the conversion for non-string-key maps
+  until [logical map support][avro-map] preserves their semantics.
+- **Small files.** Use the [manifest benchmarks][avro-bench] to measure
+  setup time separately from decoding. [Arrow's performance tracker][avro-setup]
+  covers [schema parsing][avro-parse], [buffer sizing][avro-buffers], and
+  [decoder reuse][avro-reuse]. Measure those changes before adding local caches.
+
+[avro-range]: https://github.com/apache/arrow-rs/blob/6b68d17890f6ad0d0bb772794f7151643e7afe7e/arrow-avro/src/reader/async_reader/builder.rs#L52
+[avro-marker]: https://github.com/apache/arrow-rs/pull/11751
+[avro-schema]: https://github.com/apache/arrow-rs/issues/12728
+[avro-verbatim]: https://github.com/apache/arrow-rs/pull/12733
+[avro-metadata]: https://github.com/apache/arrow-rs/issues/12743
+[avro-ids]: https://github.com/apache/arrow-rs/issues/12744
+[avro-map]: https://github.com/apache/arrow-rs/issues/10278
+[avro-setup]: https://github.com/apache/arrow-rs/issues/12725
+[avro-bench]: https://github.com/apache/arrow-rs/issues/12721
+[avro-parse]: https://github.com/apache/arrow-rs/issues/12722
+[avro-buffers]: https://github.com/apache/arrow-rs/issues/12723
+[avro-reuse]: https://github.com/apache/arrow-rs/issues/12724
+[manifest-reads]: https://github.com/apache/iceberg-rust/issues/3936
+
 ---
 
 ## 5. Catalogs, Scans, and Rolling Writers
@@ -594,13 +704,37 @@ their registry to every table they create, register, or load. Registration
 through either accessor updates the same entries. A table loaded before a
 model was registered can use it on the next lookup without being reloaded.
 
-A standalone `TableBuilder` starts with an empty registry and accepts
-`format_model_registry(registry)`. Both `Table::scan()` and
-`Table::reader_builder()` inherit the table's registry.
-`TableScanBuilder::with_format_model_registry` and
-`ArrowReaderBuilder::with_format_model_registry` allow local overrides.
-The selected registry is also passed to the delete loader. A standalone
-`ArrowReaderBuilder` starts with an empty registry.
+An immutable registry supplied at construction would avoid locking on
+lookup and fix the model set for the catalog's lifetime. This proposal
+keeps the accessor so an application can configure a loaded `dyn Catalog`
+and its existing tables together. The trade-off is a required method on
+`Catalog` and a shared lock on lookup (section 3.7). Applications that need
+a stable model set should finish registration before sharing the catalog.
+
+#### Workers and standalone readers
+
+A registration refers to code linked into the local process. A serialized
+plan carries file formats, never model objects. Each worker must provide
+the models needed for both data and deletes. For example, a worker that
+can read Parquet through the fallback still needs the Avro model for an
+Avro equality delete. Without it the scan fails with `FeatureUnsupported`.
+
+A worker can create an empty `FormatModelRegistry` at startup, run the
+same `register_models` function as the coordinator (section 2.1), and
+reuse clones in that process. The entry point depends on what it rebuilds.
+
+- **Table from a plan.** Pass the local registry to
+  `Table::builder().format_model_registry(registry)` alongside local `FileIO`.
+- **Static table.** After `StaticTable::from_metadata_file`, use
+  `table.scan().with_format_model_registry(registry)` or set the override
+  on `table.reader_builder()`.
+- **Reader without a table.** Configure the worker's `ArrowReaderBuilder`
+  with `with_format_model_registry(registry)` before opening any tasks.
+
+Standalone table and reader builders start with empty registries.
+`Table::scan()` and `Table::reader_builder()` inherit the table's registry.
+The delete loader uses the same registry as the reader, including any
+local override.
 
 ### 5.2 Dispatch and Fallback
 
@@ -639,6 +773,44 @@ the returned batches. It handles stored and inherited V3 `_row_id` and
 `_last_updated_sequence_number` values, then returns only the columns the
 caller requested. These responsibilities stay with the scan even for a
 custom Parquet model.
+
+#### Sharing a plan with engine-owned scans
+
+Registering a model changes the file decoder. An engine that owns splitting
+and scheduling, such as DataFusion using `ParquetSource`, can instead use
+the [proposed file-level read API][file-read-api]. The two paths should
+share the following work if that API lands.
+
+1. **Plan columns before decoding.** Given the task and physical schema,
+   `FileScanTask::column_plan` would determine field-ID matches, promotions,
+   defaults, constants, and required metadata columns. The Arrow path would
+   use this `FileColumnPlan` to select physical columns and prepare the
+   transformer for `ArrowBatchReader`. An engine can translate the same
+   plan into its own projection and expressions.
+2. **Share delete decoding.** The scan and the proposed
+   `Table::delete_loader()` would use the same `DeleteLoader` for format
+   dispatch, position deletes, deletion vectors, and evolution of equality
+   columns. Expose equality rows and field IDs before the Arrow path
+   compiles them into predicates. An engine can build its own lookup
+   from those rows.
+
+For `to_arrow`, the scan applies the plan, deletes, residuals, and row
+lineage. An [engine-owned read][datafusion-read] takes responsibility for
+those steps, including file-global positions across its splits. The
+[Comet discussion][comet-read] describes the same choice.
+`ReaderBuilderContext::filter` is fixed at open time. Engines can apply
+later predicates in their own execution plans. For Iceberg-managed reads,
+[execution-time pruning][runtime-pruning] would need a separate source of
+predicate updates.
+
+To check both paths, read the same split with a missing column that has
+an initial default, an equality delete, and a position delete. Compare
+the surviving rows and their `_pos` values after applying the same filter.
+
+[file-read-api]: https://github.com/apache/iceberg-rust/issues/3902
+[datafusion-read]: https://github.com/apache/datafusion-iceberg/issues/175
+[comet-read]: https://github.com/apache/datafusion-comet/issues/6737
+[runtime-pruning]: https://github.com/apache/iceberg-rust/issues/3343
 
 ### 5.4 Rolling File Appenders
 
@@ -769,6 +941,12 @@ Core tests use a custom row and schema type to exercise reusable typed
 builders and the shared model without Arrow. Registry tests should register
 a model through a dynamically loaded catalog, verify visibility through
 existing and reloaded tables, and check isolation from a second catalog.
+
+Rebuild a table on a worker with Parquet data and an Avro equality delete.
+Verify that a worker-local registry and a `StaticTable` scan override give
+the same rows as the catalog scan. Without the Avro model, the scan must
+return `FeatureUnsupported` and wake all tasks waiting for the delete
+without a panic.
 
 For all three content types, exercise `RollingFileAppender` with no writes,
 a file below the target, a roll on the final write, and multiple files.
