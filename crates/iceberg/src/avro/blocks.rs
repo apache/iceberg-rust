@@ -146,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn parts_read_back_every_row_in_order() {
+    fn test_split_parts_read_back_every_row_in_order() {
         for codec in [Codec::Null, Codec::Deflate(Default::default())] {
             let bs = file(2000, codec);
             for parts in [2, 3, 7, 64] {
@@ -189,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn files_not_worth_or_not_safe_to_split_are_refused() {
+    fn test_split_refuses_files_not_worth_or_not_safe_to_split() {
         let bs = file(2000, Codec::Null);
         assert!(split(&bs, 1).is_none());
         assert!(split(&file(1, Codec::Null), 4).is_none());

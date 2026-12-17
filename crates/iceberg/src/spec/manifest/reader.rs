@@ -81,8 +81,8 @@ impl ManifestReader {
     }
 
     /// Like [`Self::read`], for one of several manifests read together that hold
-    /// `total_bytes` in all. A large manifest is split into parts no bigger than an
-    /// even share of all their parse work, so many large manifests parse whole.
+    /// `total_bytes` in all. A large manifest gets parse tasks in proportion to its
+    /// share of those bytes, so many large manifests parse whole.
     pub(crate) async fn read_among(
         &self,
         manifest_file: &ManifestFile,
@@ -213,8 +213,8 @@ pub(crate) fn manifests_length<'a>(manifests: impl IntoIterator<Item = &'a Manif
 const PARSE_PART_BYTES: usize = 512 << 10;
 
 /// Parts a manifest of `len` bytes is parsed in with `tasks` parse tasks, among
-/// manifests of `total` bytes read together: one per [`PARSE_PART_BYTES`], and at
-/// most `tasks * len / total` rounded up, so no part is bigger than `total / tasks`.
+/// manifests of `total` bytes read together: one per [`PARSE_PART_BYTES`], up to its
+/// share of the tasks, `tasks * len / total` rounded up.
 fn parse_parts(len: usize, tasks: usize, total: u64) -> usize {
     let len64 = len as u64;
     let tasks = if total > len64 {
