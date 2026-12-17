@@ -27,7 +27,9 @@
 use async_trait::async_trait;
 
 use crate::error::{Result, invalid_data};
-use crate::spec::{DataContentType, DataFile, ManifestContentType, Operation};
+use crate::spec::{
+    DataContentType, DataFile, INITIAL_SEQUENCE_NUMBER, ManifestContentType, Operation,
+};
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
 use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
@@ -54,16 +56,16 @@ use crate::transaction::{ActionCommit, TransactionAction};
 ///
 /// # Concurrent deletes
 ///
-/// The action records the table's current snapshot when it is created, and
-/// refuses to commit if the table gained a delete manifest after it. Java
+/// The commit fails with [`ErrorKind::DataInvalid`](crate::ErrorKind::DataInvalid)
+/// if the table gained a delete manifest after the snapshot set with
+/// [`validate_from_snapshot`](Self::validate_from_snapshot), or after the
+/// table's first snapshot if none was set, as in Java's `RewriteFiles`. Java
 /// narrows that to the files being replaced in
 /// `validateNoNewDeletesForDataFiles`; until that exists here the check is
 /// table-wide, so a delete committed to an unrelated partition while the
-/// rewrite ran also fails the commit with
-/// [`ErrorKind::DataInvalid`](crate::ErrorKind::DataInvalid). So do a
-/// rewrite planned against a table that had no snapshot yet, and one whose
-/// starting snapshot has since been expired: neither can rule out a delete.
-/// Replan the rewrite against the current table and run it again.
+/// rewrite ran also fails the commit. So does a starting snapshot that has
+/// since been expired, as it cannot rule out a delete. Replan the rewrite
+/// against the current table and run it again.
 ///
 /// Deletes that were already committed when the rewrite was planned are not
 /// covered by this check, so apply them while rewriting.
@@ -71,18 +73,23 @@ use crate::transaction::{ActionCommit, TransactionAction};
 pub struct RewriteFilesAction {
     added_data_files: Vec<DataFile>,
     deleted_data_files: Vec<DataFile>,
-    /// The snapshot the rewrite was planned against, if the table had one.
-    /// Deletes newer than it fail the commit.
     starting_snapshot_id: Option<i64>,
 }
 
 impl RewriteFilesAction {
-    pub(crate) fn new(starting_snapshot_id: Option<i64>) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             added_data_files: Vec::new(),
             deleted_data_files: Vec::new(),
-            starting_snapshot_id,
+            starting_snapshot_id: None,
         }
+    }
+
+    /// Set the snapshot the rewrite was planned against. Deletes added after
+    /// it fail the commit.
+    pub fn validate_from_snapshot(mut self, snapshot_id: i64) -> Self {
+        self.starting_snapshot_id = Some(snapshot_id);
+        self
     }
 
     /// Register a data file to be removed from the table.
@@ -122,8 +129,8 @@ impl RewriteFilesAction {
         Ok(())
     }
 
-    /// Reject the rewrite when a delete manifest was added after the snapshot
-    /// it was planned against.
+    /// Reject the rewrite when a delete manifest was added after the starting
+    /// snapshot.
     ///
     /// Java re-checks those deletes file by file in
     /// `validateNoNewDeletesForDataFiles`. Until that exists here the commit
@@ -135,21 +142,18 @@ impl RewriteFilesAction {
         let Some(current_snapshot) = table.metadata().current_snapshot() else {
             return Ok(());
         };
-        // The rewrite was planned against a table without a snapshot, so every
-        // snapshot it has now, deletes included, landed after that.
-        let Some(starting_snapshot_id) = self.starting_snapshot_id else {
-            return Err(invalid_data!(
-                "Cannot rewrite files: the rewrite was planned against a table with no snapshot, and the table has been committed to since"
-            ));
-        };
-        let Some(starting_snapshot) = table.metadata().snapshot_by_id(starting_snapshot_id) else {
+        let starting_sequence_number = match self.starting_snapshot_id {
+            None => INITIAL_SEQUENCE_NUMBER,
             // Without the starting snapshot there is no sequence number to
             // compare against, so no delete can be ruled out.
-            return Err(invalid_data!(
-                "Cannot rewrite files: the starting snapshot {starting_snapshot_id} is no longer in the table, so deletes added since it cannot be ruled out"
-            ));
+            Some(id) => table
+                .metadata()
+                .snapshot_by_id(id)
+                .ok_or_else(|| invalid_data!(
+                    "Cannot rewrite files: the starting snapshot {id} is no longer in the table, so deletes added since it cannot be ruled out"
+                ))?
+                .sequence_number(),
         };
-        let starting_sequence_number = starting_snapshot.sequence_number();
 
         let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
         let conflict = manifest_list.entries().iter().find(|entry| {
@@ -159,7 +163,7 @@ impl RewriteFilesAction {
 
         match conflict {
             Some(entry) => Err(invalid_data!(
-                "Cannot rewrite files: delete manifest {} was added after the starting snapshot {starting_snapshot_id}",
+                "Cannot rewrite files: delete manifest {} was added after sequence number {starting_sequence_number}",
                 entry.manifest_path,
             )),
             None => Ok(()),
@@ -209,9 +213,8 @@ mod tests {
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
         DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal,
-        ManifestEntryRef, ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriterBuilder,
-        NestedField, Operation, PrimitiveType, Schema, SnapshotRef, Struct, Transform, Type,
-        UnboundPartitionField, UnboundPartitionSpec,
+        ManifestEntryRef, ManifestStatus, NestedField, Operation, PrimitiveType, Schema,
+        SnapshotRef, Struct, Transform, Type, UnboundPartitionField, UnboundPartitionSpec,
     };
     use crate::table::Table;
     use crate::test_utils::commit_with_fresh_state;
@@ -466,89 +469,55 @@ mod tests {
         );
     }
 
-    /// Add a delete manifest, attributed to the table's current snapshot, to
-    /// that snapshot's manifest list.
-    async fn add_delete_manifest(table: &Table) -> String {
-        let snapshot = table.metadata().current_snapshot().unwrap();
-        let output = table
-            .file_io()
-            .new_output(format!(
-                "{}/deletes-{}.avro",
-                table.metadata().metadata_location().unwrap(),
-                Uuid::new_v4()
-            ))
-            .unwrap();
-        let mut writer = ManifestWriterBuilder::new(
-            output,
-            Some(snapshot.snapshot_id()),
-            table.metadata().current_schema().clone(),
-            table.metadata().default_partition_spec().as_ref().clone(),
-        )
-        .build_v3_deletes();
+    /// Commits a position delete file to `table` and returns the table with
+    /// the path of the delete manifest it landed in.
+    async fn add_delete_manifest(catalog: &impl Catalog, table: &Table) -> (Table, String) {
         let mut delete_file = make_data_file(table, "test/1-deletes.parquet", 1, 100);
         delete_file.content = DataContentType::PositionDeletes;
-        writer
-            .add_file(delete_file, snapshot.sequence_number())
-            .unwrap();
-        let delete_manifest = writer.write_manifest_file().await.unwrap();
-        let delete_manifest_path = delete_manifest.manifest_path.clone();
-
-        append_to_manifest_list(table, delete_manifest).await;
-        delete_manifest_path
-    }
-
-    /// Rewrite the manifest list of the table's current snapshot so it also
-    /// contains `manifest`.
-    async fn append_to_manifest_list(table: &Table, manifest: ManifestFile) {
-        let snapshot = table.metadata().current_snapshot().unwrap();
-        let mut entries: Vec<ManifestFile> = table
-            .manifest_list_reader(snapshot)
-            .load()
-            .await
-            .unwrap()
-            .consume_entries()
-            .into_iter()
-            .collect();
-        entries.push(manifest);
-
-        let mut manifest_list_writer = ManifestListWriter::v3(
-            table
-                .file_io()
-                .new_output(snapshot.manifest_list())
-                .unwrap()
-                .writer()
-                .await
-                .unwrap(),
-            snapshot.snapshot_id(),
-            snapshot.parent_snapshot_id(),
-            snapshot.sequence_number(),
-            Some(table.metadata().next_row_id()),
+        let mut producer = MergingSnapshotProducer::new(
+            MergingIntent::builder()
+                .operation(Operation::Overwrite)
+                .added_delete_files(vec![delete_file])
+                .build(),
         );
-        manifest_list_writer
-            .add_manifests(entries.into_iter())
-            .unwrap();
-        manifest_list_writer.close().await.unwrap();
+        let mut action_commit = producer.apply(table).await.unwrap();
+        let commit = TableCommit::builder()
+            .ident(table.identifier().clone())
+            .requirements(action_commit.take_requirements())
+            .updates(action_commit.take_updates())
+            .build();
+        catalog.update_table(commit).await.unwrap();
+        let table = catalog.load_table(table.identifier()).await.unwrap();
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        let path = manifest_list
+            .entries()
+            .iter()
+            .find(|m| m.content == ManifestContentType::Deletes)
+            .unwrap()
+            .manifest_path
+            .clone();
+        (table, path)
     }
 
-    /// A delete manifest added after the snapshot the rewrite was planned
-    /// against must stop the commit.
+    /// A delete manifest added after the snapshot the rewrite validates from
+    /// must stop the commit, even when the transaction wraps a newer table.
     #[tokio::test]
     async fn test_rewrite_files_rejects_deletes_added_after_starting_snapshot() {
         let catalog = new_memory_catalog().await;
-        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let table = make_v2_minimal_table_in_catalog(&catalog).await;
 
         let f1 = make_data_file(&table, "test/1.parquet", 10, 100);
-        let f2 = make_data_file(&table, "test/2.parquet", 10, 100);
         let table = append_files(&catalog, &table, vec![f1.clone()]).await;
+        let starting_snapshot_id = table.metadata().current_snapshot_id().unwrap();
+        let (table, delete_manifest_path) = add_delete_manifest(&catalog, &table).await;
 
-        // Plan the rewrite against this snapshot, then let another commit land.
-        let tx = Transaction::new(&table);
         let merged = make_data_file(&table, "test/merged.parquet", 10, 100);
-        let action = tx.rewrite_files().delete_file(f1).add_file(merged);
-
-        let table = append_files(&catalog, &table, vec![f2]).await;
-        let delete_manifest_path = add_delete_manifest(&table).await;
-
+        let action = Transaction::new(&table)
+            .rewrite_files()
+            .validate_from_snapshot(starting_snapshot_id)
+            .delete_file(f1)
+            .add_file(merged);
         let Err(err) = commit_with_fresh_state(action, &table).await else {
             panic!("a delete manifest newer than the starting snapshot must be rejected");
         };
@@ -561,31 +530,24 @@ mod tests {
         );
     }
 
-    /// A rewrite planned against a table with no snapshot knows nothing about
-    /// what the table holds once something is committed to it.
+    /// Without a starting snapshot every delete since the table's first
+    /// snapshot counts, as in Java.
     #[tokio::test]
-    async fn test_rewrite_files_rejects_commit_after_empty_starting_table() {
+    async fn test_rewrite_files_without_starting_snapshot_rejects_any_delete() {
         let catalog = new_memory_catalog().await;
-        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let table = make_v2_minimal_table_in_catalog(&catalog).await;
 
-        // Planned before the table had any snapshot.
         let f1 = make_data_file(&table, "test/1.parquet", 10, 100);
+        let table = append_files(&catalog, &table, vec![f1.clone()]).await;
+        let (table, _) = add_delete_manifest(&catalog, &table).await;
+
         let merged = make_data_file(&table, "test/merged.parquet", 10, 100);
-        let tx = Transaction::new(&table);
-        let action = tx.rewrite_files().delete_file(f1.clone()).add_file(merged);
-
-        // The file it wants to replace only exists because of a later commit.
-        let table = append_files(&catalog, &table, vec![f1]).await;
-
-        let Err(err) = commit_with_fresh_state(action, &table).await else {
-            panic!("a rewrite planned against an empty table must be rejected");
-        };
+        let action = Transaction::new(&table)
+            .rewrite_files()
+            .delete_file(f1)
+            .add_file(merged);
+        let err = commit_with_fresh_state(action, &table).await.err().unwrap();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(
-            err.to_string()
-                .contains("planned against a table with no snapshot"),
-            "{err}"
-        );
     }
 
     /// A rewrite whose starting snapshot has been expired cannot rule out
@@ -603,7 +565,11 @@ mod tests {
         // Plan the rewrite against this snapshot, then expire it behind us.
         let tx = Transaction::new(&table);
         let merged = make_data_file(&table, "test/merged.parquet", 10, 100);
-        let action = tx.rewrite_files().delete_file(f1).add_file(merged);
+        let action = tx
+            .rewrite_files()
+            .validate_from_snapshot(starting_snapshot_id)
+            .delete_file(f1)
+            .add_file(merged);
 
         let table = append_files(&catalog, &table, vec![f2]).await;
         let tx = Transaction::new(&table);
@@ -815,7 +781,8 @@ mod tests {
                 TableUpdate::SetDefaultSpec { spec_id: -1 },
             ])
             .build();
-        let table = catalog.update_table(commit).await.unwrap();
+        catalog.update_table(commit).await.unwrap();
+        let table = catalog.load_table(table.identifier()).await.unwrap();
         assert_eq!(table.metadata().default_partition_spec_id(), 1);
         table
     }

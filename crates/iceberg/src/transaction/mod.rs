@@ -185,7 +185,7 @@ impl Transaction {
     /// the logical table contents unchanged. The resulting snapshot uses
     /// [`Operation::Replace`](crate::spec::Operation::Replace).
     pub fn rewrite_files(&self) -> RewriteFilesAction {
-        RewriteFilesAction::new(self.table.metadata().current_snapshot_id())
+        RewriteFilesAction::new()
     }
 
     /// Creates replace sort order action.
