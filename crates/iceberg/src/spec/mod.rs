@@ -44,7 +44,7 @@ pub use encrypted_key::*;
 pub use geospatial::{GeographyType, GeometryType};
 pub use manifest::*;
 pub use manifest_list::*;
-pub(crate) use metrics_mode::{MetricsMode, MetricsModes};
+pub(crate) use metrics_mode::MetricsModes;
 pub use name_mapping::*;
 pub use partition::*;
 pub use schema::*;

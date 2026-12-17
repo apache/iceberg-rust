@@ -25,7 +25,7 @@ use crate::error::invalid_data;
 use crate::metadata_columns::{
     RESERVED_FIELD_ID_DELETE_FILE_PATH, RESERVED_FIELD_ID_DELETE_FILE_POS,
 };
-use crate::spec::{Schema, TableProperties};
+use crate::spec::Schema;
 use crate::{Error, Result};
 
 /// How much column metrics a data file records for a column, like Java's `MetricsModes`.
@@ -82,8 +82,42 @@ fn parse_or_warn(value: &str, what: &str) -> Option<MetricsMode> {
     mode
 }
 
-pub(super) fn parse_default(value: &str) -> Result<MetricsMode> {
-    Ok(parse_or_warn(value, "default").unwrap_or(MetricsMode::Full))
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct MetricsModeConfig {
+    default_mode: MetricsMode,
+    column_modes: HashMap<String, MetricsMode>,
+}
+
+impl Default for MetricsModeConfig {
+    fn default() -> Self {
+        Self {
+            default_mode: MetricsMode::Full,
+            column_modes: HashMap::new(),
+        }
+    }
+}
+
+pub(super) fn parse_metrics_mode_config(
+    properties: &HashMap<String, String>,
+    default_key: &str,
+    additional_keys: &[&str],
+    mut default: MetricsModeConfig,
+) -> Result<MetricsModeConfig> {
+    if let Some(mode) = properties
+        .get(default_key)
+        .and_then(|value| parse_or_warn(value, "default"))
+    {
+        default.default_mode = mode;
+    }
+    for (key, value) in properties {
+        let Some(column) = key.strip_prefix(additional_keys[0]) else {
+            continue;
+        };
+        if let Some(mode) = parse_or_warn(value, &format!("column {column}")) {
+            default.column_modes.insert(column.to_string(), mode);
+        }
+    }
+    Ok(default)
 }
 
 impl MetricsMode {
@@ -128,25 +162,16 @@ impl MetricsModes {
         }
     }
 
-    /// Reads `write.metadata.metrics.default` and `write.metadata.metrics.column.<name>`,
-    /// resolving the column names against `schema`. Like Java's `MetricsConfig`, an invalid
-    /// mode is ignored with a warning (the default stays `full`, a column keeps the default
-    /// mode) and a column name that is not in the schema is ignored.
-    pub(crate) fn new(table_props: &TableProperties<'_>, schema: &Schema) -> Result<Self> {
-        let (default_mode, columns) = table_props.metrics_mode_properties()?;
-        let mut modes = Self {
-            default_mode,
-            column_modes: HashMap::new(),
-        };
-        for (column, value) in columns {
-            let Some(mode) = parse_or_warn(&value, &format!("column {column}")) else {
-                continue;
-            };
-            if let Some(field_id) = schema.field_id_by_name(&column) {
-                modes.column_modes.insert(field_id, mode);
-            }
+    pub(super) fn from_config(config: MetricsModeConfig, schema: &Schema) -> Self {
+        let column_modes = config
+            .column_modes
+            .into_iter()
+            .filter_map(|(column, mode)| schema.field_id_by_name(&column).map(|id| (id, mode)))
+            .collect();
+        Self {
+            default_mode: config.default_mode,
+            column_modes,
         }
-        Ok(modes)
     }
 
     /// The mode of the column with the given field id.
@@ -162,8 +187,10 @@ impl MetricsModes {
 mod tests {
     use std::collections::HashMap;
 
+    use rstest::rstest;
+
     use super::*;
-    use crate::spec::{NestedField, PrimitiveType, Type};
+    use crate::spec::{NestedField, PrimitiveType, TableProperties, Type};
 
     fn schema() -> Schema {
         Schema::builder()
@@ -183,61 +210,97 @@ mod tests {
         MetricsModes::new(&TableProperties::new(&properties), &schema()).unwrap()
     }
 
-    #[test]
-    fn test_parse_modes() {
-        for (input, expected, canonical) in [
-            ("none", MetricsMode::None, "none"),
-            ("COUNTS", MetricsMode::Counts, "counts"),
-            ("FULL", MetricsMode::Full, "full"),
-            ("TrUnCaTe(016)", MetricsMode::Truncate(16), "truncate(16)"),
-            (
-                "truncate(2147483647)",
-                MetricsMode::Truncate(i32::MAX),
-                "truncate(2147483647)",
-            ),
-        ] {
-            let parsed = input.parse::<MetricsMode>().unwrap();
-            assert_eq!(parsed, expected);
-            assert_eq!(parsed.to_string(), canonical);
-            assert_eq!(canonical.parse::<MetricsMode>().unwrap(), expected);
-        }
-        for invalid in [
-            "",
-            "all",
-            "truncate",
-            "truncate()",
-            "truncate(-1)",
-            "truncate(0)",
-            "truncate(x)",
-            "truncate(2147483648)",
-            " none",
-        ] {
-            let error = invalid.parse::<MetricsMode>().unwrap_err();
-            assert!(error.to_string().contains(invalid), "{invalid}: {error}");
-        }
+    #[rstest]
+    #[case("none", MetricsMode::None, "none")]
+    #[case("COUNTS", MetricsMode::Counts, "counts")]
+    #[case("FULL", MetricsMode::Full, "full")]
+    #[case("TrUnCaTe(016)", MetricsMode::Truncate(16), "truncate(16)")]
+    #[case(
+        "truncate(2147483647)",
+        MetricsMode::Truncate(i32::MAX),
+        "truncate(2147483647)"
+    )]
+    fn test_parse_modes(
+        #[case] input: &str,
+        #[case] expected: MetricsMode,
+        #[case] canonical: &str,
+    ) {
+        let parsed = input.parse::<MetricsMode>().unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.to_string(), canonical);
+        assert_eq!(canonical.parse::<MetricsMode>().unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case("all")]
+    #[case("truncate")]
+    #[case("truncate()")]
+    #[case("truncate(-1)")]
+    #[case("truncate(0)")]
+    #[case("truncate(x)")]
+    #[case("truncate(2147483648)")]
+    #[case(" none")]
+    fn test_parse_invalid_mode(#[case] invalid: &str) {
+        let error = invalid.parse::<MetricsMode>().unwrap_err();
+        assert!(error.to_string().contains(invalid), "{invalid}: {error}");
+    }
+
+    #[rstest]
+    #[case(None, MetricsMode::Full)]
+    #[case(Some("COUNTS"), MetricsMode::Counts)]
+    #[case(Some("truncate(42)"), MetricsMode::Truncate(42))]
+    #[case(Some("invalid"), MetricsMode::Full)]
+    fn test_typed_default_property(#[case] value: Option<&str>, #[case] expected: MetricsMode) {
+        let properties = value
+            .map(|value| HashMap::from([("write.metadata.metrics.default".into(), value.into())]))
+            .unwrap_or_default();
+        assert_eq!(
+            MetricsModes::new(&TableProperties::new(&properties), &schema())
+                .unwrap()
+                .mode(1),
+            expected
+        );
     }
 
     #[test]
-    fn test_typed_default_property() {
-        for (value, expected) in [
-            (None, MetricsMode::Full),
-            (Some("COUNTS"), MetricsMode::Counts),
-            (Some("truncate(42)"), MetricsMode::Truncate(42)),
-            (Some("invalid"), MetricsMode::Full),
-        ] {
-            let properties = value
-                .map(|value| {
-                    HashMap::from([("write.metadata.metrics.default".into(), value.into())])
-                })
-                .unwrap_or_default();
-            assert_eq!(
-                TableProperties::new(&properties)
-                    .metrics_mode_properties()
-                    .unwrap()
-                    .0,
-                expected
-            );
-        }
+    fn test_parse_metrics_mode_config() {
+        let properties = HashMap::from([
+            ("write.metadata.metrics.default".into(), "invalid".into()),
+            ("write.metadata.metrics.column.id".into(), "counts".into()),
+            (
+                "write.metadata.metrics.column.missing".into(),
+                "none".into(),
+            ),
+            (
+                "write.metadata.metrics.column.data".into(),
+                "invalid".into(),
+            ),
+            ("other".into(), "full".into()),
+        ]);
+        assert_eq!(
+            parse_metrics_mode_config(
+                &properties,
+                TableProperties::PROPERTY_METRICS_DEFAULT,
+                &[TableProperties::PROPERTY_METRICS_COLUMN_PREFIX],
+                MetricsModeConfig::default(),
+            )
+            .unwrap(),
+            MetricsModeConfig {
+                default_mode: MetricsMode::Full,
+                column_modes: HashMap::from([
+                    ("id".into(), MetricsMode::Counts),
+                    ("missing".into(), MetricsMode::None),
+                ]),
+            }
+        );
+    }
+
+    #[test]
+    fn test_column_override_without_default() {
+        let modes = modes(&[("write.metadata.metrics.column.id", "none")]);
+        assert_eq!(modes.mode(1), MetricsMode::None);
+        assert_eq!(modes.mode(2), MetricsMode::Full);
     }
 
     #[test]
