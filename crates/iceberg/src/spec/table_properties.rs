@@ -22,8 +22,8 @@ use iceberg_property_macro::properties_view;
 use crate::compression::CompressionCodec;
 use crate::encryption::AesKeySize;
 use crate::error::{Result, invalid_data};
+use crate::spec::NameMapping;
 use crate::spec::metrics_mode::{MetricsModeConfig, parse_metrics_mode_config};
-use crate::spec::{MetricsModes, NameMapping, Schema};
 use crate::util::location::strip_trailing_slash;
 
 fn parse_location_property(path: &str) -> Result<String> {
@@ -339,11 +339,13 @@ pub struct TableProperties {
         getter
     )]
     metadata_delete_after_commit_enabled: bool,
+    /// The default and per-column metrics modes.
     #[property(
         key = Self::PROPERTY_METRICS_DEFAULT,
         additional_keys = [Self::PROPERTY_METRICS_COLUMN_PREFIX],
         default = MetricsModeConfig::default(),
-        parse_properties_with = parse_metrics_mode_config
+        parse_properties_with = parse_metrics_mode_config,
+        getter
     )]
     metrics_modes: MetricsModeConfig,
     /// The table's default name mapping, used to assign field ids when reading data files
@@ -355,13 +357,6 @@ pub struct TableProperties {
     )]
     default_name_mapping: Option<NameMapping>,
 }
-}
-
-impl MetricsModes {
-    /// Resolves the configured column names against the schema.
-    pub(crate) fn new(table_props: &TableProperties<'_>, schema: &Schema) -> Result<Self> {
-        Ok(Self::from_config(table_props.metrics_modes()?, schema))
-    }
 }
 
 impl TableProperties<'_> {

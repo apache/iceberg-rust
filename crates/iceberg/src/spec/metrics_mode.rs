@@ -25,7 +25,7 @@ use crate::error::invalid_data;
 use crate::metadata_columns::{
     RESERVED_FIELD_ID_DELETE_FILE_PATH, RESERVED_FIELD_ID_DELETE_FILE_POS,
 };
-use crate::spec::Schema;
+use crate::spec::{Schema, TableProperties};
 use crate::{Error, Result};
 
 /// How much column metrics a data file records for a column, like Java's `MetricsModes`.
@@ -82,8 +82,9 @@ fn parse_or_warn(value: &str, what: &str) -> Option<MetricsMode> {
     mode
 }
 
+/// The metrics modes set by the `write.metadata.metrics.*` table properties.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct MetricsModeConfig {
+pub struct MetricsModeConfig {
     default_mode: MetricsMode,
     column_modes: HashMap<String, MetricsMode>,
 }
@@ -162,7 +163,12 @@ impl MetricsModes {
         }
     }
 
-    pub(super) fn from_config(config: MetricsModeConfig, schema: &Schema) -> Self {
+    /// Resolves the configured column names against the schema.
+    pub(crate) fn new(table_props: &TableProperties<'_>, schema: &Schema) -> Result<Self> {
+        Ok(Self::from_config(table_props.metrics_modes()?, schema))
+    }
+
+    fn from_config(config: MetricsModeConfig, schema: &Schema) -> Self {
         let column_modes = config
             .column_modes
             .into_iter()
@@ -190,7 +196,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::spec::{NestedField, PrimitiveType, TableProperties, Type};
+    use crate::spec::{NestedField, PrimitiveType, Type};
 
     fn schema() -> Schema {
         Schema::builder()
@@ -264,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_metrics_mode_config() {
+    fn test_metrics_modes_property() {
         let properties = HashMap::from([
             ("write.metadata.metrics.default".into(), "invalid".into()),
             ("write.metadata.metrics.column.id".into(), "counts".into()),
@@ -279,13 +285,7 @@ mod tests {
             ("other".into(), "full".into()),
         ]);
         assert_eq!(
-            parse_metrics_mode_config(
-                &properties,
-                TableProperties::PROPERTY_METRICS_DEFAULT,
-                &[TableProperties::PROPERTY_METRICS_COLUMN_PREFIX],
-                MetricsModeConfig::default(),
-            )
-            .unwrap(),
+            TableProperties::new(&properties).metrics_modes().unwrap(),
             MetricsModeConfig {
                 default_mode: MetricsMode::Full,
                 column_modes: HashMap::from([
