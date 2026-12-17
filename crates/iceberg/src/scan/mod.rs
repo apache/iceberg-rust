@@ -287,7 +287,8 @@ impl<'a> TableScanBuilder<'a> {
     /// written with.
     ///
     /// The last call to this or [`Self::as_of_time`] takes precedence.
-    /// If neither is set, the scan reads the current snapshot with the table's
+    /// [`Self::build`] returns an error if [`Self::use_ref`] is also set.
+    /// If none of these is set, the scan reads the current snapshot with the table's
     /// current schema.
     pub fn snapshot_id(mut self, snapshot_id: i64) -> Self {
         self.snapshot_selection = Some(SnapshotSelection::SnapshotId(snapshot_id));
@@ -298,6 +299,7 @@ impl<'a> TableScanBuilder<'a> {
     ///
     /// Uses the table's main history, and projects the schema the selected snapshot
     /// was written with. The last call to this or [`Self::snapshot_id`] takes precedence.
+    /// [`Self::build`] returns an error if [`Self::use_ref`] is also set.
     ///
     /// ```
     /// # use iceberg::TableIdent;
