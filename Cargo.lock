@@ -2903,6 +2903,7 @@ name = "iceberg-catalog-rest"
 version = "0.10.1"
 dependencies = [
  "async-trait",
+ "aws-config",
  "aws-credential-types",
  "aws-sigv4",
  "base64 0.22.1",
