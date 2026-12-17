@@ -23,6 +23,7 @@ use crate::spec::{
     SnapshotReference, SnapshotRetention, Struct,
 };
 use crate::table::Table;
+use crate::transaction::snapshot::SnapshotTarget;
 use crate::transaction::snapshot::simple::{AppendIntent, SimpleSnapshotProducer};
 use crate::transaction::{ActionCommit, Transaction, TransactionAction};
 
@@ -55,6 +56,7 @@ pub(crate) async fn append_to(table: &Table, data_files: Vec<DataFile>) -> Table
         commit_uuid: None,
         snapshot_properties: HashMap::new(),
         data_files,
+        target: SnapshotTarget::default(),
     });
     let updates = producer.apply(table).await.unwrap().take_updates();
     Transaction::update_table_metadata(table.clone(), &updates).unwrap()

@@ -25,8 +25,9 @@ use uuid::Uuid;
 
 use super::manifest_filter::ManifestFilterManager;
 use super::{
-    AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
-    manifest_list_path, validate_partition_value, write_added_manifest, write_snapshot_commit,
+    AddedManifests, AttemptContext, SnapshotCommitInput, SnapshotTarget, current_manifests,
+    generate_snapshot_id, manifest_list_path, validate_partition_value, write_added_manifest,
+    write_snapshot_commit,
 };
 use crate::error::{Result, invalid_data};
 use crate::spec::{
@@ -179,7 +180,8 @@ impl MergingSnapshotProducer {
             owned_artifacts: &mut self.owned_artifacts,
         };
 
-        let manifests = current_manifests(table).await?;
+        let target = SnapshotTarget::default();
+        let manifests = current_manifests(table, &target).await?;
 
         // Removals first: filtering only touches the current snapshot's
         // manifests, never the ones this producer adds.
@@ -225,6 +227,7 @@ impl MergingSnapshotProducer {
             removed_delete_files: &removed_delete_files,
             manifests,
             truncate_full_table: self.intent.truncate_full_table(),
+            target: &target,
         })
         .await
     }
@@ -671,6 +674,7 @@ mod tests {
     /// rewrite made under the previous sequence number.
     #[tokio::test]
     async fn test_rewrite_is_not_reused_when_source_manifest_sequence_number_changes() {
+        use super::super::SnapshotTarget;
         use super::super::simple::{AppendIntent, SimpleSnapshotProducer};
         use crate::test_utils::with_snapshot;
 
@@ -684,6 +688,7 @@ mod tests {
                 data_file(&s0, "test/x.parquet", 1),
                 data_file(&s0, "test/y.parquet", 1),
             ],
+            target: SnapshotTarget::default(),
         });
         let mut b_intent = intent(Operation::Delete);
         b_intent.removed_data_files = vec![data_file(&s0, "test/x.parquet", 1)];
