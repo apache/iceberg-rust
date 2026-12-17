@@ -185,6 +185,36 @@ pub struct DataFile {
     /// The length of a referenced content stored in the file; required if `content_offset` is present
     #[builder(default)]
     pub(crate) content_size_in_bytes: Option<i64>,
+    /// The metric maps that this file has no value for: those that the manifest entry it was
+    /// read from lacks, and those that [`DataFileBuilder`] was not given, which Java's
+    /// `DataFiles.Builder` also leaves null. They are written as absent, not as empty maps.
+    /// This field is not included in spec.
+    #[builder(default = "self.unset_metric_maps()", setter(skip))]
+    pub(crate) absent_metrics: AbsentMetrics,
+}
+
+impl DataFileBuilder {
+    fn unset_metric_maps(&self) -> AbsentMetrics {
+        AbsentMetrics {
+            column_sizes: self.column_sizes.is_none(),
+            value_counts: self.value_counts.is_none(),
+            null_value_counts: self.null_value_counts.is_none(),
+            nan_value_counts: self.nan_value_counts.is_none(),
+            lower_bounds: self.lower_bounds.is_none(),
+            upper_bounds: self.upper_bounds.is_none(),
+        }
+    }
+}
+
+/// The metric maps of a [`DataFile`] that are absent. Each reads as an empty map.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AbsentMetrics {
+    pub(crate) column_sizes: bool,
+    pub(crate) value_counts: bool,
+    pub(crate) null_value_counts: bool,
+    pub(crate) nan_value_counts: bool,
+    pub(crate) lower_bounds: bool,
+    pub(crate) upper_bounds: bool,
 }
 
 fn promote_partition_value(
