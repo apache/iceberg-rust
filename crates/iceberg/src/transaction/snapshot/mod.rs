@@ -321,11 +321,7 @@ pub(crate) async fn validate_files_not_live(table: &Table, data_files: &[DataFil
     let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
     let runtime = table.runtime();
     let manifest_reader = Arc::new(table.manifest_reader());
-    let total_bytes = manifest_list
-        .entries()
-        .iter()
-        .map(|entry| u64::try_from(entry.manifest_length).unwrap_or(0))
-        .sum();
+    let total_bytes = crate::spec::manifests_length(manifest_list.entries());
 
     let new_files_ref = &new_files;
     let referenced_files: Vec<String> = manifest_list

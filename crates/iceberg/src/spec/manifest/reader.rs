@@ -40,8 +40,8 @@ pub struct ManifestReader {
     /// the parts of a large one, decode in parallel instead of on the calling task.
     runtime: Runtime,
     object_cache: Arc<ObjectCache>,
-    /// The most parse tasks this reader runs at once, though each manifest always
-    /// gets one.
+    /// A manifest takes tasks beyond its one to parse in parts only while fewer than
+    /// this many are running.
     max_parse_tasks: usize,
     /// Parse tasks held by the manifests this reader is parsing now.
     parse_tasks: AtomicUsize,
@@ -60,8 +60,8 @@ impl ManifestReader {
         }
     }
 
-    /// Limits the parse tasks this reader runs at once to `tasks`, beyond one for
-    /// each manifest it is reading.
+    /// Splits a manifest into parts only while fewer than `tasks` parse tasks are
+    /// running. Each manifest still gets one task.
     pub(crate) fn with_max_parse_tasks(mut self, tasks: usize) -> Self {
         self.max_parse_tasks = tasks;
         self
@@ -196,6 +196,14 @@ impl ManifestReader {
     }
 }
 
+/// The total length of `manifests`, as [`ManifestReader::read_among`] takes it.
+pub(crate) fn manifests_length<'a>(manifests: impl IntoIterator<Item = &'a ManifestFile>) -> u64 {
+    manifests
+        .into_iter()
+        .map(|m| u64::try_from(m.manifest_length).unwrap_or(0))
+        .fold(0, u64::saturating_add)
+}
+
 /// Minimum bytes per part when parsing a manifest in parallel.
 ///
 /// Each part parses the manifest's header again, about 0.3 ms for a 150-column
@@ -277,15 +285,16 @@ async fn parse(
             .map_err(named)?
             .into_iter()
             .collect();
-        if let Some(manifest) = parsed.and_then(|parts| {
-            parts
-                .into_iter()
-                .reduce(|(metadata, mut entries), (_, more)| {
-                    entries.extend(more);
-                    (metadata, entries)
-                })
-        }) {
-            return Ok(manifest);
+        if let Some(parts) = parsed {
+            let mut entries = Vec::with_capacity(parts.iter().map(|(_, e)| e.len()).sum());
+            let mut metadata = None;
+            for (part_metadata, part_entries) in parts {
+                metadata.get_or_insert(part_metadata);
+                entries.extend(part_entries);
+            }
+            if let Some(metadata) = metadata {
+                return Ok((metadata, entries));
+            }
         }
     }
     let path = path.to_string();
@@ -614,6 +623,13 @@ mod tests {
                 "{len} bytes, {tasks} tasks, {together}x read together"
             );
         }
+    }
+
+    #[test]
+    fn test_manifests_length_saturates() {
+        let mut corrupt = manifest_file(ManifestContentType::Data, None);
+        corrupt.manifest_length = i64::MAX;
+        assert_eq!(manifests_length([&corrupt, &corrupt, &corrupt]), u64::MAX);
     }
 
     #[test]

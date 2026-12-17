@@ -397,10 +397,8 @@ impl PlanContext {
             filtered_mfcs.push(mfc);
         }
 
-        let scan_bytes = filtered_mfcs
-            .iter()
-            .map(|mfc| u64::try_from(mfc.manifest_file.manifest_length).unwrap_or(0))
-            .sum();
+        let scan_bytes =
+            crate::spec::manifests_length(filtered_mfcs.iter().map(|mfc| &mfc.manifest_file));
         Ok(Box::new(filtered_mfcs.into_iter().map(move |mut mfc| {
             mfc.scan_bytes = scan_bytes;
             Ok(mfc)

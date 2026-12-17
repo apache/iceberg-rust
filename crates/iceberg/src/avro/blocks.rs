@@ -47,7 +47,7 @@ pub(crate) fn split(bs: &[u8], parts: usize) -> Option<Vec<Part>> {
         return None;
     }
     let per_part = (bs.len() - header).div_ceil(parts);
-    let mut out = Vec::with_capacity(parts);
+    let mut out = Vec::with_capacity(parts.min(blocks.len()));
     let (mut start, mut objects) = (header, 0u64);
     for (i, block) in blocks.iter().enumerate() {
         objects = objects.checked_add(block.objects)?;
