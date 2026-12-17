@@ -22,7 +22,7 @@
 
 **Status:** Draft  
 **Target:** Apache Iceberg Rust (`iceberg-rust`)  
-**Tracking issue:** [#3262](https://github.com/apache/iceberg-rust/issues/3262)
+**Tracking issue:** [#3936](https://github.com/apache/iceberg-rust/issues/3936)
 
 ## 1. Motivation and Scope
 
@@ -83,15 +83,16 @@ The results below time `plan_files` on format v2 tables written by fast appends
 and read from local disk. Each data file has statistics for all 12 columns, and
 the table has an identity partition with 16 values. A cold plan runs with the
 table's cache disabled. A warm plan reuses a table whose cache, at the default
-32 MiB, an earlier plan filled. Speedup is the serde time divided by the Arrow
-time, so above 1.00x is faster. One build uses `arrow-avro` 60.2. The other uses
-arrow-rs `main` at 6b68d17 with prototypes for parsing the writer schema in one
-pass ([apache/arrow-rs#12722](https://github.com/apache/arrow-rs/issues/12722))
-and sizing buffers to the rows decoded
+32 MiB, an earlier plan filled. Each speedup divides a build's serde time by its
+own Arrow time, so above 1.00x is faster. One build uses `arrow-avro` 60.2. The
+other uses arrow-rs `main` at 6b68d17 with prototypes for parsing the writer
+schema in one pass
+([apache/arrow-rs#12722](https://github.com/apache/arrow-rs/issues/12722)) and
+sizing buffers to the rows decoded
 ([apache/arrow-rs#12723](https://github.com/apache/arrow-rs/issues/12723)). The
-serde times come from the 60.2 build, and the other build's serde times were
-within 4%. The runs are local, on an Apple M5 Max with thin LTO, so they show
-direction, not what server CPUs will see.
+serde columns show the 60.2 build's times. The prototypes build's serde times
+were within 4% of them. The runs are local, on an Apple M5 Max with thin LTO, so
+they show direction, not what server CPUs will see.
 
 | Table | Filter | Serde cold | Arrow cold, 60.2 | Arrow cold, prototypes | Serde warm | Arrow warm, 60.2 | Arrow warm, prototypes |
 |---|---|--:|--:|--:|--:|--:|--:|
@@ -107,12 +108,12 @@ Arrow path avoids. `apache-avro` validates every field name of each header
 schema through a shared `regex-lite` pattern behind one mutex, so the parallel
 parsing from [#3670](https://github.com/apache/iceberg-rust/issues/3670)
 contends on it. On 1,000 one-entry manifests without a filter, replacing that
-validator took serde planning from 37.2 ms to 16.5 ms in an earlier run. The
-serde reader also decodes every column's bounds for every entry, where the Arrow
-path converts each live entry with only the bounds the filter references, so
-filtered scans of large manifests gain the most. The decode measurements are in
+validator took serde planning from 37.2 ms to 16.5 ms in an earlier run, as
 [this
-comment](https://github.com/apache/iceberg-rust/issues/3936#issuecomment-7753568833).
+comment](https://github.com/apache/iceberg-rust/issues/3936#issuecomment-7753568833)
+shows. The serde reader also decodes every column's bounds for every entry,
+where the Arrow path converts each live entry with only the bounds the filter
+references. Filtered scans of large manifests gain the most.
 
 Warm planning on 60.2 shows the memory cost covered in section 3.4. With the
 prototypes, warm planning matches or beats the serde path except on small
@@ -120,13 +121,11 @@ manifests that no filter prunes, where it is about 0.5 ms slower per 1,000
 manifests. The serde path serves its cached structs as they are. The Arrow path
 runs each manifest's selection as a task, converts each live row to a
 `ManifestEntry` before evaluating it, and only then drops the rows that fail the
-metrics filter. Stage timings of an earlier build put the remaining difference
-in the stage that fetches and selects each manifest. Two changes reduce it: the
-metrics mask ([#3722](https://github.com/apache/iceberg-rust/issues/3722)) drops
-rows before conversion, and building `FileScanTask`s from rows (layer 5) removes
-the conversion for the rows that pass. Both paths are also limited by planning's
-per-manifest and per-entry task handoffs, which cost about 2 us per manifest in
-one task in an instrumented run, whichever reader is used.
+metrics filter. Two planned changes target that work, though neither has been
+measured: the metrics mask
+([#3722](https://github.com/apache/iceberg-rust/issues/3722)) drops rows before
+conversion, and building `FileScanTask`s from rows (layer 5) removes the
+conversion for the rows that pass.
 
 The serde path's cache weighs each struct by its stack size only
 ([#1720](https://github.com/apache/iceberg-rust/issues/1720)), so its warm
@@ -146,21 +145,24 @@ counts the batches' Arrow memory.
 2. **One Avro reader that restores Iceberg field IDs.** It parses the container
    header, selects blocks for a split, restores field IDs and logical types from
    `avro.schema`, converts array-backed maps, and projects to an Iceberg schema.
-   Today `ProjectingReader` in `arrow/manifest.rs` restores field IDs and
-   projects for manifests, and the File Format API RFC's `AvroFormatModel` needs
-   the same thing for data files. Splitting at block boundaries would give large
-   manifests the parallel decoding that
-   [#3939](https://github.com/apache/iceberg-rust/issues/3939) proposes for the
-   serde reader. Splits can decode in parallel, but first row ID inheritance is
-   a running sum over the manifest, so it runs over the decoded batches in file
-   order.
+   For data files without field IDs, the File Format API RFC's reader also
+   applies a name mapping or positional fallback, so the shared reader carries
+   those too. Manifests always have field IDs. Today `ProjectingReader` in
+   `arrow/manifest.rs` restores field IDs and projects for manifests, and the
+   File Format API RFC's `AvroFormatModel` needs the same thing for data files.
+   Splitting at block boundaries would give large manifests the parallel
+   decoding that [#3939](https://github.com/apache/iceberg-rust/issues/3939)
+   proposes for the serde reader. Splits can decode in parallel, but first row
+   ID inheritance is a running sum over the manifest, so it runs over the
+   decoded batches in file order.
 3. **Manifests as files.** Reading a manifest is reading a file with a
    projection: the `manifest_entry` schema with the partition type, or the
    `manifest_file` schema. The existing inheritance step then fills snapshot
    IDs, sequence numbers, and first row IDs from the `ManifestFile`. Readers
    return batches with their schema, the shape of the File Format API RFC's
-   `FileReader`, so v4 Parquet manifests can plug in below the layers that
-   follow.
+   `FileReader`, so a v4 Parquet manifest reads through the same interface. The
+   layers above still find statistics columns by name, so they would need to
+   read v4's typed `content_stats` as well.
 4. **Pruning over batches.** `ManifestFilter`
    ([#3724](https://github.com/apache/iceberg-rust/issues/3724)) masks the
    manifest list. A partition mask
@@ -191,6 +193,9 @@ counts the batches' Arrow memory.
   one context per surviving entry between tasks.
 - The manifest list's surviving rows are converted to `ManifestFile` structs on
   every plan.
+- A manifest that misses the cache is looked up, decoded, and inserted in
+  separate steps, so concurrent plans that miss the same manifest each decode
+  it. The struct cache coalesces those misses today, and the design keeps that.
 - The reader is the existing `ProjectingReader`. Sharing it with the File Format
   API RFC is not done.
 
@@ -204,7 +209,14 @@ and ignore its `version` argument. A list without the header reads as v1. The
 Arrow reader matches fields by ID, so the shims resolve
 [#3650](https://github.com/apache/iceberg-rust/issues/3650), and the fix in
 [#3872](https://github.com/apache/iceberg-rust/issues/3872) for v1 lists written
-with other field names is no longer needed.
+with other field names matters only while the serde readers remain. Partition
+fields written without field IDs read as null, as Java reads them, where the
+serde reader matches them by name
+([#3566](https://github.com/apache/iceberg-rust/pull/3566)).
+
+Once the serde readers are gone, `ManifestReader::read` converts the cached
+batches to structs with every statistic on each call, because transactions need
+the whole entry. That cost is part of what step 5 of the adoption plan measures.
 
 The pull requests that flip the default and that remove the serde readers are
 marked as breaking changes, with `!` in their titles, so the changelog lists
@@ -223,13 +235,19 @@ for the serde path warm.
 Batches cost more memory than the file they come from. With `arrow-avro` 60.2, a
 one-entry manifest of about 4 KB decodes into about 180 KB of batches, because
 the decoder sizes its buffers for 1,024 rows. The default 32 MiB cache then
-holds about 186 of the 1,000 manifests in the warm benchmark, which is why warm
-planning on 60.2 takes 21 ms. Sizing buffers to the rows decoded
+holds about 186 of the 1,000 manifests in the warm benchmark, so most warm plans
+miss. Those plans took 21 ms, longer than a cold plan at 10.9 ms. The extra cost
+of missing a full cache hasn't been investigated. Sizing buffers to the rows
+decoded
 ([apache/arrow-rs#12723](https://github.com/apache/arrow-rs/issues/12723))
 brings a one-entry manifest to about 7.6 KB, and all 1,000 fit. A manifest of
-1,000 entries decodes into about 1.4 MB on either build. Copying a batch with
-`take` before caching also brings it to about 7 KB on 60.2, at a cost that
-hasn't been measured.
+1,000 entries decodes into about 1.4 MB on either build, so more than about 23
+of them overflow the default cache. These sizes come from the benchmark's batch
+memory report. Copying a batch with `take` before caching also brings it to
+about 7 KB on 60.2. Its cost on a cold plan hasn't been measured, so it is an
+alternative to waiting for
+[apache/arrow-rs#12723](https://github.com/apache/arrow-rs/issues/12723) only
+once it is.
 
 Reusing parsed schemas and decoders across manifests with the same header
 ([apache/arrow-rs#12724](https://github.com/apache/arrow-rs/issues/12724)) would
@@ -261,11 +279,8 @@ the 59.3.3 release
 listed the two fixes it was cut for. Until a fix ships, iceberg-rust works
 around the bug in its own Avro reader, as `ProjectingReader` already does for
 field IDs, array-backed maps, and timestamp time zones. As an example of the
-turnaround, the writer bug
-[apache/arrow-rs#12728](https://github.com/apache/arrow-rs/issues/12728) was
-filed on 2026-12-16 and its fix
-([apache/arrow-rs#12733](https://github.com/apache/arrow-rs/pull/12733)) merged
-on 2026-12-17.
+turnaround, the 59.3.3 release issue was opened on 2026-11-10 and the release
+was tagged on 2026-11-13.
 
 ## 4. API Changes
 
@@ -278,11 +293,12 @@ impl TableScanBuilder<'_> {
 }
 ```
 
-Removing it with the serde readers is a breaking change, so it is deprecated for
-a release first. `ManifestReader::read`, `ManifestListReader::load`,
-`read_manifest_entries`, and `read_manifest_list` keep their signatures. The
-batch cache and the conversion module are crate-internal. The conversion module
-is the part that callers inside the crate use:
+Removing it with the serde readers is a breaking change, so it is deprecated in
+the release that flips the default and removed in the next.
+`ManifestReader::read`, `ManifestListReader::load`, `read_manifest_entries`, and
+`read_manifest_list` keep their signatures. The batch cache and the conversion
+module are crate-internal. The conversion module is the part that callers inside
+the crate use:
 
 ```rust
 /// The fields whose bounds a conversion decodes.
@@ -318,12 +334,12 @@ pub(crate) fn manifest_files(
 
 The File Format API RFC
 ([#3958](https://github.com/apache/iceberg-rust/issues/3958)) keeps format
-integrations out of the core crate and lists manifest encoding as a non-goal.
-Planning runs in the core crate, which already depends on `arrow-avro` for the
-manifest readers. This RFC proposes that the Avro reader of layer 2 live in the
-core crate, with `AvroFormatModel` wrapping it, so the two RFCs share one
-implementation. The core crate still doesn't depend on the integration crate.
-@blackmwk [plans a separate
+integrations out of the core crate and lists "Changing the encoding of
+manifests" as a non-goal. Planning runs in the core crate, which already depends
+on `arrow-avro` for the manifest readers. This RFC proposes that the Avro reader
+of layer 2 live in the core crate, with `AvroFormatModel` wrapping it, so the
+two RFCs share one implementation. The core crate still doesn't depend on the
+integration crate. @blackmwk [plans a separate
 RFC](https://github.com/apache/iceberg-rust/pull/3958#discussion_r4958586911)
 for `iceberg-core` and `iceberg-api` crates. The shared reader would move with
 the rest of the core crate's format code under that RFC.
@@ -400,25 +416,30 @@ become objects.
    [#3720](https://github.com/apache/iceberg-rust/issues/3720),
    [#3721](https://github.com/apache/iceberg-rust/issues/3721), and
    [#3722](https://github.com/apache/iceberg-rust/issues/3722).
-3. The conversion module, the shims, and tests that compare both readers.
+3. The conversion module, the shims, and tests that read the same files through
+   both readers: repeated named-type definitions, Java's sanitized partition
+   names, partition fields without field IDs, and partition type promotion.
 4. Planning over cached batches behind `with_arrow_manifests`, off by default.
-5. Cold and warm measurements on server CPUs.
-6. The default flips and the serde readers are removed. This step weighs the
-   warm regression that step 5 measures on small manifests that no filter prunes
-   against the cost of keeping a second decoder, and it waits for two fixes in
-   `arrow-avro`: buffers sized to the rows decoded
-   ([apache/arrow-rs#12723](https://github.com/apache/arrow-rs/issues/12723)),
-   without which warm planning of small manifests is many times slower, and the
-   reader hang on trailing block bytes
+5. Cold and warm measurements on server CPUs, including tables whose manifests
+   overflow the default cache and the cost of `ManifestReader::read` for
+   transactions. The results decide whether the default cache size changes.
+6. The default flips, and `with_arrow_manifests` is deprecated. This step weighs
+   the warm regression that step 5 measures on small manifests that no filter
+   prunes against the cost of keeping a second decoder. It waits for two fixes
+   in `arrow-avro`: buffers sized to the rows decoded
+   ([apache/arrow-rs#12723](https://github.com/apache/arrow-rs/issues/12723)) or
+   a measured copy before caching, without which warm planning of small
+   manifests is many times slower, and the reader hang on trailing block bytes
    ([apache/arrow-rs#12492](https://github.com/apache/arrow-rs/issues/12492)),
    without which a malformed manifest makes planning loop forever where the
    serde reader returns an error.
-7. The splitting from
+7. A release later, the serde readers and `with_arrow_manifests` are removed.
+8. The splitting from
    [#3939](https://github.com/apache/iceberg-rust/issues/3939) in the shared
    Avro reader.
 
 Each step gets an issue under
-[#3262](https://github.com/apache/iceberg-rust/issues/3262) once this RFC is
+[#3936](https://github.com/apache/iceberg-rust/issues/3936) once this RFC is
 accepted.
 
 ## 9. Open Questions
@@ -430,8 +451,7 @@ accepted.
   them yet.
 - Are the shims' behavior changes acceptable, or do callers need the serde
   behavior for some release?
-- Is a warm regression of about 0.5 ms per 1,000 unpruned small manifests,
-  before the follow-ups in section 2, acceptable in exchange for removing the
-  serde path?
+- Is a warm regression of about 0.5 ms per 1,000 unpruned small manifests
+  acceptable in exchange for removing the serde path?
 - Where should the server-CPU measurements run, given that iceberg-rust has no
   benchmark runner?
