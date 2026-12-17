@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(first.snapshot_id(), second.snapshot_id());
         assert_ne!(first.manifest_list(), second.manifest_list());
 
-        let paths = |list: crate::spec::ManifestList| {
+        let paths = |list: std::sync::Arc<crate::spec::ManifestList>| {
             let mut p: Vec<_> = list
                 .entries()
                 .iter()
@@ -559,7 +559,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let rebased = base.with_metadata(std::sync::Arc::new(metadata));
+        let rebased = base.into_builder().metadata(metadata).build().unwrap();
         let err = producer
             .apply(&rebased)
             .await
@@ -649,7 +649,11 @@ mod tests {
                 .build()
                 .unwrap()
                 .metadata;
-            s1.clone().with_metadata(std::sync::Arc::new(metadata))
+            s1.clone()
+                .into_builder()
+                .metadata(metadata)
+                .build()
+                .unwrap()
         };
 
         let err = producer
@@ -814,7 +818,12 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let evolved = table.clone().with_metadata(std::sync::Arc::new(metadata));
+        let evolved = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
         assert_ne!(
             evolved.metadata().current_schema_id(),
             table.metadata().current_schema_id()
@@ -937,7 +946,12 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let promoted = table.clone().with_metadata(std::sync::Arc::new(metadata));
+        let promoted = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
 
         let mut i = intent(Operation::Delete);
         i.removed_data_files = vec![int_file("test/a.parquet")];
@@ -1022,6 +1036,64 @@ mod tests {
             snapshot.first_row_id(),
             Some(table.metadata().next_row_id())
         );
+    }
+
+    #[tokio::test]
+    async fn test_added_data_file_with_first_row_id_fails() {
+        let table = make_v2_minimal_table();
+        let mut i = intent(Operation::Overwrite);
+        i.added_data_files = vec![DataFile {
+            first_row_id: Some(5),
+            ..data_file(&table, "test/a.parquet", 5)
+        }];
+        let err = MergingSnapshotProducer::new(i)
+            .apply(&table)
+            .await
+            .err()
+            .expect("a caller-set first_row_id on an added file must fail");
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::DataInvalid,
+                "Cannot add data file test/a.parquet with first_row_id 5: first_row_id must not be assigned for added files"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_added_file_inherits_first_row_id_on_v3() {
+        use crate::transaction::tests::make_v3_minimal_table;
+
+        let base = make_v3_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/a.parquet", 5)]).await;
+
+        let mut i = intent(Operation::Overwrite);
+        i.removed_data_files = vec![data_file(&base, "test/a.parquet", 5)];
+        i.added_data_files = vec![data_file(&base, "test/b.parquet", 5)];
+        let mut commit = MergingSnapshotProducer::new(i).apply(&table).await.unwrap();
+        let snapshot = added_snapshot(&mut commit);
+
+        let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+        let mut first_row_ids = Vec::new();
+        for manifest_file in list.entries() {
+            let manifest = table.manifest_reader().read(manifest_file).await.unwrap();
+            for entry in manifest.entries() {
+                first_row_ids.push((
+                    entry.status(),
+                    entry.file_path().to_string(),
+                    entry.data_file().first_row_id(),
+                ));
+            }
+        }
+        // a.parquet held row ids 0..5, so the snapshot's range starts at 5.
+        assert_eq!(first_row_ids, vec![
+            (
+                ManifestStatus::Deleted,
+                "test/a.parquet".to_string(),
+                Some(0)
+            ),
+            (ManifestStatus::Added, "test/b.parquet".to_string(), Some(5)),
+        ]);
     }
 
     /// Every manifest the producer writes, including rewrites, is recorded as
@@ -1330,13 +1402,18 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let upgraded = table.clone().with_metadata(std::sync::Arc::new(metadata));
+        let upgraded = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
 
         let mut second = producer.apply(&upgraded).await.unwrap();
         let second = added_snapshot(&mut second);
         assert_eq!(producer.manifest_counter, 4);
 
-        let own_paths = |list: crate::spec::ManifestList, snapshot_id: i64| {
+        let own_paths = |list: std::sync::Arc<crate::spec::ManifestList>, snapshot_id: i64| {
             let mut p: Vec<_> = list
                 .entries()
                 .iter()
