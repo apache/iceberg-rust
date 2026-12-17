@@ -28,6 +28,8 @@
 #[allow(dead_code)]
 pub(crate) mod manifest_filter;
 #[allow(dead_code)]
+pub(crate) mod manifest_merge;
+#[allow(dead_code)]
 pub(crate) mod merging;
 pub(crate) mod simple;
 

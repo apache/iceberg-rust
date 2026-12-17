@@ -135,6 +135,27 @@ pub struct TableProperties {
         getter
     )]
     commit_total_retry_timeout_ms: u64,
+    /// Whether a commit merges the manifests of its snapshot.
+    #[property(
+        key = Self::PROPERTY_MANIFEST_MERGE_ENABLED,
+        default = Self::PROPERTY_MANIFEST_MERGE_ENABLED_DEFAULT,
+        getter
+    )]
+    manifest_merge_enabled: bool,
+    /// How many manifests the bin of a commit's new manifests needs to be merged.
+    #[property(
+        key = Self::PROPERTY_MANIFEST_MIN_MERGE_COUNT,
+        default = Self::PROPERTY_MANIFEST_MIN_MERGE_COUNT_DEFAULT,
+        getter
+    )]
+    manifest_min_merge_count: usize,
+    /// The target size of a merged manifest, in bytes.
+    #[property(
+        key = Self::PROPERTY_MANIFEST_TARGET_SIZE_BYTES,
+        default = Self::PROPERTY_MANIFEST_TARGET_SIZE_BYTES_DEFAULT,
+        getter
+    )]
+    manifest_target_size_bytes: u64,
     /// The default format for files.
     #[property(
         key = Self::PROPERTY_DEFAULT_FILE_FORMAT,
@@ -431,6 +452,25 @@ impl TableProperties<'_> {
     pub const PROPERTY_COMMIT_TOTAL_RETRY_TIME_MS: &'static str = "commit.retry.total-timeout-ms";
     /// Default value for total maximum retry time (ms).
     pub const PROPERTY_COMMIT_TOTAL_RETRY_TIME_MS_DEFAULT: u64 = 30 * 60 * 1000; // 30 minutes
+
+    /// Property key for whether a commit merges the manifests of its snapshot. A fast
+    /// append never merges them.
+    pub const PROPERTY_MANIFEST_MERGE_ENABLED: &'static str = "commit.manifest-merge.enabled";
+    /// Default value for [`TableProperties::PROPERTY_MANIFEST_MERGE_ENABLED`].
+    pub const PROPERTY_MANIFEST_MERGE_ENABLED_DEFAULT: bool = true;
+
+    /// Property key for how many manifests the bin of a commit's new manifests needs to be
+    /// merged.
+    pub const PROPERTY_MANIFEST_MIN_MERGE_COUNT: &'static str =
+        "commit.manifest.min-count-to-merge";
+    /// Default value for [`TableProperties::PROPERTY_MANIFEST_MIN_MERGE_COUNT`].
+    pub const PROPERTY_MANIFEST_MIN_MERGE_COUNT_DEFAULT: usize = 100;
+
+    /// Property key for the target size of a merged manifest, in bytes.
+    pub const PROPERTY_MANIFEST_TARGET_SIZE_BYTES: &'static str =
+        "commit.manifest.target-size-bytes";
+    /// Default value for [`TableProperties::PROPERTY_MANIFEST_TARGET_SIZE_BYTES`].
+    pub const PROPERTY_MANIFEST_TARGET_SIZE_BYTES_DEFAULT: u64 = 8 * 1024 * 1024; // 8 MB
 
     /// Default file format for data files
     pub const PROPERTY_DEFAULT_FILE_FORMAT: &'static str = "write.format.default";
