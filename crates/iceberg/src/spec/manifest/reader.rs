@@ -266,15 +266,7 @@ async fn parse(
     // A `JoinError` (the parse panicked, or the cpu runtime shut down) names no
     // manifest; a parse error already does.
     let named = |err: Error| err.with_context("manifest", path);
-    let split = if parts > 1 {
-        let bytes = bytes.clone();
-        cpu.spawn(async move { crate::avro::split(&bytes, parts) })
-            .await
-            .map_err(named)?
-    } else {
-        None
-    };
-    if let Some(parts) = split {
+    if let Some(parts) = crate::avro::split(&bytes, parts) {
         let parses = parts.into_iter().map(|part| {
             let (bytes, path) = (bytes.clone(), path.to_string());
             cpu.spawn(async move { parse_part(&bytes, &part, &path) })
@@ -648,25 +640,32 @@ mod tests {
     }
 
     /// A manifest parsed in parts of its Avro blocks reads the same entries, in
-    /// order, as one parsed whole.
+    /// order, as one parsed whole, and each part parses on its own.
     #[tokio::test]
     async fn test_parse_in_parts_matches_whole_parse() {
-        let pyiceberg = format!(
-            "{}/testdata/manifests/pyiceberg-v2-data.avro",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let testdata = |name| format!("{}/testdata/manifests/{name}", env!("CARGO_MANIFEST_DIR"));
+        let pyiceberg = testdata("pyiceberg-v2-data.avro");
+        // One block, repeated so the file splits. Its header defines a named type twice.
+        let repeated = testdata("repeated-decimal-type-definitions.avro");
+        let one_block = std::fs::read(&repeated).unwrap();
+        let sync = &one_block[one_block.len() - 16..];
+        let block = &one_block[one_block.windows(16).position(|w| w == sync).unwrap() + 16..];
         let manifests = [
             (BIG_PATH, big_manifest().await),
             (
                 pyiceberg.as_str(),
                 std::fs::read(&pyiceberg).unwrap().into(),
             ),
+            (
+                repeated.as_str(),
+                [&one_block[..], block, block, block].concat().into(),
+            ),
         ];
         for (path, bytes) in manifests {
-            assert!(
-                crate::avro::split(&bytes, 4).is_some(),
-                "{path} must split for this test to parse it in parts"
-            );
+            let parts = crate::avro::split(&bytes, 4).expect(path);
+            for part in &parts {
+                assert!(parse_part(&bytes, part, path).is_some(), "{path}");
+            }
             let parsed = parse(test_runtime().cpu(), bytes.clone(), path, 4)
                 .await
                 .unwrap();
@@ -712,35 +711,6 @@ mod tests {
         assert!(parse_part(&bytes, &part, BIG_PATH).is_some());
         part.objects += 1;
         assert!(parse_part(&bytes, &part, BIG_PATH).is_none());
-    }
-
-    /// Each part of a manifest whose header defines a named type more than once
-    /// parses on its own.
-    #[tokio::test]
-    async fn test_parse_parts_with_repeated_named_types() {
-        let path = format!(
-            "{}/testdata/manifests/repeated-decimal-type-definitions.avro",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let one_block = std::fs::read(&path).unwrap();
-        // The file is its header and one block, each ending with the sync marker.
-        let sync = &one_block[one_block.len() - 16..];
-        let header = one_block.windows(16).position(|w| w == sync).unwrap() + 16;
-        let block = &one_block[header..];
-        let bytes = [&one_block[..], block, block, block].concat();
-
-        let parts = crate::avro::split(&bytes, 2).unwrap();
-        for part in &parts {
-            assert!(parse_part(&bytes, part, &path).is_some());
-        }
-        let parsed = parse(test_runtime().cpu(), bytes.clone().into(), &path, 2)
-            .await
-            .unwrap();
-        assert_eq!(parsed.1.len(), 4);
-        assert_eq!(
-            parsed,
-            Manifest::try_from_avro_bytes(&bytes, Some(&path)).unwrap()
-        );
     }
 
     fn test_schema() -> Arc<Schema> {
