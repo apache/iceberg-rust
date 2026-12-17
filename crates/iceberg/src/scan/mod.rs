@@ -1344,7 +1344,7 @@ mod tests {
                 SnapshotRetention::branch(None, None, None),
             ),
         );
-        table.with_metadata(Arc::new(metadata)).unwrap()
+        table.into_builder().metadata(metadata).build().unwrap()
     }
 
     fn scanned_snapshot_and_schema(scan: &TableScan) -> (i64, SchemaRef) {
