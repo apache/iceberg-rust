@@ -35,7 +35,7 @@ use crate::spec::datatypes::{
     ListType, MapType, NestedField, PrimitiveType, StructType, Type, VariantType,
 };
 use crate::spec::values::datum::{INT_MAX, INT_MIN, LONG_MAX, LONG_MIN};
-use crate::spec::values::{Datum, Literal, Map, PrimitiveLiteral, RawLiteral, Struct};
+use crate::spec::values::{Datum, Decimal, Literal, Map, PrimitiveLiteral, RawLiteral, Struct};
 
 fn check_json_serde(json: &str, expected_literal: Literal, expected_type: &Type) {
     let raw_json_value = serde_json::from_str::<JsonValue>(json).unwrap();
@@ -99,8 +99,9 @@ fn check_convert_with_avro(expected_literal: Literal, expected_type: &Type) {
     let encoded = writer.into_inner().unwrap();
 
     let reader = apache_avro::Reader::new(&*encoded).unwrap();
-    for record in reader {
-        let result = apache_avro::from_value::<RawLiteral>(&record.unwrap()).unwrap();
+    for maybe_record in reader {
+        let record = maybe_record.unwrap();
+        let result = apache_avro::from_value::<RawLiteral>(&record).unwrap();
         let desered_literal = result.try_into(&struct_type).unwrap().unwrap();
         assert_eq!(desered_literal, struct_literal);
     }
@@ -723,20 +724,54 @@ fn check_raw_literal_bytes_serde_via_avro(
     expected_literal: Literal,
     expected_type: &Type,
 ) {
-    use apache_avro::types::Value;
-
     // Create an Avro bytes value and deserialize it through the RawLiteral path
     let avro_value = Value::Bytes(input_bytes);
-    let raw_literal: RawLiteral = apache_avro::from_value(&avro_value).unwrap();
+    check_raw_literal_serde_via_avro(avro_value, expected_literal, expected_type);
+}
+
+fn check_raw_literal_bytes_error_via_avro(input_bytes: Vec<u8>, expected_type: &Type) {
+    let avro_value = Value::Bytes(input_bytes);
+    check_raw_literal_error_via_avro(avro_value, expected_type);
+}
+
+fn check_raw_literal_string_serde_via_avro(
+    input: &str,
+    expected_literal: Literal,
+    expected_type: &Type,
+) {
+    let avro_value = Value::String(input.to_string());
+    check_raw_literal_serde_via_avro(avro_value, expected_literal, expected_type);
+}
+
+fn check_raw_literal_string_error_via_avro(input: &str, expected_type: &Type) {
+    let avro_value = Value::String(input.to_string());
+    check_raw_literal_error_via_avro(avro_value, expected_type);
+}
+
+fn check_raw_literal_serde_via_avro(input: Value, expected_literal: Literal, expected_type: &Type) {
+    let raw_literal: RawLiteral = apache_avro::from_value(&input).unwrap();
     let result = raw_literal.try_into(expected_type).unwrap();
     assert_eq!(result, Some(expected_literal));
 }
 
-fn check_raw_literal_bytes_error_via_avro(input_bytes: Vec<u8>, expected_type: &Type) {
-    use apache_avro::types::Value;
+fn check_raw_literal_error_via_avro(input: Value, expected_type: &Type) {
+    let raw_literal: RawLiteral = apache_avro::from_value(&input).unwrap();
+    let result = raw_literal.try_into(expected_type);
+    assert!(result.is_err(), "Expected error but got: {result:?}");
+}
 
-    let avro_value = Value::Bytes(input_bytes);
-    let raw_literal: RawLiteral = apache_avro::from_value(&avro_value).unwrap();
+fn check_raw_literal_serde_via_json(
+    input: JsonValue,
+    expected_literal: Literal,
+    expected_type: &Type,
+) {
+    let raw_literal: RawLiteral = serde_json::from_value(input).unwrap();
+    let result = raw_literal.try_into(expected_type).unwrap();
+    assert_eq!(result, Some(expected_literal));
+}
+
+fn check_raw_literal_error_via_json(input: JsonValue, expected_type: &Type) {
+    let raw_literal: RawLiteral = serde_json::from_value(input).unwrap();
     let result = raw_literal.try_into(expected_type);
     assert!(result.is_err(), "Expected error but got: {result:?}");
 }
@@ -808,6 +843,75 @@ fn test_raw_literal_bytes_uuid_correct_length() {
 fn test_raw_literal_bytes_uuid_wrong_length() {
     let bytes = vec![1u8, 2u8, 3u8]; // 3 bytes, but UUID needs 16
     check_raw_literal_bytes_error_via_avro(bytes, &Primitive(PrimitiveType::Uuid));
+}
+
+#[test]
+fn test_raw_literal_string_should_accept_hyphenated_uuid_as_value() {
+    let s = "a1a2a3a4-b1b2-c1c2-d1d2-d3d4d5d6d7d8";
+    check_raw_literal_string_serde_via_avro(
+        s,
+        Literal::uuid(Uuid::parse_str(s).unwrap()),
+        &Primitive(PrimitiveType::Uuid),
+    );
+}
+
+#[test]
+fn test_raw_literal_string_should_reject_a_uuid_with_an_invalid_string() {
+    check_raw_literal_string_error_via_avro("not-a-uuid", &Primitive(PrimitiveType::Uuid));
+}
+
+#[test]
+fn test_raw_literal_string_should_reject_non_hyphenated_uuids() {
+    check_raw_literal_string_error_via_avro(
+        "a1a2a3a4b1b2c1c2d1d2d3d4d5d6d7d8",
+        &Primitive(PrimitiveType::Uuid),
+    );
+
+    check_raw_literal_string_error_via_avro(
+        "urn:uuid:A1A2A3A4-B1B2-C1C2-D1D2-D3D4D5D6D7D8",
+        &Primitive(PrimitiveType::Uuid),
+    );
+
+    check_raw_literal_string_error_via_avro(
+        "{a1a2a3a4-b1b2-c1c2-d1d2-d3d4d5d6d7d8}",
+        &Primitive(PrimitiveType::Uuid),
+    );
+}
+
+#[test]
+fn test_raw_literal_json_string_should_accept_hyphenated_uuid_as_value() {
+    let s = "a1a2a3a4-b1b2-c1c2-d1d2-d3d4d5d6d7d8";
+    check_raw_literal_serde_via_json(
+        serde_json::json!(s),
+        Literal::uuid(Uuid::parse_str(s).unwrap()),
+        &Primitive(PrimitiveType::Uuid),
+    );
+}
+
+#[test]
+fn test_raw_literal_json_string_should_reject_a_uuid_with_an_invalid_string() {
+    check_raw_literal_error_via_json(
+        serde_json::json!("not-a-uuid"),
+        &Primitive(PrimitiveType::Uuid),
+    );
+}
+
+#[test]
+fn test_raw_literal_json_string_should_reject_non_hyphenated_uuids() {
+    check_raw_literal_error_via_json(
+        serde_json::json!("a1a2a3a4b1b2c1c2d1d2d3d4d5d6d7d8"),
+        &Primitive(PrimitiveType::Uuid),
+    );
+
+    check_raw_literal_error_via_json(
+        serde_json::json!("urn:uuid:A1A2A3A4-B1B2-C1C2-D1D2-D3D4D5D6D7D8"),
+        &Primitive(PrimitiveType::Uuid),
+    );
+
+    check_raw_literal_error_via_json(
+        serde_json::json!("{a1a2a3a4-b1b2-c1c2-d1d2-d3d4d5d6d7d8}"),
+        &Primitive(PrimitiveType::Uuid),
+    );
 }
 
 #[test]
@@ -1133,6 +1237,25 @@ fn avro_convert_test_string() {
     check_convert_with_avro(
         Literal::Primitive(PrimitiveLiteral::String("iceberg".to_string())),
         &Primitive(PrimitiveType::String),
+    );
+}
+
+#[test]
+fn test_avro_should_convert_uuid_as_uuid() {
+    check_convert_with_avro(
+        Literal::uuid(Uuid::parse_str("f79c3e09-677c-4bbd-a479-3f349cb785e7").unwrap()),
+        &Primitive(PrimitiveType::Uuid),
+    );
+}
+
+#[test]
+fn test_avro_should_serialize_uuid_as_original_uuid() {
+    let uuid = Uuid::parse_str("f79c3e09-677c-4bbd-a479-3f349cb785e7").unwrap();
+
+    check_serialize_avro(
+        Literal::uuid(uuid),
+        &Primitive(PrimitiveType::Uuid),
+        Value::Uuid(uuid),
     );
 }
 
@@ -1512,25 +1635,232 @@ fn test_datum_ser_deser() {
 }
 
 #[test]
-fn test_datum_date_convert_to_int() {
-    let datum_date = Datum::date(12345);
+fn test_datum_uuid_converts_to_avro_fixed_value() {
+    let uuid_value = Uuid::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee);
+    let output = to_value(Datum::uuid(uuid_value)).unwrap();
 
-    let result = datum_date.to(&Primitive(PrimitiveType::Int)).unwrap();
+    let expected = Value::Record(vec![
+        ("type".to_string(), Value::String("uuid".to_string())),
+        (
+            "literal".to_string(),
+            Value::Fixed(16, uuid_value.as_bytes().to_vec()),
+        ),
+    ]);
+    assert_eq!(output, expected);
+}
 
-    let expected = Datum::int(12345);
+#[test]
+fn test_avro_uuid_value_converts_to_datum_uuid() {
+    let uuid_value = Uuid::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee);
+    let avro_value = Value::Record(vec![
+        ("type".to_string(), Value::String("uuid".to_string())),
+        ("literal".to_string(), Value::Uuid(uuid_value)),
+    ]);
+
+    let output = apache_avro::from_value::<Datum>(&avro_value).unwrap();
+
+    assert_eq!(output, Datum::uuid(uuid_value));
+}
+
+#[test]
+fn test_avro_fixed_16_bytes_value_converts_to_datum_uuid() {
+    let uuid_value = Uuid::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee);
+    let avro_value = Value::Record(vec![
+        ("type".to_string(), Value::String("uuid".to_string())),
+        (
+            "literal".to_string(),
+            Value::Fixed(16, uuid_value.as_bytes().to_vec()),
+        ),
+    ]);
+
+    let output = apache_avro::from_value::<Datum>(&avro_value).unwrap();
+
+    assert_eq!(output, Datum::uuid(uuid_value));
+}
+
+#[test]
+fn test_datum_16_fixed_converts_to_avro_fixed_16_bytes_value() {
+    let bytes = 0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee_u128.to_be_bytes();
+    let output = to_value(Datum::fixed(bytes)).unwrap();
+
+    let expected = Value::Record(vec![
+        ("type".to_string(), Value::String("fixed[16]".to_string())),
+        ("literal".to_string(), Value::Fixed(16, bytes.to_vec())),
+    ]);
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn test_avro_fixed_value_converts_to_datum_16_fixed() {
+    let bytes = 0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee_u128.to_be_bytes();
+    let avro_value = Value::Record(vec![
+        ("type".to_string(), Value::String("fixed[16]".to_string())),
+        ("literal".to_string(), Value::Fixed(16, bytes.to_vec())),
+    ]);
+
+    let output = apache_avro::from_value::<Datum>(&avro_value).unwrap();
+
+    assert_eq!(output, Datum::fixed(bytes));
+}
+
+#[test]
+fn test_datum_16_binary_converts_to_avro_bytes_value() {
+    let bytes = 0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee_u128.to_be_bytes();
+
+    let output = to_value(Datum::binary(bytes)).unwrap();
+
+    let expected = Value::Record(vec![
+        ("type".to_string(), Value::String("binary".to_string())),
+        ("literal".to_string(), Value::Bytes(bytes.to_vec())),
+    ]);
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn test_avro_bytes_value_converts_to_datum_16_binary() {
+    let bytes = 0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee_u128.to_be_bytes();
+    let avro_value = Value::Record(vec![
+        ("type".to_string(), Value::String("binary".to_string())),
+        ("literal".to_string(), Value::Bytes(bytes.to_vec())),
+    ]);
+
+    let output = apache_avro::from_value::<Datum>(&avro_value).unwrap();
+
+    assert_eq!(output, Datum::binary(bytes));
+}
+
+#[test]
+fn test_datum_uuid_converts_to_json_byte_array() {
+    let uuid_value = Uuid::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee);
+
+    let output = serde_json::to_value(Datum::uuid(uuid_value)).unwrap();
+
+    let expected = serde_json::json!({
+        "type": "uuid",
+        "literal": uuid_value.as_bytes().to_vec(),
+    });
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn test_json_hyphenated_uuid_string_converts_to_datum_uuid() {
+    let uuid_value = Uuid::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee);
+    let json_value = serde_json::json!({
+        "type": "uuid",
+        "literal": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    });
+
+    let output = serde_json::from_value::<Datum>(json_value).unwrap();
+
+    assert_eq!(output, Datum::uuid(uuid_value));
+}
+
+#[test]
+fn test_json_16_byte_array_converts_to_datum_uuid() {
+    let uuid_value = Uuid::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee);
+    let json_value = serde_json::json!({
+        "type": "uuid",
+        "literal": uuid_value.as_bytes().to_vec(),
+    });
+
+    let output = serde_json::from_value::<Datum>(json_value).unwrap();
+
+    assert_eq!(output, Datum::uuid(uuid_value));
+}
+
+#[test]
+fn test_datum_16_fixed_converts_to_json_byte_array() {
+    let bytes = 0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee_u128.to_be_bytes();
+
+    let output = serde_json::to_value(Datum::fixed(bytes)).unwrap();
+
+    let expected = serde_json::json!({
+        "type": "fixed[16]",
+        "literal": bytes.to_vec(),
+    });
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn test_json_16_byte_array_converts_to_datum_16_fixed() {
+    let bytes = 0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee_u128.to_be_bytes();
+    let json_value = serde_json::json!({
+        "type": "fixed[16]",
+        "literal": bytes.to_vec(),
+    });
+
+    let output = serde_json::from_value::<Datum>(json_value).unwrap();
+
+    assert_eq!(output, Datum::fixed(bytes));
+}
+
+#[test]
+fn test_datum_16_binary_converts_to_json_byte_array() {
+    let bytes = 0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee_u128.to_be_bytes();
+
+    let output = serde_json::to_value(Datum::binary(bytes)).unwrap();
+
+    let expected = serde_json::json!({
+        "type": "binary",
+        "literal": bytes.to_vec(),
+    });
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn test_json_16_byte_array_converts_to_datum_16_binary() {
+    let bytes = 0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee_u128.to_be_bytes();
+    let json_value = serde_json::json!({
+        "type": "binary",
+        "literal": bytes.to_vec(),
+    });
+
+    let output = serde_json::from_value::<Datum>(json_value).unwrap();
+
+    assert_eq!(output, Datum::binary(bytes));
+}
+
+#[test]
+fn test_datum_int_convert_to_long() {
+    let datum = Datum::int(12345);
+
+    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
+
+    let expected = Datum::long(12345);
 
     assert_eq!(result, expected);
 }
 
 #[test]
-fn test_datum_int_convert_to_date() {
-    let datum_int = Datum::int(12345);
+fn test_datum_date_convert_to_date() {
+    let datum = Datum::date(12345);
 
-    let result = datum_int.to(&Primitive(PrimitiveType::Date)).unwrap();
+    let result = datum.to(&Primitive(PrimitiveType::Date)).unwrap();
 
     let expected = Datum::date(12345);
 
     assert_eq!(result, expected);
+}
+
+#[test]
+fn test_datum_convert_between_integer_and_temporal_types_fails() {
+    for (datum, target) in [
+        (Datum::date(5), PrimitiveType::Int),
+        (Datum::date(5), PrimitiveType::Long),
+        (Datum::int(5), PrimitiveType::Date),
+        (Datum::time_micros(5).unwrap(), PrimitiveType::Int),
+        (Datum::timestamp_micros(5), PrimitiveType::Int),
+        (Datum::timestamptz_micros(5), PrimitiveType::Int),
+        (Datum::timestamp_nanos(5), PrimitiveType::Int),
+        (Datum::timestamptz_nanos(5), PrimitiveType::Int),
+    ] {
+        let source = datum.data_type().clone();
+        assert_eq!(
+            datum.to(&Primitive(target.clone())).unwrap_err().kind(),
+            ErrorKind::DataInvalid,
+            "{source} to {target}"
+        );
+    }
 }
 
 #[test]
@@ -1633,36 +1963,23 @@ fn test_datum_long_convert_to_timestamptz() {
 }
 
 #[test]
-fn test_datum_decimal_convert_to_long() {
-    let datum = Datum::decimal(decimal_new(12345, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::long(12345);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_decimal_convert_to_long_above_max() {
-    let datum = Datum::decimal(decimal_from_i128_with_scale(LONG_MAX as i128 + 1, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Long, PrimitiveLiteral::AboveMax);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_decimal_convert_to_long_below_min() {
-    let datum = Datum::decimal(decimal_from_i128_with_scale(LONG_MIN as i128 - 1, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Long, PrimitiveLiteral::BelowMin);
-
-    assert_eq!(result, expected);
+fn test_datum_decimal_convert_to_long_fails() {
+    for decimal in [
+        decimal_new(12345, 0),
+        decimal_new(150, 2),
+        decimal_from_i128_with_scale(LONG_MAX as i128 + 1, 0),
+        decimal_from_i128_with_scale(LONG_MIN as i128 - 1, 0),
+    ] {
+        let datum = Datum::decimal(decimal).unwrap();
+        assert_eq!(
+            datum
+                .to(&Primitive(PrimitiveType::Long))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DataInvalid,
+            "{decimal}"
+        );
+    }
 }
 
 #[test]
@@ -1908,6 +2225,147 @@ fn test_date_from_json_as_number() {
 }
 
 #[test]
+fn test_decimal_from_str_rejects_non_finite_values() {
+    for input in [
+        "NaN",
+        "nan",
+        "NAN",
+        "Inf",
+        "inf",
+        "+Inf",
+        "-Inf",
+        "Infinity",
+        "+Infinity",
+        "-Infinity",
+        "infinity",
+        "INFINITY",
+    ] {
+        assert_eq!(
+            Datum::decimal_from_str(input).unwrap_err().kind(),
+            ErrorKind::DataInvalid,
+            "{input}"
+        );
+        assert_eq!(
+            Literal::decimal_from_str(input).unwrap_err().kind(),
+            ErrorKind::DataInvalid,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn test_decimal_constructors_reject_non_finite_values() {
+    for value in [Decimal::NAN, Decimal::INFINITY, Decimal::NEG_INFINITY] {
+        assert_eq!(
+            Datum::decimal(value).unwrap_err().kind(),
+            ErrorKind::DataInvalid
+        );
+        assert_eq!(
+            Datum::decimal_with_precision(value, 9).unwrap_err().kind(),
+            ErrorKind::DataInvalid
+        );
+    }
+}
+
+#[test]
+fn test_decimal_from_json_rejects_non_finite_values() {
+    let decimal_type = Type::decimal(9, 2).unwrap();
+    for input in ["NaN", "Infinity", "-Infinity"] {
+        assert_eq!(
+            Literal::try_from_json(JsonValue::String(input.to_string()), &decimal_type)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DataInvalid,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn test_decimal_from_json_rejects_values_that_round_to_scale() {
+    for (input, decimal_type) in [
+        ("14.205", Type::decimal(9, 2).unwrap()),
+        ("-14.205", Type::decimal(9, 2).unwrap()),
+        ("14.2051", Type::decimal(9, 2).unwrap()),
+        ("0.001", Type::decimal(9, 2).unwrap()),
+        ("-0.001", Type::decimal(9, 2).unwrap()),
+        ("14.5", Type::decimal(9, 0).unwrap()),
+        ("1.4205E1", Type::decimal(9, 2).unwrap()),
+        ("1E-3", Type::decimal(9, 2).unwrap()),
+        (
+            "1234567890123456789012345678.12345678901",
+            Type::decimal(38, 10).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            Literal::try_from_json(JsonValue::String(input.to_string()), &decimal_type)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DataInvalid,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn test_decimal_from_json_rescales_without_changing_value() {
+    for (input, decimal_type, mantissa) in [
+        ("14.20", Type::decimal(9, 2).unwrap(), 1420),
+        ("14.2", Type::decimal(9, 2).unwrap(), 1420),
+        ("14", Type::decimal(9, 2).unwrap(), 1400),
+        ("14.2000", Type::decimal(9, 2).unwrap(), 1420),
+        ("-14.200", Type::decimal(9, 2).unwrap(), -1420),
+        ("-0", Type::decimal(9, 2).unwrap(), 0),
+        ("0.000", Type::decimal(9, 2).unwrap(), 0),
+        ("14.0", Type::decimal(9, 0).unwrap(), 14),
+        ("1.42E1", Type::decimal(9, 2).unwrap(), 1420),
+        ("2E+2", Type::decimal(9, 2).unwrap(), 20000),
+        (
+            "1234567890123456789012345678.1234567890",
+            Type::decimal(38, 10).unwrap(),
+            12345678901234567890123456781234567890,
+        ),
+    ] {
+        assert_eq!(
+            Literal::try_from_json(JsonValue::String(input.to_string()), &decimal_type).unwrap(),
+            Some(Literal::Primitive(PrimitiveLiteral::Int128(mantissa))),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn test_decimal_constructors_accept_finite_values() {
+    for (input, mantissa, scale) in [
+        ("0", 0, 0),
+        ("-0", 0, 0),
+        ("0.00", 0, 2),
+        ("-0.00", 0, 2),
+        ("123.45", 12345, 2),
+        ("-123.45", -12345, 2),
+    ] {
+        let datum = Datum::decimal_from_str(input).unwrap();
+        assert_eq!(datum.literal(), &PrimitiveLiteral::Int128(mantissa));
+        assert_eq!(datum.data_type(), &PrimitiveType::Decimal {
+            precision: 38,
+            scale,
+        });
+        assert_eq!(
+            Literal::decimal_from_str(input).unwrap(),
+            Literal::decimal(mantissa)
+        );
+        let value = Decimal::from_str(input, fastnum::decimal::Context::default()).unwrap();
+        assert_eq!(Datum::decimal(value).unwrap(), datum);
+        let datum = Datum::decimal_with_precision(value, 9).unwrap();
+        assert_eq!(datum.literal(), &PrimitiveLiteral::Int128(mantissa));
+        assert_eq!(datum.data_type(), &PrimitiveType::Decimal {
+            precision: 9,
+            scale,
+        });
+    }
+}
+
+#[test]
 fn test_datum_to_decimal_narrows_precision_when_scale_matches() {
     let target_type = Primitive(PrimitiveType::Decimal {
         precision: 9,
@@ -2040,6 +2498,51 @@ fn test_datum_decimal_with_precision_accepts_value_that_fits_digit_precision() {
 }
 
 #[test]
+fn test_datum_decimal_from_mantissa_accepts_values_that_fit_the_precision() {
+    let max_38 = 10i128.pow(38) - 1;
+    for (mantissa, precision) in [(99_999, 5), (-99_999, 5), (max_38, 38), (-max_38, 38)] {
+        assert_eq!(
+            Datum::decimal_from_mantissa(mantissa, precision, 2).unwrap(),
+            Datum::new(
+                PrimitiveType::Decimal {
+                    precision,
+                    scale: 2
+                },
+                PrimitiveLiteral::Int128(mantissa),
+            )
+        );
+    }
+}
+
+#[test]
+fn test_datum_decimal_from_mantissa_rejects_values_too_large_for_the_precision() {
+    let errors = [100_000, -100_000].map(|mantissa| {
+        Datum::decimal_from_mantissa(mantissa, 5, 2)
+            .unwrap_err()
+            .to_string()
+    });
+
+    assert_eq!(errors, [
+        "DataInvalid => Decimal value 1000.00 is too large for precision 5",
+        "DataInvalid => Decimal value -1000.00 is too large for precision 5",
+    ]);
+}
+
+#[test]
+fn test_datum_decimal_from_mantissa_rejects_invalid_precisions() {
+    let errors = [0, 39].map(|precision| {
+        Datum::decimal_from_mantissa(1, precision, 2)
+            .unwrap_err()
+            .to_string()
+    });
+
+    assert_eq!(errors, [
+        "DataInvalid => Decimal precision must be greater than zero",
+        "DataInvalid => Decimals with precision larger than 38 are not supported: 39",
+    ]);
+}
+
+#[test]
 fn test_datum_to_decimal_rejects_scale_change() {
     let target_type = Primitive(PrimitiveType::Decimal {
         precision: 9,
@@ -2148,4 +2651,82 @@ fn test_datum_to_human_string_float_matches_java() {
     assert_eq!(float(f32::from_bits(1)), "1.4E-45");
     // 2097152.25, halfway between 2097152.2 and 2097152.3.
     assert_eq!(float(f32::from_bits(0x4a00_0001)), "2097152.2");
+}
+
+#[test]
+fn test_datum_promote_date() {
+    // 2024-01-02 is 19_724 days after the epoch. Day 106_751 fits in timestamp_ns;
+    // 106_752 overflows (~292 years from the epoch).
+    let ok_cases = [
+        (
+            19_724,
+            PrimitiveType::Timestamp,
+            Some(Datum::timestamp_micros(19_724 * 86_400_000_000)),
+        ),
+        (
+            19_724,
+            PrimitiveType::TimestampNs,
+            Some(Datum::timestamp_nanos(19_724 * 86_400_000_000_000)),
+        ),
+        (
+            -1,
+            PrimitiveType::Timestamp,
+            Some(Datum::timestamp_micros(-86_400_000_000)),
+        ),
+        // Timestamps with a zone are not a valid promotion target for a date.
+        (19_724, PrimitiveType::Timestamptz, None),
+        (
+            106_751,
+            PrimitiveType::TimestampNs,
+            Some(Datum::timestamp_nanos(106_751 * 86_400_000_000_000)),
+        ),
+        (
+            376_200,
+            PrimitiveType::Timestamp,
+            Some(Datum::timestamp_micros(376_200 * 86_400_000_000)),
+        ),
+    ];
+    for (days, target, want) in ok_cases {
+        assert_eq!(
+            Datum::date(days).promote_to(&target).unwrap(),
+            want,
+            "date({days}) -> {target:?}"
+        );
+    }
+
+    for (days, target) in [
+        (106_752, PrimitiveType::TimestampNs),
+        (376_200, PrimitiveType::TimestampNs),
+        (i32::MAX, PrimitiveType::Timestamp),
+    ] {
+        assert_eq!(
+            Datum::date(days).promote_to(&target).unwrap_err().kind(),
+            ErrorKind::DataInvalid,
+            "date({days}) -> {target:?}"
+        );
+    }
+
+    assert_eq!(
+        Datum::int(5).promote_to(&PrimitiveType::Timestamp).unwrap(),
+        None,
+        "int must not promote as a date"
+    );
+}
+
+#[test]
+fn avro_bytes_timestamp_from_date() {
+    // Under a timestamp / timestamp_ns schema, a 4-byte bound is a date (days from
+    // the epoch) and must decode to midnight of that day.
+    let days = 19_723_i32;
+    let bytes = days.to_le_bytes().to_vec();
+    check_avro_bytes_serde(
+        bytes.clone(),
+        Datum::timestamp_micros(i64::from(days) * 86_400_000_000),
+        &PrimitiveType::Timestamp,
+    );
+    check_avro_bytes_serde(
+        bytes,
+        Datum::timestamp_nanos(i64::from(days) * 86_400_000_000_000),
+        &PrimitiveType::TimestampNs,
+    );
 }

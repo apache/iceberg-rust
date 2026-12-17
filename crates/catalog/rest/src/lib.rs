@@ -58,7 +58,7 @@
 //! # Pagination
 //!
 //! Set a page size for namespace and table listings with
-//! [`RestSessionCatalogBuilder::with_page_size`] or [`REST_CATALOG_PROP_PAGE_SIZE`].
+//! [`REST_CATALOG_PROP_PAGE_SIZE`].
 //!
 //! # Session catalog API
 //!
@@ -99,9 +99,11 @@ pub use request::{HttpRequest, HttpRequestBody};
 mod response;
 pub use response::HttpResponse;
 mod endpoint;
+mod properties;
 mod types;
 
 pub use auth::*;
 pub use catalog::*;
 pub use endpoint::Endpoint;
+pub use properties::*;
 pub use types::*;

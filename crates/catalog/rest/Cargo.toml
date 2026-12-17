@@ -40,11 +40,13 @@ aws-credential-types = { workspace = true, optional = true }
 aws-sigv4 = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 chrono = { workspace = true }
+flate2 = { workspace = true }
 http = { workspace = true }
 iceberg = { workspace = true }
+iceberg-property-macro = { workspace = true }
 itertools = { workspace = true }
 moka = { workspace = true, features = ["sync"] }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["form", "query"] }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_json = { workspace = true }
@@ -61,6 +63,7 @@ iceberg_test_utils = { path = "../../test_utils", features = ["tests"] }
 mockito = { workspace = true }
 # `stream` lets tests build a streaming body to exercise HttpRequestBody::Streaming.
 reqwest = { workspace = true, features = ["stream"] }
+rstest = { workspace = true }
 tokio = { workspace = true }
 
 [lints]

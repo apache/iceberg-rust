@@ -300,10 +300,16 @@ impl Display for Datum {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match (&self.r#type, &self.literal) {
             (_, PrimitiveLiteral::Boolean(val)) => write!(f, "{val}"),
-            (PrimitiveType::Int | PrimitiveType::Unknown, PrimitiveLiteral::Int(val)) => {
+            (
+                PrimitiveType::Int | PrimitiveType::Long | PrimitiveType::Unknown,
+                PrimitiveLiteral::Int(val),
+            ) => {
                 write!(f, "{val}")
             }
-            (PrimitiveType::Long | PrimitiveType::Unknown, PrimitiveLiteral::Long(val)) => {
+            (
+                PrimitiveType::Int | PrimitiveType::Long | PrimitiveType::Unknown,
+                PrimitiveLiteral::Long(val),
+            ) => {
                 write!(f, "{val}")
             }
             (_, PrimitiveLiteral::Float(val)) => write!(f, "{val}"),
@@ -327,7 +333,7 @@ impl Display for Datum {
                 write!(f, "{}", timestamptz::nanoseconds_to_datetimetz(*val))
             }
             (_, PrimitiveLiteral::String(val)) => write!(f, r#""{val}""#),
-            (PrimitiveType::Uuid, PrimitiveLiteral::UInt128(val)) => {
+            (PrimitiveType::Uuid | PrimitiveType::Unknown, PrimitiveLiteral::UInt128(val)) => {
                 write!(f, "{}", uuid::Uuid::from_u128(*val))
             }
             (_, PrimitiveLiteral::Binary(val)) => display_bytes(val, f),
@@ -340,6 +346,8 @@ impl Display for Datum {
             ) => {
                 write!(f, "{}", decimal_from_i128_with_scale(*val, *scale))
             }
+            // The scale lives on the dropped source type, so only the unscaled value is left.
+            (PrimitiveType::Unknown, PrimitiveLiteral::Int128(val)) => write!(f, "{val}"),
             (_, _) => {
                 unreachable!()
             }
@@ -416,13 +424,23 @@ impl Datum {
             PrimitiveType::Date => PrimitiveLiteral::Int(i32::from_le_bytes(bytes.try_into()?)),
             PrimitiveType::Time => PrimitiveLiteral::Long(i64::from_le_bytes(bytes.try_into()?)),
             PrimitiveType::Timestamp => {
-                PrimitiveLiteral::Long(i64::from_le_bytes(bytes.try_into()?))
+                if bytes.len() == 4 {
+                    // Bound written as a date under a later timestamp schema.
+                    date_to_timestamp(i32::from_le_bytes(bytes.try_into()?), &data_type)?
+                } else {
+                    PrimitiveLiteral::Long(i64::from_le_bytes(bytes.try_into()?))
+                }
             }
             PrimitiveType::Timestamptz => {
                 PrimitiveLiteral::Long(i64::from_le_bytes(bytes.try_into()?))
             }
             PrimitiveType::TimestampNs => {
-                PrimitiveLiteral::Long(i64::from_le_bytes(bytes.try_into()?))
+                if bytes.len() == 4 {
+                    // Bound written as a date under a later timestamp_ns schema.
+                    date_to_timestamp(i32::from_le_bytes(bytes.try_into()?), &data_type)?
+                } else {
+                    PrimitiveLiteral::Long(i64::from_le_bytes(bytes.try_into()?))
+                }
             }
             PrimitiveType::TimestamptzNs => {
                 PrimitiveLiteral::Long(i64::from_le_bytes(bytes.try_into()?))
@@ -1021,6 +1039,7 @@ impl Datum {
     /// assert_eq!(&format!("{t}"), "1.23");
     /// ```
     pub fn decimal(value: Decimal) -> Result<Self> {
+        ensure_data_valid!(value.is_finite(), "Decimal value must be finite: {}", value);
         let scale = decimal_scale(&value);
 
         let r#type = Type::decimal(MAX_DECIMAL_PRECISION, scale)?;
@@ -1040,10 +1059,46 @@ impl Datum {
     /// which is useful when you need to control the storage requirements.
     /// Use [`Datum::decimal`] if you want to use the maximum precision (38).
     pub fn decimal_with_precision(value: Decimal, precision: u32) -> Result<Self> {
+        ensure_data_valid!(value.is_finite(), "Decimal value must be finite: {}", value);
         let scale = decimal_scale(&value);
         let mantissa = decimal_mantissa(&value);
 
         Self::decimal_from_mantissa(mantissa, precision, scale)
+    }
+
+    /// Try to create a decimal literal from its unscaled value, `mantissa`, and
+    /// a precision and scale, the form Arrow and Parquet store decimals in.
+    ///
+    /// Returns an error if `mantissa` has more digits than `precision`, or if
+    /// `precision` is not between 1 and 38.
+    ///
+    /// Example:
+    ///
+    /// ```rust
+    /// use iceberg::spec::Datum;
+    ///
+    /// let t = Datum::decimal_from_mantissa(-12345, 10, 2).unwrap();
+    ///
+    /// assert_eq!(&format!("{t}"), "-123.45");
+    /// assert!(Datum::decimal_from_mantissa(12345, 4, 2).is_err());
+    /// ```
+    pub fn decimal_from_mantissa(mantissa: i128, precision: u32, scale: u32) -> Result<Self> {
+        let r#type = Type::decimal(precision, scale)?;
+        if decimal_precision(mantissa) > precision {
+            let value = decimal_from_i128_with_scale(mantissa, scale);
+            return Err(invalid_data!(
+                "Decimal value {value} is too large for precision {precision}"
+            ));
+        }
+
+        if let Type::Primitive(p) = r#type {
+            Ok(Self {
+                r#type: p,
+                literal: PrimitiveLiteral::Int128(mantissa),
+            })
+        } else {
+            unreachable!("Decimal type must be primitive.")
+        }
     }
 
     fn i64_to_i32<T: Into<i64> + PartialOrd<i64>>(val: T) -> Datum {
@@ -1092,25 +1147,6 @@ impl Datum {
             .map_err(|e| invalid_data!("Can't parse string to i128.").with_source(e))
     }
 
-    fn decimal_from_mantissa(mantissa: i128, precision: u32, scale: u32) -> Result<Self> {
-        let r#type = Type::decimal(precision, scale)?;
-        if decimal_precision(mantissa) > precision {
-            let value = decimal_from_i128_with_scale(mantissa, scale);
-            return Err(invalid_data!(
-                "Decimal value {value} is too large for precision {precision}"
-            ));
-        }
-
-        if let Type::Primitive(p) = r#type {
-            Ok(Self {
-                r#type: p,
-                literal: PrimitiveLiteral::Int128(mantissa),
-            })
-        } else {
-            unreachable!("Decimal type must be primitive.")
-        }
-    }
-
     /// Replaces a decimal's unscaled value while preserving its precision and scale.
     ///
     /// The value is not checked against precision because transform projections
@@ -1132,10 +1168,10 @@ impl Datum {
         match target_type {
             Type::Primitive(target_primitive_type) => {
                 match (&self.literal, &self.r#type, target_primitive_type) {
-                    (PrimitiveLiteral::Int(val), _, PrimitiveType::Int) => Ok(Datum::int(*val)),
-                    (PrimitiveLiteral::Int(val), _, PrimitiveType::Date) => Ok(Datum::date(*val)),
-                    (PrimitiveLiteral::Int(val), _, PrimitiveType::Long) => Ok(Datum::long(*val)),
-                    (PrimitiveLiteral::Long(val), _, PrimitiveType::Int) => {
+                    (PrimitiveLiteral::Int(val), PrimitiveType::Int, PrimitiveType::Long) => {
+                        Ok(Datum::long(*val))
+                    }
+                    (PrimitiveLiteral::Long(val), PrimitiveType::Long, PrimitiveType::Int) => {
                         Ok(Datum::i64_to_i32(*val))
                     }
                     (PrimitiveLiteral::Double(val), _, PrimitiveType::Float) => {
@@ -1151,9 +1187,6 @@ impl Datum {
                         Ok(Datum::timestamptz_micros(*val))
                     }
                     // Let's wait with nano's until this clears up: https://github.com/apache/iceberg/pull/11775
-                    (PrimitiveLiteral::Int128(val), _, PrimitiveType::Long) => {
-                        Ok(Datum::i128_to_i64(*val))
-                    }
                     (
                         PrimitiveLiteral::Int128(val),
                         PrimitiveType::Decimal {
@@ -1226,14 +1259,36 @@ impl Datum {
     }
 
     /// Returns a copy whose literal is widened to `target` for the value
-    /// promotions `int` -> `long` and `float` -> `double`, so a value written
-    /// under the narrower type compares against a predicate bound to the wider
-    /// one. Returns `None` when `target` does not widen this value (decimals
-    /// already compare across precisions), so callers can avoid a copy.
-    pub(crate) fn promote_to(&self, target: &PrimitiveType) -> Option<Datum> {
-        self.literal
-            .promote_to(target)
-            .map(|literal| Datum::new(target.clone(), literal))
+    /// promotions `int` -> `long`, `float` -> `double`, and `date` -> `timestamp` /
+    /// `timestamp_ns`, so a value written under the narrower type compares against
+    /// a predicate bound to the wider one. Returns `Ok(None)` when `target` does not
+    /// widen this value (decimals already compare across precisions), so callers
+    /// can avoid a copy.
+    ///
+    /// Matches on `(self.data_type(), target)` so an `int` literal is not treated as
+    /// a date.
+    ///
+    /// # Errors
+    /// Returns `DataInvalid` if a date is outside the range of the target timestamp
+    /// type.
+    pub(crate) fn promote_to(&self, target: &PrimitiveType) -> Result<Option<Datum>> {
+        match (self.data_type(), target) {
+            (PrimitiveType::Int, PrimitiveType::Long)
+            | (PrimitiveType::Float, PrimitiveType::Double) => Ok(self
+                .literal
+                .widen()
+                .map(|literal| Datum::new(target.clone(), literal))),
+            (PrimitiveType::Date, PrimitiveType::Timestamp | PrimitiveType::TimestampNs) => {
+                let PrimitiveLiteral::Int(days) = self.literal else {
+                    return Ok(None);
+                };
+                Ok(Some(Datum::new(
+                    target.clone(),
+                    date_to_timestamp(days, target)?,
+                )))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Returns true if the Literal represents a primitive type
@@ -1311,4 +1366,21 @@ fn human_float<T: Float + LowerExp + FromStr>(value: T) -> String {
         let fraction = if digits.len() > 1 { &digits[1..] } else { "0" };
         format!("{sign}{}.{fraction}E{exponent}", &digits[..1])
     }
+}
+
+/// Converts `days` since the epoch to a `timestamp` (microseconds) or `timestamp_ns`
+/// (nanoseconds) literal at midnight of that day.
+///
+/// # Errors
+/// Returns `DataInvalid` if the result overflows `target`, or if `target` is not
+/// `timestamp` / `timestamp_ns`.
+fn date_to_timestamp(days: i32, target: &PrimitiveType) -> Result<PrimitiveLiteral> {
+    let value = match target {
+        PrimitiveType::Timestamp => date::days_to_microseconds(days),
+        PrimitiveType::TimestampNs => date::days_to_nanoseconds(days),
+        _ => return Err(invalid_data!("Cannot convert a date to {target}")),
+    };
+    value
+        .map(PrimitiveLiteral::Long)
+        .ok_or_else(|| invalid_data!("Date {days} (days from epoch) is out of range for {target}"))
 }

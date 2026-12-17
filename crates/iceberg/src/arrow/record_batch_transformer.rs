@@ -31,8 +31,12 @@ use arrow_schema::{
 };
 use arrow_select::zip::zip;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use parquet_variant_compute::{VariantArray, unshred_variant};
 
-use crate::arrow::schema::try_get_field_id_from_metadata;
+use crate::arrow::schema::{
+    get_field_id_from_metadata, is_variant_field, try_get_field_id_from_metadata,
+    validate_variant_storage,
+};
 use crate::arrow::value::{create_primitive_array_repeated, create_primitive_array_single_element};
 use crate::arrow::{
     datum_to_arrow_type_with_ree, primitive_type_to_arrow_type_with_ree, schema_to_arrow_schema,
@@ -75,7 +79,7 @@ fn field_with_id(
 /// # References
 /// - Spec: https://iceberg.apache.org/spec/#column-projection
 /// - Java: core/src/main/java/org/apache/iceberg/util/PartitionUtil.java:constantsMap()
-fn constants_map(
+pub(crate) fn constants_map(
     partition_spec: &PartitionSpec,
     partition_data: &Struct,
     schema: &IcebergSchema,
@@ -207,6 +211,8 @@ pub(crate) enum PromotePlan {
     Struct {
         fields: Fields,
         children: Vec<ChildPlan>,
+        /// A child, or a struct below it, is `Unshred` and reads the null rows of this struct.
+        unshred_below: bool,
     },
     List {
         field: FieldRef,
@@ -217,6 +223,12 @@ pub(crate) enum PromotePlan {
         entry_fields: Fields,
         entries: Vec<ChildPlan>,
         sorted: bool,
+    },
+    /// Merges the `typed_value` of a shredded variant into `value`.
+    Unshred {
+        target_type: DataType,
+        name: String,
+        field_id: i32,
     },
 }
 
@@ -233,6 +245,83 @@ pub(crate) enum ChildPlan {
 }
 
 impl PromotePlan {
+    /// Plans one field, dispatching on the target field so a variant is seen by its extension.
+    fn build_field(
+        source: &Field,
+        target: &Field,
+        snapshot_schema: &IcebergSchema,
+        constant_fields: &HashMap<i32, ColumnConstant>,
+    ) -> Result<Self> {
+        if is_variant_field(target) {
+            return Self::build_variant(source, target);
+        }
+        Self::build(
+            source.data_type(),
+            target.data_type(),
+            snapshot_schema,
+            constant_fields,
+        )
+    }
+
+    /// Checks the storage as projection does. A variant's `metadata` and `value` carry no field
+    /// ids, so they are matched by name.
+    fn build_variant(source: &Field, target: &Field) -> Result<Self> {
+        let field_id = get_field_id_from_metadata(target)?;
+        validate_variant_storage(source, field_id)?;
+        let (source_type, target_type) = (source.data_type(), target.data_type());
+        if source_type == target_type {
+            return Ok(PromotePlan::PassThrough);
+        }
+        let mismatch = || {
+            invalid_data!("cannot read variant stored as {source_type:?}, expected {target_type:?}")
+        };
+        let (DataType::Struct(source_fields), DataType::Struct(target_fields)) =
+            (source_type, target_type)
+        else {
+            return Err(mismatch());
+        };
+        if source_fields.find("typed_value").is_some() {
+            return Ok(PromotePlan::Unshred {
+                target_type: target_type.clone(),
+                name: source.name().clone(),
+                field_id,
+            });
+        }
+        let children = target_fields
+            .iter()
+            .map(|target_field| {
+                let (source_index, source_field) = source_fields
+                    .find(target_field.name())
+                    .ok_or_else(mismatch)?;
+                let plan = if source_field.data_type() == target_field.data_type() {
+                    PromotePlan::PassThrough
+                } else {
+                    PromotePlan::Cast(target_field.data_type().clone())
+                };
+                Ok(ChildPlan::FromSource { source_index, plan })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self::new_struct(target_fields.clone(), children))
+    }
+
+    fn new_struct(fields: Fields, children: Vec<ChildPlan>) -> Self {
+        let unshred_below = children.iter().any(|child| {
+            matches!(child, ChildPlan::FromSource {
+                plan: PromotePlan::Unshred { .. }
+                    | PromotePlan::Struct {
+                        unshred_below: true,
+                        ..
+                    },
+                ..
+            })
+        });
+        PromotePlan::Struct {
+            fields,
+            children,
+            unshred_below,
+        }
+    }
+
     fn build(
         source: &DataType,
         target: &DataType,
@@ -244,15 +333,15 @@ impl PromotePlan {
         }
         match (source, target) {
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
-                Ok(PromotePlan::Struct {
-                    children: Self::build_struct_children(
+                Ok(Self::new_struct(
+                    target_fields.clone(),
+                    Self::build_struct_children(
                         source_fields,
                         target_fields,
                         snapshot_schema,
                         constant_fields,
                     )?,
-                    fields: target_fields.clone(),
-                })
+                ))
             }
             // A file's Arrow schema hint can give either offset width; `apply` converts it.
             // Table schemas are always `List` (`ToArrowSchemaConverter::list`).
@@ -260,9 +349,9 @@ impl PromotePlan {
                 DataType::List(source_field) | DataType::LargeList(source_field),
                 DataType::List(target_field),
             ) => Ok(PromotePlan::List {
-                element: Box::new(Self::build(
-                    source_field.data_type(),
-                    target_field.data_type(),
+                element: Box::new(Self::build_field(
+                    source_field,
+                    target_field,
                     snapshot_schema,
                     constant_fields,
                 )?),
@@ -282,9 +371,9 @@ impl PromotePlan {
                                 .map(|(source_index, (source_field, target_field))| {
                                     Ok(ChildPlan::FromSource {
                                         source_index,
-                                        plan: Self::build(
-                                            source_field.data_type(),
-                                            target_field.data_type(),
+                                        plan: Self::build_field(
+                                            source_field,
+                                            target_field,
                                             snapshot_schema,
                                             constant_fields,
                                         )?,
@@ -346,9 +435,9 @@ impl PromotePlan {
                 let field_id = try_get_field_id_from_metadata(target_field)?;
                 match field_id.and_then(|id| source_by_id.get(&id).copied()) {
                     Some(source_index) => Ok(ChildPlan::FromSource {
-                        plan: Self::build(
-                            source_fields[source_index].data_type(),
-                            target_field.data_type(),
+                        plan: Self::build_field(
+                            &source_fields[source_index],
+                            target_field,
                             snapshot_schema,
                             constant_fields,
                         )?,
@@ -395,14 +484,38 @@ impl PromotePlan {
     }
 
     fn apply(&self, array: &ArrayRef) -> Result<ArrayRef> {
+        self.apply_under(array, None)
+    }
+
+    /// `parent_nulls` are the null rows of the enclosing structs. A required child has no
+    /// valid value in these rows.
+    fn apply_under(
+        &self,
+        array: &ArrayRef,
+        parent_nulls: Option<&arrow_buffer::NullBuffer>,
+    ) -> Result<ArrayRef> {
         match self {
             PromotePlan::PassThrough => Ok(Arc::clone(array)),
             PromotePlan::Cast(target_type) => Ok(cast(array.as_ref(), target_type)?),
-            PromotePlan::Struct { fields, children } => {
+            PromotePlan::Struct {
+                fields,
+                children,
+                unshred_below,
+            } => {
                 let source = array
                     .as_struct_opt()
                     .ok_or_else(|| promote_err(array, "struct"))?;
-                Ok(Arc::new(Self::apply_struct(source, fields, children)?))
+                let child_nulls = if *unshred_below {
+                    arrow_buffer::NullBuffer::union(parent_nulls, source.nulls())
+                } else {
+                    None
+                };
+                Ok(Arc::new(Self::apply_struct(
+                    source,
+                    fields,
+                    children,
+                    child_nulls.as_ref(),
+                )?))
             }
             PromotePlan::List { field, element } => {
                 let array = match array.data_type() {
@@ -428,7 +541,12 @@ impl PromotePlan {
                 let source = array
                     .as_map_opt()
                     .ok_or_else(|| promote_err(array, "map"))?;
-                let entries = Self::apply_struct(source.entries(), entry_fields, entries)?;
+                let entries = Self::apply_struct(
+                    source.entries(),
+                    entry_fields,
+                    entries,
+                    source.entries().nulls(),
+                )?;
                 Ok(Arc::new(MapArray::try_new(
                     field.clone(),
                     source.offsets().clone(),
@@ -437,19 +555,50 @@ impl PromotePlan {
                     *sorted,
                 )?))
             }
+            PromotePlan::Unshred {
+                target_type,
+                name,
+                field_id,
+            } => {
+                let (storage_fields, columns, nulls) = array
+                    .as_struct_opt()
+                    .ok_or_else(|| promote_err(array, "struct"))?
+                    .clone()
+                    .into_parts();
+                // `unshred_variant` skips null rows, so mark the rows under a null parent as
+                // null. The output keeps the nulls of `array`, because Arrow rejects a null in
+                // a required child of a valid row.
+                let skip = arrow_buffer::NullBuffer::union(parent_nulls, nulls.as_ref());
+                let storage = StructArray::try_new(storage_fields, columns, skip)?;
+                let unshredded = VariantArray::try_new(&storage)
+                    .and_then(|variant| unshred_variant(&variant))
+                    .map_err(|e| {
+                        invalid_data!(
+                            "Variant column `{name}` (field id {field_id}) has invalid shredded data"
+                        )
+                        .with_source(e)
+                    })?;
+                let (fields, columns, _) = cast(&ArrayRef::from(unshredded), target_type)?
+                    .as_struct()
+                    .clone()
+                    .into_parts();
+                Ok(Arc::new(StructArray::try_new(fields, columns, nulls)?))
+            }
         }
     }
 
+    /// `child_nulls` are the null rows of `source` and of the structs above it.
     fn apply_struct(
         source: &StructArray,
         fields: &Fields,
         children: &[ChildPlan],
+        child_nulls: Option<&arrow_buffer::NullBuffer>,
     ) -> Result<StructArray> {
         let columns = children
             .iter()
             .map(|child| match child {
                 ChildPlan::FromSource { source_index, plan } => {
-                    plan.apply(source.column(*source_index))
+                    plan.apply_under(source.column(*source_index), child_nulls)
                 }
                 ChildPlan::Add { target_type, value } => {
                     RecordBatchTransformer::create_column(target_type, value.as_ref(), source.len())
@@ -895,7 +1044,12 @@ impl RecordBatchTransformer {
         let target_schema = Arc::new(ArrowSchema::new(fields?));
 
         match Self::compare_schemas(source_schema, &target_schema) {
-            SchemaComparison::Equivalent => Ok(BatchTransform::PassThrough),
+            SchemaComparison::Equivalent => Ok(
+                match Self::with_variant_extensions(source_schema, &target_schema) {
+                    Some(target_schema) => BatchTransform::ModifySchema { target_schema },
+                    None => BatchTransform::PassThrough,
+                },
+            ),
             SchemaComparison::NameChangesOnly => Ok(BatchTransform::ModifySchema { target_schema }),
             SchemaComparison::Different => Ok(BatchTransform::Modify {
                 operations: Self::generate_transform_operations(
@@ -965,6 +1119,34 @@ impl RecordBatchTransformer {
         } else {
             SchemaComparison::NameChangesOnly
         }
+    }
+
+    /// Copies the variant extension from `target_schema` onto source fields that lack it, so
+    /// an otherwise unchanged batch still reports its variant columns as variants. `None`
+    /// when no field needs it.
+    fn with_variant_extensions(
+        source_schema: &ArrowSchemaRef,
+        target_schema: &ArrowSchemaRef,
+    ) -> Option<ArrowSchemaRef> {
+        let needs_extension =
+            |(s, t): (&FieldRef, &FieldRef)| is_variant_field(t) && !is_variant_field(s);
+        let pairs = || source_schema.fields().iter().zip(target_schema.fields());
+        if !pairs().any(needs_extension) {
+            return None;
+        }
+        let fields: Vec<FieldRef> = pairs()
+            .map(|pair| {
+                if needs_extension(pair) {
+                    Arc::clone(pair.1)
+                } else {
+                    Arc::clone(pair.0)
+                }
+            })
+            .collect();
+        Some(Arc::new(ArrowSchema::new_with_metadata(
+            fields,
+            source_schema.metadata().clone(),
+        )))
     }
 
     fn generate_transform_operations(
@@ -1116,9 +1298,9 @@ impl RecordBatchTransformer {
                 let column_source = if let Some((source_field, source_index)) =
                     field_id_to_source_schema_map.get(field_id)
                 {
-                    match PromotePlan::build(
-                        source_field.data_type(),
-                        target_type,
+                    match PromotePlan::build_field(
+                        source_field,
+                        target_field,
                         snapshot_schema,
                         constant_fields,
                     )? {
@@ -1438,7 +1620,7 @@ mod test {
     use crate::arrow::record_batch_transformer::{
         PromotePlan, RecordBatchTransformer, RecordBatchTransformerBuilder,
     };
-    use crate::arrow::{DEFAULT_MAP_FIELD_NAME, build_partition_constant};
+    use crate::arrow::{DEFAULT_MAP_FIELD_NAME, VariantExtensionType, build_partition_constant};
     use crate::spec::{
         ListType, Literal, MapType, NestedField, PrimitiveType, Schema, Struct, StructType, Type,
     };
@@ -1771,6 +1953,196 @@ mod test {
                 PromotePlan::build(&source, &target, &empty_schema(), &HashMap::new()).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::DataInvalid);
             assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    fn variant_target() -> Field {
+        field_with_id(
+            "v",
+            DataType::Struct(Fields::from(vec![
+                Field::new("metadata", DataType::Binary, false),
+                Field::new("value", DataType::Binary, true),
+            ])),
+            true,
+            2,
+        )
+        .with_extension_type(VariantExtensionType)
+    }
+
+    #[test]
+    fn promote_variant_matches_storage_fields_by_name() {
+        use arrow_array::{BinaryArray, LargeBinaryArray};
+        let source = Arc::new(StructArray::new(
+            Fields::from(vec![
+                Field::new("value", DataType::LargeBinary, false),
+                Field::new("metadata", DataType::LargeBinary, false),
+            ]),
+            vec![
+                Arc::new(LargeBinaryArray::from(vec![b"\x0a".as_ref()])) as ArrayRef,
+                Arc::new(LargeBinaryArray::from(vec![b"\x01".as_ref()])) as ArrayRef,
+            ],
+            None,
+        )) as ArrayRef;
+        let target = variant_target();
+        let DataType::Struct(target_fields) = target.data_type() else {
+            unreachable!()
+        };
+
+        let promoted = PromotePlan::build_field(
+            &Field::new("v", source.data_type().clone(), true),
+            &target,
+            &empty_schema(),
+            &HashMap::new(),
+        )
+        .unwrap()
+        .apply(&source)
+        .unwrap();
+
+        let expected = StructArray::new(
+            target_fields.clone(),
+            vec![
+                Arc::new(BinaryArray::from(vec![b"\x01".as_ref()])) as ArrayRef,
+                Arc::new(BinaryArray::from(vec![b"\x0a".as_ref()])) as ArrayRef,
+            ],
+            None,
+        );
+        assert_eq!(promoted.as_struct(), &expected);
+    }
+
+    /// Only an object can have both `value` and `typed_value`.
+    #[test]
+    fn promote_shredded_variant_rejects_invalid_row() {
+        use arrow_array::{BinaryArray, Int64Array};
+        let source = Arc::new(StructArray::new(
+            Fields::from(vec![
+                Field::new("metadata", DataType::Binary, false),
+                Field::new("value", DataType::Binary, true),
+                Field::new("typed_value", DataType::Int64, true),
+            ]),
+            vec![
+                Arc::new(BinaryArray::from(vec![b"\x01\x00\x00".as_ref()])) as ArrayRef,
+                Arc::new(BinaryArray::from(vec![Some(b"\x0c\x01".as_ref())])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(5)])) as ArrayRef,
+            ],
+            None,
+        )) as ArrayRef;
+
+        let err = PromotePlan::build_field(
+            &Field::new("v", source.data_type().clone(), true),
+            &variant_target(),
+            &empty_schema(),
+            &HashMap::new(),
+        )
+        .unwrap()
+        .apply(&source)
+        .unwrap_err();
+        let source = std::error::Error::source(&err)
+            .and_then(|e| e.downcast_ref::<arrow_schema::ArrowError>());
+        assert_eq!(
+            (err.kind(), err.message(), source.is_some()),
+            (
+                ErrorKind::DataInvalid,
+                "Variant column `v` (field id 2) has invalid shredded data",
+                true
+            )
+        );
+    }
+
+    /// Projection checks extra fields only at the top level of the variant group.
+    #[test]
+    fn promote_shredded_variant_ignores_extra_field_in_nested_group() {
+        use arrow_array::{BinaryArray, Int64Array};
+        let shredded = |extra: bool| -> ArrayRef {
+            let mut fields = vec![
+                Field::new("value", DataType::Binary, true),
+                Field::new("typed_value", DataType::Int64, true),
+            ];
+            let mut columns = vec![
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(5)])) as ArrayRef,
+            ];
+            if extra {
+                fields.push(Field::new("extra", DataType::Int64, true));
+                columns.push(Arc::new(Int64Array::from(vec![Some(7)])) as ArrayRef);
+            }
+            let a = StructArray::new(Fields::from(fields), columns, None);
+            let typed_value = StructArray::new(
+                Fields::from(vec![Field::new("a", a.data_type().clone(), false)]),
+                vec![Arc::new(a) as ArrayRef],
+                None,
+            );
+            let source = Arc::new(StructArray::new(
+                Fields::from(vec![
+                    Field::new("metadata", DataType::Binary, false),
+                    Field::new("value", DataType::Binary, true),
+                    Field::new("typed_value", typed_value.data_type().clone(), true),
+                ]),
+                vec![
+                    Arc::new(BinaryArray::from(vec![b"\x01\x01\x00\x01a".as_ref()])) as ArrayRef,
+                    Arc::new(BinaryArray::from(vec![None::<&[u8]>])) as ArrayRef,
+                    Arc::new(typed_value) as ArrayRef,
+                ],
+                None,
+            )) as ArrayRef;
+            PromotePlan::build_field(
+                &Field::new("v", source.data_type().clone(), true),
+                &variant_target(),
+                &empty_schema(),
+                &HashMap::new(),
+            )
+            .unwrap()
+            .apply(&source)
+            .unwrap()
+        };
+
+        assert_eq!(shredded(true).as_struct(), shredded(false).as_struct());
+    }
+
+    /// Reports the same errors as projection, which validates data files before this runs.
+    #[test]
+    fn promote_variant_rejects_unsupported_storage() {
+        let binary = |name: &str, nullable: bool| Field::new(name, DataType::Binary, nullable);
+        let invalid = |problem: &str| {
+            (
+                ErrorKind::DataInvalid,
+                format!("Variant column `v` (field id 2) {problem}"),
+            )
+        };
+        for (storage, expected) in [
+            (
+                DataType::Struct(Fields::from(vec![
+                    binary("metadata", true),
+                    binary("value", true),
+                ])),
+                invalid("has an optional `metadata` field, which must be required"),
+            ),
+            (
+                DataType::Struct(Fields::from(vec![
+                    binary("metadata", false),
+                    binary("foo", true),
+                ])),
+                invalid("is missing the `value` field"),
+            ),
+            (
+                DataType::Struct(Fields::from(vec![
+                    Field::new("metadata", DataType::Utf8, false),
+                    binary("value", true),
+                ])),
+                invalid("has a non-binary `metadata` field: Utf8"),
+            ),
+            (
+                DataType::Binary,
+                invalid("must be stored as a group, found Binary"),
+            ),
+        ] {
+            let err = PromotePlan::build_field(
+                &Field::new("v", storage, true),
+                &variant_target(),
+                &empty_schema(),
+                &HashMap::new(),
+            )
+            .unwrap_err();
+            assert_eq!((err.kind(), err.message().to_string()), expected);
         }
     }
 
