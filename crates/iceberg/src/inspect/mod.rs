@@ -19,12 +19,14 @@
 
 mod history;
 mod manifests;
+mod metadata_log_entries;
 mod metadata_table;
 mod refs;
 mod snapshots;
 
 pub use history::HistoryTable;
 pub use manifests::ManifestsTable;
+pub use metadata_log_entries::MetadataLogEntriesTable;
 pub use metadata_table::*;
 pub use refs::RefsTable;
 pub use snapshots::SnapshotsTable;

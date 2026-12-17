@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{HistoryTable, ManifestsTable, RefsTable, SnapshotsTable};
+use super::{
+    HistoryTable, ManifestsTable, MetadataLogEntriesTable, RefsTable, SnapshotsTable,
+};
 use crate::table::Table;
 
 /// Metadata table is used to inspect a table's history, snapshots, and other metadata as a table.
@@ -39,6 +41,8 @@ pub enum MetadataTableType {
     History,
     /// [`RefsTable`]
     Refs,
+    /// [`MetadataLogEntriesTable`]
+    MetadataLogEntries,
 }
 
 impl MetadataTableType {
@@ -49,6 +53,7 @@ impl MetadataTableType {
             MetadataTableType::Manifests => "manifests",
             MetadataTableType::History => "history",
             MetadataTableType::Refs => "refs",
+            MetadataTableType::MetadataLogEntries => "metadata_log_entries",
         }
     }
 
@@ -68,6 +73,7 @@ impl TryFrom<&str> for MetadataTableType {
             "manifests" => Ok(Self::Manifests),
             "history" => Ok(Self::History),
             "refs" => Ok(Self::Refs),
+            "metadata_log_entries" => Ok(Self::MetadataLogEntries),
             _ => Err(format!("invalid metadata table type: {value}")),
         }
     }
@@ -97,5 +103,10 @@ impl<'a> MetadataTable<'a> {
     /// Get the snapshot references table.
     pub fn refs(&self) -> RefsTable<'_> {
         RefsTable::new(self.0)
+    }
+
+    /// Get the metadata log entries table.
+    pub fn metadata_log_entries(&self) -> MetadataLogEntriesTable<'_> {
+        MetadataLogEntriesTable::new(self.0)
     }
 }
