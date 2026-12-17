@@ -773,6 +773,7 @@ pub mod iceberg::inspect
 pub enum iceberg::inspect::MetadataTableType
 pub iceberg::inspect::MetadataTableType::History
 pub iceberg::inspect::MetadataTableType::Manifests
+pub iceberg::inspect::MetadataTableType::MetadataLogEntries
 pub iceberg::inspect::MetadataTableType::Snapshots
 impl iceberg::inspect::MetadataTableType
 pub fn iceberg::inspect::MetadataTableType::all_types() -> impl core::iter::traits::iterator::Iterator<Item = Self>
@@ -797,10 +798,15 @@ impl<'a> iceberg::inspect::ManifestsTable<'a>
 pub fn iceberg::inspect::ManifestsTable<'a>::new(table: &'a iceberg::table::Table) -> Self
 pub async fn iceberg::inspect::ManifestsTable<'a>::scan(&self) -> iceberg::Result<iceberg::scan::ArrowRecordBatchStream>
 pub fn iceberg::inspect::ManifestsTable<'a>::schema(&self) -> iceberg::spec::Schema
+pub struct iceberg::inspect::MetadataLogEntriesTable<'a>
+impl<'a> iceberg::inspect::MetadataLogEntriesTable<'a>
+pub async fn iceberg::inspect::MetadataLogEntriesTable<'a>::scan(&self) -> iceberg::Result<iceberg::scan::ArrowRecordBatchStream>
+pub fn iceberg::inspect::MetadataLogEntriesTable<'a>::schema(&self) -> iceberg::spec::Schema
 pub struct iceberg::inspect::MetadataTable<'a>(_)
 impl<'a> iceberg::inspect::MetadataTable<'a>
 pub fn iceberg::inspect::MetadataTable<'a>::history(&self) -> iceberg::inspect::HistoryTable<'_>
 pub fn iceberg::inspect::MetadataTable<'a>::manifests(&self) -> iceberg::inspect::ManifestsTable<'_>
+pub fn iceberg::inspect::MetadataTable<'a>::metadata_log_entries(&self) -> iceberg::inspect::MetadataLogEntriesTable<'_>
 pub fn iceberg::inspect::MetadataTable<'a>::new(table: &'a iceberg::table::Table) -> Self
 pub fn iceberg::inspect::MetadataTable<'a>::snapshots(&self) -> iceberg::inspect::SnapshotsTable<'_>
 impl<'a> core::fmt::Debug for iceberg::inspect::MetadataTable<'a>
