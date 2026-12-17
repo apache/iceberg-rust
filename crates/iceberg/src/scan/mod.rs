@@ -184,6 +184,7 @@ pub struct TableScanBuilder<'a> {
     filter: Option<Predicate>,
     concurrency_limit_manifest_entries: usize,
     concurrency_limit_manifest_files: usize,
+    ignore_delete_file_sizes: bool,
 }
 
 impl<'a> TableScanBuilder<'a> {
@@ -199,6 +200,7 @@ impl<'a> TableScanBuilder<'a> {
             filter: None,
             concurrency_limit_manifest_entries: num_cpus,
             concurrency_limit_manifest_files: num_cpus,
+            ignore_delete_file_sizes: false,
         }
     }
 
@@ -326,6 +328,20 @@ impl<'a> TableScanBuilder<'a> {
         self
     }
 
+    /// Sets whether planned delete files omit the file size recorded in their manifest entry.
+    /// Defaults to `false`.
+    ///
+    /// Enable this for tables whose recorded delete file sizes can't be trusted, such as
+    /// tables with position delete files rewritten by `rewrite_table_path` before Iceberg
+    /// Java 1.12.0 (<https://github.com/apache/iceberg/issues/12554>). Each
+    /// [`FileScanTaskDeleteFile`] then reports no
+    /// [`file_size_in_bytes`](FileScanTaskDeleteFile::file_size_in_bytes), and the Parquet
+    /// delete-file loader resolves the size with one extra metadata request per delete file.
+    pub fn with_ignore_delete_file_sizes(mut self, ignore_delete_file_sizes: bool) -> Self {
+        self.ignore_delete_file_sizes = ignore_delete_file_sizes;
+        self
+    }
+
     /// Build the table scan.
     pub fn build(self) -> Result<TableScan> {
         let selected_snapshot = match self.snapshot_selection {
@@ -402,13 +418,14 @@ impl<'a> TableScanBuilder<'a> {
         );
 
         let plan_context = PlanContext {
+            manifest_list_reader: self.table.manifest_list_reader(&snapshot),
             snapshot,
             table_metadata: self.table.metadata_ref(),
             snapshot_schema: schema,
             case_sensitive: self.case_sensitive,
             predicate: self.filter.map(Arc::new),
             snapshot_bound_predicate,
-            object_cache: self.table.object_cache(),
+            manifest_reader: Arc::new(self.table.manifest_reader()),
             field_ids: Arc::new(field_ids),
             name_mapping,
             partition_filter_cache: Arc::new(PartitionFilterCache::new()),
@@ -417,6 +434,7 @@ impl<'a> TableScanBuilder<'a> {
             unified_partition_type,
             sort_orders,
             column_stats_columns,
+            ignore_delete_file_sizes: self.ignore_delete_file_sizes,
         };
 
         Ok(TableScan {
@@ -488,7 +506,8 @@ impl TableScan {
         // used to stream the planned data file results back to the caller
         let (planned_file_tx, planned_file_rx) = channel(concurrency_limit_manifest_entries);
 
-        let (delete_file_idx, delete_file_tx) = DeleteFileIndex::new(self.runtime.clone());
+        let (delete_file_idx, delete_file_tx) =
+            DeleteFileIndex::new(self.runtime.clone(), plan_context.ignore_delete_file_sizes);
 
         let manifest_list = plan_context.get_manifest_list().await?;
 
@@ -734,6 +753,7 @@ impl TableScan {
             .send(DeleteFileContext {
                 manifest_entry: manifest_entry_context.manifest_entry.clone(),
                 partition_spec_id: manifest_entry_context.partition_spec_id,
+                partition_spec: manifest_entry_context.partition_spec.clone(),
             })
             .await?;
 
@@ -963,7 +983,12 @@ mod tests {
         metadata
             .schemas
             .insert(metadata.current_schema_id(), Arc::new(schema));
-        let table = fixture.table.with_metadata(Arc::new(metadata)).unwrap();
+        let table = fixture
+            .table
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
 
         table
             .scan()
@@ -1076,7 +1101,7 @@ mod tests {
             });
             metadata.current_snapshot_id = Some(original);
             metadata.refs.get_mut(MAIN_BRANCH).unwrap().snapshot_id = original;
-            let table = table.with_metadata(Arc::new(metadata)).unwrap();
+            let table = table.into_builder().metadata(metadata).build().unwrap();
             let scan = table.scan().as_of_time(rollback_time).build().unwrap();
             // A rollback at the same timestamp keeps the earlier history entry.
             let expected = if elapsed_ms == 0 {
@@ -1121,7 +1146,7 @@ mod tests {
         for snapshot_id in expired_ids {
             metadata.snapshots.remove(&snapshot_id);
         }
-        let table = table.with_metadata(Arc::new(metadata)).unwrap();
+        let table = table.into_builder().metadata(metadata).build().unwrap();
         // History resolution succeeds even though every qualifying snapshot expired.
         assert_eq!(
             snapshot_id_as_of_time(&table.metadata_ref(), entry.timestamp_ms).unwrap(),
@@ -1230,7 +1255,7 @@ mod tests {
             // while the current table schema also contains y and other columns.
             Arc::make_mut(metadata.snapshots.get_mut(&entry.snapshot_id).unwrap()).schema_id =
                 Some(0);
-            let table = table.with_metadata(Arc::new(metadata)).unwrap();
+            let table = table.into_builder().metadata(metadata).build().unwrap();
             let scan = table
                 .scan()
                 .as_of_time(entry.timestamp_ms)
@@ -1282,7 +1307,7 @@ mod tests {
         let mut metadata = table.metadata().clone();
         Arc::make_mut(metadata.snapshots.get_mut(&entry.snapshot_id).unwrap()).schema_id =
             Some(1234);
-        let table = table.with_metadata(Arc::new(metadata)).unwrap();
+        let table = table.into_builder().metadata(metadata).build().unwrap();
         let err = table
             .scan()
             .as_of_time(entry.timestamp_ms)
@@ -1301,7 +1326,12 @@ mod tests {
         // The older snapshot has only x, while the current snapshot has eight columns.
         let mut metadata = fixture.table.metadata().clone();
         Arc::make_mut(metadata.snapshots.get_mut(&entry.snapshot_id).unwrap()).schema_id = Some(0);
-        fixture.table = fixture.table.with_metadata(Arc::new(metadata)).unwrap();
+        fixture.table = fixture
+            .table
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
         let snapshot = fixture
             .table
             .metadata()
@@ -1574,6 +1604,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_plan_files_carries_well_defined_split_offsets_from_the_manifest_entry() {
+        let mut fixture = TableTestFixture::new();
+        fixture
+            .setup_manifest_files_with_split_offsets(|file_size| {
+                let file_size = i64::try_from(file_size).unwrap();
+                vec![
+                    Some(vec![4, 100, 200]),
+                    Some(vec![4]),
+                    Some(vec![4, file_size - 1]),
+                    Some(vec![]),
+                    None,
+                    Some(vec![4, file_size]),
+                    Some(vec![4, file_size + 1]),
+                    Some(vec![4, 200, 100]),
+                    Some(vec![4, 4]),
+                    Some(vec![-1, 4]),
+                ]
+            })
+            .await;
+
+        let mut tasks: Vec<_> = fixture
+            .table
+            .scan()
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        tasks.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
+        let file_size = tasks[0].file_size_in_bytes();
+        let split_offsets: Vec<_> = tasks
+            .iter()
+            .map(|task| task.split_offsets().map(<[u64]>::to_vec))
+            .collect();
+
+        assert_eq!(split_offsets, vec![
+            Some(vec![4, 100, 200]),
+            Some(vec![4]),
+            Some(vec![4, file_size - 1]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]);
+    }
+
+    #[tokio::test]
     async fn test_plan_files_carries_sort_order_into_file_scan_task() {
         let mut fixture = TableTestFixture::new();
 
@@ -1584,7 +1667,12 @@ mod tests {
         metadata
             .sort_orders
             .insert(0, Arc::new(SortOrder::unsorted_order()));
-        fixture.table = fixture.table.with_metadata(Arc::new(metadata)).unwrap();
+        fixture.table = fixture
+            .table
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
 
         let expected_sort_order = fixture
             .table
@@ -2197,7 +2285,9 @@ mod tests {
         let table = fixture
             .table
             .clone()
-            .with_metadata(Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
 
         // Planning and reading must succeed, and the results must match the table before
@@ -3015,6 +3105,7 @@ mod tests {
                 vec![],
             )]))))
             .with_unified_partition_type(Some(unified_partition_type))
+            .with_split_offsets(Some(vec![4, 100]))
             .with_sort_order_id(Some(1))
             .with_sort_order(Some(sort_order))
             .with_column_stats(Some(
@@ -3042,6 +3133,26 @@ mod tests {
             .build()
             .unwrap();
         assert_file_scan_task_serde_round_trip(task);
+    }
+
+    #[test]
+    fn test_file_scan_task_deserialize_rejects_split_offsets_that_are_not_well_defined() {
+        let task = file_scan_task_with_partition(
+            PrimitiveType::Long,
+            Transform::Identity,
+            Literal::long(42),
+        );
+        let mut serialized = serde_json::to_value(&task).unwrap();
+        serialized["split_offsets"] = serde_json::json!([4, 1_048_580]);
+
+        let err = serde_json::from_value::<FileScanTask>(serialized).unwrap_err();
+
+        assert!(
+            err.to_string().contains(
+                "FileScanTask split offsets for data_file_path must be non-empty, strictly ascending, and below the file size 123, got [4, 1048580]"
+            ),
+            "{err}"
+        );
     }
 
     #[test]
@@ -3676,7 +3787,7 @@ mod tests {
         let err = plan_files_with_timeout(&fixture.table)
             .await
             .expect_err("a corrupt manifest must fail the plan");
-        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.to_string().contains(&path), "{err}");
     }
 
@@ -3690,7 +3801,7 @@ mod tests {
         let err = plan_files_with_timeout(&fixture.table)
             .await
             .expect_err("a missing manifest must fail the plan");
-        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.to_string().contains(&path), "{err}");
     }
 
@@ -4208,6 +4319,86 @@ mod tests {
         assert_eq!(x, (1000..1300).collect::<Vec<i64>>());
     }
 
+    #[tokio::test]
+    async fn test_plan_files_drops_delete_file_sizes_only_when_ignoring_them() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_multi_row_group_manifest(&[150, 299]).await;
+        let recorded_size = fs::metadata(format!("{}/pos-del.parquet", &fixture.table_location))
+            .unwrap()
+            .len();
+
+        for (scan, expected) in [
+            (fixture.table.scan(), Some(recorded_size)),
+            (
+                fixture.table.scan().with_ignore_delete_file_sizes(false),
+                Some(recorded_size),
+            ),
+            (
+                fixture.table.scan().with_ignore_delete_file_sizes(true),
+                None,
+            ),
+        ] {
+            let tasks: Vec<FileScanTask> = scan
+                .build()
+                .unwrap()
+                .plan_files()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let delete_file_sizes: Vec<Option<u64>> = tasks
+                .iter()
+                .flat_map(FileScanTask::deletes)
+                .map(FileScanTaskDeleteFile::file_size_in_bytes)
+                .collect();
+            assert_eq!(delete_file_sizes, vec![expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_to_arrow_reads_delete_file_with_wrong_recorded_size_only_when_ignoring_sizes() {
+        let mut fixture = TableTestFixture::new();
+        fixture
+            .setup_multi_row_group_manifest_with_delete_size_offset(&[150, 299], -8)
+            .await;
+
+        let read_pos = |ignore_delete_file_sizes: bool| {
+            let scan = fixture
+                .table
+                .scan()
+                .select([RESERVED_COL_NAME_POS])
+                .with_ignore_delete_file_sizes(ignore_delete_file_sizes)
+                .build()
+                .unwrap();
+            async move {
+                let batches: Vec<RecordBatch> = scan
+                    .to_arrow(ArrowReaderOptions::default())
+                    .await?
+                    .try_collect()
+                    .await?;
+                Ok::<_, crate::Error>(
+                    batches
+                        .iter()
+                        .flat_map(|b| {
+                            b.column_by_name(RESERVED_COL_NAME_POS)
+                                .unwrap()
+                                .as_primitive::<arrow_array::types::Int64Type>()
+                                .values()
+                                .to_vec()
+                        })
+                        .collect::<Vec<i64>>(),
+                )
+            }
+        };
+
+        assert!(read_pos(false).await.is_err());
+        assert_eq!(
+            read_pos(true).await.unwrap(),
+            (0..150).chain(151..299).collect::<Vec<i64>>()
+        );
+    }
+
     /// A positional delete file registered in the manifest must be attached to the planned
     /// `FileScanTask` and applied on read, while surviving `_pos` values stay file-absolute.
     #[tokio::test]
@@ -4525,7 +4716,7 @@ mod tests {
                 .iter()
                 .find(|file| file.content == content)
                 .unwrap();
-            let manifest = context.object_cache.get_manifest(source).await.unwrap();
+            let manifest = context.manifest_reader.read(source).await.unwrap();
             let builder = ManifestWriterBuilder::new(
                 fixture.next_manifest_file(),
                 Some(snapshot.snapshot_id()),
@@ -4639,8 +4830,8 @@ mod tests {
             let context = scan.plan_context.as_ref().unwrap();
             let list = context.get_manifest_list().await.unwrap();
             let manifest = context
-                .object_cache
-                .get_manifest(&list.entries()[0])
+                .manifest_reader
+                .read(&list.entries()[0])
                 .await
                 .unwrap();
             let entry = manifest
