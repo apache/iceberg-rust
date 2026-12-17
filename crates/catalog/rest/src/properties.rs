@@ -58,7 +58,7 @@ pub const REST_CATALOG_PROP_DISABLE_HEADER_REDACTION: &str = "disable-header-red
 /// `oauth2-server-uri` is configured, `none` otherwise.
 pub const REST_CATALOG_PROP_AUTH_TYPE: &str = "rest.auth.type";
 /// Deprecated switch enabling SigV4, taking precedence over `rest.auth.type`.
-pub const REST_CATALOG_PROP_SIGV4_ENABLED: &str = "rest.sigv4-enabled";
+pub(crate) const REST_CATALOG_PROP_SIGV4_ENABLED: &str = "rest.sigv4-enabled";
 /// Auth scheme wrapped by SigV4: `oauth2` (the default) or `none`.
 pub const REST_CATALOG_PROP_SIGV4_DELEGATE_AUTH_TYPE: &str = "rest.auth.sigv4.delegate-auth-type";
 /// Maximum number of loaded tables kept for freshness-aware loading (defaults
