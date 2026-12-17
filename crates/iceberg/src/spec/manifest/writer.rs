@@ -15,9 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::borrow::Cow;
 use std::cmp::min;
-use std::sync::Arc;
 
 use apache_avro::to_value;
 use bytes::Bytes;
@@ -28,7 +26,7 @@ use super::{
     Datum, FormatVersion, ManifestContentType, PartitionSpec, PrimitiveType,
     UNASSIGNED_SEQUENCE_NUMBER,
 };
-use crate::avro::{avro_field_name, new_writer};
+use crate::avro::{new_writer, with_avro_field_names};
 use crate::encryption::EncryptedOutputFile;
 use crate::error::{Result, invalid_data};
 use crate::io::{FileMetadata, FileWrite, OutputFile};
@@ -36,7 +34,7 @@ use crate::spec::manifest::_serde::{ManifestEntryV1, ManifestEntryV2, ManifestEn
 use crate::spec::manifest::{manifest_schema_v1, manifest_schema_v2, manifest_schema_v3};
 use crate::spec::{
     DataContentType, DataFile, FieldSummary, ManifestEntry, ManifestFile, ManifestMetadata,
-    ManifestStatus, NestedField, PrimitiveLiteral, SchemaRef, StructType, Type,
+    ManifestStatus, PrimitiveLiteral, SchemaRef, StructType, Type,
 };
 
 /// Placeholder for snapshot ID. The field with this value must be replaced
@@ -585,24 +583,6 @@ impl PartitionFieldStats {
     }
 }
 
-/// `partition_type` with each field renamed to its name in the manifest's Avro
-/// schema, which differs where the field's own name is not a valid Avro name.
-fn with_avro_field_names(partition_type: &StructType) -> StructType {
-    StructType::new(
-        partition_type
-            .fields()
-            .iter()
-            .map(|field| match avro_field_name(&field.name) {
-                Cow::Borrowed(_) => field.clone(),
-                Cow::Owned(name) => Arc::new(NestedField {
-                    name,
-                    ..field.as_ref().clone()
-                }),
-            })
-            .collect(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -862,61 +842,90 @@ mod tests {
         );
     }
 
-    /// Writes a manifest partitioned by identity on two columns of `field_type`,
-    /// reads it back, and returns the manifest file.
-    async fn roundtrip_two_partition_fields_of_type(
-        field_type: Type,
-        values: [Literal; 2],
+    /// Writes a manifest of `format_version` partitioned by identity on `columns`,
+    /// with one data file in the partition of their values, checks that it reads
+    /// back as written, and returns the manifest file.
+    async fn roundtrip_identity_partitioned_manifest(
+        columns: Vec<(&str, Type, Literal)>,
+        format_version: FormatVersion,
     ) -> Vec<u8> {
         let schema = Arc::new(
             Schema::builder()
-                .with_fields(vec![
-                    NestedField::optional(1, "a", field_type.clone()).into(),
-                    NestedField::optional(2, "b", field_type).into(),
-                ])
+                .with_fields(
+                    (1..)
+                        .zip(&columns)
+                        .map(|(id, (name, field_type, _))| {
+                            NestedField::optional(id, *name, field_type.clone()).into()
+                        })
+                        .collect::<Vec<_>>(),
+                )
                 .build()
                 .unwrap(),
         );
-        let partition_spec = PartitionSpec::builder(schema.clone())
-            .with_spec_id(0)
-            .add_partition_field("a", "a", Transform::Identity)
-            .unwrap()
-            .add_partition_field("b", "b", Transform::Identity)
-            .unwrap()
+        let mut partition_spec = PartitionSpec::builder(schema.clone()).with_spec_id(0);
+        for (name, _, _) in &columns {
+            partition_spec = partition_spec
+                .add_partition_field(*name, *name, Transform::Identity)
+                .unwrap();
+        }
+        let partition_spec = partition_spec.build().unwrap();
+        let data_file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("s3://bucket/table/data/a.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .partition(Struct::from_iter(
+                columns.into_iter().map(|(_, _, value)| Some(value)),
+            ))
+            .record_count(1)
+            .file_size_in_bytes(1)
+            .partition_spec_id(0)
             .build()
             .unwrap();
-        let partition = Struct::from_iter(values.map(Some));
         let tmp_dir = TempDir::new().unwrap();
         let path = tmp_dir.path().join("manifest.avro");
         let output_file = FileIO::new_with_fs()
             .new_output(path.to_str().unwrap())
             .unwrap();
-        let mut writer = ManifestWriterBuilder::new(output_file, Some(1), schema, partition_spec)
-            .build_v2_data();
-        writer
-            .add_file(
-                DataFileBuilder::default()
-                    .content(DataContentType::Data)
-                    .file_path("s3://bucket/table/data/a.parquet".to_string())
-                    .file_format(DataFileFormat::Parquet)
-                    .partition(partition.clone())
-                    .record_count(1)
-                    .file_size_in_bytes(1)
-                    .partition_spec_id(0)
-                    .build()
-                    .unwrap(),
-                1,
-            )
-            .unwrap();
+        let builder = ManifestWriterBuilder::new(
+            output_file,
+            Some(1),
+            schema.clone(),
+            partition_spec.clone(),
+        );
+        let mut writer = match format_version {
+            FormatVersion::V1 => builder.build_v1(),
+            FormatVersion::V2 => builder.build_v2_data(),
+            FormatVersion::V3 => builder.build_v3_data(),
+        };
+        writer.add_file(data_file.clone(), 1).unwrap();
         writer.write_manifest_file().await.unwrap();
         let bs = fs::read(&path).unwrap();
 
+        // A V1 manifest has no sequence numbers, which read as 0.
+        let (sequence_number, file_sequence_number) = match format_version {
+            FormatVersion::V1 => (Some(0), Some(0)),
+            FormatVersion::V2 | FormatVersion::V3 => (Some(1), None),
+        };
+        let expected = Manifest::new(
+            ManifestMetadata {
+                schema_id: 0,
+                schema,
+                partition_spec,
+                content: ManifestContentType::Data,
+                format_version,
+            },
+            vec![ManifestEntry {
+                status: ManifestStatus::Added,
+                snapshot_id: Some(1),
+                sequence_number,
+                file_sequence_number,
+                data_file,
+            }],
+        );
         // Also read the manifest as iceberg-rust wrote it before defining each
         // named type once.
         for bs in [bs.clone(), define_named_types_repeatedly(&bs)] {
-            let manifest = Manifest::parse_avro(&bs).unwrap();
-
-            assert_eq!(*manifest.entries()[0].data_file().partition(), partition);
+            assert_eq!(Manifest::parse_avro(&bs).unwrap(), expected);
         }
         bs
     }
@@ -927,10 +936,14 @@ mod tests {
         // it has `logicalType: map`. apache-avro 0.22 drops the attribute when it
         // parses a schema (https://github.com/apache/avro-rs/issues/654), so this
         // checks the schema JSON in the written header.
-        let bs = roundtrip_two_partition_fields_of_type(Type::Primitive(PrimitiveType::Int), [
-            Literal::int(1),
-            Literal::int(2),
-        ])
+        let int_type = Type::Primitive(PrimitiveType::Int);
+        let bs = roundtrip_identity_partitioned_manifest(
+            vec![
+                ("a", int_type.clone(), Literal::int(1)),
+                ("b", int_type, Literal::int(2)),
+            ],
+            FormatVersion::V2,
+        )
         .await;
 
         let file = String::from_utf8_lossy(&bs);
@@ -944,33 +957,6 @@ mod tests {
         // Avro names must match `[A-Za-z_][A-Za-z0-9_]*`, and apache-avro refuses
         // to parse a schema with any other. As Java does, such a field gets a valid
         // Avro name, with its own name in `iceberg-field-name`.
-        let schema = Arc::new(
-            Schema::builder()
-                .with_fields(vec![
-                    NestedField::optional(1, "event-date", Type::Primitive(PrimitiveType::String))
-                        .into(),
-                    NestedField::optional(2, "9col", Type::Primitive(PrimitiveType::Int)).into(),
-                    NestedField::optional(3, "id", Type::Primitive(PrimitiveType::Long)).into(),
-                ])
-                .build()
-                .unwrap(),
-        );
-        let partition_spec = PartitionSpec::builder(schema.clone())
-            .with_spec_id(0)
-            .add_partition_field("event-date", "event-date", Transform::Identity)
-            .unwrap()
-            .add_partition_field("9col", "9col", Transform::Identity)
-            .unwrap()
-            .add_partition_field("id", "id", Transform::Identity)
-            .unwrap()
-            .build()
-            .unwrap();
-        let partition = Struct::from_iter([
-            Some(Literal::string("2026-12-16")),
-            Some(Literal::int(9)),
-            Some(Literal::long(1)),
-        ]);
-
         /// The schema of the field `name` of `schema`, a record.
         fn field<'a>(schema: &'a AvroSchema, name: &str) -> &'a AvroSchema {
             let AvroSchema::Record(record) = schema else {
@@ -980,39 +966,19 @@ mod tests {
         }
 
         for format_version in [FormatVersion::V1, FormatVersion::V2, FormatVersion::V3] {
-            let tmp_dir = TempDir::new().unwrap();
-            let path = tmp_dir.path().join("manifest.avro");
-            let output_file = FileIO::new_with_fs()
-                .new_output(path.to_str().unwrap())
-                .unwrap();
-            let builder = ManifestWriterBuilder::new(
-                output_file,
-                Some(1),
-                schema.clone(),
-                partition_spec.clone(),
-            );
-            let mut writer = match format_version {
-                FormatVersion::V1 => builder.build_v1(),
-                FormatVersion::V2 => builder.build_v2_data(),
-                FormatVersion::V3 => builder.build_v3_data(),
-            };
-            writer
-                .add_file(
-                    DataFileBuilder::default()
-                        .content(DataContentType::Data)
-                        .file_path("s3://bucket/table/data/a.parquet".to_string())
-                        .file_format(DataFileFormat::Parquet)
-                        .partition(partition.clone())
-                        .record_count(1)
-                        .file_size_in_bytes(1)
-                        .partition_spec_id(0)
-                        .build()
-                        .unwrap(),
-                    1,
-                )
-                .unwrap();
-            writer.write_manifest_file().await.unwrap();
-            let bs = fs::read(&path).unwrap();
+            let bs = roundtrip_identity_partitioned_manifest(
+                vec![
+                    (
+                        "event-date",
+                        Type::Primitive(PrimitiveType::String),
+                        Literal::string("2026-12-16"),
+                    ),
+                    ("9col", Type::Primitive(PrimitiveType::Int), Literal::int(9)),
+                    ("id", Type::Primitive(PrimitiveType::Long), Literal::long(1)),
+                ],
+                format_version,
+            )
+            .await;
 
             let reader = AvroReader::new(bs.as_slice()).unwrap();
             let AvroSchema::Record(partition_record) =
@@ -1033,45 +999,60 @@ mod tests {
                 ("_9col", Some("9col")),
                 ("id", None),
             ]);
-
-            let manifest = Manifest::parse_avro(&bs).unwrap();
-            assert_eq!(manifest.metadata().format_version, format_version);
-            assert_eq!(manifest.metadata().partition_spec, partition_spec);
-            assert_eq!(*manifest.entries()[0].data_file().partition(), partition);
         }
     }
 
     #[tokio::test]
     async fn test_write_manifest_with_repeated_decimal_partition_type() {
-        roundtrip_two_partition_fields_of_type(
-            Type::Primitive(PrimitiveType::Decimal {
-                precision: 10,
-                scale: 2,
-            }),
-            [Literal::decimal(12345), Literal::decimal(-678)],
+        let decimal_type = Type::Primitive(PrimitiveType::Decimal {
+            precision: 10,
+            scale: 2,
+        });
+        roundtrip_identity_partitioned_manifest(
+            vec![
+                ("a", decimal_type.clone(), Literal::decimal(12345)),
+                ("b", decimal_type, Literal::decimal(-678)),
+            ],
+            FormatVersion::V2,
         )
         .await;
     }
 
     #[tokio::test]
     async fn test_write_manifest_with_repeated_fixed_partition_type() {
-        roundtrip_two_partition_fields_of_type(Type::Primitive(PrimitiveType::Fixed(4)), [
-            Literal::fixed(vec![1, 2, 3, 4]),
-            Literal::fixed(vec![5, 6, 7, 8]),
-        ])
+        let fixed_type = Type::Primitive(PrimitiveType::Fixed(4));
+        roundtrip_identity_partitioned_manifest(
+            vec![
+                ("a", fixed_type.clone(), Literal::fixed(vec![1, 2, 3, 4])),
+                ("b", fixed_type, Literal::fixed(vec![5, 6, 7, 8])),
+            ],
+            FormatVersion::V2,
+        )
         .await;
     }
 
     #[tokio::test]
     async fn test_write_manifest_with_repeated_uuid_partition_type() {
-        roundtrip_two_partition_fields_of_type(Type::Primitive(PrimitiveType::Uuid), [
-            Literal::uuid(uuid::Uuid::from_u128(
-                0xf79c3e09_677c_4bbd_a479_3f349cb785e7,
-            )),
-            Literal::uuid(uuid::Uuid::from_u128(
-                0x0b1c4f2a_9d3e_4a5b_8c6d_7e8f9a0b1c2d,
-            )),
-        ])
+        let uuid_type = Type::Primitive(PrimitiveType::Uuid);
+        roundtrip_identity_partitioned_manifest(
+            vec![
+                (
+                    "a",
+                    uuid_type.clone(),
+                    Literal::uuid(uuid::Uuid::from_u128(
+                        0xf79c3e09_677c_4bbd_a479_3f349cb785e7,
+                    )),
+                ),
+                (
+                    "b",
+                    uuid_type,
+                    Literal::uuid(uuid::Uuid::from_u128(
+                        0x0b1c4f2a_9d3e_4a5b_8c6d_7e8f9a0b1c2d,
+                    )),
+                ),
+            ],
+            FormatVersion::V2,
+        )
         .await;
     }
 
