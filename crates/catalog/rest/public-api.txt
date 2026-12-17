@@ -197,6 +197,7 @@ pub iceberg_catalog_rest::LoadTableResult::config: std::collections::hash::map::
 pub iceberg_catalog_rest::LoadTableResult::labels: core::option::Option<iceberg::catalog::labels::Labels>
 pub iceberg_catalog_rest::LoadTableResult::metadata: iceberg::spec::table_metadata::TableMetadata
 pub iceberg_catalog_rest::LoadTableResult::metadata_location: core::option::Option<alloc::string::String>
+pub iceberg_catalog_rest::LoadTableResult::read_restrictions: core::option::Option<iceberg::catalog::read_restrictions::ReadRestrictions>
 pub iceberg_catalog_rest::LoadTableResult::storage_credentials: core::option::Option<alloc::vec::Vec<iceberg::io::storage::config::StorageCredential>>
 impl core::clone::Clone for iceberg_catalog_rest::LoadTableResult
 pub fn iceberg_catalog_rest::LoadTableResult::clone(&self) -> iceberg_catalog_rest::LoadTableResult
