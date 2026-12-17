@@ -1412,10 +1412,10 @@
 <a href=#1412 id=1412 data-nosnippet>1412</a>
 <a href=#1413 id=1413 data-nosnippet>1413</a>    <span class="doccomment">/// The values of a map sorted by their keys.
 <a href=#1414 id=1414 data-nosnippet>1414</a>    ///
-<a href=#1415 id=1415 data-nosnippet>1415</a>    /// Table metadata keeps schemas, partition specs, sort orders, statistics and
-<a href=#1416 id=1416 data-nosnippet>1416</a>    /// encryption keys in hash maps keyed by id. Writing them in the maps' iteration order
-<a href=#1417 id=1417 data-nosnippet>1417</a>    /// would produce a different metadata file for the same table on every write.
-<a href=#1418 id=1418 data-nosnippet>1418</a>    </span><span class="kw">fn </span>sorted_by_key&lt;K: Ord, V&gt;(map: HashMap&lt;K, V&gt;) -&gt; Vec&lt;V&gt; {
+<a href=#1415 id=1415 data-nosnippet>1415</a>    /// Table and view metadata keep id-keyed collections such as schemas in hash maps.
+<a href=#1416 id=1416 data-nosnippet>1416</a>    /// Writing them in the maps' iteration order would produce a different metadata file
+<a href=#1417 id=1417 data-nosnippet>1417</a>    /// on every write.
+<a href=#1418 id=1418 data-nosnippet>1418</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>sorted_by_key&lt;K: Ord, V&gt;(map: HashMap&lt;K, V&gt;) -&gt; Vec&lt;V&gt; {
 <a href=#1419 id=1419 data-nosnippet>1419</a>        <span class="kw">let </span><span class="kw-2">mut </span>entries: Vec&lt;(K, V)&gt; = map.into_iter().collect();
 <a href=#1420 id=1420 data-nosnippet>1420</a>        entries.sort_by(|(left, <span class="kw">_</span>), (right, <span class="kw">_</span>)| left.cmp(right));
 <a href=#1421 id=1421 data-nosnippet>1421</a>        entries.into_iter().map(|(<span class="kw">_</span>, value)| value).collect()
