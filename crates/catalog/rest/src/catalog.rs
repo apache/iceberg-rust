@@ -209,15 +209,17 @@ impl RestCatalogClient {
             return Ok(auth_manager);
         }
         let mut auth_type = config.auth_type();
+        if props.contains_key(REST_CATALOG_PROP_SIGV4_ENABLED) {
+            tracing::warn!(
+                "'{REST_CATALOG_PROP_SIGV4_ENABLED}' is deprecated; set \
+                 '{REST_CATALOG_PROP_AUTH_TYPE}={AUTH_TYPE_SIGV4}' instead"
+            );
+        }
         if props
             .get(REST_CATALOG_PROP_SIGV4_ENABLED)
             .is_some_and(|value| value.eq_ignore_ascii_case("true"))
         {
             auth_type = &AuthType::SigV4;
-            tracing::warn!(
-                "'{REST_CATALOG_PROP_SIGV4_ENABLED}' is deprecated; set \
-                 '{REST_CATALOG_PROP_AUTH_TYPE}={AUTH_TYPE_SIGV4}' instead"
-            );
         } else if !props.contains_key(REST_CATALOG_PROP_AUTH_TYPE)
             && OAuth2Manager::is_configured(props)
         {
@@ -257,7 +259,7 @@ impl RestCatalogClient {
             #[cfg(not(feature = "sigv4"))]
             AuthType::SigV4 => Err(Error::new(
                 ErrorKind::FeatureUnsupported,
-                "SigV4 authentication requires the `sigv4` feature",
+                "SigV4 authentication requires the `sigv4` feature of `iceberg-catalog-rest`",
             )),
             AuthType::Custom(other) => Err(Error::new(
                 ErrorKind::DataInvalid,
@@ -3936,18 +3938,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_legacy_sigv4_switch_and_injected_manager_precedence() {
-        let config = || {
+        let config = |enabled: &str| {
             RestCatalogTestFixture::builder()
                 .uri("http://localhost".into())
                 .props(HashMap::from([
                     (REST_CATALOG_PROP_AUTH_TYPE.into(), "none".into()),
-                    (REST_CATALOG_PROP_SIGV4_ENABLED.into(), "TRUE".into()),
+                    (REST_CATALOG_PROP_SIGV4_ENABLED.into(), enabled.into()),
                 ]))
                 .build()
         };
         #[cfg(feature = "sigv4")]
-        assert!(config().auth_manager(None).unwrap().signs_requests());
-        let manager = config()
+        assert!(config("TRUE").auth_manager(None).unwrap().signs_requests());
+        assert!(!config("false").auth_manager(None).unwrap().signs_requests());
+        let manager = config("TRUE")
             .auth_manager(Some(Arc::new(NoopAuthManager)))
             .unwrap();
         assert!(!manager.signs_requests());
