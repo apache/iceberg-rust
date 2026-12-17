@@ -313,7 +313,8 @@ impl<'a> TableScanBuilder<'a> {
         self
     }
 
-    /// Sets manifest file and manifest entry concurrency for file planning.
+    /// Sets manifest file and manifest entry concurrency for file planning. This also
+    /// caps the tasks that parse manifests at `limit`.
     pub fn with_concurrency_limit(mut self, limit: usize) -> Self {
         self.concurrency_limit_manifest_files = limit;
         self.concurrency_limit_manifest_entries = limit;
@@ -409,7 +410,11 @@ impl<'a> TableScanBuilder<'a> {
             case_sensitive: self.case_sensitive,
             predicate: self.filter.map(Arc::new),
             snapshot_bound_predicate,
-            manifest_reader: Arc::new(self.table.manifest_reader()),
+            manifest_reader: Arc::new(
+                self.table
+                    .manifest_reader()
+                    .with_max_parse_tasks(self.concurrency_limit_manifest_files),
+            ),
             field_ids: Arc::new(field_ids),
             name_mapping,
             partition_filter_cache: Arc::new(PartitionFilterCache::new()),

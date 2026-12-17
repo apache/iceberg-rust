@@ -16,6 +16,7 @@
 // under the License.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::future::try_join_all;
@@ -39,6 +40,11 @@ pub struct ManifestReader {
     /// the parts of a large one, decode in parallel instead of on the calling task.
     runtime: Runtime,
     object_cache: Arc<ObjectCache>,
+    /// The most parse tasks this reader runs at once, though each manifest always
+    /// gets one.
+    max_parse_tasks: usize,
+    /// Parse tasks held by the manifests this reader is parsing now.
+    parse_tasks: AtomicUsize,
 }
 
 impl ManifestReader {
@@ -49,7 +55,16 @@ impl ManifestReader {
             file_io,
             runtime,
             object_cache,
+            max_parse_tasks: usize::MAX,
+            parse_tasks: AtomicUsize::new(0),
         }
+    }
+
+    /// Limits the parse tasks this reader runs at once to `tasks`, beyond one for
+    /// each manifest it is reading.
+    pub(crate) fn with_max_parse_tasks(mut self, tasks: usize) -> Self {
+        self.max_parse_tasks = tasks;
+        self
     }
 
     /// Returns the manifest described by `manifest_file`, reading, decrypting
@@ -62,12 +77,30 @@ impl ManifestReader {
     /// an [`ErrorKind::Unexpected`](crate::ErrorKind::Unexpected) error naming the
     /// manifest.
     pub async fn read(&self, manifest_file: &ManifestFile) -> Result<Arc<Manifest>> {
+        self.read_among(manifest_file, 0).await
+    }
+
+    /// Like [`Self::read`], for one of several manifests read at once that hold
+    /// `total_bytes` in all. A large manifest is parsed in parts in proportion to
+    /// its share of those bytes, so many large manifests read at once parse whole.
+    pub(crate) async fn read_among(
+        &self,
+        manifest_file: &ManifestFile,
+        total_bytes: u64,
+    ) -> Result<Arc<Manifest>> {
         self.object_cache
-            .get_or_load_manifest(manifest_file, self.read_uncached(manifest_file))
+            .get_or_load_manifest(
+                manifest_file,
+                self.read_uncached(manifest_file, total_bytes),
+            )
             .await
     }
 
-    async fn read_uncached(&self, manifest_file: &ManifestFile) -> Result<Manifest> {
+    async fn read_uncached(
+        &self,
+        manifest_file: &ManifestFile,
+        total_bytes: u64,
+    ) -> Result<Manifest> {
         let input_file = self.file_io.new_input(&manifest_file.manifest_path)?;
         let key_metadata = manifest_file
             .key_metadata
@@ -84,9 +117,13 @@ impl ManifestReader {
         };
 
         let cpu = self.runtime.cpu();
-        let parts = parse_parts(bytes.len(), cpu.workers());
+        let limit = cpu.workers().min(self.max_parse_tasks);
+        let len = u64::try_from(manifest_file.manifest_length).unwrap_or(0);
+        let parts = parse_parts(bytes.len(), limit, len, total_bytes);
+        let tasks = ParseTasks::take(&self.parse_tasks, limit, parts);
         let (metadata, mut entries) =
-            parse(cpu, bytes, &manifest_file.manifest_path, parts).await?;
+            parse(cpu, bytes, &manifest_file.manifest_path, tasks.held).await?;
+        drop(tasks);
 
         for entry in &mut entries {
             entry.inherit_data(manifest_file);
@@ -161,12 +198,51 @@ impl ManifestReader {
 }
 
 /// Minimum bytes per part when parsing a manifest in parallel.
+///
+/// Each part parses the manifest's header again, about 0.3 ms for a 150-column
+/// table against about 9 ms to decode 512 KiB of entries. On 16 threads, 256 KiB
+/// parts parse a 4 MiB manifest about 10% faster than 512 KiB parts for about 20%
+/// more CPU, and 1 MiB parts are about 40% slower.
 const PARSE_PART_BYTES: usize = 512 << 10;
 
-/// Parts a manifest of `len` bytes is parsed in on `workers` threads: one per
-/// [`PARSE_PART_BYTES`], up to one per worker.
-fn parse_parts(len: usize, workers: usize) -> usize {
-    (len / PARSE_PART_BYTES).min(workers)
+/// Parts a manifest of `len` bytes is parsed in: one per [`PARSE_PART_BYTES`], up
+/// to its share of `tasks` when it is `share` of the `total` bytes read at once.
+fn parse_parts(len: usize, tasks: usize, share: u64, total: u64) -> usize {
+    let tasks = if total > share {
+        (tasks as u128 * u128::from(share)).div_ceil(u128::from(total)) as usize
+    } else {
+        tasks
+    };
+    (len / PARSE_PART_BYTES).min(tasks)
+}
+
+/// The parse tasks of one manifest: one, which it always gets, and more while its
+/// reader runs fewer than its limit.
+struct ParseTasks<'a> {
+    busy: &'a AtomicUsize,
+    held: usize,
+}
+
+impl<'a> ParseTasks<'a> {
+    /// Takes one task, and up to `parts` in all while fewer than `limit` are busy.
+    fn take(busy: &'a AtomicUsize, limit: usize, parts: usize) -> Self {
+        let more = |busy: usize| parts.saturating_sub(1).min(limit.saturating_sub(busy + 1));
+        let before = busy
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |busy| {
+                Some(busy + 1 + more(busy))
+            })
+            .unwrap_or_else(|busy| busy);
+        Self {
+            busy,
+            held: 1 + more(before),
+        }
+    }
+}
+
+impl Drop for ParseTasks<'_> {
+    fn drop(&mut self) {
+        self.busy.fetch_sub(self.held, Ordering::Relaxed);
+    }
 }
 
 /// Parses the manifest `bytes` on `cpu`, in up to `parts` parts of its Avro blocks
@@ -192,8 +268,8 @@ async fn parse(
     };
     if let Some(parts) = split {
         let parses = parts.into_iter().map(|part| {
-            let path = path.to_string();
-            cpu.spawn(async move { parse_part(&part, &path) })
+            let (bytes, path) = (bytes.clone(), path.to_string());
+            cpu.spawn(async move { parse_part(&bytes, &part, &path) })
                 .abort_on_drop()
         });
         let parsed: Option<Vec<_>> = try_join_all(parses)
@@ -218,11 +294,19 @@ async fn parse(
         .map_err(named)?
 }
 
-/// `part` parsed, or `None` if it doesn't parse to the entries its blocks hold.
-fn parse_part(part: &Part, path: &str) -> Option<(ManifestMetadata, Vec<ManifestEntry>)> {
-    Manifest::try_from_avro_bytes(&part.bytes, Some(path))
-        .ok()
-        .filter(|(_, entries)| entries.len() as u64 == part.objects)
+/// `part` of `bytes` parsed, or `None` if it doesn't parse to the entries its blocks hold.
+fn parse_part(
+    bytes: &[u8],
+    part: &Part,
+    path: &str,
+) -> Option<(ManifestMetadata, Vec<ManifestEntry>)> {
+    Manifest::try_from_avro_blocks(
+        &bytes[..part.header],
+        &bytes[part.blocks.clone()],
+        Some(path),
+    )
+    .ok()
+    .filter(|(_, entries)| entries.len() as u64 == part.objects)
 }
 
 #[cfg(test)]
@@ -512,18 +596,39 @@ mod tests {
     #[test]
     fn test_parse_parts() {
         const MIB: usize = 1 << 20;
-        for (len, workers, parts) in [
-            (MIB - 1, 8, 1),
-            (MIB, 8, 2),
-            (64 * MIB, 8, 8),
-            (64 * MIB, 1, 1),
+        // (bytes, tasks, share of the bytes read at once, parts)
+        for (len, tasks, (share, total), parts) in [
+            (MIB - 1, 8, (0, 0), 1),
+            (MIB, 8, (0, 0), 2),
+            (64 * MIB, 8, (0, 0), 8),
+            (64 * MIB, 1, (0, 0), 1),
+            (64 * MIB, 16, (8, 8), 16),
+            (64 * MIB, 16, (1, 4), 4),
+            (64 * MIB, 16, (1, 3), 6),
+            (64 * MIB, 16, (1, 64), 1),
+            (MIB, 16, (1, 4), 2),
         ] {
             assert_eq!(
-                parse_parts(len, workers),
+                parse_parts(len, tasks, share, total),
                 parts,
-                "{len} bytes, {workers} workers"
+                "{len} bytes, {tasks} tasks, {share} of {total}"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_tasks_stay_within_the_limit() {
+        let busy = AtomicUsize::new(0);
+        let a = ParseTasks::take(&busy, 4, 10);
+        assert_eq!(a.held, 4);
+        // A manifest with no tasks to spare still gets its one.
+        let b = ParseTasks::take(&busy, 4, 10);
+        assert_eq!(b.held, 1);
+        drop(a);
+        let c = ParseTasks::take(&busy, 4, 10);
+        assert_eq!(c.held, 3);
+        drop((b, c));
+        assert_eq!(busy.load(Ordering::Relaxed), 0);
     }
 
     /// A manifest parsed in parts of its Avro blocks reads the same entries, in
@@ -562,7 +667,7 @@ mod tests {
         let mut bytes = big_manifest().await.to_vec();
         // Skip the object count and size of the second part's first block, and give
         // its deflate data the reserved block type.
-        let mut at = crate::avro::split(&bytes, 4).unwrap()[0].bytes.len();
+        let mut at = crate::avro::split(&bytes, 4).unwrap()[1].blocks.start;
         for _ in 0..2 {
             while bytes[at] & 0x80 != 0 {
                 at += 1;
@@ -588,9 +693,38 @@ mod tests {
     async fn test_parse_part_checks_entry_count() {
         let bytes = big_manifest().await;
         let mut part = crate::avro::split(&bytes, 4).unwrap().remove(0);
-        assert!(parse_part(&part, BIG_PATH).is_some());
+        assert!(parse_part(&bytes, &part, BIG_PATH).is_some());
         part.objects += 1;
-        assert!(parse_part(&part, BIG_PATH).is_none());
+        assert!(parse_part(&bytes, &part, BIG_PATH).is_none());
+    }
+
+    /// Each part of a manifest whose header defines a named type more than once
+    /// parses on its own.
+    #[tokio::test]
+    async fn test_parse_parts_with_repeated_named_types() {
+        let path = format!(
+            "{}/testdata/manifests/repeated-decimal-type-definitions.avro",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let one_block = std::fs::read(&path).unwrap();
+        // The file is its header and one block, each ending with the sync marker.
+        let sync = &one_block[one_block.len() - 16..];
+        let header = one_block.windows(16).position(|w| w == sync).unwrap() + 16;
+        let block = &one_block[header..];
+        let bytes = [&one_block[..], block, block, block].concat();
+
+        let parts = crate::avro::split(&bytes, 2).unwrap();
+        for part in &parts {
+            assert!(parse_part(&bytes, part, &path).is_some());
+        }
+        let parsed = parse(test_runtime().cpu(), bytes.clone().into(), &path, 2)
+            .await
+            .unwrap();
+        assert_eq!(parsed.1.len(), 4);
+        assert_eq!(
+            parsed,
+            Manifest::try_from_avro_bytes(&bytes, Some(&path)).unwrap()
+        );
     }
 
     fn test_schema() -> Arc<Schema> {

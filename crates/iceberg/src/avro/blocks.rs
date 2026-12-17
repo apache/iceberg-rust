@@ -20,13 +20,20 @@
 //! file's sync marker, so the header followed by any run of blocks is itself a
 //! valid Avro file.
 
+use std::ops::Range;
+
+use apache_avro::Schema as AvroSchema;
+use apache_avro::reader::datum::GenericDatumReader;
+
 use super::named_types::read_metadata;
 
 const SYNC_LEN: usize = 16;
 
-/// A part of a split Avro file: its header and a run of its blocks.
+/// A part of a split Avro file: the end of its header, and the range of a run of
+/// its blocks.
 pub(crate) struct Part {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) header: usize,
+    pub(crate) blocks: Range<usize>,
     /// The number of objects in the part's blocks.
     pub(crate) objects: u64,
 }
@@ -46,7 +53,8 @@ pub(crate) fn split(bs: &[u8], parts: usize) -> Option<Vec<Part>> {
         objects = objects.checked_add(block.objects)?;
         if block.end - start >= per_part || i == blocks.len() - 1 {
             out.push(Part {
-                bytes: [&bs[..header], &bs[start..block.end]].concat(),
+                header,
+                blocks: start..block.end,
                 objects,
             });
             (start, objects) = (block.end, 0);
@@ -68,11 +76,15 @@ fn layout(bs: &[u8]) -> Option<(usize, Vec<Block>)> {
     let sync = bs.get(at..at.checked_add(SYNC_LEN)?)?;
     at += SYNC_LEN;
     let header = at;
+    let long_schema = AvroSchema::Long;
+    let reader = GenericDatumReader::builder(&long_schema).build().ok()?;
     let mut blocks = Vec::new();
     while at < bs.len() {
         // apache-avro stops reading at an empty block, so a file with one isn't split.
-        let objects = u64::try_from(long(bs, &mut at)?).ok().filter(|&n| n > 0)?;
-        let size = usize::try_from(long(bs, &mut at)?).ok()?;
+        let objects = u64::try_from(long(&reader, bs, &mut at)?)
+            .ok()
+            .filter(|&n| n > 0)?;
+        let size = usize::try_from(long(&reader, bs, &mut at)?).ok()?;
         at = at.checked_add(size)?;
         if bs.get(at..at.checked_add(SYNC_LEN)?)? != sync {
             return None;
@@ -83,18 +95,13 @@ fn layout(bs: &[u8]) -> Option<(usize, Vec<Block>)> {
     Some((header, blocks))
 }
 
-/// The zig-zag varint `long` at `at`, advancing past it.
-fn long(bs: &[u8], at: &mut usize) -> Option<i64> {
-    let mut v = 0u64;
-    for shift in (0..64).step_by(7) {
-        let byte = *bs.get(*at)?;
-        *at += 1;
-        v |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Some((v >> 1) as i64 ^ -((v & 1) as i64));
-        }
-    }
-    None
+/// The Avro `long` at `at`, advancing past it.
+fn long(reader: &GenericDatumReader, bs: &[u8], at: &mut usize) -> Option<i64> {
+    let mut rest = bs.get(*at..)?;
+    let before = rest.len();
+    let n = reader.read_deser::<i64>(&mut rest).ok()?;
+    *at += before - rest.len();
+    Some(n)
 }
 
 #[cfg(test)]
@@ -147,7 +154,7 @@ mod tests {
                 assert!(split.len() > 1 && split.len() <= parts, "{parts} parts");
                 let mut all = Vec::new();
                 for part in &split {
-                    let part_rows = rows(&part.bytes);
+                    let part_rows = rows(&[&bs[..part.header], &bs[part.blocks.clone()]].concat());
                     assert_eq!(part_rows.len() as u64, part.objects);
                     all.extend(part_rows);
                 }
@@ -201,5 +208,10 @@ mod tests {
         let empty = with_blocks(&bs, &[(1, zigzag(0)), (0, vec![]), (1, zigzag(1))]);
         assert_eq!(rows(&empty), [0]);
         assert!(split(&empty, 2).is_none());
+        // The last block holds most of the bytes, so every block lands in one part.
+        let skewed = with_blocks(&bs, &[(1, zigzag(0)), (1, vec![0; 1000])]);
+        assert!(split(&skewed, 2).is_none());
+        // Zero parts, which would divide by zero.
+        assert!(split(&bs, 0).is_none());
     }
 }
