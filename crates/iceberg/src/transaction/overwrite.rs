@@ -56,7 +56,6 @@ impl OverwriteAction {
     }
 
     /// Set whether to reject added paths already live in the table (enabled by default).
-    /// Paths deleted in the same overwrite may be re-added.
     pub fn with_check_duplicate(mut self, v: bool) -> Self {
         self.check_duplicate = v;
         self
@@ -159,18 +158,7 @@ impl TransactionAction for OverwriteAction {
     ) -> Result<ActionCommit> {
         self.validate()?;
         if self.check_duplicate {
-            let deleted: HashSet<&str> = self
-                .deleted_data_files
-                .iter()
-                .map(DataFile::file_path)
-                .collect();
-            let added: Vec<DataFile> = self
-                .added_data_files
-                .iter()
-                .filter(|f| !deleted.contains(f.file_path()))
-                .cloned()
-                .collect();
-            validate_files_not_live(table, &added).await?;
+            validate_files_not_live(table, &self.added_data_files).await?;
         }
         state.apply(table).await
     }
@@ -275,35 +263,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_overwrite_rejects_adding_a_live_path_it_does_not_delete() {
+    async fn test_overwrite_rejects_readding_a_live_path() {
         let catalog = new_memory_catalog().await;
         let table = make_v3_minimal_table_in_catalog(&catalog).await;
         let file = data_file(&table, "test/a.parquet", 1);
         let table = append(&catalog, &table, vec![file.clone()]).await;
 
-        let action = Transaction::new(&table).overwrite().add_data_files([file]);
-        let err = commit_with_fresh_state(action, &table).await.err().unwrap();
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(err.message().contains("test/a.parquet"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn test_overwrite_readds_a_deleted_path_by_default() {
-        let catalog = new_memory_catalog().await;
-        let table = make_v3_minimal_table_in_catalog(&catalog).await;
-        let file = data_file(&table, "test/a.parquet", 1);
-        let table = append(&catalog, &table, vec![file.clone()]).await;
-
-        let tx = Transaction::new(&table);
-        let action = tx
+        let action = Transaction::new(&table)
             .overwrite()
             .delete_data_files([file.clone()])
             .add_data_files([file]);
-        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
-        assert_eq!(current_manifest_entries(&table).await, [
-            (ManifestStatus::Deleted, "test/a.parquet".to_string()),
-            (ManifestStatus::Added, "test/a.parquet".to_string()),
-        ]);
+        let err = commit_with_fresh_state(action, &table).await.err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(err.message().contains("test/a.parquet"), "{err}");
     }
 
     #[tokio::test]
