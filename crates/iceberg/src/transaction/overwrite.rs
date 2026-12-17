@@ -185,27 +185,14 @@ impl TransactionAction for OverwriteAction {
 mod tests {
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
-        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestListWriter,
-        ManifestStatus, ManifestWriterBuilder, Operation, Struct,
+        DataContentType, DataFile, ManifestContentType, ManifestList, ManifestStatus, Operation,
     };
     use crate::table::Table;
-    use crate::test_utils::commit_with_fresh_state;
-    use crate::transaction::tests::make_v3_minimal_table_in_catalog;
+    use crate::test_utils::{append_to, commit_with_fresh_state, data_file};
+    use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
+    use crate::transaction::tests::{make_v2_minimal_table, make_v3_minimal_table_in_catalog};
     use crate::transaction::{ApplyTransactionAction, Transaction};
     use crate::{Catalog, ErrorKind};
-
-    fn test_data_file(path: &str, partition_spec_id: i32) -> DataFile {
-        DataFileBuilder::default()
-            .content(DataContentType::Data)
-            .file_path(path.to_string())
-            .file_format(DataFileFormat::Parquet)
-            .file_size_in_bytes(100)
-            .record_count(1)
-            .partition_spec_id(partition_spec_id)
-            .partition(Struct::from_iter([Some(Literal::long(300))]))
-            .build()
-            .unwrap()
-    }
 
     async fn current_manifest_entries(table: &Table) -> Vec<(ManifestStatus, String)> {
         let snapshot = table.metadata().current_snapshot().unwrap();
@@ -232,15 +219,14 @@ mod tests {
     async fn test_partial_overwrite_then_delete() {
         let catalog = new_memory_catalog().await;
         let table = make_v3_minimal_table_in_catalog(&catalog).await;
-        let spec_id = table.metadata().default_partition_spec_id();
-        let file_a = test_data_file("test/a.parquet", spec_id);
-        let file_b = test_data_file("test/b.parquet", spec_id);
+        let file_a = data_file(&table, "test/a.parquet", 1);
+        let file_b = data_file(&table, "test/b.parquet", 1);
         let table = append(&catalog, &table, vec![file_a.clone(), file_b.clone()]).await;
 
         let tx = Transaction::new(&table);
         let action = tx
             .overwrite()
-            .add_data_files(vec![test_data_file("test/c.parquet", spec_id)])
+            .add_data_files(vec![data_file(&table, "test/c.parquet", 1)])
             .delete_data_files(vec![file_a]);
         let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
 
@@ -273,13 +259,12 @@ mod tests {
     async fn test_overwrite_rejects_deleting_a_file_the_table_does_not_have() {
         let catalog = new_memory_catalog().await;
         let table = make_v3_minimal_table_in_catalog(&catalog).await;
-        let spec_id = table.metadata().default_partition_spec_id();
-        let file_a = test_data_file("test/a.parquet", spec_id);
+        let file_a = data_file(&table, "test/a.parquet", 1);
         let table = append(&catalog, &table, vec![file_a.clone()]).await;
 
         let action = Transaction::new(&table).overwrite().delete_data_files(vec![
             file_a,
-            test_data_file("test/never-committed.parquet", spec_id),
+            data_file(&table, "test/never-committed.parquet", 1),
         ]);
         let err = commit_with_fresh_state(action, &table).await.err().unwrap();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
@@ -293,8 +278,7 @@ mod tests {
     async fn test_overwrite_rejects_adding_a_live_path_it_does_not_delete() {
         let catalog = new_memory_catalog().await;
         let table = make_v3_minimal_table_in_catalog(&catalog).await;
-        let spec_id = table.metadata().default_partition_spec_id();
-        let file = test_data_file("test/a.parquet", spec_id);
+        let file = data_file(&table, "test/a.parquet", 1);
         let table = append(&catalog, &table, vec![file.clone()]).await;
 
         let action = Transaction::new(&table).overwrite().add_data_files([file]);
@@ -307,10 +291,7 @@ mod tests {
     async fn test_overwrite_readds_a_deleted_path_by_default() {
         let catalog = new_memory_catalog().await;
         let table = make_v3_minimal_table_in_catalog(&catalog).await;
-        let file = test_data_file(
-            "test/a.parquet",
-            table.metadata().default_partition_spec_id(),
-        );
+        let file = data_file(&table, "test/a.parquet", 1);
         let table = append(&catalog, &table, vec![file.clone()]).await;
 
         let tx = Transaction::new(&table);
@@ -329,10 +310,7 @@ mod tests {
     async fn test_overwrite_deletes_every_live_copy_of_a_path() {
         let catalog = new_memory_catalog().await;
         let mut table = make_v3_minimal_table_in_catalog(&catalog).await;
-        let file_a = test_data_file(
-            "test/a.parquet",
-            table.metadata().default_partition_spec_id(),
-        );
+        let file_a = data_file(&table, "test/a.parquet", 1);
         for _ in 0..2 {
             let tx = Transaction::new(&table);
             let action = tx
@@ -359,14 +337,13 @@ mod tests {
     async fn test_overwrite_rejects_non_data_deletions() {
         let catalog = new_memory_catalog().await;
         let table = make_v3_minimal_table_in_catalog(&catalog).await;
-        let spec_id = table.metadata().default_partition_spec_id();
         for content in [
             DataContentType::PositionDeletes,
             DataContentType::EqualityDeletes,
         ] {
             let file = DataFile {
                 content,
-                ..test_data_file("test/deletes.parquet", spec_id)
+                ..data_file(&table, "test/deletes.parquet", 1)
             };
             let action = Transaction::new(&table)
                 .overwrite()
@@ -379,93 +356,48 @@ mod tests {
 
     #[tokio::test]
     async fn test_overwrite_preserves_delete_manifests_and_rejects_their_paths() {
-        let catalog = new_memory_catalog().await;
-        let table = make_v3_minimal_table_in_catalog(&catalog).await;
-        let spec_id = table.metadata().default_partition_spec_id();
-        let table = append(&catalog, &table, vec![test_data_file(
-            "test/a.parquet",
-            spec_id,
-        )])
-        .await;
-        let snapshot = table.metadata().current_snapshot().unwrap();
-        let file = test_data_file("test/deletes.parquet", spec_id);
-        let output = table
-            .file_io()
-            .new_output("test/delete-manifest.avro")
-            .unwrap();
-        let mut writer = ManifestWriterBuilder::new(
-            output,
-            Some(snapshot.snapshot_id()),
-            table.metadata().current_schema().clone(),
-            table.metadata().default_partition_spec().as_ref().clone(),
-        )
-        .build_v3_deletes();
-        writer
-            .add_file(
-                DataFile {
-                    content: DataContentType::PositionDeletes,
-                    ..file.clone()
-                },
-                snapshot.sequence_number(),
-            )
-            .unwrap();
-        let delete_manifest = writer.write_manifest_file().await.unwrap();
-        let mut manifests: Vec<_> = table
-            .manifest_list_reader(snapshot)
-            .load()
-            .await
-            .unwrap()
-            .consume_entries()
-            .into_iter()
-            .collect();
-        manifests.push(delete_manifest);
-        let mut writer = ManifestListWriter::v3(
-            table
-                .file_io()
-                .new_output(snapshot.manifest_list())
-                .unwrap()
-                .writer()
-                .await
-                .unwrap(),
-            snapshot.snapshot_id(),
-            snapshot.parent_snapshot_id(),
-            snapshot.sequence_number(),
-            Some(table.metadata().next_row_id()),
+        let base = make_v2_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;
+        let deletes = DataFile {
+            content: DataContentType::PositionDeletes,
+            ..data_file(&table, "test/deletes.parquet", 1)
+        };
+        let mut producer = MergingSnapshotProducer::new(
+            MergingIntent::builder()
+                .operation(Operation::Overwrite)
+                .added_delete_files(vec![deletes])
+                .build(),
         );
-        writer.add_manifests(manifests.into_iter()).unwrap();
-        writer.close().await.unwrap();
+        let updates = producer.apply(&table).await.unwrap().take_updates();
+        let table = Transaction::update_table_metadata(table, &updates).unwrap();
+
         let action = Transaction::new(&table)
             .overwrite()
-            .delete_data_files(vec![file]);
+            .delete_data_files([data_file(&table, "test/deletes.parquet", 1)]);
         let err = commit_with_fresh_state(action, &table).await.err().unwrap();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.message().contains("test/deletes.parquet"), "{err}");
 
-        let original = table
-            .manifest_list_reader(table.metadata().current_snapshot().unwrap())
-            .load()
-            .await
-            .unwrap()
-            .entries()
-            .iter()
-            .find(|m| m.manifest_path == "test/delete-manifest.avro")
-            .unwrap()
-            .clone();
-        let tx = Transaction::new(&table);
-        let action = tx
+        let delete_manifest = |list: &ManifestList| {
+            list.entries()
+                .iter()
+                .find(|m| m.content == ManifestContentType::Deletes)
+                .unwrap()
+                .clone()
+        };
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        let original = delete_manifest(&table.manifest_list_reader(snapshot).load().await.unwrap());
+        let action = Transaction::new(&table)
             .overwrite()
-            .delete_data_files([test_data_file("test/a.parquet", spec_id)]);
-        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
-        let manifests = table
-            .manifest_list_reader(table.metadata().current_snapshot().unwrap())
-            .load()
+            .delete_data_files([data_file(&table, "test/a.parquet", 1)]);
+        let updates = commit_with_fresh_state(action, &table)
             .await
-            .unwrap();
-        let preserved = manifests
-            .entries()
-            .iter()
-            .find(|m| m.manifest_path == original.manifest_path)
-            .unwrap();
-        assert_eq!(preserved, &original);
+            .unwrap()
+            .take_updates();
+        let table = Transaction::update_table_metadata(table, &updates).unwrap();
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        let preserved =
+            delete_manifest(&table.manifest_list_reader(snapshot).load().await.unwrap());
+        assert_eq!(preserved, original);
     }
 }
