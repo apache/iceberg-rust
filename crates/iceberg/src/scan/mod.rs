@@ -21,6 +21,8 @@ mod cache;
 use cache::*;
 mod context;
 use context::*;
+#[cfg(test)]
+mod plan_bench;
 mod task;
 
 use std::collections::HashMap;

@@ -176,9 +176,15 @@ async fn delete_data_files(
     manifest_reader: &ManifestReader,
     manifest_files: &HashMap<String, ManifestFile>,
 ) -> Result<()> {
+    let total_bytes = manifest_files
+        .values()
+        .map(|m| u64::try_from(m.manifest_length).unwrap_or(0))
+        .sum();
     stream::iter(manifest_files.values().map(Ok))
         .try_for_each_concurrent(DELETE_CONCURRENCY, |manifest_file| async move {
-            let manifest = manifest_reader.read(manifest_file).await?;
+            let manifest = manifest_reader
+                .read_among(manifest_file, total_bytes)
+                .await?;
             let data_file_paths = manifest
                 .entries()
                 .iter()

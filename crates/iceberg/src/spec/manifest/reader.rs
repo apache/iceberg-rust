@@ -80,9 +80,9 @@ impl ManifestReader {
         self.read_among(manifest_file, 0).await
     }
 
-    /// Like [`Self::read`], for one of several manifests read at once that hold
-    /// `total_bytes` in all. A large manifest is parsed in parts in proportion to
-    /// its share of those bytes, so many large manifests read at once parse whole.
+    /// Like [`Self::read`], for one of several manifests read together that hold
+    /// `total_bytes` in all. A large manifest is split into parts no bigger than an
+    /// even share of all their parse work, so many large manifests parse whole.
     pub(crate) async fn read_among(
         &self,
         manifest_file: &ManifestFile,
@@ -118,8 +118,7 @@ impl ManifestReader {
 
         let cpu = self.runtime.cpu();
         let limit = cpu.workers().min(self.max_parse_tasks);
-        let len = u64::try_from(manifest_file.manifest_length).unwrap_or(0);
-        let parts = parse_parts(bytes.len(), limit, len, total_bytes);
+        let parts = parse_parts(bytes.len(), limit, total_bytes);
         let tasks = ParseTasks::take(&self.parse_tasks, limit, parts);
         let (metadata, mut entries) =
             parse(cpu, bytes, &manifest_file.manifest_path, tasks.held).await?;
@@ -205,11 +204,13 @@ impl ManifestReader {
 /// more CPU, and 1 MiB parts are about 40% slower.
 const PARSE_PART_BYTES: usize = 512 << 10;
 
-/// Parts a manifest of `len` bytes is parsed in: one per [`PARSE_PART_BYTES`], up
-/// to its share of `tasks` when it is `share` of the `total` bytes read at once.
-fn parse_parts(len: usize, tasks: usize, share: u64, total: u64) -> usize {
-    let tasks = if total > share {
-        (tasks as u128 * u128::from(share)).div_ceil(u128::from(total)) as usize
+/// Parts a manifest of `len` bytes is parsed in with `tasks` parse tasks, among
+/// manifests of `total` bytes read together: one per [`PARSE_PART_BYTES`], and at
+/// most `tasks * len / total` rounded up, so no part is bigger than `total / tasks`.
+fn parse_parts(len: usize, tasks: usize, total: u64) -> usize {
+    let len64 = len as u64;
+    let tasks = if total > len64 {
+        (tasks as u128 * u128::from(len64)).div_ceil(u128::from(total)) as usize
     } else {
         tasks
     };
@@ -227,11 +228,10 @@ impl<'a> ParseTasks<'a> {
     /// Takes one task, and up to `parts` in all while fewer than `limit` are busy.
     fn take(busy: &'a AtomicUsize, limit: usize, parts: usize) -> Self {
         let more = |busy: usize| parts.saturating_sub(1).min(limit.saturating_sub(busy + 1));
-        let before = busy
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |busy| {
+        let (Ok(before) | Err(before)) =
+            busy.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |busy| {
                 Some(busy + 1 + more(busy))
-            })
-            .unwrap_or_else(|busy| busy);
+            });
         Self {
             busy,
             held: 1 + more(before),
@@ -596,22 +596,22 @@ mod tests {
     #[test]
     fn test_parse_parts() {
         const MIB: usize = 1 << 20;
-        // (bytes, tasks, share of the bytes read at once, parts)
-        for (len, tasks, (share, total), parts) in [
-            (MIB - 1, 8, (0, 0), 1),
-            (MIB, 8, (0, 0), 2),
-            (64 * MIB, 8, (0, 0), 8),
-            (64 * MIB, 1, (0, 0), 1),
-            (64 * MIB, 16, (8, 8), 16),
-            (64 * MIB, 16, (1, 4), 4),
-            (64 * MIB, 16, (1, 3), 6),
-            (64 * MIB, 16, (1, 64), 1),
-            (MIB, 16, (1, 4), 2),
+        // (bytes, tasks, bytes read together as a multiple of `bytes`, parts)
+        for (len, tasks, together, parts) in [
+            (MIB - 1, 8, 0, 1),
+            (MIB, 8, 0, 2),
+            (64 * MIB, 8, 0, 8),
+            (64 * MIB, 1, 0, 1),
+            (64 * MIB, 16, 1, 16),
+            (64 * MIB, 16, 4, 4),
+            (64 * MIB, 16, 3, 6),
+            (64 * MIB, 16, 64, 1),
+            (MIB, 16, 4, 2),
         ] {
             assert_eq!(
-                parse_parts(len, tasks, share, total),
+                parse_parts(len, tasks, len as u64 * together),
                 parts,
-                "{len} bytes, {tasks} tasks, {share} of {total}"
+                "{len} bytes, {tasks} tasks, {together}x read together"
             );
         }
     }
