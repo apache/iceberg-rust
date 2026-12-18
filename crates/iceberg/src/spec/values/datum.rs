@@ -318,7 +318,11 @@ impl Display for Datum {
                 write!(f, "{}", date::days_to_date(*val))
             }
             (PrimitiveType::Time, PrimitiveLiteral::Long(val)) => {
-                write!(f, "{}", time::microseconds_to_time(*val))
+                if (0..=MAX_TIME_VALUE).contains(val) {
+                    write!(f, "{}", time::microseconds_to_time(*val))
+                } else {
+                    write!(f, "{val}us")
+                }
             }
             (PrimitiveType::Timestamp, PrimitiveLiteral::Long(val)) => {
                 write!(f, "{}", timestamp::microseconds_to_datetime(*val))
