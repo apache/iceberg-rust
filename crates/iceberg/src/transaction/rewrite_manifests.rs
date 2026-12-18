@@ -281,7 +281,9 @@ impl TransactionAction for RewriteManifestsAction {
 mod tests {
     use super::*;
     use crate::TableUpdate;
-    use crate::spec::{DataFile, FormatVersion, ManifestStatus, ManifestWriterBuilder, SnapshotRef};
+    use crate::spec::{
+        DataFile, FormatVersion, ManifestStatus, ManifestWriterBuilder, SnapshotRef,
+    };
     use crate::test_utils::{append_to, commit_with_fresh_state, data_file};
     use crate::transaction::Transaction;
     use crate::transaction::tests::{make_v2_minimal_table, make_v3_minimal_table};
