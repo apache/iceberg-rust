@@ -21,16 +21,13 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::error::{Result, invalid_data};
-use crate::spec::{ManifestFile, Operation, UNASSIGNED_SEQUENCE_NUMBER};
+use crate::spec::{ManifestFile, Operation, UNASSIGNED_SEQUENCE_NUMBER, UNASSIGNED_SNAPSHOT_ID};
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
 use crate::transaction::snapshot::{
     SnapshotCommitInput, generate_snapshot_id, manifest_list_path, write_snapshot_commit,
 };
 use crate::transaction::{ActionCommit, TransactionAction};
-
-/// Snapshot id of a manifest that was written without one.
-const UNASSIGNED_SNAPSHOT_ID: i64 = -1;
 
 const CREATED_MANIFESTS_COUNT: &str = "manifests-created";
 const KEPT_MANIFESTS_COUNT: &str = "manifests-kept";
