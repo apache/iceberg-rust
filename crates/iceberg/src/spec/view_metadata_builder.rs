@@ -213,10 +213,7 @@ impl ViewMetadataBuilder {
         // Use the timestamp of the snapshot if it was added in this set of changes,
         // otherwise use a current timestamp for the log. The view version was added
         // by a past transaction.
-        let version_added_in_this_changes = self
-            .changes
-            .iter()
-            .any(|update| matches!(update, ViewUpdate::AddViewVersion { view_version } if view_version.version_id() == version_id));
+        let version_added_in_this_changes = self.added_in_changes(version_id);
 
         let mut log = version.log();
         if !version_added_in_this_changes {
@@ -257,14 +254,15 @@ impl ViewMetadataBuilder {
         let view_version = view_version.with_version_id(version_id);
 
         if self.metadata.versions.contains_key(&version_id) {
-            // ToDo Discuss: Similar to TableMetadata sort-order, Java does not add changes
-            // in this case. I prefer to add changes as the state of the builder is
-            // potentially mutated (`last_added_version_id`), thus we should record the change.
-            if self.last_added_version_id != Some(version_id) {
-                self.changes
-                    .push(ViewUpdate::AddViewVersion { view_version });
-                self.last_added_version_id = Some(version_id);
-            }
+            // The version exists or was already added by this builder. As in Java, no change
+            // is recorded: the receiver of the changes would not add the version either, and
+            // `-1` would then not refer to it. It is the last added version only if it is the
+            // last version this builder added.
+            let last_added_in_changes = self.changes.iter().rev().find_map(|update| match update {
+                ViewUpdate::AddViewVersion { view_version } => Some(view_version.version_id()),
+                _ => None,
+            });
+            self.last_added_version_id = last_added_in_changes.filter(|id| *id == version_id);
             return Ok(version_id);
         }
 
@@ -345,6 +343,13 @@ impl ViewMetadataBuilder {
         self.metadata.versions.keys().max().copied()
     }
 
+    fn added_in_changes(&self, version_id: i32) -> bool {
+        self.changes.iter().any(|update| {
+            matches!(update, ViewUpdate::AddViewVersion { view_version }
+                if view_version.version_id() == version_id)
+        })
+    }
+
     /// Add a new schema to the view.
     pub fn add_schema(mut self, schema: Schema) -> Self {
         self.add_schema_internal(schema);
@@ -356,16 +361,10 @@ impl ViewMetadataBuilder {
         let schema_id = self.reuse_or_create_new_schema_id(&schema);
 
         if self.metadata.schemas.contains_key(&schema_id) {
-            // ToDo Discuss: Java does not add changes in this case. I prefer to add changes
-            // as the state of the builder is potentially mutated (`last_added_schema_id`),
-            // thus we should record the change.
-            if self.last_added_schema_id != Some(schema_id) {
-                self.changes.push(ViewUpdate::AddSchema {
-                    schema: schema.clone().with_schema_id(schema_id),
-                    last_column_id: None,
-                });
-                self.last_added_schema_id = Some(schema_id);
-            }
+            // The schema exists or was already added by this builder. As in Java, no change
+            // is recorded and the last added schema stays what it was: the receiver of the
+            // changes would not add the schema either, so a version that refers to it must
+            // do so by its id and not by `-1`.
             return schema_id;
         }
 
@@ -1183,6 +1182,97 @@ mod test {
                 schema_three.as_struct()
             ]
         )
+    }
+
+    #[test]
+    fn test_new_version_with_existing_schema() {
+        let base = get_test_view_metadata("ViewMetadataV1Valid.json");
+        // The schema that the view has, under another id.
+        let same_schema = Arc::unwrap_or_clone(base.schemas[&1].clone()).with_schema_id(7);
+        let v2 = new_view_version(0, 7, "select count(1) as count from t2");
+
+        let build_result = base
+            .into_builder()
+            .set_current_version(v2.clone(), same_schema)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(build_result.metadata.schemas.len(), 1);
+        assert_eq!(build_result.metadata.current_version_id, 2);
+        // No schema is added, so the version refers to its schema by id and not by `-1`.
+        assert_eq!(build_result.changes, vec![
+            ViewUpdate::AddViewVersion {
+                view_version: v2.with_version_id(2).with_schema_id(1)
+            },
+            ViewUpdate::SetCurrentViewVersion {
+                view_version_id: -1
+            }
+        ]);
+    }
+
+    #[test]
+    fn test_set_current_version_to_existing_version() {
+        let base = get_test_view_metadata("ViewMetadataV1Valid.json");
+        let v1 = Arc::unwrap_or_clone(base.versions[&1].clone());
+        let schema = Arc::unwrap_or_clone(base.schemas[&1].clone());
+        let v2 = new_view_version(0, 1, "select count(1) as count from t2");
+
+        let metadata_v2 = base
+            .into_builder()
+            .set_current_version(v2, schema.clone())
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(metadata_v2.current_version_id, 2);
+
+        // The view goes back to its first version, given as a new one.
+        let build_result = metadata_v2
+            .into_builder()
+            .set_current_version(v1.with_version_id(0), schema.with_schema_id(0))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(build_result.metadata.current_version_id, 1);
+        assert_eq!(build_result.metadata.versions.len(), 2);
+        assert_eq!(build_result.metadata.schemas.len(), 1);
+        // Neither the schema nor the version is added, so the version is set by its id.
+        assert_eq!(build_result.changes, vec![
+            ViewUpdate::SetCurrentViewVersion { view_version_id: 1 }
+        ]);
+    }
+
+    #[test]
+    fn test_set_current_version_to_version_added_before_another() {
+        let base = get_test_view_metadata("ViewMetadataV1Valid.json");
+        let schema = Arc::unwrap_or_clone(base.schemas[&1].clone());
+        let v2 = new_view_version(0, 1, "select count(1) as count from t2");
+        let v3 = new_view_version(0, 1, "select count(1) as count from t3");
+
+        let build_result = base
+            .into_builder()
+            .add_version(v2.clone())
+            .unwrap()
+            .add_version(v3.clone())
+            .unwrap()
+            .set_current_version(v2.clone(), schema)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(build_result.metadata.current_version_id, 2);
+        // `-1` would refer to the version added last, so the version is set by its id.
+        assert_eq!(build_result.changes, vec![
+            ViewUpdate::AddViewVersion {
+                view_version: v2.with_version_id(2)
+            },
+            ViewUpdate::AddViewVersion {
+                view_version: v3.with_version_id(3)
+            },
+            ViewUpdate::SetCurrentViewVersion { view_version_id: 2 }
+        ]);
     }
 
     #[test]
