@@ -213,10 +213,7 @@ impl ViewMetadataBuilder {
         // Use the timestamp of the snapshot if it was added in this set of changes,
         // otherwise use a current timestamp for the log. The view version was added
         // by a past transaction.
-        let version_added_in_this_changes = self
-            .changes
-            .iter()
-            .any(|update| matches!(update, ViewUpdate::AddViewVersion { view_version } if view_version.version_id() == version_id));
+        let version_added_in_this_changes = self.added_in_changes(version_id);
 
         let mut log = version.log();
         if !version_added_in_this_changes {
@@ -261,11 +258,7 @@ impl ViewMetadataBuilder {
             // is recorded: the receiver of the changes would not add the version either, and
             // `-1` would then not refer to it. It is the last added version only if this
             // builder added it.
-            let added_in_builder = self.changes.iter().any(|update| {
-                matches!(update, ViewUpdate::AddViewVersion { view_version: added }
-                    if added.version_id() == version_id)
-            });
-            self.last_added_version_id = added_in_builder.then_some(version_id);
+            self.last_added_version_id = self.added_in_changes(version_id).then_some(version_id);
             return Ok(version_id);
         }
 
@@ -344,6 +337,13 @@ impl ViewMetadataBuilder {
 
     fn get_highest_view_version_id(&self) -> Option<i32> {
         self.metadata.versions.keys().max().copied()
+    }
+
+    fn added_in_changes(&self, version_id: i32) -> bool {
+        self.changes.iter().any(|update| {
+            matches!(update, ViewUpdate::AddViewVersion { view_version }
+                if view_version.version_id() == version_id)
+        })
     }
 
     /// Add a new schema to the view.
