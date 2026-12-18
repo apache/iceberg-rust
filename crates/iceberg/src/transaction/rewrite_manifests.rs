@@ -567,4 +567,36 @@ mod tests {
         assert_eq!(rewritten[0].first_row_id, Some(30));
         assert_eq!(first_row_ids(&table, &rewritten).await, ids_before);
     }
+
+    #[tokio::test]
+    async fn test_rewrite_manifests_retry_keeps_concurrently_appended_manifest() {
+        let table = make_v2_minimal_table();
+        let files = (0..2)
+            .map(|i| data_file(&table, &format!("test/{i}.parquet"), 1))
+            .collect();
+        let s0 = append_each(table, files).await;
+        let manifests = current_manifests(&s0).await;
+        let replacement = write_replacement(&s0, &manifests[..1], "replacement-m0.avro").await;
+        let action = Transaction::new(&s0)
+            .rewrite_manifests()
+            .delete_manifest(manifests[0].clone())
+            .add_manifest(replacement.clone());
+        let mut state = action.new_state();
+        let mut first = action.commit(&mut state, &s0).await.unwrap();
+        let first = added_snapshot(&first.take_updates());
+
+        // A concurrent fast append commits first, so the rewrite retries on its snapshot.
+        let s1 = append_each(s0.clone(), vec![data_file(&s0, "test/b.parquet", 1)]).await;
+        let concurrent = current_manifests(&s1).await.pop().unwrap();
+        let mut retry = action.commit(&mut state, &s1).await.unwrap();
+        let updates = retry.take_updates();
+        let second = added_snapshot(&updates);
+        assert_eq!(second.snapshot_id(), first.snapshot_id());
+        assert_ne!(second.manifest_list(), first.manifest_list());
+
+        let s2 = Transaction::update_table_metadata(s1, &updates).unwrap();
+        let rewritten = current_manifests(&s2).await;
+        assert_eq!(rewritten[0].manifest_path, replacement.manifest_path);
+        assert_eq!(rewritten[1..], [manifests[1].clone(), concurrent]);
+    }
 }
