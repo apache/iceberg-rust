@@ -331,29 +331,23 @@ impl SchemaVisitor for SchemaToAvroSchema {
 /// ASCII, which apache-avro refuses when it parses a schema, so they are sanitized
 /// too: `列` becomes `_x5217`. Java's reader finds the field by its ID.
 fn avro_field_name(name: &str) -> Cow<'_, str> {
-    fn valid_first(c: char) -> bool {
-        c == '_' || c.is_ascii_alphabetic()
-    }
-    fn valid_rest(c: char) -> bool {
+    fn valid(c: char) -> bool {
         c == '_' || c.is_ascii_alphanumeric()
     }
 
-    let mut chars = name.chars();
-    if chars.next().is_some_and(valid_first) && chars.all(valid_rest) {
+    if !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(valid)
+    {
         return Cow::Borrowed(name);
     }
 
     let mut sanitized = String::with_capacity(name.len() + 8);
     for (i, c) in name.chars().enumerate() {
-        let valid = if i == 0 {
-            valid_first(c)
-        } else {
-            valid_rest(c)
-        };
-        if valid {
-            sanitized.push(c);
-        } else if i == 0 && c.is_ascii_digit() {
+        if i == 0 && c.is_ascii_digit() {
             sanitized.push('_');
+            sanitized.push(c);
+        } else if valid(c) {
             sanitized.push(c);
         } else {
             for unit in c.encode_utf16(&mut [0; 2]) {
