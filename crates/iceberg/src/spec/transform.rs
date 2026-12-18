@@ -497,7 +497,10 @@ impl Transform {
                         self.truncate_number_strict(name, expr, &func)
                     } else if expr.op() == PredicateOperator::StartsWith {
                         let len = match expr.literal().literal() {
-                            PrimitiveLiteral::String(s) => s.len(),
+                            // truncate[W] counts Unicode code points for strings.
+                            // Byte length treats a 2-character prefix such as "Év"
+                            // as width 3 and rewrites STARTS WITH to equality.
+                            PrimitiveLiteral::String(s) => s.chars().count(),
                             PrimitiveLiteral::Binary(b) => b.len(),
                             _ => {
                                 return Err(invalid_data!(
@@ -521,7 +524,7 @@ impl Transform {
                         }
                     } else if expr.op() == PredicateOperator::NotStartsWith {
                         let len = match expr.literal().literal() {
-                            PrimitiveLiteral::String(s) => s.len(),
+                            PrimitiveLiteral::String(s) => s.chars().count(),
                             PrimitiveLiteral::Binary(b) => b.len(),
                             _ => {
                                 return Err(invalid_data!(
@@ -834,9 +837,9 @@ impl Transform {
     /// `GreaterThan` cases to their inclusive counterparts (`LessThanOrEq`,
     /// `GreaterThanOrEq`) unconditionally. For `StartsWith` and
     /// `NotStartsWith` operators acting on string literals, the operator may
-    /// be adjusted to `Eq` or `NotEq` if the string length matches the
-    /// specified width, indicating a precise match rather than a prefix
-    /// condition.
+    /// be adjusted to `Eq` or `NotEq` if the string's code-point count
+    /// matches the specified width, indicating a precise match rather than
+    /// a prefix condition. Binary literals are not adjusted here.
     fn adjust_operator(
         op: &PredicateOperator,
         datum: &Datum,
@@ -848,7 +851,7 @@ impl Transform {
             PredicateOperator::StartsWith => match datum.literal() {
                 PrimitiveLiteral::String(s) => {
                     if let Some(w) = width
-                        && s.len() == w as usize
+                        && s.chars().count() == w as usize
                     {
                         return Some(PredicateOperator::Eq);
                     };
@@ -860,12 +863,13 @@ impl Transform {
                 PrimitiveLiteral::String(s) => {
                     if let Some(w) = width {
                         let w = w as usize;
+                        let len = s.chars().count();
 
-                        if s.len() == w {
+                        if len == w {
                             return Some(PredicateOperator::NotEq);
                         }
 
-                        if s.len() < w {
+                        if len < w {
                             return Some(*op);
                         }
 
