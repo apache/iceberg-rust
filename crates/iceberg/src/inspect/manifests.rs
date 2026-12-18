@@ -283,8 +283,6 @@ impl<'a> ManifestsTable<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use arrow_array::{Array, ListArray, StructArray};
     use expect_test::expect;
     use futures::TryStreamExt;
@@ -416,7 +414,13 @@ mod tests {
         metadata["default-spec-id"] = serde_json::json!(1);
 
         let metadata: TableMetadata = serde_json::from_value(metadata).unwrap();
-        let table = fixture.table.clone().with_metadata(Arc::new(metadata));
+        let table = fixture
+            .table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
 
         let batches: Vec<_> = table
             .inspect()

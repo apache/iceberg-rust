@@ -24,12 +24,12 @@ use super::schema::assign_fresh_ids;
 use super::{
     DEFAULT_PARTITION_SPEC_ID, DEFAULT_SCHEMA_ID, FormatVersion, MAIN_BRANCH, MetadataLog,
     ONE_MINUTE_MS, PartitionField, PartitionSpec, PartitionSpecBuilder, PartitionStatisticsFile,
-    Schema, SchemaRef, Snapshot, SnapshotLog, SnapshotReference, SnapshotRetention, SortOrder,
-    SortOrderRef, StatisticsFile, StructType, TableMetadata, TableProperties, Transform,
+    Schema, SchemaId, SchemaRef, Snapshot, SnapshotLog, SnapshotReference, SnapshotRetention,
+    SortOrder, SortOrderRef, StatisticsFile, StructType, TableMetadata, TableProperties, Transform,
     UNPARTITIONED_LAST_ASSIGNED_ID, UnboundPartitionField, UnboundPartitionSpec,
 };
-use crate::error::{Error, ErrorKind, Result, invalid_data};
-use crate::spec::{EncryptedKey, INITIAL_ROW_ID, MIN_FORMAT_VERSION_ROW_LINEAGE};
+use crate::error::{CommitErrorKind, Error, ErrorKind, Result, invalid_data};
+use crate::spec::{EncryptedKey, INITIAL_ROW_ID, MAX_NEXT_ROW_ID, MIN_FORMAT_VERSION_ROW_LINEAGE};
 use crate::{TableCreation, TableUpdate};
 
 pub(crate) const FIRST_FIELD_ID: i32 = 1;
@@ -50,7 +50,7 @@ pub(crate) const FIRST_FIELD_ID: i32 = 1;
 pub struct TableMetadataBuilder {
     metadata: TableMetadata,
     changes: Vec<TableUpdate>,
-    last_added_schema_id: Option<i32>,
+    last_added_schema_id: Option<SchemaId>,
     last_added_spec_id: Option<i32>,
     last_added_order_id: Option<i64>,
     // None if this is a new table (from_metadata) method not used
@@ -403,10 +403,13 @@ impl TableMetadataBuilder {
     ///
     /// # Errors
     /// - Snapshot id already exists.
-    /// - For format version > 1: the sequence number of the snapshot is lower than the highest sequence number specified so far.
+    /// - For format version > 1: the snapshot has a parent and its sequence number is not above the last sequence number.
     /// - For format version >= 3: the first-row-id of the snapshot is lower than the next-row-id of the table.
     /// - For format version >= 3: added-rows is null or first-row-id is null.
-    /// - For format version >= 3: next-row-id would overflow when adding added-rows.
+    /// - For format version >= 3: next-row-id plus added-rows is above `i64::MAX`.
+    ///
+    /// A sequence number or first-row-id behind the table means the snapshot was built on outdated
+    /// table metadata. These two errors are a retryable [`CommitErrorKind::Conflict`].
     pub fn add_snapshot(mut self, snapshot: Snapshot) -> Result<Self> {
         if self
             .metadata
@@ -423,11 +426,11 @@ impl TableMetadataBuilder {
             && snapshot.sequence_number() <= self.metadata.last_sequence_number
             && snapshot.parent_snapshot_id().is_some()
         {
-            return Err(invalid_data!(
+            return Err(stale_snapshot(format!(
                 "Cannot add snapshot with sequence number {} older than last sequence number {}",
                 snapshot.sequence_number(),
                 self.metadata.last_sequence_number
-            ));
+            )));
         }
 
         if let Some(last) = self.metadata.snapshot_log.last() {
@@ -458,10 +461,10 @@ impl TableMetadataBuilder {
         if self.metadata.format_version >= MIN_FORMAT_VERSION_ROW_LINEAGE {
             if let Some((first_row_id, added_rows_count)) = snapshot.row_range() {
                 if first_row_id < self.metadata.next_row_id {
-                    return Err(invalid_data!(
+                    return Err(stale_snapshot(format!(
                         "Cannot add a snapshot, first-row-id is behind table next-row-id: {first_row_id} < {}",
                         self.metadata.next_row_id
-                    ));
+                    )));
                 }
 
                 added_rows = Some(added_rows_count);
@@ -477,10 +480,13 @@ impl TableMetadataBuilder {
                 .metadata
                 .next_row_id
                 .checked_add(added_rows)
+                .filter(|next_row_id| *next_row_id <= MAX_NEXT_ROW_ID)
                 .ok_or_else(|| {
                     invalid_data!(
-                        "Cannot add snapshot: next-row-id overflowed when adding added-rows"
+                        "Cannot add snapshot: the new next-row-id would exceed the maximum of the spec's long type"
                     )
+                    .with_context("next_row_id", self.metadata.next_row_id.to_string())
+                    .with_context("added_rows", added_rows.to_string())
                 })?;
         }
 
@@ -547,6 +553,12 @@ impl TableMetadataBuilder {
             self.changes.push(TableUpdate::RemoveSnapshots {
                 snapshot_ids: removed_snapshots,
             });
+        }
+
+        for &snapshot_id in snapshot_ids {
+            self = self
+                .remove_statistics(snapshot_id)
+                .remove_partition_statistics(snapshot_id);
         }
 
         // Remove refs that are no longer valid
@@ -735,7 +747,7 @@ impl TableMetadataBuilder {
     /// - provided `schema_id` is -1 but no schema has been added via `add_schema`.
     /// - No schema with the provided `schema_id` exists.
     /// - A field of the schema takes the name of a partition field it is not the source of.
-    pub fn set_current_schema(mut self, mut schema_id: i32) -> Result<Self> {
+    pub fn set_current_schema(mut self, mut schema_id: SchemaId) -> Result<Self> {
         if schema_id == Self::LAST_ADDED {
             schema_id = self.last_added_schema_id.ok_or_else(|| {
                 invalid_data!(
@@ -1455,7 +1467,7 @@ impl TableMetadataBuilder {
         Ok(())
     }
 
-    fn reuse_or_create_new_schema_id(&self, new_schema: &Schema) -> i32 {
+    fn reuse_or_create_new_schema_id(&self, new_schema: &Schema) -> SchemaId {
         self.metadata
             .schemas
             .iter()
@@ -1463,7 +1475,7 @@ impl TableMetadataBuilder {
             .unwrap_or_else(|| self.get_highest_schema_id() + 1)
     }
 
-    fn get_highest_schema_id(&self) -> i32 {
+    fn get_highest_schema_id(&self) -> SchemaId {
         *self
             .metadata
             .schemas
@@ -1539,7 +1551,7 @@ impl TableMetadataBuilder {
 
     /// Remove schemas by their ids from the table metadata.
     /// Does nothing if a schema id is not present. Active schemas should not be removed.
-    pub fn remove_schemas(mut self, schema_id_to_remove: &[i32]) -> Result<Self> {
+    pub fn remove_schemas(mut self, schema_id_to_remove: &[SchemaId]) -> Result<Self> {
         if schema_id_to_remove.contains(&self.metadata.current_schema_id) {
             return Err(invalid_data!("Cannot remove current schema"));
         }
@@ -1570,6 +1582,11 @@ impl From<TableMetadataBuildResult> for TableMetadata {
     fn from(result: TableMetadataBuildResult) -> Self {
         result.metadata
     }
+}
+
+/// A snapshot built on outdated table metadata: the client can reload the table and retry.
+fn stale_snapshot(message: String) -> Error {
+    Error::new(ErrorKind::Commit(CommitErrorKind::Conflict), message).with_retryable(true)
 }
 
 #[cfg(test)]
@@ -2747,6 +2764,58 @@ mod tests {
     }
 
     #[test]
+    fn test_remove_snapshots_removes_statistics() {
+        let statistics_for = |snapshot_id: i64| StatisticsFile {
+            snapshot_id,
+            statistics_path: format!("s3://a/b/stats-{snapshot_id}.puffin"),
+            file_size_in_bytes: 413,
+            file_footer_size_in_bytes: 42,
+            key_metadata: None,
+            blob_metadata: vec![],
+        };
+        let partition_statistics_for = |snapshot_id: i64| PartitionStatisticsFile {
+            snapshot_id,
+            statistics_path: format!("s3://a/b/partition-stats-{snapshot_id}.parquet"),
+            file_size_in_bytes: 43,
+        };
+        let metadata =
+            metadata_with_snapshots_and_refs(&[1, 2, 3], &[(MAIN_BRANCH, branch_ref(2))])
+                .into_builder(None)
+                .set_statistics(statistics_for(1))
+                .set_statistics(statistics_for(2))
+                .set_statistics(statistics_for(3))
+                .set_partition_statistics(partition_statistics_for(1))
+                .set_partition_statistics(partition_statistics_for(2))
+                // no partition statistics for snapshot 3
+                .build()
+                .unwrap()
+                .metadata;
+
+        let result = metadata
+            .into_builder(None)
+            .remove_snapshots(&[1, 3])
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            result.metadata.statistics,
+            HashMap::from([(2, statistics_for(2))])
+        );
+        assert_eq!(
+            result.metadata.partition_statistics,
+            HashMap::from([(2, partition_statistics_for(2))])
+        );
+        assert_eq!(result.changes, vec![
+            TableUpdate::RemoveSnapshots {
+                snapshot_ids: vec![1, 3]
+            },
+            TableUpdate::RemoveStatistics { snapshot_id: 1 },
+            TableUpdate::RemovePartitionStatistics { snapshot_id: 1 },
+            TableUpdate::RemoveStatistics { snapshot_id: 3 },
+        ]);
+    }
+
+    #[test]
     fn test_remove_snapshots_clears_current_snapshot_when_main_snapshot_removed() {
         let metadata = metadata_with_snapshots_and_refs(&[1, 2], &[
             (MAIN_BRANCH, branch_ref(2)),
@@ -3155,6 +3224,55 @@ mod tests {
             err.to_string()
                 .contains("Cannot add snapshot with sequence number")
         );
+    }
+
+    #[test]
+    fn test_sequence_number_taken_by_another_branch_is_retryable() {
+        let builder = builder_without_changes(FormatVersion::V2);
+        let timestamp_ms = builder.metadata.last_updated_ms + 1;
+        let snapshot = |id: i64, parent: Option<i64>, sequence_number: i64| {
+            Snapshot::builder()
+                .with_snapshot_id(id)
+                .with_timestamp_ms(timestamp_ms)
+                .with_sequence_number(sequence_number)
+                .with_schema_id(0)
+                .with_manifest_list(format!("/snap-{id}"))
+                .with_parent_snapshot_id(parent)
+                .with_summary(Summary {
+                    operation: Operation::Append,
+                    additional_properties: HashMap::new(),
+                })
+                .build()
+        };
+
+        // A commit to another branch raises the table's last sequence number to 2.
+        let builder = builder
+            .set_branch_snapshot(snapshot(1, None, 1), MAIN_BRANCH)
+            .unwrap()
+            .set_branch_snapshot(snapshot(2, Some(1), 2), "branch")
+            .unwrap();
+
+        // A commit to main that was built before it also got sequence number 2.
+        let err = builder
+            .clone()
+            .set_branch_snapshot(snapshot(3, Some(1), 2), MAIN_BRANCH)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
+        assert!(err.retryable());
+        assert_eq!(
+            err.message(),
+            "Cannot add snapshot with sequence number 2 older than last sequence number 2"
+        );
+
+        // Rebuilt on the current metadata, it commits.
+        let metadata = builder
+            .set_branch_snapshot(snapshot(3, Some(1), 3), MAIN_BRANCH)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(metadata.last_sequence_number(), 3);
+        assert_eq!(metadata.current_snapshot_id(), Some(3));
     }
 
     #[test]
@@ -4165,6 +4283,43 @@ mod tests {
             err.to_string().contains(
                 "Cannot add a snapshot, first-row-id is behind table next-row-id: 29 < 30"
             )
+        );
+        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
+        assert!(err.retryable());
+    }
+
+    #[test]
+    fn test_row_lineage_next_row_id_stays_in_long_range() {
+        let mut base = builder_without_changes(FormatVersion::V3)
+            .build()
+            .unwrap()
+            .metadata;
+        base.next_row_id = i64::MAX as u64 - 10;
+        let add_snapshot = |added_rows| {
+            let snapshot = Snapshot::builder()
+                .with_snapshot_id(0)
+                .with_timestamp_ms(base.last_updated_ms + 1)
+                .with_sequence_number(0)
+                .with_schema_id(0)
+                .with_manifest_list("foo")
+                .with_parent_snapshot_id(None)
+                .with_summary(Summary {
+                    operation: Operation::Append,
+                    additional_properties: HashMap::new(),
+                })
+                .with_row_range(base.next_row_id(), added_rows)
+                .build();
+            base.clone().into_builder(None).add_snapshot(snapshot)
+        };
+
+        let at_max = add_snapshot(10).unwrap().build().unwrap().metadata;
+        assert_eq!(at_max.next_row_id(), i64::MAX as u64);
+
+        let err = add_snapshot(11).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot add snapshot: the new next-row-id would exceed the maximum of the spec's long type"
         );
     }
 

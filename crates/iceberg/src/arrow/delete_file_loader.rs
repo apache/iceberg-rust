@@ -179,9 +179,9 @@ pub(crate) fn equality_delete_schema(schema: &Schema, equality_ids: &[i32]) -> R
 /// Reads an equality delete file as `delete_schema`, the table schema pruned to its equality
 /// fields by [`equality_delete_schema`].
 ///
-/// Java writes a nested equality field under its parent structs, while `EqualityDeleteWriter`
-/// writes it as a top-level column. Such a column is put back under its parents before schema
-/// evolution, so both layouts read the same way.
+/// Java writes a nested equality field under its parent structs, while earlier versions of
+/// `EqualityDeleteWriter` wrote it as a top-level column. Such a column is put back under its
+/// parents before schema evolution, so both layouts read the same way.
 pub(crate) fn evolve_equality_delete_stream(
     record_batch_stream: ArrowRecordBatchStream,
     delete_schema: Arc<Schema>,
