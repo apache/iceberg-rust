@@ -1163,6 +1163,7 @@ pub const iceberg::io::ADLS_TENANT_ID: &str
 pub const iceberg::io::CLIENT_REGION: &str
 pub const iceberg::io::GCS_ALLOW_ANONYMOUS: &str
 pub const iceberg::io::GCS_CREDENTIALS_JSON: &str
+pub const iceberg::io::GCS_DELETE_BATCH_SIZE: &str
 pub const iceberg::io::GCS_DISABLE_CONFIG_LOAD: &str
 pub const iceberg::io::GCS_DISABLE_VM_METADATA: &str
 pub const iceberg::io::GCS_NO_AUTH: &str
@@ -1185,6 +1186,7 @@ pub const iceberg::io::S3_ALLOW_ANONYMOUS: &str
 pub const iceberg::io::S3_ASSUME_ROLE_ARN: &str
 pub const iceberg::io::S3_ASSUME_ROLE_EXTERNAL_ID: &str
 pub const iceberg::io::S3_ASSUME_ROLE_SESSION_NAME: &str
+pub const iceberg::io::S3_DELETE_BATCH_SIZE: &str
 pub const iceberg::io::S3_DISABLE_CONFIG_LOAD: &str
 pub const iceberg::io::S3_DISABLE_EC2_METADATA: &str
 pub const iceberg::io::S3_ENDPOINT: &str
