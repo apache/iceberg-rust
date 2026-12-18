@@ -575,6 +575,9 @@ mod tests {
                 ("total-files-size".to_string(), total_size.to_string()),
                 ("total-position-deletes".to_string(), "0".to_string()),
                 ("total-equality-deletes".to_string(), "0".to_string()),
+                ("manifests-created".to_string(), expected.len().to_string()),
+                ("manifests-kept".to_string(), "0".to_string()),
+                ("manifests-replaced".to_string(), "0".to_string()),
                 (
                     "iceberg-version".to_string(),
                     format!("Apache Iceberg Rust {}", env!("CARGO_PKG_VERSION")),
@@ -1483,6 +1486,9 @@ mod tests {
         let summary = &snapshot.summary().additional_properties;
         assert_eq!(summary.get("removed-delete-files").unwrap(), "1");
         assert_eq!(summary.get("total-delete-files").unwrap(), "1");
+        assert_eq!(summary.get("manifests-created").unwrap(), "1");
+        assert_eq!(summary.get("manifests-kept").unwrap(), "1");
+        assert_eq!(summary.get("manifests-replaced").unwrap(), "1");
     }
 
     /// Removing a data file on v3 also marks its deletion vector `Deleted`,
@@ -1552,6 +1558,9 @@ mod tests {
         assert_eq!(summary.get("removed-delete-files").unwrap(), "1");
         assert_eq!(summary.get("total-data-files").unwrap(), "1");
         assert_eq!(summary.get("total-delete-files").unwrap(), "1");
+        assert_eq!(summary.get("manifests-created").unwrap(), "2");
+        assert_eq!(summary.get("manifests-kept").unwrap(), "0");
+        assert_eq!(summary.get("manifests-replaced").unwrap(), "2");
     }
 
     /// With missing-file failures off, a file removed by a concurrent commit

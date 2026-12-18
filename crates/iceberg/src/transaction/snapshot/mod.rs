@@ -408,17 +408,13 @@ pub(crate) async fn validate_files_not_live(table: &Table, data_files: &[DataFil
 /// (`SnapshotProducer.summary`), where computed `added-*`/`total-*` values are
 /// written after user properties so a user cannot shadow them with a bad (or
 /// merely wrong) value that would corrupt the snapshot summary.
-#[allow(clippy::too_many_arguments)]
 fn build_summary(
     table: &Table,
-    snapshot_id: i64,
     operation: Operation,
     mut properties: HashMap<String, String>,
     added_files: &[DataFile],
     removed_files: &[DataFile],
     removed_delete_files: &[DataFile],
-    manifests: &[ManifestFile],
-    manifests_replaced: usize,
     truncate_full_table: bool,
 ) -> Result<Summary> {
     let metadata = table.metadata();
@@ -489,22 +485,6 @@ fn build_summary(
         metadata.current_snapshot().map(|s| s.summary()),
         truncate_full_table,
     )?;
-    let (manifests_created, manifests_kept) =
-        manifests
-            .iter()
-            .fold((0usize, 0usize), |(created, kept), manifest| {
-                if manifest.added_snapshot_id == snapshot_id {
-                    (created + 1, kept)
-                } else {
-                    (created, kept + 1)
-                }
-            });
-    set_manifest_counts(
-        &mut summary.additional_properties,
-        manifests_created,
-        manifests_kept,
-        manifests_replaced,
-    );
     // Recorded last so it also overrides a user-supplied `iceberg-version`.
     set_iceberg_version(&mut summary.additional_properties);
     Ok(summary)
@@ -576,21 +556,29 @@ pub(crate) async fn write_snapshot_commit(
     let next_seq_num = metadata.next_sequence_number();
     let first_row_id = metadata.next_row_id();
 
-    let summary = build_summary(
+    let mut summary = build_summary(
         table,
-        snapshot_id,
         operation,
         properties,
         added_files,
         removed_files,
         removed_delete_files,
-        &manifests,
-        manifests_replaced,
         truncate_full_table,
     )
     .map_err(|err| {
         Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.").with_source(err)
     })?;
+    let manifests_created = manifests
+        .iter()
+        .filter(|m| m.added_snapshot_id == snapshot_id)
+        .count();
+    let manifests_kept = manifests.len() - manifests_created;
+    set_manifest_counts(
+        &mut summary.additional_properties,
+        manifests_created,
+        manifests_kept,
+        manifests_replaced,
+    );
 
     let raw_output = table.file_io().new_output(manifest_list_path.clone())?;
     let (writer, encrypted_output) = match table.encryption_manager() {
@@ -782,14 +770,11 @@ mod tests {
 
         let summary = build_summary(
             &table,
-            1,
             Operation::Delete,
             HashMap::new(),
             &[],
             &[deleted],
             &[],
-            &[],
-            0,
             false,
         )
         .unwrap();
@@ -798,14 +783,12 @@ mod tests {
         assert_eq!(properties.get("deleted-data-files").unwrap(), "1");
         assert_eq!(properties.get("deleted-records").unwrap(), "2");
         assert_eq!(properties.get("removed-files-size").unwrap(), "100");
-        assert_eq!(properties.get("manifests-created").unwrap(), "0");
-        assert_eq!(properties.get("manifests-kept").unwrap(), "0");
-        assert_eq!(properties.get("manifests-replaced").unwrap(), "0");
     }
 
-    #[test]
-    fn test_summary_sets_and_overrides_manifest_counts() {
+    #[tokio::test]
+    async fn test_write_snapshot_commit_sets_and_overrides_manifest_counts() {
         let table = make_v2_minimal_table();
+        let snapshot_id = generate_snapshot_id(&table);
         let manifest_with_snapshot = |added_snapshot_id: i64, path: &str| ManifestFile {
             manifest_path: path.to_string(),
             manifest_length: 100,
@@ -826,8 +809,8 @@ mod tests {
         };
         let manifests = vec![
             manifest_with_snapshot(10, "m1.avro"),
-            manifest_with_snapshot(42, "m2.avro"),
-            manifest_with_snapshot(42, "m3.avro"),
+            manifest_with_snapshot(snapshot_id, "m2.avro"),
+            manifest_with_snapshot(snapshot_id, "m3.avro"),
             manifest_with_snapshot(11, "m4.avro"),
             manifest_with_snapshot(12, "m5.avro"),
         ];
@@ -837,20 +820,30 @@ mod tests {
             ("manifests-replaced".to_string(), "99".to_string()),
         ]);
 
-        let summary = build_summary(
-            &table,
-            42,
-            Operation::Overwrite,
-            user_props,
-            &[],
-            &[],
-            &[],
-            &manifests,
-            3,
-            false,
-        )
+        let mut commit = write_snapshot_commit(&table, SnapshotCommitInput {
+            snapshot_id,
+            manifest_list_path: manifest_list_path(&table, snapshot_id, 0, Uuid::now_v7()).unwrap(),
+            operation: Operation::Overwrite,
+            properties: user_props,
+            added_files: &[],
+            removed_files: &[],
+            removed_delete_files: &[],
+            manifests,
+            manifests_replaced: 3,
+            truncate_full_table: false,
+        })
+        .await
         .unwrap();
-        let properties = &summary.additional_properties;
+
+        let snapshot = commit
+            .take_updates()
+            .into_iter()
+            .find_map(|u| match u {
+                TableUpdate::AddSnapshot { snapshot } => Some(snapshot),
+                _ => None,
+            })
+            .expect("commit adds a snapshot");
+        let properties = &snapshot.summary().additional_properties;
 
         assert_eq!(properties.get("manifests-created").unwrap(), "2");
         assert_eq!(properties.get("manifests-kept").unwrap(), "3");
@@ -902,14 +895,11 @@ mod tests {
 
         let summary = build_summary(
             &table,
-            1,
             Operation::Delete,
             HashMap::new(),
             &[],
             &[deleted],
             &[],
-            &[],
-            0,
             false,
         )
         .unwrap();
@@ -980,14 +970,11 @@ mod tests {
 
         let summary = build_summary(
             &table,
-            1,
             Operation::Delete,
             HashMap::new(),
             &[],
             &[deleted],
             &[],
-            &[],
-            0,
             false,
         )
         .unwrap();

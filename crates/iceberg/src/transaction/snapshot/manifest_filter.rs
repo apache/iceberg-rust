@@ -139,7 +139,6 @@ pub(crate) struct ManifestFilterManager {
 pub(crate) struct FilteredManifest {
     manifest: ManifestFile,
     removed_files: Vec<DataFile>,
-    replaced: bool,
 }
 
 /// The result of one filter pass.
@@ -241,7 +240,7 @@ impl ManifestFilterManager {
                 }
             };
 
-            if result.replaced {
+            if !result.removed_files.is_empty() {
                 replaced_manifests_count += 1;
             }
             removed_files.extend(result.removed_files);
@@ -297,7 +296,6 @@ impl ManifestFilterManager {
             return Ok(FilteredManifest {
                 manifest: source.clone(),
                 removed_files,
-                replaced: false,
             });
         }
 
@@ -331,7 +329,6 @@ impl ManifestFilterManager {
         Ok(FilteredManifest {
             manifest,
             removed_files,
-            replaced: true,
         })
     }
 
