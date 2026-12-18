@@ -1369,18 +1369,18 @@ mod tests {
         (result, catalog_table, files)
     }
 
-    /// After a commit, the manifest list of an attempt the catalog rejected is
-    /// deleted; the committed one and its manifest are kept. A retryable
-    /// `load_table` failure before the retry is retried too; the third reply
-    /// only adds a retry for it and is never used.
+    /// After a commit, the manifest list of an earlier attempt is deleted; the
+    /// committed one and its manifest are kept. A retryable error is retried
+    /// whatever its kind. A retryable `load_table` failure before the retry is
+    /// retried too; the third reply only adds a retry for it and is never used.
     #[tokio::test]
     async fn test_commit_deletes_manifest_lists_of_rejected_attempts() {
         use CatalogReply::*;
-        for replies in [vec![Conflict, Commit], vec![
-            ConflictThenLoadFails,
-            Commit,
-            Commit,
-        ]] {
+        for replies in [
+            vec![Conflict, Commit],
+            vec![Fail(ErrorKind::Unexpected, true), Commit],
+            vec![ConflictThenLoadFails, Commit, Commit],
+        ] {
             let (result, catalog_table, files) = commit_fast_append(replies.clone()).await;
 
             assert_eq!(
@@ -1431,8 +1431,8 @@ mod tests {
 
     /// An `update_table` error other than a conflict may follow a commit the
     /// catalog applied, and so may an `Ok` whose metadata cannot be loaded.
-    /// The transaction stops there, even when the error is retryable, and
-    /// deletes none of its files.
+    /// When the last attempt ends that way, even after a conflict, the
+    /// transaction deletes none of its files.
     #[tokio::test]
     async fn test_commit_deletes_nothing_after_an_uncertain_update() {
         use CatalogReply::*;
@@ -1440,9 +1440,9 @@ mod tests {
 
         for (replies, expected_error, attempts) in [
             (
-                vec![Fail(Unexpected, true), Commit],
+                vec![Conflict, Fail(Unexpected, true)],
                 (Unexpected, "Unexpected"),
-                1,
+                2,
             ),
             (
                 vec![

@@ -211,13 +211,13 @@ impl Transaction {
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
     ///
-    /// Once the commit has succeeded, or has failed and will not be retried,
-    /// the metadata files the actions wrote that the result does not need are
-    /// deleted on a best-effort basis. An `update_table` result other than
-    /// [`CommitErrorKind::Conflict`] may mean the catalog applied the
-    /// commit: such an attempt is not retried, and if it failed, nothing is
-    /// deleted. The error returned is the last attempt's, unchanged, so it
-    /// may be retryable even then.
+    /// An attempt is retried when its error is retryable. Once the commit has
+    /// succeeded, or has failed and will not be retried, the metadata files
+    /// the actions wrote that the result does not need are deleted on a
+    /// best-effort basis. If the last attempt's `update_table` call failed
+    /// with an error other than [`CommitErrorKind::Conflict`], or succeeded
+    /// with metadata that cannot be loaded, the catalog may have applied the
+    /// commit and nothing is deleted.
     ///
     /// The deletes run in the background on the table's IO runtime. When
     /// `commit` returns they may not have finished, and they may never run
@@ -248,7 +248,7 @@ impl Transaction {
         .retry(backoff)
         .sleep(tokio::time::sleep)
         .context(tx)
-        .when(|e| e.error.retryable() && e.status == CommitStatus::Failed)
+        .when(|e| e.error.retryable())
         .await;
 
         let (status, table) = match &result {
