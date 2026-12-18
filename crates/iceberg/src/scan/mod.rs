@@ -44,7 +44,9 @@ use crate::metadata_columns::{
     RESERVED_FIELD_ID_PARTITION, get_metadata_field_id, is_metadata_column_name,
 };
 use crate::runtime::Runtime;
-use crate::spec::{DataContentType, Schema, SchemaRef, SnapshotRef, SortOrderRef, StructType};
+use crate::spec::{
+    DataContentType, MAIN_BRANCH, Schema, SchemaRef, SnapshotRef, SortOrderRef, StructType,
+};
 use crate::table::Table;
 use crate::util::available_parallelism;
 use crate::util::snapshot::snapshot_id_as_of_time;
@@ -180,10 +182,12 @@ pub struct TableScanBuilder<'a> {
     column_names: Option<Vec<String>>,
     column_stats_names: Option<Vec<String>>,
     snapshot_selection: Option<SnapshotSelection>,
+    ref_name: Option<String>,
     case_sensitive: bool,
     filter: Option<Predicate>,
     concurrency_limit_manifest_entries: usize,
     concurrency_limit_manifest_files: usize,
+    ignore_delete_file_sizes: bool,
 }
 
 impl<'a> TableScanBuilder<'a> {
@@ -195,10 +199,12 @@ impl<'a> TableScanBuilder<'a> {
             column_names: None,
             column_stats_names: None,
             snapshot_selection: None,
+            ref_name: None,
             case_sensitive: true,
             filter: None,
             concurrency_limit_manifest_entries: num_cpus,
             concurrency_limit_manifest_files: num_cpus,
+            ignore_delete_file_sizes: false,
         }
     }
 
@@ -281,7 +287,8 @@ impl<'a> TableScanBuilder<'a> {
     /// written with.
     ///
     /// The last call to this or [`Self::as_of_time`] takes precedence.
-    /// If neither is set, the scan reads the current snapshot with the table's
+    /// [`Self::build`] returns an error if [`Self::use_ref`] is also set.
+    /// If none of these is set, the scan reads the current snapshot with the table's
     /// current schema.
     pub fn snapshot_id(mut self, snapshot_id: i64) -> Self {
         self.snapshot_selection = Some(SnapshotSelection::SnapshotId(snapshot_id));
@@ -292,6 +299,7 @@ impl<'a> TableScanBuilder<'a> {
     ///
     /// Uses the table's main history, and projects the schema the selected snapshot
     /// was written with. The last call to this or [`Self::snapshot_id`] takes precedence.
+    /// [`Self::build`] returns an error if [`Self::use_ref`] is also set.
     ///
     /// ```
     /// # use iceberg::TableIdent;
@@ -313,6 +321,18 @@ impl<'a> TableScanBuilder<'a> {
         self
     }
 
+    /// Set the branch or tag to scan.
+    ///
+    /// A tag projects the schema its snapshot was written with. A branch, including
+    /// `main`, projects the table's current schema. The last call to this takes precedence.
+    ///
+    /// [`Self::build`] returns an error if the ref does not exist, or if
+    /// [`Self::snapshot_id`] or [`Self::as_of_time`] is also set.
+    pub fn use_ref(mut self, ref_name: impl Into<String>) -> Self {
+        self.ref_name = Some(ref_name.into());
+        self
+    }
+
     /// Sets manifest file and manifest entry concurrency for file planning.
     pub fn with_concurrency_limit(mut self, limit: usize) -> Self {
         self.concurrency_limit_manifest_files = limit;
@@ -326,13 +346,48 @@ impl<'a> TableScanBuilder<'a> {
         self
     }
 
+    /// Sets whether planned delete files omit the file size recorded in their manifest entry.
+    /// Defaults to `false`.
+    ///
+    /// Enable this for tables whose recorded delete file sizes can't be trusted, such as
+    /// tables with position delete files rewritten by `rewrite_table_path` before Iceberg
+    /// Java 1.12.0 (<https://github.com/apache/iceberg/issues/12554>). Each
+    /// [`FileScanTaskDeleteFile`] then reports no
+    /// [`file_size_in_bytes`](FileScanTaskDeleteFile::file_size_in_bytes), and the Parquet
+    /// delete-file loader resolves the size with one extra metadata request per delete file.
+    pub fn with_ignore_delete_file_sizes(mut self, ignore_delete_file_sizes: bool) -> Self {
+        self.ignore_delete_file_sizes = ignore_delete_file_sizes;
+        self
+    }
+
     /// Build the table scan.
     pub fn build(self) -> Result<TableScan> {
-        let selected_snapshot = match self.snapshot_selection {
-            Some(SnapshotSelection::SnapshotId(id)) => {
-                Some((id, format!("Snapshot with id {id} not found")))
+        // Each selection carries whether to project the schema its snapshot was written with.
+        let selected_snapshot = match (self.ref_name, self.snapshot_selection) {
+            (Some(ref_name), Some(_)) => {
+                return Err(invalid_data!(
+                    "Cannot scan ref {ref_name} together with a snapshot id or timestamp"
+                ));
             }
-            Some(SnapshotSelection::AsOfTime(timestamp_ms)) => {
+            (Some(ref_name), None) if ref_name == MAIN_BRANCH => None,
+            (Some(ref_name), None) => {
+                let snapshot_ref = self
+                    .table
+                    .metadata()
+                    .refs
+                    .get(&ref_name)
+                    .ok_or_else(|| invalid_data!("Ref {ref_name} not found"))?;
+                let id = snapshot_ref.snapshot_id;
+                Some((
+                    id,
+                    format!("Snapshot with id {id} of ref {ref_name} not found"),
+                    !snapshot_ref.is_branch(),
+                ))
+            }
+            (None, Some(SnapshotSelection::SnapshotId(id))) => {
+                Some((id, format!("Snapshot with id {id} not found"), true))
+            }
+            (None, Some(SnapshotSelection::AsOfTime(timestamp_ms))) => {
                 let id = snapshot_id_as_of_time(&self.table.metadata_ref(), timestamp_ms)?;
                 // History outlives expired snapshots; name the timestamp that resolved to `id`.
                 Some((
@@ -340,13 +395,16 @@ impl<'a> TableScanBuilder<'a> {
                     format!(
                         "Snapshot with id {id} resolved from timestamp {timestamp_ms} ms not found; it may have expired"
                     ),
+                    true,
                 ))
             }
-            None => None,
+            (None, None) => None,
         };
-        let is_time_travel = selected_snapshot.is_some();
+        let use_snapshot_schema = selected_snapshot
+            .as_ref()
+            .is_some_and(|(_, _, use_snapshot_schema)| *use_snapshot_schema);
         let snapshot = match selected_snapshot {
-            Some((snapshot_id, not_found_message)) => self
+            Some((snapshot_id, not_found_message, _)) => self
                 .table
                 .metadata()
                 .snapshot_by_id(snapshot_id)
@@ -367,9 +425,9 @@ impl<'a> TableScanBuilder<'a> {
             }
         };
 
-        // A scan of the current state uses the table's current schema; time travel uses the
-        // schema its snapshot was written with.
-        let schema = if is_time_travel {
+        // A scan of the current state or a branch uses the table's current schema; a tag or
+        // other time travel uses the schema its snapshot was written with.
+        let schema = if use_snapshot_schema {
             snapshot.schema(self.table.metadata())?
         } else {
             self.table.metadata().current_schema().clone()
@@ -418,6 +476,7 @@ impl<'a> TableScanBuilder<'a> {
             unified_partition_type,
             sort_orders,
             column_stats_columns,
+            ignore_delete_file_sizes: self.ignore_delete_file_sizes,
         };
 
         Ok(TableScan {
@@ -489,7 +548,8 @@ impl TableScan {
         // used to stream the planned data file results back to the caller
         let (planned_file_tx, planned_file_rx) = channel(concurrency_limit_manifest_entries);
 
-        let (delete_file_idx, delete_file_tx) = DeleteFileIndex::new(self.runtime.clone());
+        let (delete_file_idx, delete_file_tx) =
+            DeleteFileIndex::new(self.runtime.clone(), plan_context.ignore_delete_file_sizes);
 
         let manifest_list = plan_context.get_manifest_list().await?;
 
@@ -784,8 +844,9 @@ mod tests {
         DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, ListType, Literal,
         MAIN_BRANCH, ManifestEntry, ManifestListWriter, ManifestStatus, ManifestWriterBuilder,
         MappedField, NameMapping, NestedField, NullOrder, Operation, PartitionSpec, PrimitiveType,
-        Schema, Snapshot, SortDirection, SortField, SortOrder, Struct, StructType, Summary,
-        TableMetadataBuilder, TableProperties, Transform, Type, UnboundPartitionSpec,
+        Schema, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention, SortDirection,
+        SortField, SortOrder, Struct, StructType, Summary, TableMetadataBuilder, TableProperties,
+        Transform, Type, UnboundPartitionSpec,
     };
     use crate::table::Table;
     use crate::test_utils::scan::{
@@ -1263,6 +1324,123 @@ mod tests {
                     .with_filter(Reference::new("y").greater_than(Datum::long(0)))
                     .build()
                     .is_err()
+            );
+        }
+    }
+
+    /// Returns the fixture table with every snapshot written with schema 0 while the current
+    /// schema is 1, and a branch `audit` on the tagged snapshot.
+    fn table_with_refs_on_older_schema() -> Table {
+        let table = TableTestFixture::new().table;
+        let mut metadata = table.metadata().clone();
+        for snapshot in metadata.snapshots.values_mut() {
+            Arc::make_mut(snapshot).schema_id = Some(0);
+        }
+        let tagged_snapshot_id = metadata.refs["test"].snapshot_id;
+        metadata.refs.insert(
+            "audit".to_string(),
+            SnapshotReference::new(
+                tagged_snapshot_id,
+                SnapshotRetention::branch(None, None, None),
+            ),
+        );
+        table.into_builder().metadata(metadata).build().unwrap()
+    }
+
+    fn scanned_snapshot_and_schema(scan: &TableScan) -> (i64, SchemaRef) {
+        let context = scan.plan_context.as_ref().unwrap();
+        (
+            context.snapshot.snapshot_id(),
+            context.snapshot_schema.clone(),
+        )
+    }
+
+    #[test]
+    fn test_table_scan_use_ref_branch_uses_current_schema() {
+        let table = table_with_refs_on_older_schema();
+        let metadata = table.metadata();
+        let current_schema = metadata.current_schema().clone();
+        let cases = [
+            ("audit", metadata.refs["test"].snapshot_id),
+            (MAIN_BRANCH, metadata.current_snapshot_id().unwrap()),
+        ];
+        for (ref_name, snapshot_id) in cases {
+            let scan = table.scan().use_ref(ref_name).build().unwrap();
+            assert_eq!(
+                scanned_snapshot_and_schema(&scan),
+                (snapshot_id, current_schema.clone()),
+                "{ref_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_table_scan_use_ref_tag_uses_snapshot_schema() {
+        let table = table_with_refs_on_older_schema();
+        let metadata = table.metadata();
+        let scan = table.scan().use_ref("test").select(["x"]).build().unwrap();
+        assert_eq!(
+            scanned_snapshot_and_schema(&scan),
+            (
+                metadata.refs["test"].snapshot_id,
+                metadata.schema_by_id(0).unwrap().clone()
+            )
+        );
+        let err = table
+            .scan()
+            .use_ref("test")
+            .select(["y"])
+            .build()
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[test]
+    fn test_table_scan_use_main_branch_on_empty_table() {
+        let table = TableTestFixture::new_empty().table;
+        let scan = table.scan().use_ref(MAIN_BRANCH).build().unwrap();
+        assert!(scan.snapshot().is_none());
+    }
+
+    #[test]
+    fn test_table_scan_use_ref_rejects_unknown_ref() {
+        let table = TableTestFixture::new().table;
+        let err = table.scan().use_ref("missing").build().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(err.message(), "Ref missing not found");
+    }
+
+    #[test]
+    fn test_table_scan_use_ref_rejects_snapshot_id_or_as_of_time() {
+        let table = TableTestFixture::new().table;
+        let entry = table.metadata().history()[0].clone();
+        let cases = [
+            (
+                "test",
+                table.scan().use_ref("test").snapshot_id(entry.snapshot_id),
+            ),
+            (
+                "test",
+                table.scan().snapshot_id(entry.snapshot_id).use_ref("test"),
+            ),
+            (
+                "test",
+                table.scan().use_ref("test").as_of_time(entry.timestamp_ms),
+            ),
+            (
+                MAIN_BRANCH,
+                table
+                    .scan()
+                    .as_of_time(entry.timestamp_ms)
+                    .use_ref(MAIN_BRANCH),
+            ),
+        ];
+        for (ref_name, builder) in cases {
+            let err = builder.build().unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+            assert_eq!(
+                err.message(),
+                format!("Cannot scan ref {ref_name} together with a snapshot id or timestamp")
             );
         }
     }
@@ -4299,6 +4477,86 @@ mod tests {
             })
             .collect();
         assert_eq!(x, (1000..1300).collect::<Vec<i64>>());
+    }
+
+    #[tokio::test]
+    async fn test_plan_files_drops_delete_file_sizes_only_when_ignoring_them() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_multi_row_group_manifest(&[150, 299]).await;
+        let recorded_size = fs::metadata(format!("{}/pos-del.parquet", &fixture.table_location))
+            .unwrap()
+            .len();
+
+        for (scan, expected) in [
+            (fixture.table.scan(), Some(recorded_size)),
+            (
+                fixture.table.scan().with_ignore_delete_file_sizes(false),
+                Some(recorded_size),
+            ),
+            (
+                fixture.table.scan().with_ignore_delete_file_sizes(true),
+                None,
+            ),
+        ] {
+            let tasks: Vec<FileScanTask> = scan
+                .build()
+                .unwrap()
+                .plan_files()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let delete_file_sizes: Vec<Option<u64>> = tasks
+                .iter()
+                .flat_map(FileScanTask::deletes)
+                .map(FileScanTaskDeleteFile::file_size_in_bytes)
+                .collect();
+            assert_eq!(delete_file_sizes, vec![expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_to_arrow_reads_delete_file_with_wrong_recorded_size_only_when_ignoring_sizes() {
+        let mut fixture = TableTestFixture::new();
+        fixture
+            .setup_multi_row_group_manifest_with_delete_size_offset(&[150, 299], -8)
+            .await;
+
+        let read_pos = |ignore_delete_file_sizes: bool| {
+            let scan = fixture
+                .table
+                .scan()
+                .select([RESERVED_COL_NAME_POS])
+                .with_ignore_delete_file_sizes(ignore_delete_file_sizes)
+                .build()
+                .unwrap();
+            async move {
+                let batches: Vec<RecordBatch> = scan
+                    .to_arrow(ArrowReaderOptions::default())
+                    .await?
+                    .try_collect()
+                    .await?;
+                Ok::<_, crate::Error>(
+                    batches
+                        .iter()
+                        .flat_map(|b| {
+                            b.column_by_name(RESERVED_COL_NAME_POS)
+                                .unwrap()
+                                .as_primitive::<arrow_array::types::Int64Type>()
+                                .values()
+                                .to_vec()
+                        })
+                        .collect::<Vec<i64>>(),
+                )
+            }
+        };
+
+        assert!(read_pos(false).await.is_err());
+        assert_eq!(
+            read_pos(true).await.unwrap(),
+            (0..150).chain(151..299).collect::<Vec<i64>>()
+        );
     }
 
     /// A positional delete file registered in the manifest must be attached to the planned

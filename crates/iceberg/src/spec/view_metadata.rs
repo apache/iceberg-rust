@@ -245,7 +245,7 @@ pub(super) mod _serde {
     use super::{ViewFormatVersion, ViewVersionId, ViewVersionLog};
     use crate::Error;
     use crate::spec::schema::_serde::SchemaV2;
-    use crate::spec::table_metadata::_serde::VersionNumber;
+    use crate::spec::table_metadata::_serde::{VersionNumber, sorted_by_key};
     use crate::spec::view_version::_serde::ViewVersionV1;
     use crate::spec::{ViewMetadata, ViewVersion};
 
@@ -333,18 +333,16 @@ pub(super) mod _serde {
 
     impl From<ViewMetadata> for ViewMetadataV1 {
         fn from(v: ViewMetadata) -> Self {
-            let schemas = v
-                .schemas
-                .into_values()
+            let schemas = sorted_by_key(v.schemas)
+                .into_iter()
                 .map(|x| {
                     Arc::try_unwrap(x)
                         .unwrap_or_else(|schema| schema.as_ref().clone())
                         .into()
                 })
                 .collect();
-            let versions = v
-                .versions
-                .into_values()
+            let versions = sorted_by_key(v.versions)
+                .into_iter()
                 .map(|x| {
                     Arc::try_unwrap(x)
                         .unwrap_or_else(|version| version.as_ref().clone())
@@ -702,5 +700,175 @@ pub(crate) mod tests {
             desered.unwrap_err().to_string(),
             "data did not match any variant of untagged enum ViewMetadataEnum"
         )
+    }
+
+    #[test]
+    fn test_view_metadata_is_written_in_a_stable_order() {
+        let data = r#"
+        {
+            "view-uuid": "fa6506c3-7681-40c8-86dc-e36561f83385",
+            "format-version": 1,
+            "location": "s3://bucket/warehouse/default.db/event_agg",
+            "current-version-id": 5,
+            "properties": {},
+            "versions": [
+                {
+                    "version-id": 5,
+                    "timestamp-ms": 1573518431295,
+                    "schema-id": 5,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 5 AS c5", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 4,
+                    "timestamp-ms": 1573518431294,
+                    "schema-id": 4,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 4 AS c4", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 3,
+                    "timestamp-ms": 1573518431293,
+                    "schema-id": 3,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 3 AS c3", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 2,
+                    "timestamp-ms": 1573518431292,
+                    "schema-id": 2,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 2 AS c2", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 1,
+                    "timestamp-ms": 1573518431291,
+                    "schema-id": 1,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 1 AS c1", "dialect": "spark"}]
+                }
+            ],
+            "schemas": [
+                {
+                    "schema-id": 5,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c5", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 4,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c4", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 3,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c3", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 2,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c2", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 1,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c1", "required": false, "type": "int"}]
+                }
+            ],
+            "version-log": [{"timestamp-ms": 1573518431295, "version-id": 5}]
+        }
+        "#;
+
+        let expected = r#"
+        {
+            "view-uuid": "fa6506c3-7681-40c8-86dc-e36561f83385",
+            "format-version": 1,
+            "location": "s3://bucket/warehouse/default.db/event_agg",
+            "current-version-id": 5,
+            "properties": {},
+            "versions": [
+                {
+                    "version-id": 1,
+                    "timestamp-ms": 1573518431291,
+                    "schema-id": 1,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 1 AS c1", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 2,
+                    "timestamp-ms": 1573518431292,
+                    "schema-id": 2,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 2 AS c2", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 3,
+                    "timestamp-ms": 1573518431293,
+                    "schema-id": 3,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 3 AS c3", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 4,
+                    "timestamp-ms": 1573518431294,
+                    "schema-id": 4,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 4 AS c4", "dialect": "spark"}]
+                },
+                {
+                    "version-id": 5,
+                    "timestamp-ms": 1573518431295,
+                    "schema-id": 5,
+                    "default-namespace": ["default"],
+                    "summary": {},
+                    "representations": [{"type": "sql", "sql": "SELECT 5 AS c5", "dialect": "spark"}]
+                }
+            ],
+            "schemas": [
+                {
+                    "schema-id": 1,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c1", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 2,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c2", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 3,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c3", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 4,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c4", "required": false, "type": "int"}]
+                },
+                {
+                    "schema-id": 5,
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "c5", "required": false, "type": "int"}]
+                }
+            ],
+            "version-log": [{"timestamp-ms": 1573518431295, "version-id": 5}]
+        }
+        "#;
+
+        let metadata: ViewMetadata = serde_json::from_str(data).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&metadata).unwrap(),
+            serde_json::from_str::<serde_json::Value>(expected).unwrap()
+        );
     }
 }

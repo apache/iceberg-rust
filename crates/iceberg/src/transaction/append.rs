@@ -175,7 +175,9 @@ mod tests {
         with_retry_properties,
     };
     use crate::transaction::{ApplyTransactionAction, FastAppendAction, Transaction};
-    use crate::{Error, ErrorKind, TableCommit, TableIdent, TableRequirement, TableUpdate};
+    use crate::{
+        CommitErrorKind, Error, ErrorKind, TableCommit, TableIdent, TableRequirement, TableUpdate,
+    };
 
     fn render_template(template: &str, ctx: Value) -> String {
         let mut env = Environment::new();
@@ -1323,12 +1325,16 @@ mod tests {
                             .metadata(Arc::new(metadata))
                             .build())
                     }),
-                    CatalogReply::Conflict => {
-                        Err(catalog_error(ErrorKind::CatalogCommitConflicts, true))
-                    }
+                    CatalogReply::Conflict => Err(catalog_error(
+                        ErrorKind::Commit(CommitErrorKind::Conflict),
+                        true,
+                    )),
                     CatalogReply::ConflictThenLoadFails => {
                         load_fails.store(true, Ordering::SeqCst);
-                        Err(catalog_error(ErrorKind::CatalogCommitConflicts, true))
+                        Err(catalog_error(
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
+                            true,
+                        ))
                     }
                     CatalogReply::Fail(kind, retryable) => Err(catalog_error(kind, retryable)),
                 };
@@ -1404,7 +1410,10 @@ mod tests {
         for (replies, attempts) in [
             (vec![Conflict, Conflict], 2),
             (
-                vec![Fail(ErrorKind::CatalogCommitConflicts, false), Commit],
+                vec![
+                    Fail(ErrorKind::Commit(CommitErrorKind::Conflict), false),
+                    Commit,
+                ],
                 1,
             ),
         ] {
@@ -1412,7 +1421,7 @@ mod tests {
 
             assert_eq!(
                 result.unwrap_err().kind(),
-                ErrorKind::CatalogCommitConflicts,
+                ErrorKind::Commit(CommitErrorKind::Conflict),
                 "{replies:?}"
             );
             assert_eq!(files.manifest_lists.len(), attempts, "{replies:?}");
@@ -1427,7 +1436,7 @@ mod tests {
     #[tokio::test]
     async fn test_commit_deletes_nothing_after_an_uncertain_update() {
         use CatalogReply::*;
-        use ErrorKind::*;
+        use ErrorKind::{PreconditionFailed, Unexpected};
 
         for (replies, expected_error, attempts) in [
             (
@@ -1436,8 +1445,14 @@ mod tests {
                 1,
             ),
             (
-                vec![Conflict, Fail(TableNotFound, false)],
-                (TableNotFound, "TableNotFound"),
+                vec![
+                    Conflict,
+                    Fail(ErrorKind::Commit(CommitErrorKind::StateUnknown), false),
+                ],
+                (
+                    ErrorKind::Commit(CommitErrorKind::StateUnknown),
+                    "CommitStateUnknown",
+                ),
                 2,
             ),
             (

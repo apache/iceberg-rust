@@ -268,7 +268,7 @@ impl OwnedArtifacts {
     async fn cleanup(self, table: &Table, snapshot_id: Option<i64>, status: CommitStatus) {
         let retained = match status {
             CommitStatus::Failed => HashSet::new(),
-            CommitStatus::Committed => match self.committed_paths(table, snapshot_id) {
+            CommitStatus::Committed => match self.referenced_paths(table, snapshot_id) {
                 Some(retained) => retained,
                 None => return,
             },
@@ -301,7 +301,7 @@ impl OwnedArtifacts {
 
     /// The recorded files that the snapshot `snapshot_id` of `table`
     /// references, or `None` if that cannot be established.
-    fn committed_paths(&self, table: &Table, snapshot_id: Option<i64>) -> Option<HashSet<&str>> {
+    fn referenced_paths(&self, table: &Table, snapshot_id: Option<i64>) -> Option<HashSet<&str>> {
         let snapshot = table.metadata().snapshot_by_id(snapshot_id?)?;
         let (manifest_list, manifests) = self
             .manifests_by_list

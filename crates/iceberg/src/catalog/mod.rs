@@ -53,7 +53,7 @@ use crate::spec::{
     TableMetadataRef, UnboundPartitionSpec, ViewFormatVersion, ViewRepresentations, ViewVersion,
 };
 use crate::table::Table;
-use crate::{Error, ErrorKind, Result};
+use crate::{CommitErrorKind, Error, ErrorKind, Result};
 
 /// The catalog API for Iceberg Rust.
 #[async_trait]
@@ -139,10 +139,13 @@ pub trait Catalog: Debug + Sync + Send {
 
     /// Update a table to the catalog, returning its metadata after the commit.
     ///
-    /// Return [`ErrorKind::CatalogCommitConflicts`] only when the commit was
-    /// certainly not applied. A transaction retries only such an error, if
-    /// it is [retryable](Error::retryable). After any other error it keeps
-    /// the metadata files it wrote, since the commit may have been applied.
+    /// # Errors
+    ///
+    /// Return [`CommitErrorKind::Conflict`] only when the commit was
+    /// definitely not applied, and [`CommitErrorKind::StateUnknown`] when it
+    /// may have been applied. An error of any other kind does not say whether
+    /// the commit was applied. Mark an error retryable only when the commit
+    /// was definitely not applied.
     async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult>;
 }
 
@@ -774,7 +777,7 @@ impl TableRequirement {
             match self {
                 TableRequirement::NotExist => {
                     return Err(Error::new(
-                        ErrorKind::CatalogCommitConflicts,
+                        ErrorKind::Commit(CommitErrorKind::Conflict),
                         format!(
                             "Requirement failed: Table with id {} already exists",
                             metadata.uuid()
@@ -785,7 +788,7 @@ impl TableRequirement {
                 TableRequirement::UuidMatch { uuid } => {
                     if &metadata.uuid() != uuid {
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             "Requirement failed: Table UUID does not match",
                         )
                         .with_context("expected", *uuid)
@@ -797,7 +800,7 @@ impl TableRequirement {
                     // ToDo: Harmonize the types of current_schema_id
                     if metadata.current_schema_id != *current_schema_id {
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             "Requirement failed: Current schema id does not match",
                         )
                         .with_context("expected", current_schema_id.to_string())
@@ -810,7 +813,7 @@ impl TableRequirement {
                 } => {
                     if metadata.default_sort_order().order_id != *default_sort_order_id {
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             "Requirement failed: Default sort order id does not match",
                         )
                         .with_context("expected", default_sort_order_id.to_string())
@@ -823,14 +826,14 @@ impl TableRequirement {
                     if let Some(snapshot_id) = snapshot_id {
                         let snapshot_ref = snapshot_ref.ok_or(
                             Error::new(
-                                ErrorKind::CatalogCommitConflicts,
+                                ErrorKind::Commit(CommitErrorKind::Conflict),
                                 format!("Requirement failed: Branch or tag `{ref}` not found"),
                             )
                             .with_retryable(true),
                         )?;
                         if snapshot_ref.snapshot_id() != *snapshot_id {
                             return Err(Error::new(
-                                ErrorKind::CatalogCommitConflicts,
+                                ErrorKind::Commit(CommitErrorKind::Conflict),
                                 format!(
                                     "Requirement failed: Branch or tag `{ref}`'s snapshot has changed"
                                 ),
@@ -842,7 +845,7 @@ impl TableRequirement {
                     } else if snapshot_ref.is_some() {
                         // a null snapshot ID means the ref should not exist already
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             format!("Requirement failed: Branch or tag `{ref}` already exists"),
                         )
                         .with_retryable(true));
@@ -852,7 +855,7 @@ impl TableRequirement {
                     // ToDo: Harmonize the types of default_spec_id
                     if metadata.default_partition_spec_id() != *default_spec_id {
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             "Requirement failed: Default partition spec id does not match",
                         )
                         .with_context("expected", default_spec_id.to_string())
@@ -865,7 +868,7 @@ impl TableRequirement {
                 } => {
                     if metadata.last_partition_id != *last_assigned_partition_id {
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             "Requirement failed: Last assigned partition id does not match",
                         )
                         .with_context("expected", last_assigned_partition_id.to_string())
@@ -878,7 +881,7 @@ impl TableRequirement {
                 } => {
                     if &metadata.last_column_id != last_assigned_field_id {
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             "Requirement failed: Last assigned field id does not match",
                         )
                         .with_context("expected", last_assigned_field_id.to_string())
