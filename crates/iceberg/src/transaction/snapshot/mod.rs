@@ -31,7 +31,7 @@ pub(crate) mod manifest_filter;
 pub(crate) mod merging;
 pub(crate) mod simple;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::TryStreamExt;
@@ -227,8 +227,7 @@ impl AttemptContext<'_> {
 /// long as the table still has it; see [`Self::check_partition_specs`].
 #[derive(TypedBuilder)]
 pub(crate) struct AddedManifests {
-    /// One per content type today. Several once added files are grouped by
-    /// partition spec (#3500) or rolled over at a target size (#3499).
+    /// Manifests grouped by content type and partition spec.
     manifests: Vec<ManifestFile>,
     format_version: FormatVersion,
 }
@@ -261,6 +260,52 @@ impl AddedManifests {
         }
         Ok(())
     }
+}
+
+struct DataFileGroup<'a> {
+    partition_spec: PartitionSpecRef,
+    data_files: Vec<&'a DataFile>,
+}
+
+fn validated_added_files<'a>(
+    table: &Table,
+    data_files: &'a [DataFile],
+) -> Result<Vec<DataFileGroup<'a>>> {
+    let metadata = table.metadata();
+    // BTreeMap keeps added manifests in deterministic partition spec order.
+    let mut data_files_by_spec: BTreeMap<i32, Vec<&DataFile>> = BTreeMap::new();
+    for data_file in data_files {
+        data_files_by_spec
+            .entry(data_file.partition_spec_id)
+            .or_default()
+            .push(data_file);
+    }
+
+    data_files_by_spec
+        .into_iter()
+        .map(|(spec_id, data_files)| {
+            let partition_spec = metadata.partition_spec_by_id(spec_id).ok_or_else(|| {
+                invalid_data!(
+                    "Cannot find partition spec {} for data file {}",
+                    spec_id,
+                    data_files[0].file_path()
+                )
+            })?;
+            let partition_type = partition_spec.partition_type(metadata.current_schema())?;
+            for data_file in &data_files {
+                validate_partition_value(data_file.partition(), &partition_type).map_err(
+                    |err| {
+                        err.with_context("file_path", data_file.file_path())
+                            .with_context("partition_spec_id", spec_id.to_string())
+                    },
+                )?;
+            }
+            Ok(DataFileGroup {
+                partition_spec: partition_spec.clone(),
+                data_files,
+            })
+        })
+        .collect()
 }
 
 /// Writes one manifest at `path` holding `files` as `Added` entries, all of
