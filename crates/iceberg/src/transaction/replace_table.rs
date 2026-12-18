@@ -625,6 +625,41 @@ mod tests {
         );
     }
 
+    /// Returns the `RemoveSnapshotRef` updates that replacing `table` commits against it.
+    async fn removed_refs(table: &Table) -> Vec<TableUpdate> {
+        let tx = Transaction::new(table);
+        let mut commit =
+            commit_with_fresh_state(ReplaceTable(tx.replace_table(replacement_schema())), table)
+                .await
+                .unwrap();
+        commit
+            .take_updates()
+            .into_iter()
+            .filter(|update| matches!(update, TableUpdate::RemoveSnapshotRef { .. }))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_replace_table_without_main_removes_no_ref() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+
+        assert_eq!(removed_refs(&table).await, vec![]);
+    }
+
+    #[tokio::test]
+    async fn test_replace_table_removes_main_once() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let table = append(&table, "test/old.parquet", &catalog).await;
+
+        assert_eq!(removed_refs(&table).await, vec![
+            TableUpdate::RemoveSnapshotRef {
+                ref_name: MAIN_BRANCH.to_string(),
+            }
+        ]);
+    }
+
     #[tokio::test]
     async fn test_replace_table_requires_the_base_it_replaced() {
         let table = make_v2_table();
