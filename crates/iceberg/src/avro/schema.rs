@@ -16,7 +16,10 @@
 // under the License.
 
 //! Conversion between iceberg and avro schema.
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 use apache_avro::Schema as AvroSchema;
 use apache_avro::schema::{
@@ -35,6 +38,9 @@ use crate::{Error, ErrorKind, Result, ensure_data_valid};
 
 const ELEMENT_ID: &str = "element-id";
 pub(crate) const FIELD_ID_PROP: &str = "field-id";
+/// The Iceberg name of a field whose Avro name differs from it, as Java writes
+/// it (`AvroSchemaUtil.ICEBERG_FIELD_NAME_PROP`).
+const ICEBERG_FIELD_NAME_PROP: &str = "iceberg-field-name";
 const KEY_ID: &str = "key-id";
 const VALUE_ID: &str = "value-id";
 const MAP_LOGICAL_TYPE: &str = "map";
@@ -117,8 +123,15 @@ impl SchemaVisitor for SchemaToAvroSchema {
             None
         };
 
+        ensure_data_valid!(
+            !field.name.is_empty(),
+            "Field {} has an empty name, which Avro does not allow",
+            field.id
+        );
+        let name = avro_field_name(&field.name);
+        let renamed = matches!(name, Cow::Owned(_));
         let mut avro_record_field = AvroRecordField {
-            name: field.name.clone(),
+            name: name.into_owned(),
             schema: field_schema,
             doc: field.doc.clone(),
             aliases: Vec::new(),
@@ -126,6 +139,13 @@ impl SchemaVisitor for SchemaToAvroSchema {
             custom_attributes: Default::default(),
         };
 
+        // Keep the name of a renamed field, as Java's `TypeToSchema` does.
+        if renamed {
+            avro_record_field.custom_attributes.insert(
+                ICEBERG_FIELD_NAME_PROP.to_string(),
+                Value::String(field.name.clone()),
+            );
+        }
         avro_record_field.custom_attributes.insert(
             FIELD_ID_PROP.to_string(),
             Value::Number(Number::from(field.id)),
@@ -136,10 +156,23 @@ impl SchemaVisitor for SchemaToAvroSchema {
 
     fn r#struct(
         &mut self,
-        _struct: &StructType,
+        struct_type: &StructType,
         results: Vec<AvroSchemaOrField>,
     ) -> Result<AvroSchemaOrField> {
         let avro_fields = results.into_iter().map(|r| r.unwrap_right()).collect_vec();
+
+        // Sanitizing can give two fields the same Avro name, such as `a-b` and
+        // `a_x2Db`, which no Avro reader accepts.
+        let mut names = HashMap::with_capacity(avro_fields.len());
+        for (avro_field, field) in avro_fields.iter().zip(struct_type.fields()) {
+            if let Some(other) = names.insert(avro_field.name.as_str(), field.name.as_str()) {
+                return Err(invalid_data!(
+                    "Fields `{other}` and `{}` have the same Avro name `{}`",
+                    field.name,
+                    avro_field.name
+                ));
+            }
+        }
 
         Ok(Either::Left(
             // The name of this record schema should be determined later, by schema name or field
@@ -290,6 +323,61 @@ impl SchemaVisitor for SchemaToAvroSchema {
             "Converting a variant type to an Avro schema is not supported yet",
         ))
     }
+}
+
+/// The name of the field `name` in an Avro schema: `name` itself if it is a valid
+/// Avro name, `[A-Za-z_][A-Za-z0-9_]*`, and otherwise `name` sanitized the way
+/// Java's `AvroSchemaUtil.sanitize` does it. A leading digit `d` becomes `_d`, and
+/// any other character that is not valid becomes `_x` and the upper-case hex of
+/// its UTF-16 code units: `9col` becomes `_9col`, and `event-date` becomes
+/// `event_x2Ddate`.
+///
+/// Java's `AvroSchemaUtil.validAvroName` also takes letters and digits outside
+/// ASCII, which apache-avro refuses when it parses a schema, so they are sanitized
+/// too: `列` becomes `_x5217`. Java's reader finds the field by its ID.
+fn avro_field_name(name: &str) -> Cow<'_, str> {
+    fn valid(c: char) -> bool {
+        c == '_' || c.is_ascii_alphanumeric()
+    }
+
+    if !name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(valid) {
+        return Cow::Borrowed(name);
+    }
+
+    let mut sanitized = String::with_capacity(name.len() + 8);
+    for (i, c) in name.chars().enumerate() {
+        if i == 0 && c.is_ascii_digit() {
+            sanitized.push('_');
+            sanitized.push(c);
+        } else if valid(c) {
+            sanitized.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                // Writing to a `String` cannot fail.
+                let _ = write!(sanitized, "_x{unit:X}");
+            }
+        }
+    }
+    Cow::Owned(sanitized)
+}
+
+/// `partition_type` with each field renamed to its Avro name, which differs where
+/// the field's own name is not a valid Avro name. Partition values are written
+/// and read as records with these names.
+pub(crate) fn with_avro_field_names(partition_type: &StructType) -> StructType {
+    StructType::new(
+        partition_type
+            .fields()
+            .iter()
+            .map(|field| match avro_field_name(&field.name) {
+                Cow::Borrowed(_) => field.clone(),
+                Cow::Owned(name) => Arc::new(NestedField {
+                    name,
+                    ..field.as_ref().clone()
+                }),
+            })
+            .collect(),
+    )
 }
 
 /// Converting iceberg schema to avro schema.
@@ -1403,5 +1491,61 @@ mod tests {
             "logicalType": "uuid",
         });
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn test_avro_field_name() {
+        for (name, expected) in [
+            ("id", "id"),
+            ("_id_1", "_id_1"),
+            ("9col", "_9col"),
+            ("event-date", "event_x2Ddate"),
+            ("a.b", "a_x2Eb"),
+            ("a b", "a_x20b"),
+            ("a\tb", "a_x9b"),
+            ("-a", "_x2Da"),
+            ("1-2", "_1_x2D2"),
+            ("列", "_x5217"),
+            ("a😀", "a_xD83D_xDE00"),
+        ] {
+            assert_eq!(avro_field_name(name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_fields_with_the_same_avro_name_to_avro_schema() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "a-b", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(2, "a_x2Db", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
+
+        let err = schema_to_avro_schema("t", &schema).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Fields `a-b` and `a_x2Db` have the same Avro name `a_x2Db`"
+        );
+    }
+
+    #[test]
+    fn test_field_with_empty_name_to_avro_schema() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
+
+        let err = schema_to_avro_schema("t", &schema).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Field 1 has an empty name, which Avro does not allow"
+        );
     }
 }
