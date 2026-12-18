@@ -122,6 +122,7 @@ impl SimpleSnapshotProducer {
             removed_files: &[],
             removed_delete_files: &[],
             manifests,
+            manifests_replaced: 0,
             truncate_full_table: false,
         })
         .await

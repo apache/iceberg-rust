@@ -184,11 +184,13 @@ impl MergingSnapshotProducer {
         // Removals first: filtering only touches the current snapshot's
         // manifests, never the ones this producer adds.
         let data = self.data_filter.filter(&mut ctx, manifests).await?;
+        let data_replaced = data.replaced_manifests_count();
         let (manifests, removed_data_files) = data.into_parts();
         // TODO: also drop delete files whose data sequence number is below the
         // smallest `min_sequence_number` left in `manifests`, as Java's
         // `dropDeleteFilesOlderThan` does; they can no longer match any row.
         let deletes = self.delete_filter.filter(&mut ctx, manifests).await?;
+        let deletes_replaced = deletes.replaced_manifests_count();
         let (manifests, removed_delete_files) = deletes.into_parts();
         // A manifest from an earlier snapshot whose entries are all `Deleted`
         // has nothing left to contribute; dropping it keeps the manifest list
@@ -224,6 +226,7 @@ impl MergingSnapshotProducer {
             removed_files: &removed_data_files,
             removed_delete_files: &removed_delete_files,
             manifests,
+            manifests_replaced: data_replaced + deletes_replaced,
             truncate_full_table: self.intent.truncate_full_table(),
         })
         .await
@@ -461,6 +464,9 @@ mod tests {
         let summary = &snapshot.summary().additional_properties;
         assert_eq!(summary.get("deleted-data-files").unwrap(), "1");
         assert_eq!(summary.get("total-data-files").unwrap(), "2");
+        assert_eq!(summary.get("manifests-created").unwrap(), "1");
+        assert_eq!(summary.get("manifests-kept").unwrap(), "1");
+        assert_eq!(summary.get("manifests-replaced").unwrap(), "1");
     }
 
     /// Added data and delete files go into separate manifests of the right
@@ -487,6 +493,9 @@ mod tests {
         assert_eq!(summary.get("added-data-files").unwrap(), "1");
         assert_eq!(summary.get("added-delete-files").unwrap(), "1");
         assert_eq!(summary.get("added-records").unwrap(), "3");
+        assert_eq!(summary.get("manifests-created").unwrap(), "2");
+        assert_eq!(summary.get("manifests-kept").unwrap(), "0");
+        assert_eq!(summary.get("manifests-replaced").unwrap(), "0");
     }
 
     /// A retry reuses both the rewritten and the added manifests; only the
@@ -528,6 +537,12 @@ mod tests {
         // One rewrite plus one added manifest.
         assert_eq!(producer.manifest_counter, 2);
         assert_eq!(producer.attempt, 2);
+        for snapshot in [&first, &second] {
+            let summary = &snapshot.summary().additional_properties;
+            assert_eq!(summary.get("manifests-created").unwrap(), "2");
+            assert_eq!(summary.get("manifests-kept").unwrap(), "0");
+            assert_eq!(summary.get("manifests-replaced").unwrap(), "1");
+        }
     }
 
     /// A retry rebased onto a table that dropped the spec the added manifest
@@ -1471,6 +1486,10 @@ mod tests {
             .await
             .unwrap();
         let s1 = added_snapshot(&mut commit);
+        let s1_summary = &s1.summary().additional_properties;
+        assert_eq!(s1_summary.get("manifests-created").unwrap(), "1");
+        assert_eq!(s1_summary.get("manifests-kept").unwrap(), "0");
+        assert_eq!(s1_summary.get("manifests-replaced").unwrap(), "1");
         let s1_list = table.manifest_list_reader(&s1).load().await.unwrap();
         assert_eq!(s1_list.entries().len(), 1);
         assert_eq!(s1_list.entries()[0].deleted_files_count, Some(1));
@@ -1487,12 +1506,10 @@ mod tests {
         let s2_list = table.manifest_list_reader(&s2).load().await.unwrap();
         assert_eq!(s2_list.entries().len(), 1);
         assert_eq!(s2_list.entries()[0].added_snapshot_id, s2.snapshot_id());
-        assert_eq!(
-            s2.summary()
-                .additional_properties
-                .get("total-data-files")
-                .unwrap(),
-            "1"
-        );
+        let s2_summary = &s2.summary().additional_properties;
+        assert_eq!(s2_summary.get("total-data-files").unwrap(), "1");
+        assert_eq!(s2_summary.get("manifests-created").unwrap(), "1");
+        assert_eq!(s2_summary.get("manifests-kept").unwrap(), "0");
+        assert_eq!(s2_summary.get("manifests-replaced").unwrap(), "0");
     }
 }

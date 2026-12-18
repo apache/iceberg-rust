@@ -1105,6 +1105,9 @@ mod tests {
                 ("total-files-size".to_string(), "300".to_string()),
                 ("total-position-deletes".to_string(), "0".to_string()),
                 ("total-equality-deletes".to_string(), "0".to_string()),
+                ("manifests-created".to_string(), "2".to_string()),
+                ("manifests-kept".to_string(), "0".to_string()),
+                ("manifests-replaced".to_string(), "0".to_string()),
                 (
                     "partitions.x=300".to_string(),
                     "added-data-files=2,added-files-size=200,added-records=2".to_string(),
@@ -1309,10 +1312,18 @@ mod tests {
         assert_eq!(b_manifest.sequence_number, s1_snapshot.sequence_number());
 
         // Summary totals are computed against S1, not S0.
+        let summary = &s1_snapshot.summary().additional_properties;
+        assert_eq!(summary.get("manifests-created").unwrap(), "1");
+        assert_eq!(summary.get("manifests-kept").unwrap(), "0");
+        assert_eq!(summary.get("manifests-replaced").unwrap(), "0");
+
         let summary = &s2_snapshot.summary().additional_properties;
         assert_eq!(summary.get("added-data-files").unwrap(), "1");
         assert_eq!(summary.get("total-data-files").unwrap(), "2");
         assert_eq!(summary.get("total-records").unwrap(), "2");
+        assert_eq!(summary.get("manifests-created").unwrap(), "1");
+        assert_eq!(summary.get("manifests-kept").unwrap(), "1");
+        assert_eq!(summary.get("manifests-replaced").unwrap(), "0");
 
         (s1_snapshot, s2_snapshot)
     }
