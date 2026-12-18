@@ -56,6 +56,8 @@ pub(crate) static INITIAL_SEQUENCE_NUMBER: i64 = 0;
 
 /// Initial row id for row lineage for new v3 tables and older tables upgrading to v3.
 pub const INITIAL_ROW_ID: u64 = 0;
+/// Largest next-row-id a table can hold. The spec stores row ids as a `long`.
+pub(crate) const MAX_NEXT_ROW_ID: u64 = i64::MAX as u64;
 /// Minimum format version that supports row lineage (v3).
 pub const MIN_FORMAT_VERSION_ROW_LINEAGE: FormatVersion = FormatVersion::V3;
 /// Reference to [`TableMetadata`].
@@ -81,9 +83,9 @@ pub struct TableMetadata {
     /// An integer; the highest assigned column ID for the table.
     pub(crate) last_column_id: i32,
     /// A list of schemas, stored as objects with schema-id.
-    pub(crate) schemas: HashMap<i32, SchemaRef>,
+    pub(crate) schemas: HashMap<SchemaId, SchemaRef>,
     /// ID of the table’s current schema.
-    pub(crate) current_schema_id: i32,
+    pub(crate) current_schema_id: SchemaId,
     /// A list of partition specs, stored as full partition spec objects.
     pub(crate) partition_specs: HashMap<i32, PartitionSpecRef>,
     /// ID of the “current” spec that writers should use by default.
@@ -336,6 +338,12 @@ impl TableMetadata {
             self.snapshot_by_id(r.snapshot_id)
                 .unwrap_or_else(|| panic!("Snapshot id of ref {ref_name} doesn't exist"))
         })
+    }
+
+    /// Returns all snapshot references (branches and tags) of the table.
+    #[inline]
+    pub fn refs(&self) -> &HashMap<String, SnapshotReference> {
+        &self.refs
     }
 
     /// Return all sort orders.
@@ -776,8 +784,8 @@ pub(super) mod _serde {
     use crate::spec::snapshot::_serde::{SnapshotV1, SnapshotV2, SnapshotV3};
     use crate::spec::{
         EncryptedKey, INITIAL_ROW_ID, PartitionField, PartitionSpec, PartitionSpecRef,
-        PartitionStatisticsFile, Schema, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
-        SortOrder, StatisticsFile, UnboundPartitionSpec,
+        PartitionStatisticsFile, Schema, SchemaId, SchemaRef, Snapshot, SnapshotReference,
+        SnapshotRetention, SortOrder, StatisticsFile, UnboundPartitionSpec,
     };
     use crate::{Error, ErrorKind};
 
@@ -813,7 +821,7 @@ pub(super) mod _serde {
         pub last_updated_ms: i64,
         pub last_column_id: i32,
         pub schemas: Vec<SchemaV2>,
-        pub current_schema_id: i32,
+        pub current_schema_id: SchemaId,
         pub partition_specs: Vec<PartitionSpec>,
         pub default_spec_id: i32,
         pub last_partition_id: i32,
@@ -861,7 +869,7 @@ pub(super) mod _serde {
         #[serde(skip_serializing_if = "Option::is_none")]
         pub schemas: Option<Vec<SchemaV1>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        pub current_schema_id: Option<i32>,
+        pub current_schema_id: Option<SchemaId>,
         /// `partition_spec` is optional to prioritize `partition_specs`, aligning with liberal reading of potentially invalid V1 metadata.
         pub partition_spec: Option<Vec<PartitionField>>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1406,10 +1414,10 @@ pub(super) mod _serde {
 
     /// The values of a map sorted by their keys.
     ///
-    /// Table metadata keeps schemas, partition specs, sort orders, statistics and
-    /// encryption keys in hash maps keyed by id. Writing them in the maps' iteration order
-    /// would produce a different metadata file for the same table on every write.
-    fn sorted_by_key<K: Ord, V>(map: HashMap<K, V>) -> Vec<V> {
+    /// Table and view metadata keep id-keyed collections such as schemas in hash maps.
+    /// Writing them in the maps' iteration order would produce a different metadata file
+    /// on every write.
+    pub(crate) fn sorted_by_key<K: Ord, V>(map: HashMap<K, V>) -> Vec<V> {
         let mut entries: Vec<(K, V)> = map.into_iter().collect();
         entries.sort_by(|(left, _), (right, _)| left.cmp(right));
         entries.into_iter().map(|(_, value)| value).collect()

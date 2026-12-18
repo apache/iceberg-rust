@@ -268,8 +268,10 @@ impl OAuth2Manager {
             *self.token.lock().await = Some(token.clone());
         }
 
+        let explicit_headers = RestHeaders::explicit_from_properties(props)?;
+        let header_authorization = explicit_headers.contains_key(http::header::AUTHORIZATION);
         let mut extra_headers = self.init_params.extra_headers.clone();
-        extra_headers.extend(RestHeaders::explicit_from_properties(props)?);
+        extra_headers.extend(explicit_headers);
 
         let mut extra_oauth_params = self.init_params.extra_oauth_params.clone();
         extra_oauth_params.extend(properties.explicit_oauth_params());
@@ -291,6 +293,7 @@ impl OAuth2Manager {
 
         Ok(OAuth2Session {
             token: self.token.clone(),
+            header_authorization,
             // A configured token takes precedence over the credential: the
             // token cell is pre-seeded, and the credential only comes into
             // play once that token is gone.
@@ -336,6 +339,9 @@ fn attach_bearer(req: &mut HttpRequest, token: &SensitiveString) -> Result<()> {
 /// # TODO: Support automatic token refreshing.
 struct OAuth2Session {
     token: Arc<Mutex<Option<SensitiveString>>>,
+    /// Whether a `header.authorization` property is set, which wins over the
+    /// token, as in Java.
+    header_authorization: bool,
     token_source: TokenSource,
 }
 
@@ -431,8 +437,8 @@ impl AuthSession for OAuth2Session {
         };
 
         match token {
-            Some(token) => attach_bearer(req, &token),
-            None => Ok(()),
+            Some(token) if !self.header_authorization => attach_bearer(req, &token),
+            _ => Ok(()),
         }
     }
 }
