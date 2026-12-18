@@ -108,3 +108,27 @@ impl<'a> MetadataTable<'a> {
         MetadataLogEntriesTable::new(self.0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::MetadataTableType;
+
+    #[test]
+    fn test_metadata_table_type_names_round_trip() {
+        let names: Vec<String> = MetadataTableType::all_types()
+            .map(|table_type| {
+                MetadataTableType::try_from(table_type.as_str())
+                    .unwrap()
+                    .as_str()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names, [
+            "snapshots",
+            "manifests",
+            "history",
+            "refs",
+            "metadata_log_entries"
+        ]);
+    }
+}
