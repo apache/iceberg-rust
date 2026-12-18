@@ -3874,8 +3874,20 @@ impl<B, L, F> iceberg::writer::IcebergWriterBuilder for iceberg::writer::base_wr
 pub type iceberg::writer::base_writer::position_delete_writer::PositionDeleteFileWriterBuilder<B, L, F>::R = iceberg::writer::base_writer::position_delete_writer::PositionDeleteFileWriter<B, L, F>
 pub fn iceberg::writer::base_writer::position_delete_writer::PositionDeleteFileWriterBuilder<B, L, F>::build<'life0, 'async_trait>(&'life0 self, partition_key: core::option::Option<iceberg::spec::PartitionKey>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<Self::R>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub macro iceberg::ensure_data_valid!
+#[non_exhaustive] pub enum iceberg::CommitErrorKind
+pub iceberg::CommitErrorKind::Conflict
+pub iceberg::CommitErrorKind::StateUnknown
+impl core::clone::Clone for iceberg::CommitErrorKind
+pub fn iceberg::CommitErrorKind::clone(&self) -> iceberg::CommitErrorKind
+impl core::cmp::Eq for iceberg::CommitErrorKind
+impl core::cmp::PartialEq for iceberg::CommitErrorKind
+pub fn iceberg::CommitErrorKind::eq(&self, other: &iceberg::CommitErrorKind) -> bool
+impl core::fmt::Debug for iceberg::CommitErrorKind
+pub fn iceberg::CommitErrorKind::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for iceberg::CommitErrorKind
+impl core::marker::StructuralPartialEq for iceberg::CommitErrorKind
 #[non_exhaustive] pub enum iceberg::ErrorKind
-pub iceberg::ErrorKind::CatalogCommitConflicts
+pub iceberg::ErrorKind::Commit(iceberg::CommitErrorKind)
 pub iceberg::ErrorKind::DataInvalid
 pub iceberg::ErrorKind::FeatureUnsupported
 pub iceberg::ErrorKind::NamespaceAlreadyExists
