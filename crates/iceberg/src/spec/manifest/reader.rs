@@ -73,6 +73,11 @@ impl ManifestReader {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn max_parse_tasks(&self) -> usize {
+        self.max_parse_tasks
+    }
+
     /// Returns the manifest described by `manifest_file`, reading, decrypting
     /// and parsing it only if the reader's cache does not already hold it.
     ///
@@ -233,6 +238,7 @@ const PARSE_PART_BYTES: usize = 512 << 10;
 fn parse_parts(len: usize, tasks: usize, total: u64) -> usize {
     let len64 = len as u64;
     let tasks = if total > len64 {
+        // At most `tasks`, because `len64 < total`, so the cast doesn't truncate.
         (tasks as u128 * u128::from(len64)).div_ceil(u128::from(total)) as usize
     } else {
         tasks

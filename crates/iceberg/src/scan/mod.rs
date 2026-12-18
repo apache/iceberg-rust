@@ -3913,6 +3913,24 @@ mod tests {
         assert!(result.is_ok(), "Scan timed out - deadlock detected");
     }
 
+    /// A scan parses manifests on at most its concurrency limit of tasks, or on one per
+    /// cpu worker if the limit is 0.
+    #[test]
+    fn test_concurrency_limit_caps_manifest_parse_tasks() {
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .build()
+            .unwrap();
+        let table = TableTestFixture::new()
+            .table
+            .with_runtime(Runtime::new(&tokio));
+        for (limit, tasks) in [(1, 1), (0, 4)] {
+            let scan = table.scan().with_concurrency_limit(limit).build().unwrap();
+            let reader = &scan.plan_context.as_ref().unwrap().manifest_reader;
+            assert_eq!(reader.max_parse_tasks(), tasks, "limit {limit}");
+        }
+    }
+
     /// Plans `table` under a timeout so a swallowed manifest error shows up as
     /// a timeout instead of a hang, and returns the collected result.
     async fn plan_files_with_timeout(table: &Table) -> Result<Vec<FileScanTask>> {
