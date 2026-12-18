@@ -34,7 +34,7 @@ use crate::spec::SchemaId;
 #[async_trait]
 pub trait MetricsReporter: Debug + Send + Sync {
     /// Reports the metrics for a completed table operation.
-    async fn report(&self, report: &MetricsReport);
+    async fn report(&self, report: MetricsReport);
 }
 
 /// A metrics report for an Iceberg table operation.
