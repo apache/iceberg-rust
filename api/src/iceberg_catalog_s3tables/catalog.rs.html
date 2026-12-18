@@ -32,8 +32,8 @@
 <a href=#32 id=32 data-nosnippet>32</a><span class="kw">use </span>iceberg::spec::{TableMetadata, TableMetadataBuilder};
 <a href=#33 id=33 data-nosnippet>33</a><span class="kw">use </span>iceberg::table::Table;
 <a href=#34 id=34 data-nosnippet>34</a><span class="kw">use </span>iceberg::{
-<a href=#35 id=35 data-nosnippet>35</a>    Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, <span class="prelude-ty">Result</span>,
-<a href=#36 id=36 data-nosnippet>36</a>    Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
+<a href=#35 id=35 data-nosnippet>35</a>    Catalog, CatalogBuilder, CommitErrorKind, Error, ErrorKind, MetadataLocation, Namespace,
+<a href=#36 id=36 data-nosnippet>36</a>    NamespaceIdent, <span class="prelude-ty">Result</span>, Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
 <a href=#37 id=37 data-nosnippet>37</a>};
 <a href=#38 id=38 data-nosnippet>38</a><span class="kw">use </span>iceberg_property_macro::Properties;
 <a href=#39 id=39 data-nosnippet>39</a><span class="kw">use </span>iceberg_storage_opendal::OpenDalStorageFactory;
@@ -729,7 +729,7 @@
 <a href=#729 id=729 data-nosnippet>729</a>            <span class="kw">if </span>attempts.all_rejected() {
 <a href=#730 id=730 data-nosnippet>730</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="kw">match </span>e.as_service_error() {
 <a href=#731 id=731 data-nosnippet>731</a>                    <span class="prelude-val">Some</span>(UpdateTableMetadataLocationError::ConflictException(<span class="kw">_</span>)) =&gt; Error::new(
-<a href=#732 id=732 data-nosnippet>732</a>                        ErrorKind::CatalogCommitConflicts,
+<a href=#732 id=732 data-nosnippet>732</a>                        ErrorKind::Commit(CommitErrorKind::Conflict),
 <a href=#733 id=733 data-nosnippet>733</a>                        <span class="macro">format!</span>(<span class="string">"Commit conflicted for table: {table_ident}"</span>),
 <a href=#734 id=734 data-nosnippet>734</a>                    )
 <a href=#735 id=735 data-nosnippet>735</a>                    .with_retryable(<span class="bool-val">true</span>)
@@ -752,7 +752,7 @@
 <a href=#752 id=752 data-nosnippet>752</a>                </span>.is_ok_and(|table| has_metadata_location(<span class="kw-2">&amp;</span>table, staged_metadata_location_str));
 <a href=#753 id=753 data-nosnippet>753</a>            <span class="kw">if </span>!committed {
 <a href=#754 id=754 data-nosnippet>754</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(Error::new(
-<a href=#755 id=755 data-nosnippet>755</a>                    ErrorKind::Unexpected,
+<a href=#755 id=755 data-nosnippet>755</a>                    ErrorKind::Commit(CommitErrorKind::StateUnknown),
 <a href=#756 id=756 data-nosnippet>756</a>                    <span class="macro">format!</span>(
 <a href=#757 id=757 data-nosnippet>757</a>                        <span class="string">"Commit to table {table_ident} failed and could not be confirmed; the \
 <a href=#758 id=758 data-nosnippet>758</a>                         commit state is unknown"
@@ -901,7 +901,7 @@
 <a href=#901 id=901 data-nosnippet>901</a>
 <a href=#902 id=902 data-nosnippet>902</a>            <span class="macro">assert_eq!</span>(
 <a href=#903 id=903 data-nosnippet>903</a>                (error.kind(), error.retryable()),
-<a href=#904 id=904 data-nosnippet>904</a>                (ErrorKind::CatalogCommitConflicts, <span class="bool-val">true</span>),
+<a href=#904 id=904 data-nosnippet>904</a>                (ErrorKind::Commit(CommitErrorKind::Conflict), <span class="bool-val">true</span>),
 <a href=#905 id=905 data-nosnippet>905</a>                <span class="string">"{responses:?}"
 <a href=#906 id=906 data-nosnippet>906</a>            </span>);
 <a href=#907 id=907 data-nosnippet>907</a>        }
@@ -940,7 +940,7 @@
 <a href=#940 id=940 data-nosnippet>940</a>            <span class="macro">assert_eq!</span>(
 <a href=#941 id=941 data-nosnippet>941</a>                (error.kind(), error.retryable(), error.message()),
 <a href=#942 id=942 data-nosnippet>942</a>                (
-<a href=#943 id=943 data-nosnippet>943</a>                    ErrorKind::Unexpected,
+<a href=#943 id=943 data-nosnippet>943</a>                    ErrorKind::Commit(CommitErrorKind::StateUnknown),
 <a href=#944 id=944 data-nosnippet>944</a>                    <span class="bool-val">false</span>,
 <a href=#945 id=945 data-nosnippet>945</a>                    <span class="string">"Commit to table db.t failed and could not be confirmed; the commit state \
 <a href=#946 id=946 data-nosnippet>946</a>                     is unknown"

@@ -28,7 +28,7 @@
 <a href=#28 id=28 data-nosnippet>28</a>    SortOrder, SortOrderRef, StatisticsFile, StructType, TableMetadata, TableProperties, Transform,
 <a href=#29 id=29 data-nosnippet>29</a>    UNPARTITIONED_LAST_ASSIGNED_ID, UnboundPartitionField, UnboundPartitionSpec,
 <a href=#30 id=30 data-nosnippet>30</a>};
-<a href=#31 id=31 data-nosnippet>31</a><span class="kw">use </span><span class="kw">crate</span>::error::{Error, ErrorKind, <span class="prelude-ty">Result</span>, invalid_data};
+<a href=#31 id=31 data-nosnippet>31</a><span class="kw">use </span><span class="kw">crate</span>::error::{CommitErrorKind, Error, ErrorKind, <span class="prelude-ty">Result</span>, invalid_data};
 <a href=#32 id=32 data-nosnippet>32</a><span class="kw">use </span><span class="kw">crate</span>::spec::{EncryptedKey, INITIAL_ROW_ID, MAX_NEXT_ROW_ID, MIN_FORMAT_VERSION_ROW_LINEAGE};
 <a href=#33 id=33 data-nosnippet>33</a><span class="kw">use </span>crate::{TableCreation, TableUpdate};
 <a href=#34 id=34 data-nosnippet>34</a>
@@ -409,7 +409,7 @@
 <a href=#409 id=409 data-nosnippet>409</a>    /// - For format version &gt;= 3: next-row-id plus added-rows is above `i64::MAX`.
 <a href=#410 id=410 data-nosnippet>410</a>    ///
 <a href=#411 id=411 data-nosnippet>411</a>    /// A sequence number or first-row-id behind the table means the snapshot was built on outdated
-<a href=#412 id=412 data-nosnippet>412</a>    /// table metadata. These two errors are a retryable [`ErrorKind::CatalogCommitConflicts`].
+<a href=#412 id=412 data-nosnippet>412</a>    /// table metadata. These two errors are a retryable [`CommitErrorKind::Conflict`].
 <a href=#413 id=413 data-nosnippet>413</a>    </span><span class="kw">pub fn </span>add_snapshot(<span class="kw-2">mut </span><span class="self">self</span>, snapshot: Snapshot) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
 <a href=#414 id=414 data-nosnippet>414</a>        <span class="kw">if </span><span class="self">self
 <a href=#415 id=415 data-nosnippet>415</a>            </span>.metadata
@@ -1586,7 +1586,7 @@
 <a href=#1586 id=1586 data-nosnippet>1586</a>
 <a href=#1587 id=1587 data-nosnippet>1587</a><span class="doccomment">/// A snapshot built on outdated table metadata: the client can reload the table and retry.
 <a href=#1588 id=1588 data-nosnippet>1588</a></span><span class="kw">fn </span>stale_snapshot(message: String) -&gt; Error {
-<a href=#1589 id=1589 data-nosnippet>1589</a>    Error::new(ErrorKind::CatalogCommitConflicts, message).with_retryable(<span class="bool-val">true</span>)
+<a href=#1589 id=1589 data-nosnippet>1589</a>    Error::new(ErrorKind::Commit(CommitErrorKind::Conflict), message).with_retryable(<span class="bool-val">true</span>)
 <a href=#1590 id=1590 data-nosnippet>1590</a>}
 <a href=#1591 id=1591 data-nosnippet>1591</a>
 <a href=#1592 id=1592 data-nosnippet>1592</a><span class="attr">#[cfg(test)]
@@ -3257,7 +3257,7 @@
 <a href=#3257 id=3257 data-nosnippet>3257</a>            .clone()
 <a href=#3258 id=3258 data-nosnippet>3258</a>            .set_branch_snapshot(snapshot(<span class="number">3</span>, <span class="prelude-val">Some</span>(<span class="number">1</span>), <span class="number">2</span>), MAIN_BRANCH)
 <a href=#3259 id=3259 data-nosnippet>3259</a>            .unwrap_err();
-<a href=#3260 id=3260 data-nosnippet>3260</a>        <span class="macro">assert_eq!</span>(err.kind(), ErrorKind::CatalogCommitConflicts);
+<a href=#3260 id=3260 data-nosnippet>3260</a>        <span class="macro">assert_eq!</span>(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
 <a href=#3261 id=3261 data-nosnippet>3261</a>        <span class="macro">assert!</span>(err.retryable());
 <a href=#3262 id=3262 data-nosnippet>3262</a>        <span class="macro">assert_eq!</span>(
 <a href=#3263 id=3263 data-nosnippet>3263</a>            err.message(),
@@ -4284,7 +4284,7 @@
 <a href=#4284 id=4284 data-nosnippet>4284</a>                <span class="string">"Cannot add a snapshot, first-row-id is behind table next-row-id: 29 &lt; 30"
 <a href=#4285 id=4285 data-nosnippet>4285</a>            </span>)
 <a href=#4286 id=4286 data-nosnippet>4286</a>        );
-<a href=#4287 id=4287 data-nosnippet>4287</a>        <span class="macro">assert_eq!</span>(err.kind(), ErrorKind::CatalogCommitConflicts);
+<a href=#4287 id=4287 data-nosnippet>4287</a>        <span class="macro">assert_eq!</span>(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
 <a href=#4288 id=4288 data-nosnippet>4288</a>        <span class="macro">assert!</span>(err.retryable());
 <a href=#4289 id=4289 data-nosnippet>4289</a>    }
 <a href=#4290 id=4290 data-nosnippet>4290</a>

@@ -66,7 +66,7 @@ Does nothing if the key is not present.</p>
 <li>For format version &gt;= 3: next-row-id plus added-rows is above <code>i64::MAX</code>.</li>
 </ul>
 <p>A sequence number or first-row-id behind the table means the snapshot was built on outdated
-table metadata. These two errors are a retryable <a href="../enum.ErrorKind.html#variant.CatalogCommitConflicts" title="variant iceberg::ErrorKind::CatalogCommitConflicts"><code>ErrorKind::CatalogCommitConflicts</code></a>.</p>
+table metadata. These two errors are a retryable <a href="../enum.CommitErrorKind.html#variant.Conflict" title="variant iceberg::CommitErrorKind::Conflict"><code>CommitErrorKind::Conflict</code></a>.</p>
 </div></details><details class="toggle method-toggle" open><summary><section id="method.set_branch_snapshot" class="method"><a class="src rightside" href="../../src/iceberg/spec/table_metadata_builder.rs.html#512-536">Source</a><h4 class="code-header">pub fn <a href="#method.set_branch_snapshot" class="fn">set_branch_snapshot</a>(
     self,
     snapshot: <a class="struct" href="struct.Snapshot.html" title="struct iceberg::spec::Snapshot">Snapshot</a>,

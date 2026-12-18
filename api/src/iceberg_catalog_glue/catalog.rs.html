@@ -35,8 +35,8 @@
 <a href=#35 id=35 data-nosnippet>35</a><span class="kw">use </span>iceberg::spec::{TableMetadata, TableMetadataBuilder};
 <a href=#36 id=36 data-nosnippet>36</a><span class="kw">use </span>iceberg::table::Table;
 <a href=#37 id=37 data-nosnippet>37</a><span class="kw">use </span>iceberg::{
-<a href=#38 id=38 data-nosnippet>38</a>    Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, <span class="prelude-ty">Result</span>,
-<a href=#39 id=39 data-nosnippet>39</a>    Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
+<a href=#38 id=38 data-nosnippet>38</a>    Catalog, CatalogBuilder, CommitErrorKind, Error, ErrorKind, MetadataLocation, Namespace,
+<a href=#39 id=39 data-nosnippet>39</a>    NamespaceIdent, <span class="prelude-ty">Result</span>, Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
 <a href=#40 id=40 data-nosnippet>40</a>    delete_removed_metadata_files,
 <a href=#41 id=41 data-nosnippet>41</a>};
 <a href=#42 id=42 data-nosnippet>42</a><span class="kw">use </span>iceberg_property_macro::Properties;
@@ -954,7 +954,7 @@
 <a href=#954 id=954 data-nosnippet>954</a>                        <span class="macro">format!</span>(<span class="string">"Table {table_ident} is not found"</span>),
 <a href=#955 id=955 data-nosnippet>955</a>                    ),
 <a href=#956 id=956 data-nosnippet>956</a>                    UpdateTableError::ConcurrentModificationException(<span class="kw">_</span>) =&gt; Error::new(
-<a href=#957 id=957 data-nosnippet>957</a>                        ErrorKind::CatalogCommitConflicts,
+<a href=#957 id=957 data-nosnippet>957</a>                        ErrorKind::Commit(CommitErrorKind::Conflict),
 <a href=#958 id=958 data-nosnippet>958</a>                        <span class="macro">format!</span>(<span class="string">"Commit failed for table: {table_ident}"</span>),
 <a href=#959 id=959 data-nosnippet>959</a>                    )
 <a href=#960 id=960 data-nosnippet>960</a>                    .with_retryable(<span class="bool-val">true</span>),
@@ -977,7 +977,7 @@
 <a href=#977 id=977 data-nosnippet>977</a>                </span>.is_ok_and(|table| has_metadata_location(<span class="kw-2">&amp;</span>table, staged_metadata_location_str));
 <a href=#978 id=978 data-nosnippet>978</a>            <span class="kw">if </span>!committed {
 <a href=#979 id=979 data-nosnippet>979</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(Error::new(
-<a href=#980 id=980 data-nosnippet>980</a>                    ErrorKind::Unexpected,
+<a href=#980 id=980 data-nosnippet>980</a>                    ErrorKind::Commit(CommitErrorKind::StateUnknown),
 <a href=#981 id=981 data-nosnippet>981</a>                    <span class="macro">format!</span>(
 <a href=#982 id=982 data-nosnippet>982</a>                        <span class="string">"Commit to table {table_ident} failed and could not be confirmed; the \
 <a href=#983 id=983 data-nosnippet>983</a>                         commit state is unknown"
@@ -1126,7 +1126,7 @@
 <a href=#1126 id=1126 data-nosnippet>1126</a>
 <a href=#1127 id=1127 data-nosnippet>1127</a>            <span class="macro">assert_eq!</span>(
 <a href=#1128 id=1128 data-nosnippet>1128</a>                (error.kind(), error.retryable()),
-<a href=#1129 id=1129 data-nosnippet>1129</a>                (ErrorKind::CatalogCommitConflicts, <span class="bool-val">true</span>),
+<a href=#1129 id=1129 data-nosnippet>1129</a>                (ErrorKind::Commit(CommitErrorKind::Conflict), <span class="bool-val">true</span>),
 <a href=#1130 id=1130 data-nosnippet>1130</a>                <span class="string">"{responses:?}"
 <a href=#1131 id=1131 data-nosnippet>1131</a>            </span>);
 <a href=#1132 id=1132 data-nosnippet>1132</a>        }
@@ -1165,7 +1165,7 @@
 <a href=#1165 id=1165 data-nosnippet>1165</a>            <span class="macro">assert_eq!</span>(
 <a href=#1166 id=1166 data-nosnippet>1166</a>                (error.kind(), error.retryable(), error.message()),
 <a href=#1167 id=1167 data-nosnippet>1167</a>                (
-<a href=#1168 id=1168 data-nosnippet>1168</a>                    ErrorKind::Unexpected,
+<a href=#1168 id=1168 data-nosnippet>1168</a>                    ErrorKind::Commit(CommitErrorKind::StateUnknown),
 <a href=#1169 id=1169 data-nosnippet>1169</a>                    <span class="bool-val">false</span>,
 <a href=#1170 id=1170 data-nosnippet>1170</a>                    <span class="string">"Commit to table db.t failed and could not be confirmed; the commit state \
 <a href=#1171 id=1171 data-nosnippet>1171</a>                     is unknown"
