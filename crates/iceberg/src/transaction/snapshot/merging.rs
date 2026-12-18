@@ -24,6 +24,7 @@ use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
 use super::manifest_filter::ManifestFilterManager;
+use super::manifest_merge::ManifestMergeManager;
 use super::{
     AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
     manifest_list_path, validate_partition_value, write_added_manifest, write_snapshot_commit,
@@ -117,9 +118,10 @@ impl MergingIntent {
 /// One producer lives for one logical execution of an action and is driven once
 /// per attempt via [`MergingSnapshotProducer::apply`]. Per attempt it takes the
 /// current snapshot's manifests, rewrites those that reference a removed file,
-/// appends manifests for the added files, and writes a manifest list. Identity
-/// (commit UUID, snapshot id) is fixed on first use; rewritten and added
-/// manifests are reused across attempts while their inputs are unchanged.
+/// writes manifests for the added files, merges the manifests, and writes a
+/// manifest list. Identity (commit UUID, snapshot id) is fixed on first use;
+/// rewritten, added and merged manifests are reused across attempts while their
+/// inputs are unchanged.
 pub(crate) struct MergingSnapshotProducer {
     intent: MergingIntent,
     /// Fixed when the producer is created, so every attempt shares one UUID.
@@ -133,6 +135,8 @@ pub(crate) struct MergingSnapshotProducer {
     manifest_counter: u64,
     data_filter: ManifestFilterManager,
     delete_filter: ManifestFilterManager,
+    data_merge: ManifestMergeManager,
+    delete_merge: ManifestMergeManager,
     /// Manifests written for the added files, reused across attempts.
     added_manifests: Option<AddedManifests>,
     /// Metadata files written by this producer (manifests and every attempt's
@@ -156,6 +160,8 @@ impl MergingSnapshotProducer {
                 .fail_missing_delete_paths(intent.fail_missing_delete_paths())
                 .dangling_dvs_for(intent.removed_data_files())
                 .build(),
+            data_merge: ManifestMergeManager::new(ManifestContentType::Data),
+            delete_merge: ManifestMergeManager::new(ManifestContentType::Deletes),
             intent,
             snapshot_id: None,
             attempt: 0,
@@ -194,15 +200,31 @@ impl MergingSnapshotProducer {
         // has nothing left to contribute; dropping it keeps the manifest list
         // from growing with every commit. This commit's own rewrites stay even
         // when delete-only, since they record what it removed.
-        let mut manifests: Vec<ManifestFile> = manifests
+        let (kept_data, kept_deletes): (Vec<ManifestFile>, Vec<ManifestFile>) = manifests
             .into_iter()
             .filter(|m| {
                 m.has_added_files() || m.has_existing_files() || m.added_snapshot_id == snapshot_id
             })
-            .collect();
+            .partition(|m| m.content == ManifestContentType::Data);
+        let (added_data, added_deletes): (Vec<ManifestFile>, Vec<ManifestFile>) =
+            Self::added_manifests(&self.intent, &mut self.added_manifests, &mut ctx)
+                .await?
+                .into_iter()
+                .partition(|m| m.content == ManifestContentType::Data);
 
+        // As in Java's `ManifestListProducer`: the data manifests, then the
+        // delete manifests, each with the new ones first, as they are merged.
+        let mut manifests = self
+            .data_merge
+            .merge(&mut ctx, added_data.into_iter().chain(kept_data).collect())
+            .await?;
         manifests.extend(
-            Self::added_manifests(&self.intent, &mut self.added_manifests, &mut ctx).await?,
+            self.delete_merge
+                .merge(
+                    &mut ctx,
+                    added_deletes.into_iter().chain(kept_deletes).collect(),
+                )
+                .await?,
         );
 
         let manifest_list_path = self.next_manifest_list_path(table, snapshot_id)?;
@@ -354,11 +376,14 @@ mod tests {
 
     use super::{MergingIntent, MergingSnapshotProducer};
     use crate::spec::{
-        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestContentType,
-        ManifestStatus, Operation, SnapshotRef, Struct,
+        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal,
+        ManifestContentType, ManifestStatus, NestedField, Operation, PartitionSpec, PrimitiveType,
+        Schema, SnapshotRef, SortOrder, Struct, TableMetadataBuilder, TableProperties, Transform,
+        Type,
     };
     use crate::table::Table;
     use crate::test_utils::{append_to, data_file};
+    use crate::transaction::Transaction;
     use crate::transaction::tests::{
         make_v1_table, make_v2_minimal_table, with_bucket_partition_spec,
     };
@@ -1087,12 +1112,12 @@ mod tests {
         }
         // a.parquet held row ids 0..5, so the snapshot's range starts at 5.
         assert_eq!(first_row_ids, vec![
+            (ManifestStatus::Added, "test/b.parquet".to_string(), Some(5)),
             (
                 ManifestStatus::Deleted,
                 "test/a.parquet".to_string(),
                 Some(0)
             ),
-            (ManifestStatus::Added, "test/b.parquet".to_string(), Some(5)),
         ]);
     }
 
@@ -1494,5 +1519,527 @@ mod tests {
                 .unwrap(),
             "1"
         );
+    }
+
+    /// `table` with `properties` set.
+    fn with_properties(table: Table, properties: &[(&str, &str)]) -> Table {
+        let properties = properties
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_properties(properties)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.into_builder().metadata(metadata).build().unwrap()
+    }
+
+    /// Commits `intent` to `table` through a fresh producer, returning the
+    /// table with every update applied and the new snapshot.
+    async fn commit(table: &Table, intent: MergingIntent) -> (Table, SnapshotRef) {
+        let mut commit = MergingSnapshotProducer::new(intent)
+            .apply(table)
+            .await
+            .unwrap();
+        let table =
+            Transaction::update_table_metadata(table.clone(), &commit.take_updates()).unwrap();
+        let snapshot = table.metadata().current_snapshot().unwrap().clone();
+        (table, snapshot)
+    }
+
+    fn adding(data_files: Vec<DataFile>, delete_files: Vec<DataFile>) -> MergingIntent {
+        let mut i = intent(Operation::Append);
+        i.added_data_files = data_files;
+        i.added_delete_files = delete_files;
+        i
+    }
+
+    /// An entry of a manifest as (status, path, snapshot id, data sequence
+    /// number).
+    type Listed = (ManifestStatus, String, Option<i64>, Option<i64>);
+
+    fn listed(status: ManifestStatus, path: &str, snapshot: &SnapshotRef) -> Listed {
+        (
+            status,
+            path.to_string(),
+            Some(snapshot.snapshot_id()),
+            Some(snapshot.sequence_number()),
+        )
+    }
+
+    /// The entries of each manifest of `snapshot`, in the order of its list.
+    async fn listed_entries(table: &Table, snapshot: &SnapshotRef) -> Vec<Vec<Listed>> {
+        let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        let mut manifests = Vec::new();
+        for manifest_file in list.entries() {
+            let manifest = table.manifest_reader().read(manifest_file).await.unwrap();
+            manifests.push(
+                manifest
+                    .entries()
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.status(),
+                            e.file_path().to_string(),
+                            e.snapshot_id(),
+                            e.sequence_number(),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        manifests
+    }
+
+    #[tokio::test]
+    async fn test_merges_the_bin_of_the_new_manifest_once_it_has_the_min_count() {
+        use ManifestStatus::{Added, Existing};
+
+        for base in [make_v1_table(), make_v2_minimal_table()] {
+            let (table, a) = commit(
+                &base,
+                adding(vec![data_file(&base, "test/a.parquet", 1)], vec![]),
+            )
+            .await;
+            let (table, b) = commit(
+                &table,
+                adding(vec![data_file(&base, "test/b.parquet", 1)], vec![]),
+            )
+            .await;
+            for (min_count, enabled, merged) in [
+                ("3", "true", true),
+                ("4", "true", false),
+                ("3", "false", false),
+            ] {
+                let table = with_properties(table.clone(), &[
+                    (
+                        TableProperties::PROPERTY_MANIFEST_MIN_MERGE_COUNT,
+                        min_count,
+                    ),
+                    (TableProperties::PROPERTY_MANIFEST_MERGE_ENABLED, enabled),
+                ]);
+                let (table, c) = commit(
+                    &table,
+                    adding(vec![data_file(&base, "test/c.parquet", 1)], vec![]),
+                )
+                .await;
+
+                let expected = if merged {
+                    vec![vec![
+                        listed(Added, "test/c.parquet", &c),
+                        listed(Existing, "test/b.parquet", &b),
+                        listed(Existing, "test/a.parquet", &a),
+                    ]]
+                } else {
+                    vec![
+                        vec![listed(Added, "test/c.parquet", &c)],
+                        vec![listed(Added, "test/b.parquet", &b)],
+                        vec![listed(Added, "test/a.parquet", &a)],
+                    ]
+                };
+                assert_eq!(
+                    listed_entries(&table, &c).await,
+                    expected,
+                    "format {:?}, min count {min_count}, enabled {enabled}",
+                    base.metadata().format_version()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_merges_bins_of_the_target_size_packed_from_the_end() {
+        use ManifestStatus::{Added, Existing};
+
+        let base = make_v2_minimal_table();
+        let (table, a) = commit(
+            &base,
+            adding(vec![data_file(&base, "test/a.parquet", 1)], vec![]),
+        )
+        .await;
+        let (table, b) = commit(
+            &table,
+            adding(vec![data_file(&base, "test/b.parquet", 1)], vec![]),
+        )
+        .await;
+        let (table, c) = commit(
+            &table,
+            adding(vec![data_file(&base, "test/c.parquet", 1)], vec![]),
+        )
+        .await;
+        let list = table.manifest_list_reader(&c).load().await.unwrap();
+        // The manifests of a and b, the last two of the list, fill a bin.
+        let target: i64 = list.entries()[1..].iter().map(|m| m.manifest_length).sum();
+        let table = with_properties(table, &[(
+            TableProperties::PROPERTY_MANIFEST_TARGET_SIZE_BYTES,
+            &target.to_string(),
+        )]);
+        let new_paths: Vec<String> = (0..100).map(|n| format!("test/new-{n}.parquet")).collect();
+        let new_files = new_paths.iter().map(|p| data_file(&base, p, 1)).collect();
+
+        let (table, snapshot) = commit(&table, adding(new_files, vec![])).await;
+
+        // The new manifest and c's are bins of their own; a and b's bin is
+        // merged though it is below the min count, as it holds no new manifest.
+        assert_eq!(listed_entries(&table, &snapshot).await, vec![
+            new_paths
+                .iter()
+                .map(|p| listed(Added, p, &snapshot))
+                .collect(),
+            vec![listed(Added, "test/c.parquet", &c)],
+            vec![
+                listed(Existing, "test/b.parquet", &b),
+                listed(Existing, "test/a.parquet", &a),
+            ],
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_merges_data_and_delete_manifests_of_one_partition_spec_apart() {
+        use ManifestStatus::{Added, Existing};
+
+        let base = make_v2_minimal_table();
+        let (table, a) = commit(
+            &base,
+            adding(vec![data_file(&base, "test/a.parquet", 1)], vec![]),
+        )
+        .await;
+        let (table, d1) = commit(
+            &table,
+            adding(vec![], vec![delete_file(&base, "test/d1.parquet")]),
+        )
+        .await;
+        let table = with_properties(table, &[(
+            TableProperties::PROPERTY_MANIFEST_MIN_MERGE_COUNT,
+            "2",
+        )]);
+        let (table, s3) = commit(
+            &table,
+            adding(vec![data_file(&base, "test/b.parquet", 1)], vec![
+                delete_file(&base, "test/d2.parquet"),
+            ]),
+        )
+        .await;
+        let data = vec![
+            listed(Added, "test/b.parquet", &s3),
+            listed(Existing, "test/a.parquet", &a),
+        ];
+        let deletes = vec![
+            listed(Added, "test/d2.parquet", &s3),
+            listed(Existing, "test/d1.parquet", &d1),
+        ];
+        assert_eq!(listed_entries(&table, &s3).await, vec![
+            data.clone(),
+            deletes.clone()
+        ]);
+
+        // A new manifest of another spec is not merged with them, and comes first.
+        let table = with_bucket_partition_spec(table);
+        let mut c = data_file(&table, "test/c.parquet", 1);
+        c.partition = Struct::from_iter([Some(Literal::long(300)), Some(Literal::int(3))]);
+        let (table, s4) = commit(&table, adding(vec![c], vec![])).await;
+
+        assert_eq!(listed_entries(&table, &s4).await, vec![
+            vec![listed(Added, "test/c.parquet", &s4)],
+            data,
+            deletes,
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_merged_manifest_drops_files_that_an_earlier_snapshot_deleted() {
+        use ManifestStatus::{Added, Existing};
+
+        let base = make_v2_minimal_table();
+        let (table, s1) = commit(
+            &base,
+            adding(
+                vec![
+                    data_file(&base, "test/a.parquet", 1),
+                    data_file(&base, "test/b.parquet", 1),
+                ],
+                vec![],
+            ),
+        )
+        .await;
+        let mut i = intent(Operation::Delete);
+        i.removed_data_files = vec![data_file(&base, "test/a.parquet", 1)];
+        let (table, _) = commit(&table, i).await;
+        let table = with_properties(table, &[(
+            TableProperties::PROPERTY_MANIFEST_MIN_MERGE_COUNT,
+            "2",
+        )]);
+
+        let (table, s3) = commit(
+            &table,
+            adding(vec![data_file(&base, "test/c.parquet", 1)], vec![]),
+        )
+        .await;
+
+        assert_eq!(listed_entries(&table, &s3).await, vec![vec![
+            listed(Added, "test/c.parquet", &s3),
+            listed(Existing, "test/b.parquet", &s1),
+        ]]);
+    }
+
+    #[tokio::test]
+    async fn test_merged_manifest_keeps_the_files_that_its_commit_deletes() {
+        use ManifestStatus::{Added, Deleted, Existing};
+
+        let base = make_v2_minimal_table();
+        let (table, s1) = commit(
+            &base,
+            adding(vec![data_file(&base, "test/a.parquet", 1)], vec![]),
+        )
+        .await;
+        let (table, s2) = commit(
+            &table,
+            adding(vec![data_file(&base, "test/b.parquet", 1)], vec![]),
+        )
+        .await;
+        let table = with_properties(table, &[(
+            TableProperties::PROPERTY_MANIFEST_MIN_MERGE_COUNT,
+            "2",
+        )]);
+        let mut i = intent(Operation::Overwrite);
+        i.removed_data_files = vec![data_file(&base, "test/a.parquet", 1)];
+        i.added_data_files = vec![data_file(&base, "test/c.parquet", 1)];
+
+        let (table, s3) = commit(&table, i).await;
+
+        assert_eq!(listed_entries(&table, &s3).await, vec![vec![
+            listed(Added, "test/c.parquet", &s3),
+            listed(Existing, "test/b.parquet", &s2),
+            (
+                Deleted,
+                "test/a.parquet".to_string(),
+                Some(s3.snapshot_id()),
+                Some(s1.sequence_number())
+            ),
+        ]]);
+        let summary = &s3.summary().additional_properties;
+        assert_eq!(
+            (
+                summary.get("deleted-data-files").unwrap().as_str(),
+                summary.get("total-data-files").unwrap().as_str()
+            ),
+            ("1", "2")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_retry_reuses_merged_manifest() {
+        let base = make_v2_minimal_table();
+        let (table, _) = commit(
+            &base,
+            adding(vec![data_file(&base, "test/a.parquet", 1)], vec![]),
+        )
+        .await;
+        let (table, _) = commit(
+            &table,
+            adding(vec![data_file(&base, "test/b.parquet", 1)], vec![]),
+        )
+        .await;
+        let table = with_properties(table, &[(
+            TableProperties::PROPERTY_MANIFEST_MIN_MERGE_COUNT,
+            "3",
+        )]);
+        let mut producer = MergingSnapshotProducer::new(adding(
+            vec![data_file(&base, "test/c.parquet", 1)],
+            vec![],
+        ));
+
+        let first = added_snapshot(&mut producer.apply(&table).await.unwrap());
+        let second = added_snapshot(&mut producer.apply(&table).await.unwrap());
+
+        let paths = |list: std::sync::Arc<crate::spec::ManifestList>| -> Vec<String> {
+            list.entries()
+                .iter()
+                .map(|m| m.manifest_path.clone())
+                .collect()
+        };
+        let first_paths = paths(table.manifest_list_reader(&first).load().await.unwrap());
+        let second_paths = paths(table.manifest_list_reader(&second).load().await.unwrap());
+        assert_eq!((first_paths.len(), &first_paths), (1, &second_paths));
+        // One added manifest plus the one it was merged into.
+        assert_eq!(producer.manifest_counter, 2);
+    }
+
+    #[tokio::test]
+    async fn test_merged_manifest_holds_values_in_the_types_of_the_current_schema() {
+        use crate::transaction::tests::make_v3_minimal_table;
+
+        let schema = |id_type, d_type| {
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(id_type)).into(),
+                    NestedField::required(2, "d", Type::Primitive(d_type)).into(),
+                ])
+                .build()
+                .unwrap()
+        };
+        let old_schema = schema(PrimitiveType::Int, PrimitiveType::Date);
+        let spec = PartitionSpec::builder(old_schema.clone())
+            .add_partition_field("id", "id", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let base = make_v3_minimal_table();
+        let metadata = TableMetadataBuilder::new(
+            old_schema,
+            spec,
+            SortOrder::unsorted_order(),
+            base.metadata().location().to_string(),
+            FormatVersion::V3,
+            HashMap::from([(
+                TableProperties::PROPERTY_MANIFEST_MIN_MERGE_COUNT.to_string(),
+                "2".to_string(),
+            )]),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = base.into_builder().metadata(metadata).build().unwrap();
+        let file = |path: &str, partition: Literal, d: Datum| {
+            DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path(path.to_string())
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(100)
+                .record_count(1)
+                .partition_spec_id(0)
+                .partition(Struct::from_iter([Some(partition)]))
+                .lower_bounds(HashMap::from([(2, d.clone())]))
+                .upper_bounds(HashMap::from([(2, d)]))
+                .build()
+                .unwrap()
+        };
+        let (table, _) = commit(
+            &table,
+            adding(
+                vec![file("test/a.parquet", Literal::int(1), Datum::date(10))],
+                vec![],
+            ),
+        )
+        .await;
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_current_schema(schema(PrimitiveType::Long, PrimitiveType::Timestamp))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = table.into_builder().metadata(metadata).build().unwrap();
+        let micros_of_days = |days: i64| Datum::timestamp_micros(days * 86_400_000_000);
+
+        let (table, snapshot) = commit(
+            &table,
+            adding(
+                vec![file("test/b.parquet", Literal::long(2), micros_of_days(20))],
+                vec![],
+            ),
+        )
+        .await;
+
+        let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+        let mut values = Vec::new();
+        for manifest_file in list.entries() {
+            let manifest = table.manifest_reader().read(manifest_file).await.unwrap();
+            for entry in manifest.entries() {
+                let file = entry.data_file();
+                values.push((
+                    file.file_path().to_string(),
+                    file.partition().clone(),
+                    file.lower_bounds().clone(),
+                    file.upper_bounds().clone(),
+                ));
+            }
+        }
+        let expected = |path: &str, id: i64, days: i64| {
+            let d = HashMap::from([(2, micros_of_days(days))]);
+            (
+                path.to_string(),
+                Struct::from_iter([Some(Literal::long(id))]),
+                d.clone(),
+                d,
+            )
+        };
+        assert_eq!(values, vec![
+            expected("test/b.parquet", 2, 20),
+            expected("test/a.parquet", 1, 10),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_merged_manifest_of_a_spec_whose_source_column_was_dropped() {
+        use ManifestStatus::{Added, Existing};
+
+        let base = make_v2_minimal_table();
+        let (table, a) = commit(
+            &base,
+            adding(vec![data_file(&base, "test/a.parquet", 1)], vec![]),
+        )
+        .await;
+        let (table, b) = commit(
+            &table,
+            adding(vec![data_file(&base, "test/b.parquet", 1)], vec![]),
+        )
+        .await;
+        // The spec of a and b is identity(x); the table drops x for an
+        // unpartitioned spec.
+        let without_x = Schema::builder()
+            .with_fields(
+                table
+                    .metadata()
+                    .current_schema()
+                    .as_struct()
+                    .fields()
+                    .iter()
+                    .filter(|field| field.id != 1)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+            .build()
+            .unwrap();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_default_partition_spec(PartitionSpec::unpartition_spec().into_unbound())
+            .unwrap()
+            .add_current_schema(without_x)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = table.into_builder().metadata(metadata).build().unwrap();
+        let mut c = data_file(&table, "test/c.parquet", 1);
+        c.partition = Struct::empty();
+
+        let (table, s3) = commit(&table, adding(vec![c], vec![])).await;
+
+        assert_eq!(listed_entries(&table, &s3).await, vec![
+            vec![listed(Added, "test/c.parquet", &s3)],
+            vec![
+                listed(Existing, "test/b.parquet", &b),
+                listed(Existing, "test/a.parquet", &a),
+            ],
+        ]);
+        // Written under the newest schema that still has x.
+        let list = table.manifest_list_reader(&s3).load().await.unwrap();
+        let merged = table
+            .manifest_reader()
+            .read(&list.entries()[1])
+            .await
+            .unwrap();
+        assert_eq!(merged.metadata().schema().schema_id(), 0);
     }
 }
