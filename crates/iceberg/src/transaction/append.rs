@@ -1477,6 +1477,117 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_commit_returns_before_cleanup_deletes_finish() {
+        use bytes::Bytes;
+        use futures::stream::BoxStream;
+
+        use crate::io::{
+            FileIOBuilder, FileMetadata, FileRead, FileWrite, InputFile, MemoryStorage, OutputFile,
+            Storage, StorageConfig, StorageFactory,
+        };
+
+        #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+        struct StuckDeleteStorage {
+            #[serde(skip)]
+            inner: MemoryStorage,
+        }
+
+        #[async_trait::async_trait]
+        #[typetag::serde(name = "test_stuck_delete_storage")]
+        impl Storage for StuckDeleteStorage {
+            async fn exists(&self, path: &str) -> crate::Result<bool> {
+                self.inner.exists(path).await
+            }
+            async fn metadata(&self, path: &str) -> crate::Result<FileMetadata> {
+                self.inner.metadata(path).await
+            }
+            async fn read(&self, path: &str) -> crate::Result<Bytes> {
+                self.inner.read(path).await
+            }
+            async fn reader(&self, path: &str) -> crate::Result<Box<dyn FileRead>> {
+                self.inner.reader(path).await
+            }
+            async fn write(&self, path: &str, bs: Bytes) -> crate::Result<()> {
+                self.inner.write(path, bs).await
+            }
+            async fn writer(&self, path: &str) -> crate::Result<Box<dyn FileWrite>> {
+                self.inner.writer(path).await
+            }
+            async fn delete(&self, _path: &str) -> crate::Result<()> {
+                std::future::pending().await
+            }
+            async fn delete_prefix(&self, _path: &str) -> crate::Result<()> {
+                std::future::pending().await
+            }
+            async fn delete_stream(&self, _paths: BoxStream<'static, String>) -> crate::Result<()> {
+                std::future::pending().await
+            }
+            fn new_input(&self, path: &str) -> crate::Result<InputFile> {
+                self.inner.new_input(path)
+            }
+            fn new_output(&self, path: &str) -> crate::Result<OutputFile> {
+                self.inner.new_output(path)
+            }
+        }
+
+        #[derive(Debug, serde::Serialize, serde::Deserialize)]
+        struct StuckDeleteStorageFactory;
+
+        #[typetag::serde(name = "test_stuck_delete_storage_factory")]
+        impl StorageFactory for StuckDeleteStorageFactory {
+            fn build(&self, _config: &StorageConfig) -> crate::Result<Arc<dyn Storage>> {
+                Ok(Arc::new(StuckDeleteStorage::default()))
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let s0 = with_retry_properties(make_v2_minimal_table(), "1")
+            .into_builder()
+            .file_io(FileIOBuilder::new(Arc::new(StuckDeleteStorageFactory)).build())
+            .runtime(crate::Runtime::new(&runtime))
+            .metadata_location(
+                "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json",
+            )
+            .build()
+            .unwrap();
+
+        let mut catalog = MockCatalog::new();
+        let load = s0.clone();
+        catalog
+            .expect_load_table()
+            .returning_st(move |_| Box::pin(std::future::ready(Ok(load.clone()))));
+        let (base, calls) = (s0.clone(), AtomicU32::new(0));
+        catalog.expect_update_table().returning_st(move |commit| {
+            let result = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(catalog_error(
+                    ErrorKind::Commit(CommitErrorKind::Conflict),
+                    true,
+                ))
+            } else {
+                commit
+                    .apply(base.clone())
+                    .and_then(|t| UpdateTableResult::from_table(&t))
+            };
+            Box::pin(std::future::ready(result))
+        });
+
+        let tx = Transaction::new(&s0);
+        let tx = tx
+            .fast_append()
+            .add_data_files(vec![data_file(&s0, "test/a.parquet", 1)])
+            .apply(tx)
+            .unwrap();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), tx.commit(&catalog)).await;
+        runtime.shutdown_background();
+
+        assert!(result.expect("commit waited for cleanup").is_ok());
+    }
+
     /// Runs the concurrent-append rebase scenario on `s0` and returns the
     /// snapshots committed by writer B (S1) and writer A (S2).
     async fn rebase_onto_concurrent_commit(s0: Table) -> (SnapshotRef, SnapshotRef) {
