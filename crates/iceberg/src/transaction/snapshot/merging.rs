@@ -194,16 +194,17 @@ impl MergingSnapshotProducer {
         // has nothing left to contribute; dropping it keeps the manifest list
         // from growing with every commit. This commit's own rewrites stay even
         // when delete-only, since they record what it removed.
-        let mut manifests: Vec<ManifestFile> = manifests
+        let kept_manifests: Vec<ManifestFile> = manifests
             .into_iter()
             .filter(|m| {
                 m.has_added_files() || m.has_existing_files() || m.added_snapshot_id == snapshot_id
             })
             .collect();
 
-        manifests.extend(
-            Self::added_manifests(&self.intent, &mut self.added_manifests, &mut ctx).await?,
-        );
+        // The added manifests come first, as in Java's `MergingSnapshotProducer`.
+        let mut manifests =
+            Self::added_manifests(&self.intent, &mut self.added_manifests, &mut ctx).await?;
+        manifests.extend(kept_manifests);
 
         let manifest_list_path = self.next_manifest_list_path(table, snapshot_id)?;
 
@@ -1087,12 +1088,12 @@ mod tests {
         }
         // a.parquet held row ids 0..5, so the snapshot's range starts at 5.
         assert_eq!(first_row_ids, vec![
+            (ManifestStatus::Added, "test/b.parquet".to_string(), Some(5)),
             (
                 ManifestStatus::Deleted,
                 "test/a.parquet".to_string(),
                 Some(0)
             ),
-            (ManifestStatus::Added, "test/b.parquet".to_string(), Some(5)),
         ]);
     }
 
@@ -1494,5 +1495,30 @@ mod tests {
                 .unwrap(),
             "1"
         );
+    }
+
+    #[tokio::test]
+    async fn test_added_manifests_come_before_existing_manifests() {
+        let base = make_v2_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;
+        let parent_id = table.metadata().current_snapshot_id().unwrap();
+        let mut i = intent(Operation::Overwrite);
+        i.added_data_files = vec![data_file(&base, "test/b.parquet", 1)];
+        i.added_delete_files = vec![delete_file(&base, "test/b-deletes.parquet")];
+        let mut producer = MergingSnapshotProducer::new(i);
+
+        let snapshot = added_snapshot(&mut producer.apply(&table).await.unwrap());
+
+        let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+        let manifests = list
+            .entries()
+            .iter()
+            .map(|manifest| (manifest.added_snapshot_id, manifest.content))
+            .collect::<Vec<_>>();
+        assert_eq!(manifests, vec![
+            (snapshot.snapshot_id(), ManifestContentType::Data),
+            (snapshot.snapshot_id(), ManifestContentType::Deletes),
+            (parent_id, ManifestContentType::Data),
+        ]);
     }
 }
