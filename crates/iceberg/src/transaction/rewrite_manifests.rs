@@ -21,18 +21,17 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::error::{Result, invalid_data};
-use crate::spec::{ManifestFile, Operation, UNASSIGNED_SEQUENCE_NUMBER, UNASSIGNED_SNAPSHOT_ID};
+use crate::spec::{
+    CREATED_MANIFESTS_COUNT, KEPT_MANIFESTS_COUNT, ManifestFile, Operation,
+    PROCESSED_MANIFEST_ENTRY_COUNT, REPLACED_MANIFESTS_COUNT, UNASSIGNED_SEQUENCE_NUMBER,
+    UNASSIGNED_SNAPSHOT_ID,
+};
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
 use crate::transaction::snapshot::{
     SnapshotCommitInput, generate_snapshot_id, manifest_list_path, write_snapshot_commit,
 };
 use crate::transaction::{ActionCommit, TransactionAction};
-
-const CREATED_MANIFESTS_COUNT: &str = "manifests-created";
-const KEPT_MANIFESTS_COUNT: &str = "manifests-kept";
-const REPLACED_MANIFESTS_COUNT: &str = "manifests-replaced";
-const PROCESSED_MANIFEST_ENTRY_COUNT: &str = "entries-processed";
 
 /// A transaction action that replaces manifests of the current snapshot with new
 /// manifests that track the same live files.
@@ -44,10 +43,12 @@ const PROCESSED_MANIFEST_ENTRY_COUNT: &str = "entries-processed";
 /// operation.
 ///
 /// Replacement manifests must be written without a snapshot id
-/// (`ManifestWriterBuilder::new(.., None, ..)`) and contain only existing entries
-/// (`ManifestWriter::add_existing_file`), so that every file keeps the snapshot id
-/// and the sequence numbers it was added with. The commit assigns the new snapshot's
-/// id and sequence number to them and lists them before the manifests that are kept.
+/// (`ManifestWriterBuilder::new(.., None, ..)`, or `new_from_encrypted` with an output
+/// encrypted by `Table::encryption_manager` when the table has one) and contain only
+/// existing entries (`ManifestWriter::add_existing_file`), so that every file keeps the
+/// snapshot id and the sequence numbers it was added with. The commit assigns the new
+/// snapshot's id and sequence number to them and lists them before the manifests that
+/// are kept.
 ///
 /// The commit fails if
 /// - a manifest to delete is not in the current snapshot (for example because a
@@ -143,12 +144,16 @@ fn active_files_count(manifests: &[ManifestFile]) -> Result<u64> {
     Ok(count)
 }
 
-/// Retry-persistent state of one rewrite: the snapshot identity and the number of
-/// manifest lists written so far.
+/// Retry-persistent state of one rewrite: the snapshot identity and the manifest
+/// lists written so far.
 pub(crate) struct RewriteManifestsState {
     commit_uuid: Uuid,
     snapshot_id: Option<i64>,
     attempt: u64,
+    /// Manifest lists written by every attempt. The replacement manifests belong to
+    /// the caller and are not part of it.
+    // TODO(#3417): consumed by terminal cleanup once it is wired up.
+    owned_artifacts: HashSet<String>,
 }
 
 #[async_trait]
@@ -160,6 +165,7 @@ impl TransactionAction for RewriteManifestsAction {
             commit_uuid: self.commit_uuid.unwrap_or_else(Uuid::now_v7),
             snapshot_id: None,
             attempt: 0,
+            owned_artifacts: HashSet::new(),
         }
     }
 
@@ -252,6 +258,7 @@ impl TransactionAction for RewriteManifestsAction {
         let manifest_list_path =
             manifest_list_path(table, snapshot_id, state.attempt, state.commit_uuid)?;
         state.attempt += 1;
+        state.owned_artifacts.insert(manifest_list_path.clone());
 
         write_snapshot_commit(table, SnapshotCommitInput {
             snapshot_id,
@@ -274,35 +281,15 @@ impl TransactionAction for RewriteManifestsAction {
 mod tests {
     use super::*;
     use crate::TableUpdate;
-    use crate::spec::{
-        DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
-        ManifestStatus, ManifestWriterBuilder, SnapshotRef, Struct,
-    };
-    use crate::test_utils::commit_with_fresh_state;
+    use crate::spec::{DataFile, FormatVersion, ManifestStatus, ManifestWriterBuilder, SnapshotRef};
+    use crate::test_utils::{append_to, commit_with_fresh_state, data_file};
     use crate::transaction::Transaction;
     use crate::transaction::tests::{make_v2_minimal_table, make_v3_minimal_table};
-
-    fn data_file(table: &Table, path: &str, record_count: u64) -> DataFile {
-        DataFileBuilder::default()
-            .content(DataContentType::Data)
-            .file_path(path.to_string())
-            .file_format(DataFileFormat::Parquet)
-            .file_size_in_bytes(100)
-            .record_count(record_count)
-            .partition_spec_id(table.metadata().default_partition_spec_id())
-            .partition(Struct::from_iter([Some(Literal::long(300))]))
-            .build()
-            .unwrap()
-    }
 
     /// Appends every file in a snapshot of its own, so each gets its own manifest.
     async fn append_each(mut table: Table, files: Vec<DataFile>) -> Table {
         for file in files {
-            let action = Transaction::new(&table)
-                .fast_append()
-                .add_data_files(vec![file]);
-            let mut commit = commit_with_fresh_state(action, &table).await.unwrap();
-            table = Transaction::update_table_metadata(table, &commit.take_updates()).unwrap();
+            table = append_to(&table, vec![file]).await;
         }
         table
     }
@@ -490,6 +477,37 @@ mod tests {
                 .contains("Snapshot id must be assigned during commit")
         );
 
+        // A replacement with deleted entries is rejected.
+        let mut with_deletes = replacement.clone();
+        with_deletes.deleted_files_count = Some(1);
+        let action = rewrite().add_manifest(with_deletes);
+        assert!(
+            commit_error(action, &table)
+                .await
+                .contains("Cannot add manifest with deleted files")
+        );
+
+        // A replacement that already has a sequence number is rejected.
+        let mut sequenced = replacement.clone();
+        sequenced.sequence_number = 1;
+        let action = rewrite().add_manifest(sequenced);
+        assert!(
+            commit_error(action, &table)
+                .await
+                .contains("Sequence must be assigned during commit")
+        );
+
+        // File counts are needed to compare the live files.
+        let mut uncounted = replacement.clone();
+        uncounted.existing_files_count = None;
+        let action = rewrite()
+            .delete_manifest(manifests[0].clone())
+            .add_manifest(uncounted);
+        assert!(commit_error(action, &table).await.contains(&format!(
+            "Missing file counts in {}",
+            replacement.manifest_path
+        )));
+
         // Commit the rewrite, then try to delete the replaced manifests again: they
         // are not in the current snapshot anymore.
         let action = rewrite()
@@ -586,17 +604,30 @@ mod tests {
         let first = added_snapshot(&first.take_updates());
 
         // A concurrent fast append commits first, so the rewrite retries on its snapshot.
-        let s1 = append_each(s0.clone(), vec![data_file(&s0, "test/b.parquet", 1)]).await;
-        let concurrent = current_manifests(&s1).await.pop().unwrap();
+        let s1 = append_to(&s0, vec![data_file(&s0, "test/b.parquet", 1)]).await;
+        // The retry keeps every other manifest of that snapshot, in its order.
+        let kept: Vec<ManifestFile> = current_manifests(&s1)
+            .await
+            .into_iter()
+            .filter(|m| m.manifest_path != manifests[0].manifest_path)
+            .collect();
+        assert_eq!(kept.len(), 2);
         let mut retry = action.commit(&mut state, &s1).await.unwrap();
         let updates = retry.take_updates();
         let second = added_snapshot(&updates);
         assert_eq!(second.snapshot_id(), first.snapshot_id());
         assert_ne!(second.manifest_list(), first.manifest_list());
+        assert_eq!(
+            state.owned_artifacts,
+            HashSet::from([
+                first.manifest_list().to_string(),
+                second.manifest_list().to_string()
+            ])
+        );
 
         let s2 = Transaction::update_table_metadata(s1, &updates).unwrap();
         let rewritten = current_manifests(&s2).await;
         assert_eq!(rewritten[0].manifest_path, replacement.manifest_path);
-        assert_eq!(rewritten[1..], [manifests[1].clone(), concurrent]);
+        assert_eq!(rewritten[1..], kept);
     }
 }
