@@ -3911,6 +3911,29 @@ impl core::fmt::Display for iceberg::ErrorKind
 pub fn iceberg::ErrorKind::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for iceberg::ErrorKind
 impl core::marker::StructuralPartialEq for iceberg::ErrorKind
+#[non_exhaustive] pub enum iceberg::ProjectionAction
+pub iceberg::ProjectionAction::MaskAlphanum
+pub iceberg::ProjectionAction::MaskToFixedValue
+pub iceberg::ProjectionAction::ReplaceWithNull
+pub iceberg::ProjectionAction::Sha256Global
+pub iceberg::ProjectionAction::Sha256QueryLocal
+pub iceberg::ProjectionAction::ShowFirst4
+pub iceberg::ProjectionAction::ShowLast4
+pub iceberg::ProjectionAction::TruncateToMonth
+pub iceberg::ProjectionAction::TruncateToYear
+pub iceberg::ProjectionAction::Unknown(alloc::string::String)
+impl core::clone::Clone for iceberg::ProjectionAction
+pub fn iceberg::ProjectionAction::clone(&self) -> iceberg::ProjectionAction
+impl core::cmp::Eq for iceberg::ProjectionAction
+impl core::cmp::PartialEq for iceberg::ProjectionAction
+pub fn iceberg::ProjectionAction::eq(&self, other: &iceberg::ProjectionAction) -> bool
+impl core::fmt::Debug for iceberg::ProjectionAction
+pub fn iceberg::ProjectionAction::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for iceberg::ProjectionAction
+impl serde_core::ser::Serialize for iceberg::ProjectionAction
+pub fn iceberg::ProjectionAction::serialize<S>(&self, serializer: S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error> where S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for iceberg::ProjectionAction
+pub fn iceberg::ProjectionAction::deserialize<D>(deserializer: D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
 pub enum iceberg::TableRequirement
 pub iceberg::TableRequirement::CurrentSchemaIdMatch
 pub iceberg::TableRequirement::CurrentSchemaIdMatch::current_schema_id: iceberg::spec::SchemaId
@@ -4031,6 +4054,22 @@ impl serde_core::ser::Serialize for iceberg::ViewUpdate
 pub fn iceberg::ViewUpdate::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for iceberg::ViewUpdate
 pub fn iceberg::ViewUpdate::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct iceberg::ColumnProjection
+impl iceberg::ColumnProjection
+pub fn iceberg::ColumnProjection::action(&self) -> &iceberg::ProjectionAction
+pub fn iceberg::ColumnProjection::field_id(&self) -> i32
+impl core::clone::Clone for iceberg::ColumnProjection
+pub fn iceberg::ColumnProjection::clone(&self) -> iceberg::ColumnProjection
+impl core::cmp::Eq for iceberg::ColumnProjection
+impl core::cmp::PartialEq for iceberg::ColumnProjection
+pub fn iceberg::ColumnProjection::eq(&self, other: &iceberg::ColumnProjection) -> bool
+impl core::fmt::Debug for iceberg::ColumnProjection
+pub fn iceberg::ColumnProjection::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for iceberg::ColumnProjection
+impl serde_core::ser::Serialize for iceberg::ColumnProjection
+pub fn iceberg::ColumnProjection::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for iceberg::ColumnProjection
+pub fn iceberg::ColumnProjection::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub struct iceberg::Error
 impl iceberg::Error
 pub fn iceberg::Error::backtrace(&self) -> &std::backtrace::Backtrace
@@ -4196,6 +4235,22 @@ impl serde_core::ser::Serialize for iceberg::NamespaceIdent
 pub fn iceberg::NamespaceIdent::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for iceberg::NamespaceIdent
 pub fn iceberg::NamespaceIdent::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct iceberg::ReadRestrictions
+impl iceberg::ReadRestrictions
+pub fn iceberg::ReadRestrictions::is_empty(&self) -> bool
+pub fn iceberg::ReadRestrictions::required_column_projections(&self) -> &[iceberg::ColumnProjection]
+impl core::clone::Clone for iceberg::ReadRestrictions
+pub fn iceberg::ReadRestrictions::clone(&self) -> iceberg::ReadRestrictions
+impl core::cmp::Eq for iceberg::ReadRestrictions
+impl core::cmp::PartialEq for iceberg::ReadRestrictions
+pub fn iceberg::ReadRestrictions::eq(&self, other: &iceberg::ReadRestrictions) -> bool
+impl core::fmt::Debug for iceberg::ReadRestrictions
+pub fn iceberg::ReadRestrictions::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for iceberg::ReadRestrictions
+impl serde_core::ser::Serialize for iceberg::ReadRestrictions
+pub fn iceberg::ReadRestrictions::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for iceberg::ReadRestrictions
+pub fn iceberg::ReadRestrictions::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub struct iceberg::Runtime
 impl iceberg::Runtime
 pub fn iceberg::Runtime::cpu(&self) -> &iceberg::RuntimeHandle
