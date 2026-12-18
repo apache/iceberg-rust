@@ -1709,6 +1709,40 @@ mod tests {
     }
 
     #[test]
+    fn test_add_unbound_field_accepts_void_field_whose_source_is_dropped() {
+        let dropped_source = |transform| UnboundPartitionField {
+            source_ids: vec![99],
+            field_id: Some(1000),
+            name: "gone".to_string(),
+            transform,
+        };
+
+        let spec = PartitionSpec::builder(ts_schema())
+            .with_spec_id(1)
+            .add_unbound_field(dropped_source(Transform::Void))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(spec.fields(), &[PartitionField {
+            source_id: 99,
+            field_id: 1000,
+            name: "gone".to_string(),
+            transform: Transform::Void,
+        }]);
+
+        let err = PartitionSpec::builder(ts_schema())
+            .add_unbound_field(dropped_source(Transform::Identity))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(
+            err.message()
+                .contains("Cannot find partition source field with id `99`"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn test_bind_rejects_void_field_named_after_other_column() {
         let unbound = UnboundPartitionSpec {
             spec_id: Some(1),
