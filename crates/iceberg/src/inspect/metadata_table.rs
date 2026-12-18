@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{HistoryTable, ManifestsTable, SnapshotsTable};
+use super::{HistoryTable, ManifestsTable, MetadataLogEntriesTable, SnapshotsTable};
 use crate::table::Table;
 
 /// Metadata table is used to inspect a table's history, snapshots, and other metadata as a table.
@@ -36,6 +36,8 @@ pub enum MetadataTableType {
     Manifests,
     /// [`HistoryTable`]
     History,
+    /// [`MetadataLogEntriesTable`]
+    MetadataLogEntries,
 }
 
 impl MetadataTableType {
@@ -45,6 +47,7 @@ impl MetadataTableType {
             MetadataTableType::Snapshots => "snapshots",
             MetadataTableType::Manifests => "manifests",
             MetadataTableType::History => "history",
+            MetadataTableType::MetadataLogEntries => "metadata_log_entries",
         }
     }
 
@@ -63,6 +66,7 @@ impl TryFrom<&str> for MetadataTableType {
             "snapshots" => Ok(Self::Snapshots),
             "manifests" => Ok(Self::Manifests),
             "history" => Ok(Self::History),
+            "metadata_log_entries" => Ok(Self::MetadataLogEntries),
             _ => Err(format!("invalid metadata table type: {value}")),
         }
     }
@@ -87,5 +91,33 @@ impl<'a> MetadataTable<'a> {
     /// Get the history table.
     pub fn history(&self) -> HistoryTable<'_> {
         HistoryTable::new(self.0)
+    }
+
+    /// Get the metadata log entries table.
+    pub fn metadata_log_entries(&self) -> MetadataLogEntriesTable<'_> {
+        MetadataLogEntriesTable::new(self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MetadataTableType;
+
+    #[test]
+    fn test_metadata_table_type_names_round_trip() {
+        let names: Vec<String> = MetadataTableType::all_types()
+            .map(|table_type| {
+                MetadataTableType::try_from(table_type.as_str())
+                    .unwrap()
+                    .as_str()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names, [
+            "snapshots",
+            "manifests",
+            "history",
+            "metadata_log_entries"
+        ]);
     }
 }
