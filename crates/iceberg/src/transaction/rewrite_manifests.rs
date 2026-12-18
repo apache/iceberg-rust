@@ -175,12 +175,8 @@ impl TransactionAction for RewriteManifestsAction {
                 "Cannot rewrite manifests of a table without a current snapshot"
             ));
         };
-        let current_manifests: Vec<ManifestFile> = table
-            .manifest_list_reader(snapshot)
-            .load()
-            .await?
-            .entries()
-            .to_vec();
+        let manifest_list = table.manifest_list_reader(snapshot).load().await?;
+        let current_manifests = manifest_list.entries();
 
         // Manifests to delete must still be in the current snapshot. This runs on
         // every attempt, so a concurrent commit that rewrote one of them fails the
