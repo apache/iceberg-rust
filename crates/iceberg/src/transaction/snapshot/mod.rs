@@ -44,8 +44,8 @@ use crate::spec::{
     DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
     ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
     Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
-    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, set_iceberg_version,
-    update_snapshot_summaries,
+    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, manifests_length,
+    set_iceberg_version, update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -321,7 +321,7 @@ pub(crate) async fn validate_files_not_live(table: &Table, data_files: &[DataFil
     let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
     let runtime = table.runtime();
     let manifest_reader = Arc::new(table.manifest_reader());
-    let total_bytes = crate::spec::manifests_length(manifest_list.entries());
+    let total_bytes = manifests_length(manifest_list.entries());
 
     let new_files_ref = &new_files;
     let referenced_files: Vec<String> = manifest_list

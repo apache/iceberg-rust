@@ -313,8 +313,9 @@ impl<'a> TableScanBuilder<'a> {
         self
     }
 
-    /// Sets manifest file and manifest entry concurrency for file planning. A large
-    /// manifest is also parsed in parts only while fewer than `limit` tasks are parsing.
+    /// Sets manifest file and manifest entry concurrency for file planning. Manifests
+    /// are parsed on at most `limit` tasks at once, or one per cpu worker if `limit`
+    /// is 0.
     pub fn with_concurrency_limit(mut self, limit: usize) -> Self {
         self.concurrency_limit_manifest_files = limit;
         self.concurrency_limit_manifest_entries = limit;

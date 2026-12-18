@@ -42,10 +42,10 @@ pub(crate) struct Part {
 /// Every part but the last holds at least an equal share of the blocks' bytes. `None` if
 /// `bs` is not laid out as an Avro file, or would split into fewer than two parts.
 pub(crate) fn split(bs: &[u8], parts: usize) -> Option<Vec<Part>> {
-    let (header, blocks) = layout(bs)?;
-    if blocks.len() < 2 || parts < 2 {
+    if parts < 2 {
         return None;
     }
+    let (header, blocks) = layout(bs)?;
     let per_part = (bs.len() - header).div_ceil(parts);
     let mut out = Vec::with_capacity(parts.min(blocks.len()));
     let (mut start, mut objects) = (header, 0u64);
