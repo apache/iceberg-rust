@@ -226,7 +226,7 @@ jobs:
       max-parallel: 15
       matrix:
         test-suite:
-          - { name: "default", args: "--all-targets --all-features --workspace" }
+          - { name: "default", args: "--lib --bins --tests --examples --all-features --workspace" }
           - { name: "doc", args: "--doc --all-features --workspace" }
     name: Tests (${{ matrix.test-suite.name }})
     steps:
