@@ -118,9 +118,8 @@ pub(crate) enum CommitStatus {
     /// The commit was definitively not applied. Owned artifacts are
     /// deletable.
     Failed,
-    /// The commit request was submitted, but its outcome could not be
-    /// resolved: the catalog may or may not have applied it. Cleanup must
-    /// delete nothing.
+    /// The outcome could not be resolved: the catalog may or may not have
+    /// applied the commit. Cleanup must delete nothing.
     ///
     /// Example: every action executed and validated successfully, but the
     /// connection failed while awaiting the catalog's response to

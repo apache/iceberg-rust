@@ -90,13 +90,6 @@ pub struct Transaction {
     actions: Vec<TransactionActionEntry>,
 }
 
-/// A failed commit attempt.
-struct AttemptError {
-    error: Error,
-    /// [`CommitStatus::Failed`] or [`CommitStatus::Unknown`].
-    status: CommitStatus,
-}
-
 impl Transaction {
     /// Creates a new transaction.
     pub fn new(table: &Table) -> Self {
@@ -214,10 +207,9 @@ impl Transaction {
     /// An attempt is retried when its error is retryable. Once the commit has
     /// succeeded, or has failed and will not be retried, the metadata files
     /// the actions wrote that the result does not need are deleted on a
-    /// best-effort basis. If the last attempt's `update_table` call failed
-    /// with an error other than [`CommitErrorKind::Conflict`], or succeeded
-    /// with metadata that cannot be loaded, the catalog may have applied the
-    /// commit and nothing is deleted.
+    /// best-effort basis. Files are deleted after a failure only when the
+    /// returned error is [`CommitErrorKind::Conflict`]; after any other error
+    /// the commit may have been applied, and nothing is deleted.
     ///
     /// The deletes run in the background on the table's IO runtime. When
     /// `commit` returns they may not have finished, and they may never run
@@ -248,16 +240,19 @@ impl Transaction {
         .retry(backoff)
         .sleep(tokio::time::sleep)
         .context(tx)
-        .when(|e| e.error.retryable())
+        .when(|e| e.retryable())
         .await;
 
         let (status, table) = match &result {
             Ok(committed) => (CommitStatus::Committed, committed.clone()),
-            Err(e) => (e.status, tx.table),
+            Err(e) if e.kind() == ErrorKind::Commit(CommitErrorKind::Conflict) => {
+                (CommitStatus::Failed, tx.table)
+            }
+            Err(_) => (CommitStatus::Unknown, tx.table),
         };
         Self::spawn_cleanup(tx.actions, table, status);
 
-        result.map_err(|e| e.error)
+        result
     }
 
     /// Spawns every action's cleanup on `table`'s IO runtime, unless `status`
@@ -287,35 +282,16 @@ impl Transaction {
             .build())
     }
 
-    async fn do_commit(
-        &mut self,
-        catalog: &dyn Catalog,
-    ) -> std::result::Result<Table, AttemptError> {
-        let (table_commit, labels) =
-            self.refresh_and_apply(catalog)
-                .await
-                .map_err(|error| AttemptError {
-                    error,
-                    status: CommitStatus::Failed,
-                })?;
-        let result = catalog.update_table(table_commit).await.map_err(|error| {
-            let status = match error.kind() {
-                ErrorKind::Commit(CommitErrorKind::Conflict) => CommitStatus::Failed,
-                _ => CommitStatus::Unknown,
-            };
-            AttemptError { error, status }
-        })?;
+    async fn do_commit(&mut self, catalog: &dyn Catalog) -> Result<Table> {
+        let (table_commit, labels) = self.refresh_and_apply(catalog).await?;
+        let result = catalog.update_table(table_commit).await?;
         Ok(self
             .table
             .clone()
             .into_builder()
             .metadata(result.metadata_ref())
             .metadata_location(result.metadata_location().to_string())
-            .build()
-            .map_err(|error| AttemptError {
-                error,
-                status: CommitStatus::Unknown,
-            })?
+            .build()?
             .with_labels(labels))
     }
 
