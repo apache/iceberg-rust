@@ -40,7 +40,7 @@ use crate::error::{Result, invalid_data};
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::visitors::expression_evaluator::ExpressionEvaluatorVisitor;
 use crate::expr::{BoundPredicate, BoundReference};
-use crate::spec::{Datum, Literal, PartitionSpec, Schema, Struct};
+use crate::spec::{Datum, Literal, NestedField, PartitionSpec, Schema, Struct, Type};
 
 /// A visitor to collect field ids from bound predicates.
 pub(super) struct CollectFieldIdVisitor {
@@ -197,6 +197,72 @@ impl BoundPredicateVisitor for CollectFieldIdVisitor {
     }
 }
 
+/// Whether any leaf under `field` is present in the file. A struct with no leaf in the
+/// file is absent from the file, so projection returns null for the whole struct.
+fn has_leaf_in_file(field: &NestedField, field_id_map: &HashMap<i32, usize>) -> bool {
+    match &*field.field_type {
+        Type::Primitive(_) => field_id_map.contains_key(&field.id),
+        Type::Struct(struct_type) => struct_type
+            .fields()
+            .iter()
+            .any(|child| has_leaf_in_file(child, field_id_map)),
+        _ => false,
+    }
+}
+
+/// Builds the value of `field` from the identity partition constants of its descendant leaves
+/// that are missing from the file, registering those leaves (and `field` itself if it is
+/// directly predicated) in `constant_field_ids`. Returns `Some` only if at least one descendant
+/// leaf has a partition constant. A struct absent from the file returns `None`: projection
+/// returns null for it, so its descendant leaves do not fold on partition values.
+/// `initial-default`s are not considered here; see [`residual_for_missing_fields`].
+fn partition_struct_value(
+    field: &NestedField,
+    predicate_field_ids: &HashSet<i32>,
+    field_id_map: &HashMap<i32, usize>,
+    partition_constants: &HashMap<i32, Datum>,
+    constant_field_ids: &mut HashSet<i32>,
+) -> Option<Literal> {
+    match &*field.field_type {
+        Type::Primitive(_) => {
+            if predicate_field_ids.contains(&field.id)
+                && !field_id_map.contains_key(&field.id)
+                && let Some(datum) = partition_constants.get(&field.id)
+            {
+                constant_field_ids.insert(field.id);
+                return Some(Literal::Primitive(datum.literal().clone()));
+            }
+            None
+        }
+        Type::Struct(struct_type) => {
+            if !has_leaf_in_file(field, field_id_map) {
+                return None;
+            }
+            let children: Vec<Option<Literal>> = struct_type
+                .fields()
+                .iter()
+                .map(|child| {
+                    partition_struct_value(
+                        child,
+                        predicate_field_ids,
+                        field_id_map,
+                        partition_constants,
+                        constant_field_ids,
+                    )
+                })
+                .collect();
+            if children.iter().all(|value| value.is_none()) {
+                return None;
+            }
+            if predicate_field_ids.contains(&field.id) && !field_id_map.contains_key(&field.id) {
+                constant_field_ids.insert(field.id);
+            }
+            Some(Literal::Struct(Struct::from_iter(children)))
+        }
+        _ => None,
+    }
+}
+
 /// Returns the residual of `predicate` for one data file: each leaf on a top-level field that is
 /// missing from the file becomes `AlwaysTrue` or `AlwaysFalse`, based on the value projection
 /// returns for that field. That value is the identity partition value, otherwise the field's
@@ -204,8 +270,12 @@ impl BoundPredicateVisitor for CollectFieldIdVisitor {
 /// keep the null handling of the row filter and the page index evaluator. The resulting constants
 /// are folded out of `AND` and `OR`.
 ///
-/// Leaves on nested fields are kept, because a nested field also reads as null in any row where
-/// an ancestor struct is null.
+/// A nested leaf with an identity partition value folds the same way when its ancestor
+/// structs are present in the file: the partition value is the leaf's value on every row
+/// of the file. If an ancestor struct is absent, projection returns null for that struct,
+/// so the leaf does not fold and reads as null instead. Nested `initial-default`s do not
+/// fold, as applying them is not supported yet (#3261), so a nested leaf without a
+/// partition value is kept and reads as null when its ancestor struct is missing or null.
 pub(super) fn residual_for_missing_fields(
     predicate: BoundPredicate,
     predicate_field_ids: &HashSet<i32>,
@@ -232,17 +302,34 @@ pub(super) fn residual_for_missing_fields(
         .fields()
         .iter()
         .map(|field| {
-            if !predicate_field_ids.contains(&field.id) || field_id_map.contains_key(&field.id) {
+            if field_id_map.contains_key(&field.id) {
                 return None;
             }
-            let value = match partition_constants.get(&field.id) {
-                Some(datum) => Some(Literal::Primitive(datum.literal().clone())),
-                None => field.initial_default.clone(),
+            // A directly predicated top-level field: identity partition value, otherwise
+            // `initial-default`.
+            let direct_value = if predicate_field_ids.contains(&field.id) {
+                let value = match partition_constants.get(&field.id) {
+                    Some(datum) => Some(Literal::Primitive(datum.literal().clone())),
+                    None => field.initial_default.clone(),
+                };
+                if value.is_some() {
+                    constant_field_ids.insert(field.id);
+                }
+                value
+            } else {
+                None
             };
-            if value.is_some() {
-                constant_field_ids.insert(field.id);
-            }
-            value
+            // Descendant leaves with identity partition values reconstruct the struct
+            // value projection returns for a present struct whose leaf the file does
+            // not store.
+            let nested_value = partition_struct_value(
+                field,
+                predicate_field_ids,
+                field_id_map,
+                &partition_constants,
+                &mut constant_field_ids,
+            );
+            nested_value.or(direct_value)
         })
         .collect();
 
@@ -680,7 +767,7 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
             }))
         } else {
             // A missing column, treating it as null.
-            self.build_always_true()
+            self.build_always_false()
         }
     }
 
@@ -700,7 +787,7 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
             }))
         } else {
             // A missing column, treating it as null.
-            self.build_always_true()
+            self.build_always_false()
         }
     }
 
@@ -821,7 +908,7 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
             }))
         } else {
             // A missing column, treating it as null.
-            self.build_always_true()
+            self.build_always_false()
         }
     }
 
@@ -878,9 +965,12 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
 
                 Ok(acc)
             }))
+        } else if literals.is_empty() {
+            // `NOT IN ()` excludes nothing, so it keeps a null row too.
+            self.build_always_true()
         } else {
             // A missing column, treating it as null.
-            self.build_always_true()
+            self.build_always_false()
         }
     }
 }
@@ -923,7 +1013,9 @@ mod tests {
     };
     use crate::arrow::reader::projection::build_field_id_map;
     use crate::expr::visitors::bound_predicate_visitor::visit;
-    use crate::expr::{Bind, BoundPredicate, Predicate, Reference};
+    use crate::expr::{
+        Bind, BoundPredicate, Predicate, PredicateOperator, Reference, SetExpression,
+    };
     use crate::spec::{
         Datum, Literal, NestedField, PartitionSpec, PrimitiveType, Schema, SchemaRef, Struct,
         StructType, Transform, Type,
@@ -1026,6 +1118,14 @@ mod tests {
         batch: RecordBatch,
     ) -> Result<BooleanArray, ArrowError> {
         let bound = predicate.bind(schema, true).unwrap();
+        apply_bound_predicate_to_batch(&bound, message_type, batch)
+    }
+
+    fn apply_bound_predicate_to_batch(
+        bound: &BoundPredicate,
+        message_type: &str,
+        batch: RecordBatch,
+    ) -> Result<BooleanArray, ArrowError> {
         let parquet_type = parse_message_type(message_type).expect("parse schema");
         let parquet_schema = SchemaDescriptor::new(Arc::new(parquet_type));
         let column_map = build_field_id_map(&parquet_schema).unwrap().unwrap();
@@ -1037,8 +1137,55 @@ mod tests {
             column_indices: &column_indices,
         };
 
-        let mut predicate_fn = visit(&mut converter, &bound).unwrap();
+        let mut predicate_fn = visit(&mut converter, bound).unwrap();
         predicate_fn(batch)
+    }
+
+    #[test]
+    fn test_missing_column_not_in_empty_set() {
+        let schema = table_schema_simple();
+        let reference = Reference::new("foo").bind(schema, true).unwrap();
+        // Binding a Predicate simplifies the empty set before it reaches the converter.
+        let bound = BoundPredicate::Set(SetExpression::new(
+            PredicateOperator::NotIn,
+            reference,
+            Default::default(),
+        ));
+        let batch = RecordBatch::try_from_iter([(
+            "bar",
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+        )])
+        .unwrap();
+        let result = apply_bound_predicate_to_batch(
+            &bound,
+            "message schema { required int32 bar = 2; }",
+            batch,
+        )
+        .unwrap();
+        assert_eq!(result, constant_bool_array(true, 2));
+    }
+
+    #[test]
+    fn test_missing_float_column_nan_predicates() {
+        let schema = table_schema_simple();
+        for (predicate, expected) in [
+            (Reference::new("qux").is_nan(), false),
+            (Reference::new("qux").is_not_nan(), true),
+        ] {
+            let batch = RecordBatch::try_from_iter([(
+                "bar",
+                Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            )])
+            .unwrap();
+            let result = apply_predicate_to_batch(
+                predicate.clone(),
+                schema.clone(),
+                "message schema { required int32 bar = 2; }",
+                batch,
+            )
+            .unwrap();
+            assert_eq!(result, constant_bool_array(expected, 2), "{predicate}");
+        }
     }
 
     #[test]
@@ -1337,6 +1484,231 @@ mod tests {
                 Some((&partition_spec, &partition)),
             );
             assert_eq!(residual, expected, "{name}");
+        }
+    }
+
+    /// A nested leaf missing from the file folds on its identity partition value when
+    /// its ancestor struct is present in the file. When the ancestor struct is absent,
+    /// projection returns null for the struct, so the leaf does not fold. A nested leaf
+    /// with only an `initial-default` does not fold either: applying nested defaults
+    /// is #3261.
+    #[test]
+    fn test_residual_for_missing_nested_field_with_identity_partition() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(
+                        2,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(
+                                3,
+                                "region",
+                                Type::Primitive(PrimitiveType::String),
+                            )
+                            .into(),
+                            NestedField::optional(4, "x", Type::Primitive(PrimitiveType::Long))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .add_partition_field("s.region", "region", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let partition = Struct::from_iter([Some(Literal::string("us"))]);
+        let region = || Reference::new("s.region");
+        let cases: Vec<(Predicate, BoundPredicate)> = vec![
+            (
+                region().equal_to(Datum::string("us")),
+                BoundPredicate::AlwaysTrue,
+            ),
+            (
+                region().equal_to(Datum::string("ca")),
+                BoundPredicate::AlwaysFalse,
+            ),
+            (
+                region().less_than(Datum::string("z")),
+                BoundPredicate::AlwaysTrue,
+            ),
+            (
+                region().less_than(Datum::string("a")),
+                BoundPredicate::AlwaysFalse,
+            ),
+            (region().is_null(), BoundPredicate::AlwaysFalse),
+            (region().is_not_null(), BoundPredicate::AlwaysTrue),
+        ];
+
+        // Ancestor absent: the file stores only field 1. Projection returns null for
+        // `s`, so no case folds on the partition value.
+        for (predicate, _) in &cases {
+            let bound = predicate.clone().bind(schema.clone(), true).unwrap();
+            let residual = residual_for_file_with_field_1(
+                &schema,
+                predicate.clone(),
+                Some((&partition_spec, &partition)),
+            );
+            assert_eq!(residual, bound, "{predicate}");
+        }
+
+        // Ancestor present: the file also stores leaf 4 (`x`).
+        for (predicate, expected) in &cases {
+            let bound = predicate.clone().bind(schema.clone(), true).unwrap();
+            let mut collector = CollectFieldIdVisitor {
+                field_ids: HashSet::default(),
+            };
+            visit(&mut collector, &bound).unwrap();
+            let residual = residual_for_missing_fields(
+                bound,
+                &collector.field_ids(),
+                &HashMap::from([(1, 0), (4, 1)]),
+                &schema,
+                Some(&partition_spec),
+                Some(&partition),
+            )
+            .unwrap();
+            assert_eq!(residual, *expected, "{predicate}");
+        }
+
+        // Nested `initial-default` alone does not fold.
+        let default_schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(
+                        2,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(
+                                3,
+                                "region",
+                                Type::Primitive(PrimitiveType::String),
+                            )
+                            .with_initial_default(Literal::string("us"))
+                            .into(),
+                            NestedField::optional(4, "x", Type::Primitive(PrimitiveType::Long))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let predicate = Reference::new("s.region").less_than(Datum::string("z"));
+        let bound = predicate
+            .clone()
+            .bind(default_schema.clone(), true)
+            .unwrap();
+        assert_eq!(
+            residual_for_file_with_field_1(&default_schema, predicate, None),
+            bound
+        );
+    }
+
+    /// `s.t.region` folds on its identity partition value only when both ancestor
+    /// structs are present in the file (each has a stored leaf). With `t` absent, or
+    /// with `s` absent, projection returns null for the missing struct, so the leaf
+    /// does not fold.
+    #[test]
+    fn test_residual_for_missing_deeply_nested_field_with_identity_partition() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(
+                        2,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(
+                                3,
+                                "t",
+                                Type::Struct(StructType::new(vec![
+                                    NestedField::optional(
+                                        4,
+                                        "region",
+                                        Type::Primitive(PrimitiveType::String),
+                                    )
+                                    .into(),
+                                    NestedField::optional(
+                                        5,
+                                        "y",
+                                        Type::Primitive(PrimitiveType::Long),
+                                    )
+                                    .into(),
+                                ])),
+                            )
+                            .into(),
+                            NestedField::optional(6, "x", Type::Primitive(PrimitiveType::Long))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .add_partition_field("s.t.region", "region", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let partition = Struct::from_iter([Some(Literal::string("us"))]);
+        let region = || Reference::new("s.t.region");
+        let cases: Vec<(Predicate, BoundPredicate)> = vec![
+            (
+                region().equal_to(Datum::string("us")),
+                BoundPredicate::AlwaysTrue,
+            ),
+            (
+                region().equal_to(Datum::string("ca")),
+                BoundPredicate::AlwaysFalse,
+            ),
+            (
+                region().less_than(Datum::string("z")),
+                BoundPredicate::AlwaysTrue,
+            ),
+            (region().is_null(), BoundPredicate::AlwaysFalse),
+            (region().is_not_null(), BoundPredicate::AlwaysTrue),
+        ];
+
+        let residual_for_map =
+            |predicate: &Predicate, field_id_map: HashMap<i32, usize>| -> BoundPredicate {
+                let bound = predicate.clone().bind(schema.clone(), true).unwrap();
+                let mut collector = CollectFieldIdVisitor {
+                    field_ids: HashSet::default(),
+                };
+                visit(&mut collector, &bound).unwrap();
+                residual_for_missing_fields(
+                    bound,
+                    &collector.field_ids(),
+                    &field_id_map,
+                    &schema,
+                    Some(&partition_spec),
+                    Some(&partition),
+                )
+                .unwrap()
+            };
+
+        // Both ancestors present: the file stores leaves 1, 5 and 6, but not 4.
+        for (predicate, expected) in &cases {
+            let residual = residual_for_map(predicate, HashMap::from([(1, 0), (5, 1), (6, 2)]));
+            assert_eq!(residual, *expected, "{predicate}");
+        }
+
+        // `t` absent (`s` present via leaf 6) and `s` absent (only leaf 1): no fold.
+        for field_id_map in [HashMap::from([(1, 0), (6, 1)]), HashMap::from([(1, 0)])] {
+            for (predicate, _) in &cases {
+                let bound = predicate.clone().bind(schema.clone(), true).unwrap();
+                let residual = residual_for_map(predicate, field_id_map.clone());
+                assert_eq!(residual, bound, "{predicate}");
+            }
         }
     }
 
