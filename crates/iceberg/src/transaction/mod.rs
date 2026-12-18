@@ -81,7 +81,7 @@ pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
 use crate::{
-    Catalog, CommitErrorKind, Error, ErrorKind, Labels, TableCommit, TableRequirement, TableUpdate,
+    Catalog, CommitErrorKind, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate,
 };
 
 /// Table transaction.
@@ -283,24 +283,6 @@ impl Transaction {
     }
 
     async fn do_commit(&mut self, catalog: &dyn Catalog) -> Result<Table> {
-        let (table_commit, labels) = self.refresh_and_apply(catalog).await?;
-        let result = catalog.update_table(table_commit).await?;
-        Ok(self
-            .table
-            .clone()
-            .into_builder()
-            .metadata(result.metadata_ref())
-            .metadata_location(result.metadata_location().to_string())
-            .build()?
-            .with_labels(labels))
-    }
-
-    /// Loads the catalog's current table and applies the actions to it,
-    /// returning the commit to submit and the current table's labels.
-    async fn refresh_and_apply(
-        &mut self,
-        catalog: &dyn Catalog,
-    ) -> Result<(TableCommit, Option<Labels>)> {
         let refreshed = catalog.load_table(self.table.identifier()).await?;
 
         if self.table.metadata() != refreshed.metadata()
@@ -331,7 +313,15 @@ impl Transaction {
             .requirements(existing_requirements)
             .build();
 
-        Ok((table_commit, refreshed.labels().cloned()))
+        let result = catalog.update_table(table_commit).await?;
+        Ok(self
+            .table
+            .clone()
+            .into_builder()
+            .metadata(result.metadata_ref())
+            .metadata_location(result.metadata_location().to_string())
+            .build()?
+            .with_labels(refreshed.labels().cloned()))
     }
 }
 
