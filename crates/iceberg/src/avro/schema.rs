@@ -123,6 +123,11 @@ impl SchemaVisitor for SchemaToAvroSchema {
             None
         };
 
+        ensure_data_valid!(
+            !field.name.is_empty(),
+            "Field {} has an empty name, which Avro does not allow",
+            field.id
+        );
         let name = avro_field_name(&field.name);
         let renamed = matches!(name, Cow::Owned(_));
         let mut avro_record_field = AvroRecordField {
@@ -335,10 +340,7 @@ fn avro_field_name(name: &str) -> Cow<'_, str> {
         c == '_' || c.is_ascii_alphanumeric()
     }
 
-    if !name.is_empty()
-        && !name.starts_with(|c: char| c.is_ascii_digit())
-        && name.chars().all(valid)
-    {
+    if !name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(valid) {
         return Cow::Borrowed(name);
     }
 
@@ -1526,6 +1528,24 @@ mod tests {
         assert_eq!(
             err.message(),
             "Fields `a-b` and `a_x2Db` have the same Avro name `a_x2Db`"
+        );
+    }
+
+    #[test]
+    fn test_field_with_empty_name_to_avro_schema() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
+
+        let err = schema_to_avro_schema("t", &schema).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Field 1 has an empty name, which Avro does not allow"
         );
     }
 }
