@@ -251,7 +251,8 @@ impl Table {
         self
     }
 
-    pub(crate) fn metrics_reporter(&self) -> Option<Arc<dyn MetricsReporter>> {
+    /// Returns the reporter inherited by scans of this table instance.
+    pub fn metrics_reporter(&self) -> Option<Arc<dyn MetricsReporter>> {
         self.metrics_reporter.clone()
     }
 
