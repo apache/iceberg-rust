@@ -2394,4 +2394,126 @@ mod tests {
         ])
         .await;
     }
+
+    #[tokio::test]
+    async fn test_missing_required_field_errors_even_when_filtered_out() {
+        use arrow_array::{Int64Array, RecordBatch};
+        use futures::TryStreamExt;
+        use parquet::arrow::ArrowWriter;
+        use tempfile::TempDir;
+
+        let schema = schema_with_b(NestedField::required(
+            2,
+            "b",
+            Type::Primitive(PrimitiveType::Long),
+        ));
+
+        let temp_dir = TempDir::new().unwrap();
+        let file_io = FileIO::new_with_fs();
+        let data_path = temp_dir
+            .path()
+            .join("data.parquet")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("a", arrow_schema::DataType::Int64, false).with_metadata(
+                HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())]),
+            ),
+        ]));
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(Int64Array::from(
+            vec![1, 2, 3],
+        ))])
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        file_io
+            .new_output(&data_path)
+            .unwrap()
+            .write(buf.into())
+            .await
+            .unwrap();
+
+        let a = || Reference::new("a");
+        let b = || Reference::new("b");
+        let predicates = [
+            a().greater_than(Datum::long(0)),
+            a().greater_than(Datum::long(100)),
+            b().greater_than(Datum::long(5)),
+        ];
+
+        for row_group_filtering_enabled in [false, true] {
+            for row_selection_enabled in [false, true] {
+                for predicate in &predicates {
+                    let bound = predicate.clone().bind(schema.clone(), true).unwrap();
+                    let task = FileScanTask {
+                        start: 0,
+                        length: 0,
+                        record_count: Some(3),
+                        data_file_path: data_path.clone(),
+                        data_file_format: DataFileFormat::Parquet,
+                        schema: schema.clone(),
+                        project_field_ids: vec![1, 2],
+                        predicate: Some(bound),
+                        deletes: vec![],
+                        partition: None,
+                        partition_spec: None,
+                        name_mapping: None,
+                        case_sensitive: true,
+                        data_sequence_number: None,
+                        first_row_id: None,
+                        unified_partition_type: None,
+                    };
+                    let reader = ArrowReaderBuilder::new(file_io.clone())
+                        .with_row_group_filtering_enabled(row_group_filtering_enabled)
+                        .with_row_selection_enabled(row_selection_enabled)
+                        .build();
+                    let result: Result<Vec<RecordBatch>> = reader
+                        .read(Box::pin(futures::stream::iter(vec![Ok(task)])))
+                        .unwrap()
+                        .try_collect()
+                        .await;
+                    let err = result.unwrap_err();
+                    assert_eq!(err.kind(), ErrorKind::DataInvalid);
+                    assert!(
+                        err.message().contains("Missing required field: b"),
+                        "unexpected error message: {}",
+                        err.message()
+                    );
+                }
+            }
+        }
+
+        // Unprojected missing required field should not error.
+        let task = FileScanTask {
+            start: 0,
+            length: 0,
+            record_count: Some(3),
+            data_file_path: data_path,
+            data_file_format: DataFileFormat::Parquet,
+            schema,
+            project_field_ids: vec![1],
+            predicate: None,
+            deletes: vec![],
+            partition: None,
+            partition_spec: None,
+            name_mapping: None,
+            case_sensitive: true,
+            data_sequence_number: None,
+            first_row_id: None,
+            unified_partition_type: None,
+        };
+        let reader = ArrowReaderBuilder::new(file_io).build();
+        let batches: Vec<RecordBatch> = reader
+            .read(Box::pin(futures::stream::iter(vec![Ok(task)])))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 3);
+    }
 }
