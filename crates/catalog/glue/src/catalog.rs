@@ -35,8 +35,8 @@ use iceberg::io::{
 use iceberg::spec::{TableMetadata, TableMetadataBuilder};
 use iceberg::table::Table;
 use iceberg::{
-    Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, Result,
-    Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
+    Catalog, CatalogBuilder, CommitErrorKind, Error, ErrorKind, MetadataLocation, Namespace,
+    NamespaceIdent, Result, Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
     delete_removed_metadata_files,
 };
 use iceberg_property_macro::Properties;
@@ -954,7 +954,7 @@ impl Catalog for GlueCatalog {
                         format!("Table {table_ident} is not found"),
                     ),
                     UpdateTableError::ConcurrentModificationException(_) => Error::new(
-                        ErrorKind::CatalogCommitConflicts,
+                        ErrorKind::Commit(CommitErrorKind::Conflict),
                         format!("Commit failed for table: {table_ident}"),
                     )
                     .with_retryable(true),
@@ -977,7 +977,7 @@ impl Catalog for GlueCatalog {
                 .is_ok_and(|table| has_metadata_location(&table, staged_metadata_location_str));
             if !committed {
                 return Err(Error::new(
-                    ErrorKind::Unexpected,
+                    ErrorKind::Commit(CommitErrorKind::StateUnknown),
                     format!(
                         "Commit to table {table_ident} failed and could not be confirmed; the \
                          commit state is unknown"
@@ -1126,7 +1126,7 @@ mod tests {
 
             assert_eq!(
                 (error.kind(), error.retryable()),
-                (ErrorKind::CatalogCommitConflicts, true),
+                (ErrorKind::Commit(CommitErrorKind::Conflict), true),
                 "{responses:?}"
             );
         }
@@ -1165,7 +1165,7 @@ mod tests {
             assert_eq!(
                 (error.kind(), error.retryable(), error.message()),
                 (
-                    ErrorKind::Unexpected,
+                    ErrorKind::Commit(CommitErrorKind::StateUnknown),
                     false,
                     "Commit to table db.t failed and could not be confirmed; the commit state \
                      is unknown"

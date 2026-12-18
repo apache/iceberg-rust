@@ -28,7 +28,7 @@ use super::{
     SortOrder, SortOrderRef, StatisticsFile, StructType, TableMetadata, TableProperties, Transform,
     UNPARTITIONED_LAST_ASSIGNED_ID, UnboundPartitionField, UnboundPartitionSpec,
 };
-use crate::error::{Error, ErrorKind, Result, invalid_data};
+use crate::error::{CommitErrorKind, Error, ErrorKind, Result, invalid_data};
 use crate::spec::{EncryptedKey, INITIAL_ROW_ID, MAX_NEXT_ROW_ID, MIN_FORMAT_VERSION_ROW_LINEAGE};
 use crate::{TableCreation, TableUpdate};
 
@@ -409,7 +409,7 @@ impl TableMetadataBuilder {
     /// - For format version >= 3: next-row-id plus added-rows is above `i64::MAX`.
     ///
     /// A sequence number or first-row-id behind the table means the snapshot was built on outdated
-    /// table metadata. These two errors are a retryable [`ErrorKind::CatalogCommitConflicts`].
+    /// table metadata. These two errors are a retryable [`CommitErrorKind::Conflict`].
     pub fn add_snapshot(mut self, snapshot: Snapshot) -> Result<Self> {
         if self
             .metadata
@@ -1586,7 +1586,7 @@ impl From<TableMetadataBuildResult> for TableMetadata {
 
 /// A snapshot built on outdated table metadata: the client can reload the table and retry.
 fn stale_snapshot(message: String) -> Error {
-    Error::new(ErrorKind::CatalogCommitConflicts, message).with_retryable(true)
+    Error::new(ErrorKind::Commit(CommitErrorKind::Conflict), message).with_retryable(true)
 }
 
 #[cfg(test)]
@@ -3257,7 +3257,7 @@ mod tests {
             .clone()
             .set_branch_snapshot(snapshot(3, Some(1), 2), MAIN_BRANCH)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
         assert!(err.retryable());
         assert_eq!(
             err.message(),
@@ -4284,7 +4284,7 @@ mod tests {
                 "Cannot add a snapshot, first-row-id is behind table next-row-id: 29 < 30"
             )
         );
-        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
         assert!(err.retryable());
     }
 

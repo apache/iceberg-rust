@@ -30,8 +30,9 @@ use iceberg::io::{
 };
 use iceberg::table::Table;
 use iceberg::{
-    Catalog, CatalogBuilder, Error, ErrorKind, Namespace, NamespaceIdent, Result, Runtime,
-    SessionCatalog, SessionContext, TableCommit, TableCreation, TableIdent, UpdateTableResult,
+    Catalog, CatalogBuilder, CommitErrorKind, Error, ErrorKind, Namespace, NamespaceIdent, Result,
+    Runtime, SessionCatalog, SessionContext, TableCommit, TableCreation, TableIdent,
+    UpdateTableResult,
 };
 use itertools::Itertools;
 use reqwest::{Client, Method, StatusCode, Url, header};
@@ -1378,28 +1379,23 @@ impl SessionCatalog for RestSessionCatalog {
             }
             StatusCode::CONFLICT => {
                 return Err(Error::new(
-                    ErrorKind::CatalogCommitConflicts,
-                    "CatalogCommitConflicts, one or more requirements failed. The client may retry.",
+                    ErrorKind::Commit(CommitErrorKind::Conflict),
+                    "Commit conflict, one or more requirements failed. The client may retry.",
                 )
                 .with_retryable(true));
             }
-            StatusCode::INTERNAL_SERVER_ERROR => {
+            StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT => {
                 return Err(Error::new(
-                    ErrorKind::Unexpected,
-                    "An unknown server-side problem occurred; the commit state is unknown.",
-                ));
-            }
-            StatusCode::BAD_GATEWAY => {
-                return Err(Error::new(
-                    ErrorKind::Unexpected,
-                    "A gateway or proxy received an invalid response from the upstream server; the commit state is unknown.",
-                ));
-            }
-            StatusCode::GATEWAY_TIMEOUT => {
-                return Err(Error::new(
-                    ErrorKind::Unexpected,
-                    "A server-side gateway timeout occurred; the commit state is unknown.",
-                ));
+                    ErrorKind::Commit(CommitErrorKind::StateUnknown),
+                    "The catalog failed with a server error; the commit state is unknown.",
+                )
+                .with_source(deserialize_unexpected_catalog_error(
+                    http_response,
+                    client.http_client.disable_header_redaction(),
+                )));
             }
             _ => {
                 return Err(deserialize_unexpected_catalog_error(
@@ -5694,6 +5690,72 @@ mod tests {
         config_mock.assert_async().await;
         update_table_mock.assert_async().await;
         load_table_mock.assert_async().await;
+    }
+
+    #[rstest]
+    #[case(500)]
+    #[case(502)]
+    #[case(503)]
+    #[case(504)]
+    #[tokio::test]
+    async fn test_update_table_server_error_is_commit_state_unknown(#[case] status: usize) {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let _load_table_mock = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body_from_file(format!(
+                "{}/testdata/{}",
+                env!("CARGO_MANIFEST_DIR"),
+                "load_table_response.json"
+            ))
+            .create_async()
+            .await;
+        let update_table_mock = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1")
+            .with_status(status)
+            .with_body("server body")
+            .create_async()
+            .await;
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogTestFixture::builder().uri(server.url()).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        )
+        .await
+        .unwrap();
+        let table = catalog
+            .load_table(&TableIdent::from_strs(["ns1", "test1"]).unwrap())
+            .await
+            .unwrap();
+        let tx = Transaction::new(&table);
+
+        let error = tx
+            .update_table_properties()
+            .set("key".to_string(), "value".to_string())
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            (
+                error.kind(),
+                error.retryable(),
+                format!("{error:?}").contains("server body")
+            ),
+            (
+                ErrorKind::Commit(CommitErrorKind::StateUnknown),
+                false,
+                true
+            )
+        );
+        config_mock.assert_async().await;
+        update_table_mock.assert_async().await;
     }
 
     #[tokio::test]
