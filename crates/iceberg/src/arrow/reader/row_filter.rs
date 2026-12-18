@@ -20,7 +20,7 @@
 //! row-selection via the Parquet page index. Also includes byte-range row-group
 //! filtering used for file splitting.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::ArrowError;
@@ -30,7 +30,9 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
 use super::{ArrowReader, PredicateConverter};
-use crate::arrow::record_batch_transformer::RecordBatchTransformerBuilder;
+use crate::arrow::record_batch_transformer::{
+    RecordBatchTransformer, RecordBatchTransformerBuilder,
+};
 use crate::error::{Result, invalid_data};
 use crate::expr::BoundPredicate;
 use crate::expr::visitors::bound_predicate_visitor::visit;
@@ -46,6 +48,7 @@ impl ArrowReader {
         iceberg_field_ids: &HashSet<i32>,
         field_id_map: &HashMap<i32, usize>,
         snapshot_schema: &Schema,
+        dictionary_field_ids: &Arc<BTreeSet<i32>>,
     ) -> Result<RowFilter> {
         // Collect Parquet column indices from field ids, keeping each column's field id.
         // If the field id is not found in Parquet schema, it will be ignored due to schema evolution.
@@ -72,23 +75,19 @@ impl ArrowReader {
         let projection_mask = ProjectionMask::leaves(parquet_schema, column_indices.clone());
         let mut predicate_func = visit(&mut converter, predicates)?;
         // Predicates are bound to the table schema, so convert the filter columns to it, as the
-        // reader does for its output (e.g. `int` read as `long`).
-        let filter_schema = filter_schema(snapshot_schema, &field_ids)?;
-        let root_ids: Vec<i32> = filter_schema
-            .as_struct()
-            .fields()
-            .iter()
-            .map(|f| f.id)
-            .collect();
+        // reader does for its output (e.g. `int` read as `long`), while preserving configured
+        // dictionary string columns without expanding them back to `Utf8`.
         let mut transformer =
-            RecordBatchTransformerBuilder::new(Arc::new(filter_schema), &root_ids).build();
-        let arrow_predicate = ArrowPredicateFn::new(projection_mask, move |batch| {
-            let batch = transformer
-                .process_record_batch(batch)
-                .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
-            predicate_func(batch)
-        });
-        Ok(RowFilter::new(vec![Box::new(arrow_predicate)]))
+            filter_transformer(snapshot_schema, &field_ids, dictionary_field_ids)?;
+        Ok(RowFilter::new(vec![Box::new(ArrowPredicateFn::new(
+            projection_mask,
+            move |batch| {
+                let batch = transformer
+                    .process_record_batch(batch)
+                    .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
+                predicate_func(batch)
+            },
+        ))]))
     }
 
     pub(super) fn get_selected_row_group_indices(
@@ -264,6 +263,25 @@ fn filter_schema(snapshot_schema: &Schema, leaf_ids: &[i32]) -> Result<Schema> {
     Schema::builder()
         .with_fields(pruned.fields().to_vec())
         .build()
+}
+
+fn filter_transformer(
+    snapshot_schema: &Schema,
+    leaf_ids: &[i32],
+    dictionary_field_ids: &Arc<BTreeSet<i32>>,
+) -> Result<RecordBatchTransformer> {
+    let filter_schema = filter_schema(snapshot_schema, leaf_ids)?;
+    let root_ids: Vec<i32> = filter_schema
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|f| f.id)
+        .collect();
+    Ok(
+        RecordBatchTransformerBuilder::new(Arc::new(filter_schema), &root_ids)
+            .with_dictionary_field_ids(Arc::clone(dictionary_field_ids))
+            .build(),
+    )
 }
 
 #[cfg(test)]
@@ -2393,5 +2411,58 @@ mod tests {
             (b().is_null(), 0),
         ])
         .await;
+    }
+
+    #[test]
+    fn test_filter_transformer_keeps_dictionary_column_as_pass_through() {
+        use std::collections::BTreeSet;
+
+        use arrow_array::DictionaryArray;
+        use arrow_array::types::Int32Type;
+
+        use super::filter_transformer;
+        use crate::arrow::schema::dictionary_string_type;
+
+        let schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(3, "other", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("name", dictionary_string_type(), true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "2".to_string(),
+            )])),
+        ]));
+        let values: DictionaryArray<Int32Type> = [Some("alpha"), Some("beta"), None, Some("alpha")]
+            .into_iter()
+            .collect();
+        let batch = RecordBatch::try_new(arrow_schema, vec![Arc::new(values)]).unwrap();
+
+        // Configured dictionary field (plus an unrelated field ID absent from filter_schema):
+        // transformer must pass the batch through without casting Dictionary(Int32, Utf8) to Utf8.
+        let dict_ids = Arc::new(BTreeSet::from([2, 3]));
+        let mut transformer = filter_transformer(&schema, &[2], &dict_ids).unwrap();
+        let out = transformer.process_record_batch(batch.clone()).unwrap();
+        assert_eq!(out.schema().field(0).data_type(), &dictionary_string_type());
+        assert!(
+            Arc::ptr_eq(out.schema_ref(), batch.schema_ref()),
+            "expected BatchTransform::PassThrough schema reuse"
+        );
+        assert!(
+            Arc::ptr_eq(out.column(0), batch.column(0)),
+            "expected BatchTransform::PassThrough column reuse without UTF-8 expansion"
+        );
+
+        // Empty dictionary set or only an unrelated field ID: transformer casts to Utf8.
+        for ids in [BTreeSet::new(), BTreeSet::from([3])] {
+            let mut transformer = filter_transformer(&schema, &[2], &Arc::new(ids)).unwrap();
+            let out = transformer.process_record_batch(batch.clone()).unwrap();
+            assert_eq!(out.schema().field(0).data_type(), &DataType::Utf8);
+        }
     }
 }
