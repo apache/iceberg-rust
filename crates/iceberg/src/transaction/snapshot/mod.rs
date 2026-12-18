@@ -43,9 +43,9 @@ use crate::error::{Result, invalid_data};
 use crate::spec::{
     DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
     ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
-    Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
-    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, set_iceberg_version,
-    update_snapshot_summaries,
+    Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotRef, SnapshotReference,
+    SnapshotRetention, SnapshotSummaryCollector, Struct, StructType, Summary, TableMetadata,
+    TableProperties, set_iceberg_version, update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -59,6 +59,66 @@ pub(crate) fn generate_snapshot_id(table: &Table) -> i64 {
         if table.metadata().snapshot_by_id(snapshot_id).is_none() {
             return snapshot_id;
         }
+    }
+}
+
+/// The ref a snapshot is committed to: the head of a branch, `main` unless one is
+/// named, or no ref when the snapshot is only staged, as Java's
+/// `SnapshotProducer.targetBranch` and `stageOnly`.
+#[derive(Clone, Default)]
+pub(crate) struct SnapshotTarget {
+    /// The branch the action names; `main` when `None`.
+    pub(crate) branch: Option<String>,
+    pub(crate) stage_only: bool,
+}
+
+impl SnapshotTarget {
+    fn branch(&self) -> &str {
+        self.branch.as_deref().unwrap_or(MAIN_BRANCH)
+    }
+
+    /// The snapshot a new one is built on. A branch that does not exist yet starts
+    /// from the table's current snapshot, as Java's `SnapshotUtil.latestSnapshot`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the named branch is a tag.
+    pub(crate) fn parent<'a>(
+        &self,
+        metadata: &'a TableMetadata,
+    ) -> Result<Option<&'a SnapshotRef>> {
+        let Some(branch) = &self.branch else {
+            return Ok(metadata.current_snapshot());
+        };
+        match metadata.refs.get(branch) {
+            Some(reference) if !reference.is_branch() => Err(invalid_data!(
+                "{branch} is a tag, not a branch. Tags cannot be targets for producing snapshots"
+            )),
+            Some(reference) => Ok(metadata.snapshot_by_id(reference.snapshot_id)),
+            None => Ok(metadata.current_snapshot()),
+        }
+    }
+
+    /// The branch's snapshot id, which the commit requires to be unchanged: `None`
+    /// for a branch that does not exist yet.
+    fn head_snapshot_id(&self, metadata: &TableMetadata) -> Option<i64> {
+        match &self.branch {
+            None => metadata.current_snapshot_id(),
+            Some(branch) => metadata
+                .refs
+                .get(branch)
+                .map(|reference| reference.snapshot_id),
+        }
+    }
+
+    /// The summary whose totals the new snapshot carries on: the branch head's, and
+    /// none for a branch that does not exist yet, as Java's `SnapshotProducer.summary`.
+    fn previous_summary<'a>(&self, metadata: &'a TableMetadata) -> Option<&'a Summary> {
+        let head = match &self.branch {
+            None => metadata.current_snapshot(),
+            Some(branch) => metadata.snapshot_for_ref(branch),
+        };
+        head.map(|snapshot| snapshot.summary())
     }
 }
 
@@ -161,13 +221,17 @@ pub(crate) fn validate_partition_value(
     Ok(())
 }
 
-/// Returns the current snapshot's manifests that a new snapshot carries forward.
+/// Returns the manifests that a new snapshot on `target` carries forward: those of
+/// the snapshot it is built on.
 ///
 /// Delete-only manifests are kept too: they record which files were removed and
 /// must persist across snapshots until `expire_snapshots` cleans them up.
 /// Dropping them lets the removed files reappear as live data (see #2148).
-pub(crate) async fn current_manifests(table: &Table) -> Result<Vec<ManifestFile>> {
-    let Some(snapshot) = table.metadata().current_snapshot() else {
+pub(crate) async fn current_manifests(
+    table: &Table,
+    target: &SnapshotTarget,
+) -> Result<Vec<ManifestFile>> {
+    let Some(snapshot) = target.parent(table.metadata())? else {
         return Ok(vec![]);
     };
 
@@ -303,13 +367,18 @@ pub(crate) async fn write_added_manifest<'a>(
     writer.write_manifest_file().await
 }
 
-/// Fails if any of `data_files` is already live in the table's current snapshot.
+/// Fails if any of `data_files` is already live in the snapshot that a new
+/// snapshot on `target` is built on.
 ///
 /// Must run against each attempt's base, since a concurrent commit may have
 /// added one of these files. Manifest reads go through the table's object
 /// cache, so manifests unchanged by a rebase are not re-read.
-pub(crate) async fn validate_files_not_live(table: &Table, data_files: &[DataFile]) -> Result<()> {
-    let Some(current_snapshot) = table.metadata().current_snapshot() else {
+pub(crate) async fn validate_files_not_live(
+    table: &Table,
+    target: &SnapshotTarget,
+    data_files: &[DataFile],
+) -> Result<()> {
+    let Some(current_snapshot) = target.parent(table.metadata())? else {
         return Ok(());
     };
 
@@ -370,7 +439,6 @@ fn build_summary(
     added_files: &[DataFile],
     removed_files: &[DataFile],
     removed_delete_files: &[DataFile],
-    truncate_full_table: bool,
 ) -> Result<Summary> {
     let metadata = table.metadata();
     let mut collector = SnapshotSummaryCollector::default();
@@ -432,17 +500,10 @@ fn build_summary(
 
     properties.extend(collector.build());
 
-    let mut summary = update_snapshot_summaries(
-        Summary {
-            operation,
-            additional_properties: properties,
-        },
-        metadata.current_snapshot().map(|s| s.summary()),
-        truncate_full_table,
-    )?;
-    // Recorded last so it also overrides a user-supplied `iceberg-version`.
-    set_iceberg_version(&mut summary.additional_properties);
-    Ok(summary)
+    Ok(Summary {
+        operation,
+        additional_properties: properties,
+    })
 }
 
 /// Everything one attempt needs to turn a resulting manifest set into a snapshot.
@@ -464,6 +525,7 @@ pub(crate) struct SnapshotCommitInput<'a> {
     pub manifests: Vec<ManifestFile>,
     /// Whether the summary resets table totals (a full-table overwrite).
     pub truncate_full_table: bool,
+    pub target: &'a SnapshotTarget,
 }
 
 /// Writes the attempt's manifest list, assembles the snapshot, and returns the
@@ -482,6 +544,7 @@ pub(crate) async fn write_snapshot_commit(
         removed_delete_files,
         manifests,
         truncate_full_table,
+        target,
     } = input;
 
     let deleted_count = |content: ManifestContentType| {
@@ -504,22 +567,32 @@ pub(crate) async fn write_snapshot_commit(
     );
 
     let metadata = table.metadata();
-    let parent_snapshot_id = metadata.current_snapshot_id();
+    let parent_snapshot_id = target
+        .parent(metadata)?
+        .map(|snapshot| snapshot.snapshot_id());
     let next_seq_num = metadata.next_sequence_number();
     let first_row_id = metadata.next_row_id();
 
-    let summary = build_summary(
+    let mut summary = build_summary(
         table,
         operation,
         properties,
         added_files,
         removed_files,
         removed_delete_files,
-        truncate_full_table,
     )
+    .and_then(|summary| {
+        update_snapshot_summaries(
+            summary,
+            target.previous_summary(metadata),
+            truncate_full_table,
+        )
+    })
     .map_err(|err| {
         Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.").with_source(err)
     })?;
+    // Recorded last so it also overrides a user-supplied `iceberg-version`.
+    set_iceberg_version(&mut summary.additional_properties);
 
     let raw_output = table.file_io().new_output(manifest_list_path.clone())?;
     let (writer, encrypted_output) = match table.encryption_manager() {
@@ -592,29 +665,29 @@ pub(crate) async fn write_snapshot_commit(
         })
         .unwrap_or_default();
 
-    // `SetSnapshotRef` replaces the whole reference, so keep the retention of `main`, as Java does.
-    let main_retention = match metadata.refs.get(MAIN_BRANCH) {
-        Some(main) if main.is_branch() => main.retention.clone(),
-        _ => SnapshotRetention::branch(None, None, None),
-    };
-
-    updates.extend([
-        TableUpdate::AddSnapshot { snapshot },
-        TableUpdate::SetSnapshotRef {
-            ref_name: MAIN_BRANCH.to_string(),
-            reference: SnapshotReference::new(snapshot_id, main_retention),
-        },
-    ]);
-
-    let requirements = vec![
-        TableRequirement::UuidMatch {
-            uuid: metadata.uuid(),
-        },
-        TableRequirement::RefSnapshotIdMatch {
-            r#ref: MAIN_BRANCH.to_string(),
-            snapshot_id: parent_snapshot_id,
-        },
-    ];
+    updates.push(TableUpdate::AddSnapshot { snapshot });
+    let mut requirements = vec![TableRequirement::UuidMatch {
+        uuid: metadata.uuid(),
+    }];
+    // A staged snapshot sets no ref, so it requires none, as in Java's
+    // `UpdateRequirements`. A snapshot committed meanwhile makes `add_snapshot`
+    // refuse it as stale, which is a retryable conflict.
+    if !target.stage_only {
+        let branch = target.branch();
+        // `SetSnapshotRef` replaces the whole reference, so keep the branch's retention, as Java does.
+        let retention = match metadata.refs.get(branch) {
+            Some(head) if head.is_branch() => head.retention.clone(),
+            _ => SnapshotRetention::branch(None, None, None),
+        };
+        updates.push(TableUpdate::SetSnapshotRef {
+            ref_name: branch.to_string(),
+            reference: SnapshotReference::new(snapshot_id, retention),
+        });
+        requirements.push(TableRequirement::RefSnapshotIdMatch {
+            r#ref: branch.to_string(),
+            snapshot_id: target.head_snapshot_id(metadata),
+        });
+    }
 
     Ok(ActionCommit::new(updates, requirements))
 }
@@ -670,21 +743,27 @@ mod tests {
         // No current snapshot: nothing is live, so nothing is a duplicate.
         let table = make_v2_minimal_table();
         let files = vec![data_file(&table, "test/dup.parquet", 1)];
-        validate_files_not_live(&table, &files).await.unwrap();
+        validate_files_not_live(&table, &SnapshotTarget::default(), &files)
+            .await
+            .unwrap();
 
         // A concurrent writer commits the same file; validating against that
         // base must detect it.
         let rebased = append_to(&table, files.clone()).await;
-        let err = validate_files_not_live(&rebased, &files)
+        let err = validate_files_not_live(&rebased, &SnapshotTarget::default(), &files)
             .await
             .expect_err("file committed concurrently must be detected");
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.message().contains("test/dup.parquet"));
 
         // A different file is not flagged.
-        validate_files_not_live(&rebased, &[data_file(&table, "test/other.parquet", 1)])
-            .await
-            .unwrap();
+        validate_files_not_live(&rebased, &SnapshotTarget::default(), &[data_file(
+            &table,
+            "test/other.parquet",
+            1,
+        )])
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -716,7 +795,6 @@ mod tests {
             &[],
             &[deleted],
             &[],
-            false,
         )
         .unwrap();
         let properties = &summary.additional_properties;
@@ -776,7 +854,6 @@ mod tests {
             &[],
             &[deleted],
             &[],
-            false,
         )
         .unwrap();
 
@@ -851,7 +928,6 @@ mod tests {
             &[],
             &[deleted],
             &[],
-            false,
         )
         .unwrap();
 
@@ -880,6 +956,7 @@ mod tests {
             removed_delete_files: &[],
             manifests: vec![],
             truncate_full_table: false,
+            target: &SnapshotTarget::default(),
         })
         .await
         .unwrap();

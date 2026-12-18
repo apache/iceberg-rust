@@ -25,7 +25,7 @@ use crate::spec::{DataContentType, DataFile};
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
 use crate::transaction::snapshot::simple::{AppendIntent, SimpleSnapshotProducer};
-use crate::transaction::snapshot::validate_files_not_live;
+use crate::transaction::snapshot::{SnapshotTarget, validate_files_not_live};
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind};
 
@@ -40,6 +40,7 @@ pub struct FastAppendAction {
     added_data_files: Vec<DataFile>,
     /// Paths already in `added_data_files`.
     added_paths: HashSet<String>,
+    target: SnapshotTarget,
 }
 
 impl FastAppendAction {
@@ -50,6 +51,7 @@ impl FastAppendAction {
             snapshot_properties: HashMap::default(),
             added_data_files: vec![],
             added_paths: HashSet::new(),
+            target: SnapshotTarget::default(),
         }
     }
 
@@ -82,6 +84,21 @@ impl FastAppendAction {
     /// Set snapshot summary properties.
     pub fn set_snapshot_properties(mut self, snapshot_properties: HashMap<String, String>) -> Self {
         self.snapshot_properties = snapshot_properties;
+        self
+    }
+
+    /// Commits the snapshot to the head of `branch` instead of `main`.
+    ///
+    /// A branch that does not exist yet is created off the table's current
+    /// snapshot. The commit fails if `branch` is a tag.
+    pub fn to_branch(mut self, branch: impl Into<String>) -> Self {
+        self.target.branch = Some(branch.into());
+        self
+    }
+
+    /// Adds the snapshot to the table without setting a branch to it.
+    pub fn stage_only(mut self) -> Self {
+        self.target.stage_only = true;
         self
     }
 
@@ -120,6 +137,7 @@ impl TransactionAction for FastAppendAction {
             commit_uuid: self.commit_uuid,
             snapshot_properties: self.snapshot_properties.clone(),
             data_files: self.added_data_files.clone(),
+            target: self.target.clone(),
         })
     }
 
@@ -130,7 +148,7 @@ impl TransactionAction for FastAppendAction {
     ) -> Result<ActionCommit> {
         self.validate()?;
         if self.check_duplicate {
-            validate_files_not_live(table, &self.added_data_files).await?;
+            validate_files_not_live(table, &self.target, &self.added_data_files).await?;
         }
         state.apply(table).await
     }
@@ -159,15 +177,19 @@ mod tests {
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, MAIN_BRANCH,
         ManifestEntry, ManifestListWriter, ManifestStatus, ManifestWriterBuilder, SnapshotRef,
-        Struct, TableMetadata, TableProperties,
+        SnapshotReference, SnapshotRetention, Struct, TableMetadata, TableProperties,
     };
     use crate::table::Table;
-    use crate::test_utils::{commit_with_fresh_state, make_encrypted_table, test_runtime};
+    use crate::test_utils::{
+        append_to, commit_with_fresh_state, data_file, make_encrypted_table, test_runtime,
+    };
     use crate::transaction::tests::{
         make_v1_table, make_v2_minimal_table, make_v3_minimal_table, with_bucket_partition_spec,
         with_retry_properties,
     };
-    use crate::transaction::{ApplyTransactionAction, FastAppendAction, Transaction};
+    use crate::transaction::{
+        ApplyTransactionAction, FastAppendAction, Transaction, TransactionAction,
+    };
     use crate::{ErrorKind, TableCommit, TableIdent, TableRequirement, TableUpdate};
 
     fn render_template(template: &str, ctx: Value) -> String {
@@ -1315,5 +1337,305 @@ mod tests {
         assert_eq!(summary.get("total-records").unwrap(), "2");
 
         (s1_snapshot, s2_snapshot)
+    }
+
+    fn with_ref(table: &Table, name: &str, reference: SnapshotReference) -> Table {
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_ref(name, reference)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap()
+    }
+
+    fn branch(snapshot_id: i64) -> SnapshotReference {
+        SnapshotReference::new(snapshot_id, SnapshotRetention::branch(None, None, None))
+    }
+
+    /// A table whose `main` is at the second of two appends and whose branch
+    /// `audit` is at the first.
+    async fn table_with_audit_branch() -> Table {
+        let table = make_v2_minimal_table();
+        let table = append_to(&table, vec![data_file(&table, "test/a.parquet", 1)]).await;
+        let first = table.metadata().current_snapshot_id().unwrap();
+        let table = with_ref(&table, "audit", branch(first));
+        append_to(&table, vec![data_file(&table, "test/b.parquet", 1)]).await
+    }
+
+    fn append_of(table: &Table, path: &str) -> FastAppendAction {
+        FastAppendAction::new().add_data_files(vec![data_file(table, path, 1)])
+    }
+
+    /// Commits `action` to `table` once, returning its requirements and the
+    /// table with its updates applied.
+    async fn commit_to(action: FastAppendAction, table: &Table) -> (Vec<TableRequirement>, Table) {
+        let mut commit = commit_with_fresh_state(action, table).await.unwrap();
+        let requirements = commit.take_requirements();
+        let table =
+            Transaction::update_table_metadata(table.clone(), &commit.take_updates()).unwrap();
+        (requirements, table)
+    }
+
+    async fn live_data_files(table: &Table, snapshot: &SnapshotRef) -> Vec<String> {
+        let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        let mut paths = vec![];
+        for manifest in manifest_list.entries() {
+            let manifest = table.manifest_reader().read(manifest).await.unwrap();
+            let entries = manifest.entries().iter().filter(|entry| entry.is_alive());
+            paths.extend(entries.map(|entry| entry.file_path().to_string()));
+        }
+        paths.sort();
+        paths
+    }
+
+    fn branch_requirement(
+        table: &Table,
+        branch: &str,
+        snapshot_id: Option<i64>,
+    ) -> Vec<TableRequirement> {
+        vec![
+            TableRequirement::UuidMatch {
+                uuid: table.metadata().uuid(),
+            },
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: branch.to_string(),
+                snapshot_id,
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_to_branch_builds_on_its_head() {
+        let table = table_with_audit_branch().await;
+        let audit_head = table
+            .metadata()
+            .snapshot_for_ref("audit")
+            .unwrap()
+            .snapshot_id();
+        let main_head = table.metadata().current_snapshot_id();
+
+        let (requirements, table) = commit_to(
+            append_of(&table, "test/c.parquet").to_branch("audit"),
+            &table,
+        )
+        .await;
+
+        let head = table.metadata().snapshot_for_ref("audit").unwrap();
+        assert_eq!(
+            (
+                requirements,
+                head.parent_snapshot_id(),
+                head.summary().additional_properties["total-data-files"].as_str(),
+                live_data_files(&table, head).await,
+                table.metadata().current_snapshot_id(),
+            ),
+            (
+                branch_requirement(&table, "audit", Some(audit_head)),
+                Some(audit_head),
+                "2",
+                vec!["test/a.parquet".to_string(), "test/c.parquet".to_string()],
+                main_head,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_to_new_branch_starts_from_current_snapshot() {
+        let table = make_v2_minimal_table();
+        let table = append_to(&table, vec![data_file(&table, "test/a.parquet", 1)]).await;
+        let current = table.metadata().current_snapshot_id();
+
+        let (requirements, table) = commit_to(
+            append_of(&table, "test/b.parquet").to_branch("audit"),
+            &table,
+        )
+        .await;
+
+        // The totals of a new branch start at zero, as in Java's `SnapshotProducer.summary`.
+        let head = table.metadata().snapshot_for_ref("audit").unwrap();
+        assert_eq!(
+            (
+                requirements,
+                head.parent_snapshot_id(),
+                head.summary().additional_properties["total-data-files"].as_str(),
+                live_data_files(&table, head).await,
+                table.metadata().current_snapshot_id(),
+            ),
+            (
+                branch_requirement(&table, "audit", None),
+                current,
+                "1",
+                vec!["test/a.parquet".to_string(), "test/b.parquet".to_string()],
+                current,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_to_tag_is_refused() {
+        let table = make_v2_minimal_table();
+        let table = append_to(&table, vec![data_file(&table, "test/a.parquet", 1)]).await;
+        let current = table.metadata().current_snapshot_id().unwrap();
+        let table = with_ref(
+            &table,
+            "v1",
+            SnapshotReference::new(current, SnapshotRetention::Tag {
+                max_ref_age_ms: None,
+            }),
+        );
+
+        let Err(err) =
+            commit_with_fresh_state(append_of(&table, "test/b.parquet").to_branch("v1"), &table)
+                .await
+        else {
+            panic!("a tag is no target of a snapshot");
+        };
+
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::DataInvalid,
+                "v1 is a tag, not a branch. Tags cannot be targets for producing snapshots"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_stage_only_adds_snapshot_without_setting_a_ref() {
+        let table = make_v2_minimal_table();
+        let table = append_to(&table, vec![data_file(&table, "test/a.parquet", 1)]).await;
+        let current = table.metadata().current_snapshot_id();
+
+        let mut commit =
+            commit_with_fresh_state(append_of(&table, "test/b.parquet").stage_only(), &table)
+                .await
+                .unwrap();
+        let updates = commit.take_updates();
+        let [TableUpdate::AddSnapshot { snapshot }] = updates.as_slice() else {
+            panic!("a staged append adds its snapshot alone: {updates:?}");
+        };
+        let staged = SnapshotRef::new(snapshot.clone());
+        let table = Transaction::update_table_metadata(table, &updates).unwrap();
+
+        let mut refs: Vec<_> = table.metadata().refs.keys().cloned().collect();
+        refs.sort();
+        assert_eq!(
+            (
+                commit.take_requirements(),
+                staged.parent_snapshot_id(),
+                live_data_files(&table, &staged).await,
+                table.metadata().current_snapshot_id(),
+                refs,
+            ),
+            (
+                vec![TableRequirement::UuidMatch {
+                    uuid: table.metadata().uuid(),
+                }],
+                current,
+                vec!["test/a.parquet".to_string(), "test/b.parquet".to_string()],
+                current,
+                vec![MAIN_BRANCH.to_string()],
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_stage_only_retries_when_another_snapshot_is_committed() {
+        let table = make_v2_minimal_table();
+        let table = append_to(&table, vec![data_file(&table, "test/a.parquet", 1)]).await;
+        let action = append_of(&table, "test/c.parquet").stage_only();
+        let mut state = action.new_state();
+        let mut first = action.commit(&mut state, &table).await.unwrap();
+        let (_, moved) = commit_to(append_of(&table, "test/b.parquet"), &table).await;
+
+        let Err(conflict) =
+            Transaction::update_table_metadata(moved.clone(), &first.take_updates())
+        else {
+            panic!("a staged snapshot built on a stale base must be refused");
+        };
+        let mut second = action.commit(&mut state, &moved).await.unwrap();
+        let updates = second.take_updates();
+        let [TableUpdate::AddSnapshot { snapshot }] = updates.as_slice() else {
+            panic!("a staged append adds its snapshot alone: {updates:?}");
+        };
+        let staged = SnapshotRef::new(snapshot.clone());
+        let table = Transaction::update_table_metadata(moved.clone(), &updates).unwrap();
+
+        assert_eq!(
+            (
+                (conflict.kind(), conflict.retryable()),
+                staged.parent_snapshot_id(),
+                staged.sequence_number(),
+                live_data_files(&table, &staged).await,
+                table.metadata().current_snapshot_id(),
+            ),
+            (
+                (ErrorKind::CatalogCommitConflicts, true),
+                moved.metadata().current_snapshot_id(),
+                moved.metadata().last_sequence_number() + 1,
+                vec![
+                    "test/a.parquet".to_string(),
+                    "test/b.parquet".to_string(),
+                    "test/c.parquet".to_string(),
+                ],
+                moved.metadata().current_snapshot_id(),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_to_branch_retry_rebases_onto_its_new_head() {
+        let table = table_with_audit_branch().await;
+        let action = append_of(&table, "test/c.parquet").to_branch("audit");
+        let mut state = action.new_state();
+        let mut first = action.commit(&mut state, &table).await.unwrap();
+        let (_, moved) = commit_to(
+            append_of(&table, "test/d.parquet").to_branch("audit"),
+            &table,
+        )
+        .await;
+        let new_head = moved
+            .metadata()
+            .snapshot_for_ref("audit")
+            .unwrap()
+            .snapshot_id();
+
+        let conflict = first
+            .take_requirements()
+            .iter()
+            .find_map(|requirement| requirement.check(Some(moved.metadata())).err())
+            .unwrap();
+        let mut second = action.commit(&mut state, &moved).await.unwrap();
+        let requirements = second.take_requirements();
+        let table = Transaction::update_table_metadata(moved, &second.take_updates()).unwrap();
+
+        let head = table.metadata().snapshot_for_ref("audit").unwrap();
+        assert_eq!(
+            (
+                (conflict.kind(), conflict.retryable()),
+                requirements,
+                head.parent_snapshot_id(),
+                live_data_files(&table, head).await,
+            ),
+            (
+                (ErrorKind::CatalogCommitConflicts, true),
+                branch_requirement(&table, "audit", Some(new_head)),
+                Some(new_head),
+                vec![
+                    "test/a.parquet".to_string(),
+                    "test/c.parquet".to_string(),
+                    "test/d.parquet".to_string(),
+                ],
+            )
+        );
     }
 }

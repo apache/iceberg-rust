@@ -22,8 +22,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
 use super::{
-    AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
-    manifest_list_path, validate_partition_value, write_added_manifest, write_snapshot_commit,
+    AddedManifests, AttemptContext, SnapshotCommitInput, SnapshotTarget, current_manifests,
+    generate_snapshot_id, manifest_list_path, validate_partition_value, write_added_manifest,
+    write_snapshot_commit,
 };
 use crate::error::{Result, invalid_data};
 use crate::spec::{DataFile, ManifestContentType, ManifestFile, Operation, PartitionSpecRef};
@@ -40,6 +41,7 @@ pub(crate) struct AppendIntent {
     pub snapshot_properties: HashMap<String, String>,
     /// Data files to add. The action validates them before each attempt.
     pub data_files: Vec<DataFile>,
+    pub target: SnapshotTarget,
 }
 
 /// Retry-persistent state for an append-shaped action: added data files go
@@ -96,7 +98,7 @@ impl SimpleSnapshotProducer {
     pub(crate) async fn apply(&mut self, table: &Table) -> Result<ActionCommit> {
         let snapshot_id = self.snapshot_id(table);
 
-        let mut manifests = current_manifests(table).await?;
+        let mut manifests = current_manifests(table, &self.intent.target).await?;
         if !self.intent.data_files.is_empty() {
             let mut ctx = AttemptContext {
                 table,
@@ -123,6 +125,7 @@ impl SimpleSnapshotProducer {
             removed_delete_files: &[],
             manifests,
             truncate_full_table: false,
+            target: &self.intent.target,
         })
         .await
     }
@@ -233,7 +236,7 @@ mod tests {
 
     use uuid::Uuid;
 
-    use super::{AppendIntent, SimpleSnapshotProducer};
+    use super::{AppendIntent, SimpleSnapshotProducer, SnapshotTarget};
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
         NestedField, PrimitiveType, SnapshotRef, Struct, Type, UnboundPartitionSpec,
@@ -269,6 +272,7 @@ mod tests {
             commit_uuid,
             snapshot_properties: HashMap::new(),
             data_files,
+            target: SnapshotTarget::default(),
         })
     }
 
