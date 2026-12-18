@@ -142,6 +142,7 @@ pub struct CowRewriteBuilder<'a> {
     snapshot_id: Option<i64>,
     batch_size: Option<usize>,
     case_sensitive: bool,
+    ignore_delete_file_sizes: bool,
     rewriter: Option<Arc<dyn CowBatchRewriter>>,
 }
 
@@ -154,6 +155,7 @@ impl<'a> CowRewriteBuilder<'a> {
             snapshot_id: None,
             batch_size: None,
             case_sensitive: true,
+            ignore_delete_file_sizes: false,
             rewriter: None,
         }
     }
@@ -179,6 +181,19 @@ impl<'a> CowRewriteBuilder<'a> {
     /// Sets the case sensitivity used to bind the planning predicate.
     pub fn with_case_sensitive(mut self, case_sensitive: bool) -> Self {
         self.case_sensitive = case_sensitive;
+        self
+    }
+
+    /// Sets whether the file size recorded for a delete file in its manifest entry is ignored.
+    /// Defaults to `false`.
+    ///
+    /// Enable this for tables whose recorded delete file sizes can't be trusted, such as
+    /// tables with position delete files rewritten by `rewrite_table_path` before Iceberg
+    /// Java 1.12.0 (<https://github.com/apache/iceberg/issues/12554>). The Parquet
+    /// delete-file loader then resolves the size with one extra metadata request per delete
+    /// file.
+    pub fn with_ignore_delete_file_sizes(mut self, ignore_delete_file_sizes: bool) -> Self {
+        self.ignore_delete_file_sizes = ignore_delete_file_sizes;
         self
     }
 
@@ -213,6 +228,7 @@ impl<'a> CowRewriteBuilder<'a> {
             Some(self.predicate),
             self.snapshot_id,
             self.case_sensitive,
+            self.ignore_delete_file_sizes,
         )
         .await?;
 
@@ -479,8 +495,10 @@ impl DebugPartitionGuard {
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
     use arrow_array::{Array, ArrayRef, BooleanArray, Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
@@ -978,6 +996,55 @@ mod tests {
         assert_eq!(result.removed_data_files.len(), 1);
         assert!(result.added_data_files.is_empty());
         assert!(result.unchanged_data_files.is_empty());
+
+        Ok(())
+    }
+
+    /// Drops every row after collecting the values of column `x`.
+    #[derive(Default)]
+    struct CollectX(Mutex<Vec<i64>>);
+
+    impl CowBatchRewriter for CollectX {
+        fn rewrite_batch(&self, batch: RecordBatch) -> Result<CowBatchRewrite> {
+            let x = batch
+                .column_by_name("x")
+                .ok_or_else(|| Error::new(ErrorKind::DataInvalid, "missing x column"))?
+                .as_primitive::<Int64Type>();
+            self.0.lock().unwrap().extend(x.values());
+
+            Ok(CowBatchRewrite {
+                output: None,
+                changed: true,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cow_rewrite_reads_delete_file_with_wrong_recorded_size_only_when_ignoring_sizes()
+    -> Result<()> {
+        let mut fixture = TableTestFixture::new();
+        fixture
+            .setup_multi_row_group_manifest_with_delete_size_offset(&[150, 299], -8)
+            .await;
+
+        let rewriter = Arc::new(CollectX::default());
+        let err = CowRewriteBuilder::new(&fixture.table)
+            .with_rewriter(rewriter.clone())
+            .rewrite()
+            .await
+            .expect_err("the wrong recorded size should fail the delete file read");
+        assert_eq!(err.message(), "Failed to load Parquet metadata");
+
+        CowRewriteBuilder::new(&fixture.table)
+            .with_ignore_delete_file_sizes(true)
+            .with_rewriter(rewriter.clone())
+            .rewrite()
+            .await?;
+
+        assert_eq!(
+            *rewriter.0.lock().unwrap(),
+            (1000..1150).chain(1151..1299).collect::<Vec<i64>>()
+        );
 
         Ok(())
     }

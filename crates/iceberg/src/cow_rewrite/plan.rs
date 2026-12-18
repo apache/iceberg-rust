@@ -55,11 +55,13 @@ pub(crate) async fn plan_cow_rewrite_files(
     predicate: Option<crate::expr::Predicate>,
     snapshot_id: Option<i64>,
     case_sensitive: bool,
+    ignore_delete_file_sizes: bool,
 ) -> crate::Result<Vec<CowRewriteFile>> {
     let mut scan_builder = table
         .scan()
         .select_all()
-        .with_case_sensitive(case_sensitive);
+        .with_case_sensitive(case_sensitive)
+        .with_ignore_delete_file_sizes(ignore_delete_file_sizes);
 
     if let Some(predicate) = predicate {
         scan_builder = scan_builder.with_filter(predicate);
@@ -90,9 +92,14 @@ mod tests {
         let mut fixture = TableTestFixture::new();
         fixture.setup_manifest_files().await;
 
-        let mut files =
-            super::plan_cow_rewrite_files(&fixture.table, Some(Predicate::AlwaysTrue), None, true)
-                .await?;
+        let mut files = super::plan_cow_rewrite_files(
+            &fixture.table,
+            Some(Predicate::AlwaysTrue),
+            None,
+            true,
+            false,
+        )
+        .await?;
 
         assert_eq!(files.len(), 2);
 
