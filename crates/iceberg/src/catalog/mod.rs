@@ -17,6 +17,7 @@
 
 //! Catalog API for Apache Iceberg
 
+mod labels;
 pub mod memory;
 mod metadata_location;
 mod session;
@@ -32,6 +33,7 @@ use std::sync::Arc;
 
 use _serde::{deserialize_snapshot, serialize_snapshot};
 use async_trait::async_trait;
+pub use labels::*;
 pub use memory::MemoryCatalog;
 pub use metadata_location::*;
 #[cfg(test)]
@@ -48,10 +50,10 @@ use crate::runtime::Runtime;
 use crate::spec::{
     EncryptedKey, FormatVersion, PartitionStatisticsFile, Schema, SchemaId, Snapshot,
     SnapshotReference, SortOrder, StatisticsFile, TableMetadata, TableMetadataBuilder,
-    UnboundPartitionSpec, ViewFormatVersion, ViewRepresentations, ViewVersion,
+    TableMetadataRef, UnboundPartitionSpec, ViewFormatVersion, ViewRepresentations, ViewVersion,
 };
 use crate::table::Table;
-use crate::{Error, ErrorKind, Result};
+use crate::{CommitErrorKind, Error, ErrorKind, Result};
 
 /// The catalog API for Iceberg Rust.
 #[async_trait]
@@ -99,9 +101,17 @@ pub trait Catalog: Debug + Sync + Send {
     ) -> Result<Table>;
 
     /// Load table from the catalog.
+    ///
+    /// Returns an error of kind [`ErrorKind::TableNotFound`] if the namespace
+    /// exists but the table doesn't. A catalog may report a missing namespace
+    /// as either `TableNotFound` or [`ErrorKind::NamespaceNotFound`].
     async fn load_table(&self, table: &TableIdent) -> Result<Table>;
 
-    /// Drop a table from the catalog, or returns error if it doesn't exist.
+    /// Drop a table from the catalog.
+    ///
+    /// Returns an error of kind [`ErrorKind::TableNotFound`] if the namespace
+    /// exists but the table doesn't. A catalog may report a missing namespace
+    /// as either `TableNotFound` or [`ErrorKind::NamespaceNotFound`].
     async fn drop_table(&self, table: &TableIdent) -> Result<()>;
 
     /// Drop a table from the catalog and delete the underlying table data.
@@ -121,8 +131,22 @@ pub trait Catalog: Debug + Sync + Send {
     /// Register an existing table to the catalog.
     async fn register_table(&self, table: &TableIdent, metadata_location: String) -> Result<Table>;
 
-    /// Update a table to the catalog.
-    async fn update_table(&self, commit: TableCommit) -> Result<Table>;
+    /// Unregister a table without deleting its data or metadata files.
+    ///
+    /// The returned table contains the last committed metadata and its location,
+    /// which can be passed to [`Catalog::register_table`] to register it again.
+    async fn unregister_table(&self, table: &TableIdent) -> Result<Table>;
+
+    /// Update a table to the catalog, returning its metadata after the commit.
+    ///
+    /// # Errors
+    ///
+    /// Return [`CommitErrorKind::Conflict`] only when the commit was
+    /// definitely not applied, and [`CommitErrorKind::StateUnknown`] when it
+    /// may have been applied. An error of any other kind does not say whether
+    /// the commit was applied. Mark an error retryable only when the commit
+    /// was definitely not applied.
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult>;
 }
 
 /// Common interface for all catalog builders.
@@ -205,6 +229,14 @@ impl NamespaceIdent {
     /// Create a new namespace identifier with only one level.
     pub fn new(name: String) -> Self {
         Self(vec![name])
+    }
+
+    /// Create the namespace identifier with no levels.
+    ///
+    /// A view version has it as default namespace when the view was created without a
+    /// current namespace. [`Self::from_vec`] refuses an empty vector.
+    pub fn empty() -> Self {
+        Self(Vec::new())
     }
 
     /// Create a multi-level namespace identifier from vector.
@@ -429,9 +461,47 @@ impl TableCommit {
             .try_with_new_metadata(&new_metadata)?
             .to_string();
 
-        Ok(table
-            .with_metadata(Arc::new(new_metadata))
-            .with_metadata_location(new_metadata_location))
+        table
+            .into_builder()
+            .metadata(new_metadata)
+            .metadata_location(new_metadata_location)
+            .build()
+    }
+}
+
+/// The result of [`Catalog::update_table`]: the table's metadata after the
+/// commit.
+#[derive(Debug, TypedBuilder)]
+pub struct UpdateTableResult {
+    #[builder(setter(into))]
+    metadata_location: String,
+    #[builder(setter(into))]
+    metadata: TableMetadataRef,
+}
+
+impl UpdateTableResult {
+    /// The metadata of `table`, which must have a metadata location.
+    #[cfg(test)]
+    pub(crate) fn from_table(table: &Table) -> Result<Self> {
+        Ok(Self {
+            metadata_location: table.metadata_location_result()?.to_string(),
+            metadata: table.metadata_ref(),
+        })
+    }
+
+    /// Returns the location of the new metadata file.
+    pub fn metadata_location(&self) -> &str {
+        &self.metadata_location
+    }
+
+    /// Returns the new metadata.
+    pub fn metadata(&self) -> &TableMetadata {
+        &self.metadata
+    }
+
+    /// Returns a shared reference to the new metadata.
+    pub fn metadata_ref(&self) -> TableMetadataRef {
+        self.metadata.clone()
     }
 }
 
@@ -524,7 +594,7 @@ pub enum TableUpdate {
     #[serde(rename_all = "kebab-case")]
     SetCurrentSchema {
         /// Schema ID to set as current, or -1 to set last added schema
-        schema_id: i32,
+        schema_id: SchemaId,
     },
     /// Add a new partition spec to the table
     AddSpec {
@@ -629,7 +699,7 @@ pub enum TableUpdate {
     #[serde(rename_all = "kebab-case")]
     RemoveSchemas {
         /// Schema IDs to remove.
-        schema_ids: Vec<i32>,
+        schema_ids: Vec<SchemaId>,
     },
     /// Add an encryption key
     #[serde(rename_all = "kebab-case")]
@@ -707,7 +777,7 @@ impl TableRequirement {
             match self {
                 TableRequirement::NotExist => {
                     return Err(Error::new(
-                        ErrorKind::CatalogCommitConflicts,
+                        ErrorKind::Commit(CommitErrorKind::Conflict),
                         format!(
                             "Requirement failed: Table with id {} already exists",
                             metadata.uuid()
@@ -718,7 +788,7 @@ impl TableRequirement {
                 TableRequirement::UuidMatch { uuid } => {
                     if &metadata.uuid() != uuid {
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             "Requirement failed: Table UUID does not match",
                         )
                         .with_context("expected", *uuid)
@@ -730,7 +800,7 @@ impl TableRequirement {
                     // ToDo: Harmonize the types of current_schema_id
                     if metadata.current_schema_id != *current_schema_id {
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             "Requirement failed: Current schema id does not match",
                         )
                         .with_context("expected", current_schema_id.to_string())
@@ -743,7 +813,7 @@ impl TableRequirement {
                 } => {
                     if metadata.default_sort_order().order_id != *default_sort_order_id {
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             "Requirement failed: Default sort order id does not match",
                         )
                         .with_context("expected", default_sort_order_id.to_string())
@@ -756,14 +826,14 @@ impl TableRequirement {
                     if let Some(snapshot_id) = snapshot_id {
                         let snapshot_ref = snapshot_ref.ok_or(
                             Error::new(
-                                ErrorKind::CatalogCommitConflicts,
+                                ErrorKind::Commit(CommitErrorKind::Conflict),
                                 format!("Requirement failed: Branch or tag `{ref}` not found"),
                             )
                             .with_retryable(true),
                         )?;
                         if snapshot_ref.snapshot_id() != *snapshot_id {
                             return Err(Error::new(
-                                ErrorKind::CatalogCommitConflicts,
+                                ErrorKind::Commit(CommitErrorKind::Conflict),
                                 format!(
                                     "Requirement failed: Branch or tag `{ref}`'s snapshot has changed"
                                 ),
@@ -775,7 +845,7 @@ impl TableRequirement {
                     } else if snapshot_ref.is_some() {
                         // a null snapshot ID means the ref should not exist already
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             format!("Requirement failed: Branch or tag `{ref}` already exists"),
                         )
                         .with_retryable(true));
@@ -785,7 +855,7 @@ impl TableRequirement {
                     // ToDo: Harmonize the types of default_spec_id
                     if metadata.default_partition_spec_id() != *default_spec_id {
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             "Requirement failed: Default partition spec id does not match",
                         )
                         .with_context("expected", default_spec_id.to_string())
@@ -798,7 +868,7 @@ impl TableRequirement {
                 } => {
                     if metadata.last_partition_id != *last_assigned_partition_id {
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             "Requirement failed: Last assigned partition id does not match",
                         )
                         .with_context("expected", last_assigned_partition_id.to_string())
@@ -811,7 +881,7 @@ impl TableRequirement {
                 } => {
                     if &metadata.last_column_id != last_assigned_field_id {
                         return Err(Error::new(
-                            ErrorKind::CatalogCommitConflicts,
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
                             "Requirement failed: Last assigned field id does not match",
                         )
                         .with_context("expected", last_assigned_field_id.to_string())
@@ -1109,8 +1179,20 @@ mod tests {
     use crate::table::Table;
     use crate::test_utils::test_runtime;
     use crate::{
-        NamespaceIdent, TableCommit, TableCreation, TableIdent, TableRequirement, TableUpdate,
+        ErrorKind, NamespaceIdent, TableCommit, TableCreation, TableIdent, TableRequirement,
+        TableUpdate,
     };
+
+    #[test]
+    fn test_empty_namespace_ident() {
+        let empty = NamespaceIdent::empty();
+        assert_eq!(empty, serde_json::from_str::<NamespaceIdent>("[]").unwrap());
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "[]");
+        assert_eq!(
+            NamespaceIdent::from_vec(vec![]).unwrap_err().kind(),
+            ErrorKind::DataInvalid
+        );
+    }
 
     #[test]
     fn test_parent_namespace() {

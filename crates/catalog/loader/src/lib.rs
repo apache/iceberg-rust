@@ -201,7 +201,7 @@ mod tests {
     use iceberg::encryption::kms::{KmsClientFactory, MemoryKmsClientFactory};
     use iceberg::io::{LocalFsStorageFactory, StorageFactory};
     use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalog, MemoryCatalogBuilder};
-    use iceberg::{CatalogBuilder, Result, Runtime};
+    use iceberg::{CatalogBuilder, ErrorKind, Result, Runtime};
     use sqlx::migrate::MigrateDatabase;
     use tempfile::TempDir;
 
@@ -217,41 +217,53 @@ mod tests {
     async fn test_catalog_loader_pattern() {
         use iceberg_catalog_rest::REST_CATALOG_PROP_URI;
 
+        let mut server = mockito::Server::new_async().await;
+        let config_mock = server
+            .mock("GET", "/v1/config")
+            .with_status(200)
+            .with_body(r#"{"defaults": {}, "overrides": {}}"#)
+            .create_async()
+            .await;
+
         let catalog = CatalogLoader::from("rest")
             .load(
                 "rest".to_string(),
                 HashMap::from([
-                    (
-                        REST_CATALOG_PROP_URI.to_string(),
-                        "http://localhost:8080".to_string(),
-                    ),
+                    (REST_CATALOG_PROP_URI.to_string(), server.url()),
                     ("key".to_string(), "value".to_string()),
                 ]),
             )
             .await;
 
         assert!(catalog.is_ok());
+        config_mock.assert_async().await;
     }
 
     #[tokio::test]
     async fn test_catalog_loader_pattern_rest_catalog() {
         use iceberg_catalog_rest::REST_CATALOG_PROP_URI;
 
+        let mut server = mockito::Server::new_async().await;
+        let config_mock = server
+            .mock("GET", "/v1/config")
+            .with_status(200)
+            .with_body(r#"{"defaults": {}, "overrides": {}}"#)
+            .create_async()
+            .await;
+
         let catalog_loader = load("rest").unwrap();
         let catalog = catalog_loader
             .load(
                 "rest".to_string(),
                 HashMap::from([
-                    (
-                        REST_CATALOG_PROP_URI.to_string(),
-                        "http://localhost:8080".to_string(),
-                    ),
+                    (REST_CATALOG_PROP_URI.to_string(), server.url()),
                     ("key".to_string(), "value".to_string()),
                 ]),
             )
             .await;
 
         assert!(catalog.is_ok());
+        config_mock.assert_async().await;
     }
 
     #[tokio::test]
@@ -297,7 +309,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_catalog_loader_pattern_hms_catalog() {
-        use iceberg_catalog_hms::{HMS_CATALOG_PROP_URI, HMS_CATALOG_PROP_WAREHOUSE};
+        use iceberg_catalog_hms::{
+            HMS_CATALOG_PROP_ATTEMPT_TIMEOUT, HMS_CATALOG_PROP_CONNECT_TIMEOUT,
+            HMS_CATALOG_PROP_REQUEST_TIMEOUT, HMS_CATALOG_PROP_URI, HMS_CATALOG_PROP_WAREHOUSE,
+        };
 
         let catalog_loader = load("hms").unwrap();
         let catalog = catalog_loader
@@ -310,12 +325,57 @@ mod tests {
                         HMS_CATALOG_PROP_WAREHOUSE.to_string(),
                         "s3://warehouse".to_string(),
                     ),
+                    (
+                        HMS_CATALOG_PROP_CONNECT_TIMEOUT.to_string(),
+                        "5".to_string(),
+                    ),
+                    (
+                        HMS_CATALOG_PROP_ATTEMPT_TIMEOUT.to_string(),
+                        "20".to_string(),
+                    ),
+                    (
+                        HMS_CATALOG_PROP_REQUEST_TIMEOUT.to_string(),
+                        "45".to_string(),
+                    ),
                     ("key".to_string(), "value".to_string()),
                 ]),
             )
             .await;
 
         assert!(catalog.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_catalog_loader_rejects_invalid_hms_timeout() {
+        use iceberg_catalog_hms::{
+            HMS_CATALOG_PROP_CONNECT_TIMEOUT, HMS_CATALOG_PROP_URI, HMS_CATALOG_PROP_WAREHOUSE,
+        };
+
+        let catalog_loader = load("hms").unwrap();
+        let error = catalog_loader
+            .with_storage_factory(Arc::new(LocalFsStorageFactory))
+            .load(
+                "hms".to_string(),
+                HashMap::from([
+                    (HMS_CATALOG_PROP_URI.to_string(), "127.0.0.1:1".to_string()),
+                    (
+                        HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                        "s3://warehouse".to_string(),
+                    ),
+                    (
+                        HMS_CATALOG_PROP_CONNECT_TIMEOUT.to_string(),
+                        "0".to_string(),
+                    ),
+                ]),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert!(
+            error.to_string().contains("connect_timeout"),
+            "the error must name the invalid property: {error}"
+        );
     }
 
     fn temp_path() -> String {

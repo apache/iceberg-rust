@@ -152,7 +152,7 @@ mod tests {
     use tempfile::TempDir;
     use uuid::Uuid;
 
-    use crate::catalog::MockCatalog;
+    use crate::catalog::{MockCatalog, UpdateTableResult};
     use crate::encryption::kms::MemoryKeyManagementClient;
     use crate::encryption::{SensitiveBytes, StandardKeyMetadata};
     use crate::io::FileIO;
@@ -526,7 +526,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = base.with_metadata(Arc::new(metadata));
+        let table = base.into_builder().metadata(metadata).build().unwrap();
 
         let data_file = DataFileBuilder::default()
             .content(DataContentType::Data)
@@ -1021,10 +1021,14 @@ mod tests {
                 .build()
                 .unwrap()
                 .metadata;
-            let table = table.with_metadata(Arc::new(metadata));
-            let table = with_bucket_partition_spec(table).with_metadata_location(
-                "s3://bucket/test/location/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json".to_string(),
-            );
+            let table = table.into_builder().metadata(metadata).build().unwrap();
+            let table = with_bucket_partition_spec(table)
+                .into_builder()
+                .metadata_location(
+                    "s3://bucket/test/location/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json",
+                )
+                .build()
+                .unwrap();
             let old_file = DataFileBuilder::default()
                 .content(DataContentType::Data)
                 .file_path("test/old.parquet".to_string())
@@ -1188,10 +1192,13 @@ mod tests {
     async fn rebase_onto_concurrent_commit(s0: Table) -> (SnapshotRef, SnapshotRef) {
         // `TableCommit::apply` derives the next metadata location from the
         // current one, so it needs a well-formed name.
-        let s0 = with_retry_properties(s0, "3").with_metadata_location(
-            "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
-                .to_string(),
-        );
+        let s0 = with_retry_properties(s0, "3")
+            .into_builder()
+            .metadata_location(
+                "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json",
+            )
+            .build()
+            .unwrap();
         let data_file = |path: &str| {
             DataFileBuilder::default()
                 .content(DataContentType::Data)
@@ -1244,7 +1251,7 @@ mod tests {
             .times(2)
             .returning_st(move |commit| {
                 let s1 = apply_s1.clone();
-                Box::pin(async move { commit.apply(s1) })
+                Box::pin(async move { UpdateTableResult::from_table(&commit.apply(s1)?) })
             });
 
         // Writer A starts from S0.

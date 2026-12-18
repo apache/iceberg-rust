@@ -1,0 +1,6 @@
+error: prefix fields collect matching properties and cannot declare required in #[property(...)]
+  --> tests/compile-fail/derive-properties/prefix_required.rs:24:5
+   |
+24 | /     #[property(prefix = "header.", required)]
+25 | |     headers: HashMap<String, String>,
+   | |____________________________________^

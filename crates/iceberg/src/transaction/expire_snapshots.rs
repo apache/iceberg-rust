@@ -363,7 +363,6 @@ impl StatelessAction for ExpireSnapshotsAction {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use chrono::Utc;
 
@@ -493,7 +492,10 @@ mod tests {
         for (name, reference) in refs {
             builder = builder.set_ref(name, reference).unwrap();
         }
-        base.with_metadata(Arc::new(builder.build().unwrap().metadata))
+        base.into_builder()
+            .metadata(builder.build().unwrap().metadata)
+            .build()
+            .unwrap()
     }
 
     /// Like [`table_with`], but also attaches statistics and partition-statistics files. Reuses
@@ -512,7 +514,11 @@ mod tests {
         for stats in partition_statistics {
             builder = builder.set_partition_statistics(stats);
         }
-        table.with_metadata(Arc::new(builder.build().unwrap().metadata))
+        table
+            .into_builder()
+            .metadata(builder.build().unwrap().metadata)
+            .build()
+            .unwrap()
     }
 
     fn stats_file(snapshot_id: i64) -> StatisticsFile {
@@ -604,7 +610,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        table.with_metadata(Arc::new(metadata))
+        table.into_builder().metadata(metadata).build().unwrap()
     }
 
     #[tokio::test]
@@ -765,7 +771,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = table.with_metadata(Arc::new(metadata));
+        let table = table.into_builder().metadata(metadata).build().unwrap();
 
         let action = action().expire_snapshot_ids(vec![OLD_SNAPSHOT]);
         assert!(commit_with_fresh_state(action, &table).await.is_err());
@@ -972,8 +978,12 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap();
-        let metadata = serde_json::from_str(&json).unwrap();
-        let table = make_v1_table().with_metadata(Arc::new(metadata));
+        let metadata: crate::spec::TableMetadata = serde_json::from_str(&json).unwrap();
+        let table = make_v1_table()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
 
         // With the table defaults, `main` keeps only its head and `t1` has aged out,
         // but `b1` keeps the oldest snapshot.
