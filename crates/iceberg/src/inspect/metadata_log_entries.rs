@@ -99,8 +99,8 @@ impl<'a> MetadataLogEntriesTable<'a> {
             .chain(current_entry);
 
         for (timestamp_ms, metadata_file) in entries {
-            // Java treats "no snapshot at or before this time" as a file written
-            // before the table's first snapshot, leaving the `latest_*` fields null.
+            // No snapshot-log entry at or before this time: the file predates the
+            // first snapshot, or snapshot expiration trimmed the log past it.
             let snapshot_id = snapshot_id_as_of_time(&metadata, timestamp_ms).ok();
             let snapshot = snapshot_id.and_then(|id| metadata.snapshot_by_id(id));
 
@@ -149,10 +149,12 @@ mod tests {
         builder.build().unwrap()
     }
 
-    /// Each logged file resolves the snapshot that was current at its timestamp:
-    /// v1 predates every snapshot (all `latest_*` null), v2 sees S1, and v3 sees
-    /// S99, which the snapshot log still names but which has expired, so only its
-    /// id is known. The current file comes last, stamped with `last-updated-ms`.
+    /// Each logged file resolves the snapshot that was current at its timestamp.
+    /// v1 was written while S1 was current, but expiring S99 removed S1's
+    /// snapshot-log entry, so v1 resolves no snapshot. v2 sees S99, which the
+    /// snapshot log still names but which has expired, so only its id is known.
+    /// v3 sees S2, whose schema differs from the current one. The current file
+    /// comes last, stamped with `last-updated-ms`.
     #[tokio::test]
     async fn test_metadata_log_entries_table() {
         let metadata_json = r#"{
@@ -177,15 +179,23 @@ mod tests {
             "snapshots": [
                 {
                     "snapshot-id": 1,
-                    "timestamp-ms": 1515100955770,
+                    "timestamp-ms": 1500000000000,
                     "sequence-number": 1,
                     "summary": {"operation": "append"},
                     "manifest-list": "s3://bucket/metadata/snap-1.avro",
                     "schema-id": 0
                 },
                 {
+                    "snapshot-id": 2,
+                    "timestamp-ms": 1555100955770,
+                    "sequence-number": 2,
+                    "summary": {"operation": "append"},
+                    "manifest-list": "s3://bucket/metadata/snap-2.avro",
+                    "schema-id": 0
+                },
+                {
                     "snapshot-id": 3,
-                    "parent-snapshot-id": 1,
+                    "parent-snapshot-id": 2,
                     "timestamp-ms": 1600000000000,
                     "sequence-number": 3,
                     "summary": {"operation": "append"},
@@ -194,8 +204,8 @@ mod tests {
                 }
             ],
             "snapshot-log": [
-                {"snapshot-id": 1, "timestamp-ms": 1515100955770},
-                {"snapshot-id": 99, "timestamp-ms": 1555100955770},
+                {"snapshot-id": 99, "timestamp-ms": 1515100955770},
+                {"snapshot-id": 2, "timestamp-ms": 1555100955770},
                 {"snapshot-id": 3, "timestamp-ms": 1600000000000}
             ],
             "metadata-log": [
@@ -236,22 +246,22 @@ mod tests {
                 latest_snapshot_id: PrimitiveArray<Int64>
                 [
                   null,
-                  1,
                   99,
+                  2,
                   3,
                 ],
                 latest_schema_id: PrimitiveArray<Int32>
                 [
                   null,
-                  0,
                   null,
+                  0,
                   1,
                 ],
                 latest_sequence_number: PrimitiveArray<Int64>
                 [
                   null,
-                  1,
                   null,
+                  2,
                   3,
                 ]"#]],
             &[],
