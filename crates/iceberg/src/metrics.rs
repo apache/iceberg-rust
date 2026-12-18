@@ -45,6 +45,18 @@ pub enum MetricsReport {
     Scan(ScanReport),
 }
 
+impl MetricsReport {
+    /// Attaches metadata to this report, replacing an existing value with the same key.
+    pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        match &mut self {
+            Self::Scan(report) => {
+                report.metadata.insert(key.into(), value.into());
+            }
+        }
+        self
+    }
+}
+
 /// Information and metrics collected while planning a table scan.
 #[derive(Debug)]
 pub struct ScanReport {

@@ -1256,6 +1256,8 @@ pub fn iceberg::metadata_columns::spec_id_field() -> &'static iceberg::spec::Nes
 pub mod iceberg::metrics
 #[non_exhaustive] pub enum iceberg::metrics::MetricsReport
 pub iceberg::metrics::MetricsReport::Scan(iceberg::metrics::ScanReport)
+impl iceberg::metrics::MetricsReport
+pub fn iceberg::metrics::MetricsReport::with_metadata(self, key: impl core::convert::Into<alloc::string::String>, value: impl core::convert::Into<alloc::string::String>) -> Self
 impl core::fmt::Debug for iceberg::metrics::MetricsReport
 pub fn iceberg::metrics::MetricsReport::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct iceberg::metrics::ScanMetrics
