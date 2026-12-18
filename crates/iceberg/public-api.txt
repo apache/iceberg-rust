@@ -1292,7 +1292,7 @@ pub fn iceberg::metrics::ScanReport::table_ident(&self) -> &iceberg::TableIdent
 impl core::fmt::Debug for iceberg::metrics::ScanReport
 pub fn iceberg::metrics::ScanReport::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub trait iceberg::metrics::MetricsReporter: core::fmt::Debug + core::marker::Send + core::marker::Sync
-pub fn iceberg::metrics::MetricsReporter::report<'life0, 'life1, 'async_trait>(&'life0 self, report: &'life1 iceberg::metrics::MetricsReport) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = ()> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn iceberg::metrics::MetricsReporter::report<'life0, 'async_trait>(&'life0 self, report: iceberg::metrics::MetricsReport) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = ()> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub mod iceberg::partitioning
 pub fn iceberg::partitioning::compute_unified_partition_type<'a>(partition_specs: impl core::iter::traits::iterator::Iterator<Item = &'a iceberg::spec::PartitionSpec>, schema: &iceberg::spec::Schema) -> iceberg::Result<iceberg::spec::StructType>
 pub mod iceberg::puffin
