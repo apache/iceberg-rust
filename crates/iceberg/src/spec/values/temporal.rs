@@ -30,11 +30,15 @@ pub(crate) mod date {
         .num_days() as i32
     }
 
+    /// Returns `None` when the result is outside chrono's representable range.
+    pub(crate) fn try_days_to_date(days: i32) -> Option<NaiveDate> {
+        DateTime::UNIX_EPOCH
+            .checked_add_signed(TimeDelta::try_days(i64::from(days))?)
+            .map(|dt| dt.naive_utc().date())
+    }
+
     pub(crate) fn days_to_date(days: i32) -> NaiveDate {
-        // This shouldn't fail until the year 262000
-        (DateTime::UNIX_EPOCH + TimeDelta::try_days(days as i64).unwrap())
-            .naive_utc()
-            .date()
+        try_days_to_date(days).expect("date outside chrono's representable range")
     }
 
     /// Returns unix epoch.
@@ -89,9 +93,13 @@ pub(crate) mod timestamp {
         time.and_utc().timestamp_micros()
     }
 
+    pub(crate) fn try_microseconds_to_datetime(micros: i64) -> Option<NaiveDateTime> {
+        DateTime::from_timestamp_micros(micros).map(|dt| dt.naive_utc())
+    }
+
     pub(crate) fn microseconds_to_datetime(micros: i64) -> NaiveDateTime {
-        // This shouldn't fail until the year 262000
-        DateTime::from_timestamp_micros(micros).unwrap().naive_utc()
+        try_microseconds_to_datetime(micros)
+            .expect("timestamp outside chrono's representable range")
     }
 
     pub(crate) fn nanoseconds_to_datetime(nanos: i64) -> NaiveDateTime {
@@ -112,12 +120,13 @@ pub(crate) mod timestamptz {
         time.timestamp_micros()
     }
 
+    pub(crate) fn try_microseconds_to_datetimetz(micros: i64) -> Option<DateTime<Utc>> {
+        DateTime::from_timestamp_micros(micros)
+    }
+
     pub(crate) fn microseconds_to_datetimetz(micros: i64) -> DateTime<Utc> {
-        // Returns None only outside chrono's range (~year -262144 to +262142);
-        // unreachable for any realistic Iceberg timestamp.
-        DateTime::from_timestamp_micros(micros).expect(
-            "timestamp micros outside chrono's representable range (~year -262144..+262142)",
-        )
+        try_microseconds_to_datetimetz(micros)
+            .expect("timestamp outside chrono's representable range")
     }
 
     pub(crate) fn nanoseconds_to_datetimetz(nanos: i64) -> DateTime<Utc> {
