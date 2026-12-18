@@ -256,9 +256,13 @@ impl ViewMetadataBuilder {
         if self.metadata.versions.contains_key(&version_id) {
             // The version exists or was already added by this builder. As in Java, no change
             // is recorded: the receiver of the changes would not add the version either, and
-            // `-1` would then not refer to it. It is the last added version only if this
-            // builder added it.
-            self.last_added_version_id = self.added_in_changes(version_id).then_some(version_id);
+            // `-1` would then not refer to it. It is the last added version only if it is the
+            // last version this builder added.
+            let last_added_in_changes = self.changes.iter().rev().find_map(|update| match update {
+                ViewUpdate::AddViewVersion { view_version } => Some(view_version.version_id()),
+                _ => None,
+            });
+            self.last_added_version_id = last_added_in_changes.filter(|id| *id == version_id);
             return Ok(version_id);
         }
 
@@ -1237,6 +1241,37 @@ mod test {
         // Neither the schema nor the version is added, so the version is set by its id.
         assert_eq!(build_result.changes, vec![
             ViewUpdate::SetCurrentViewVersion { view_version_id: 1 }
+        ]);
+    }
+
+    #[test]
+    fn test_set_current_version_to_version_added_before_another() {
+        let base = get_test_view_metadata("ViewMetadataV1Valid.json");
+        let schema = Arc::unwrap_or_clone(base.schemas[&1].clone());
+        let v2 = new_view_version(0, 1, "select count(1) as count from t2");
+        let v3 = new_view_version(0, 1, "select count(1) as count from t3");
+
+        let build_result = base
+            .into_builder()
+            .add_version(v2.clone())
+            .unwrap()
+            .add_version(v3.clone())
+            .unwrap()
+            .set_current_version(v2.clone(), schema)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(build_result.metadata.current_version_id, 2);
+        // `-1` would refer to the version added last, so the version is set by its id.
+        assert_eq!(build_result.changes, vec![
+            ViewUpdate::AddViewVersion {
+                view_version: v2.with_version_id(2)
+            },
+            ViewUpdate::AddViewVersion {
+                view_version: v3.with_version_id(3)
+            },
+            ViewUpdate::SetCurrentViewVersion { view_version_id: 2 }
         ]);
     }
 
