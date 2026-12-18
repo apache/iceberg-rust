@@ -2394,4 +2394,155 @@ mod tests {
         ])
         .await;
     }
+
+    /// A file written before optional column `b` was added (no default, not partitioned) skips
+    /// row groups and page indexes when filtered by predicates that cannot match null.
+    #[tokio::test]
+    async fn test_absent_column_without_default_prunes_row_groups_and_pages() {
+        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::file::serialized_reader::ReadOptionsBuilder;
+
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = format!("{}/absent_b.parquet", tmp_dir.path().to_str().unwrap());
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
+            "a",
+            DataType::Int64,
+            1,
+        )]));
+        let row_groups: Vec<_> = (0..2)
+            .map(|g| {
+                RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(Int64Array::from(
+                    ((g * 4096)..((g + 1) * 4096)).collect::<Vec<_>>(),
+                ))])
+                .unwrap()
+            })
+            .collect();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .build();
+        let file = File::create(&file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, arrow_schema, Some(props)).unwrap();
+        for batch in row_groups {
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+
+        let schema = schema_with_b(NestedField::optional(
+            2,
+            "b",
+            Type::Primitive(PrimitiveType::Long),
+        ));
+        let field_id_map = HashMap::from([(1, 0)]);
+
+        let file = File::open(&file_path).unwrap();
+        let opts = ReadOptionsBuilder::new().with_page_index().build();
+        let rdr = SerializedFileReader::new_with_options(file, opts).unwrap();
+        let parquet_metadata = Arc::new(rdr.metadata().clone());
+        assert!(
+            parquet_metadata
+                .page_index()
+                .is_some_and(|pi| pi.has_column_indexes() && pi.has_offset_indexes())
+        );
+
+        let b = || Reference::new("b");
+        for pred in [
+            b().less_than(Datum::long(5)),
+            b().less_than_or_equal_to(Datum::long(5)),
+            b().equal_to(Datum::long(5)),
+            b().greater_than(Datum::long(5)),
+            b().greater_than_or_equal_to(Datum::long(5)),
+            b().is_not_null(),
+            b().is_in([Datum::long(5)]),
+        ] {
+            let bound = pred.bind(schema.clone(), true).unwrap();
+            let selected_rgs = ArrowReader::get_selected_row_group_indices(
+                &bound,
+                &parquet_metadata,
+                &field_id_map,
+                schema.as_ref(),
+                &[0, 1],
+            )
+            .unwrap();
+            assert!(selected_rgs.is_empty(), "{pred}");
+
+            let row_selection = ArrowReader::get_row_selection_for_filter_predicate(
+                &bound,
+                &parquet_metadata,
+                &None,
+                &field_id_map,
+                schema.as_ref(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                row_selection,
+                RowSelection::from(vec![RowSelector::skip(8192)]),
+                "{pred}"
+            );
+        }
+
+        let is_null_bound = b().is_null().bind(schema.clone(), true).unwrap();
+        assert_eq!(
+            ArrowReader::get_selected_row_group_indices(
+                &is_null_bound,
+                &parquet_metadata,
+                &field_id_map,
+                schema.as_ref(),
+                &[0, 1],
+            )
+            .unwrap(),
+            vec![0, 1]
+        );
+
+        let read_with_pruning = |rg_filter_enabled, row_selection_enabled, predicate| {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_row_group_filtering_enabled(rg_filter_enabled)
+                        .with_row_selection_enabled(row_selection_enabled)
+                        .build(),
+                )
+                .with_parquet_options(
+                    ParquetReadOptions::builder()
+                        .with_metadata_size_hint(8 * 1024)
+                        .build(),
+                )
+                .build();
+            read_once(
+                reader,
+                &file_path,
+                schema.clone(),
+                vec![1, 2],
+                predicate,
+                None,
+                vec![],
+            )
+        };
+        let (full_batches, bytes_full_scan) = read_with_pruning(false, false, b().is_null()).await;
+        assert_eq!(
+            full_batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            8192
+        );
+
+        for pred in [b().equal_to(Datum::long(5)), b().less_than(Datum::long(5))] {
+            let (rg_batches, bytes_rg) = read_with_pruning(true, false, pred.clone()).await;
+            let (page_batches, bytes_page) = read_with_pruning(false, true, pred.clone()).await;
+            assert!(rg_batches.is_empty(), "{pred}");
+            assert!(page_batches.is_empty(), "{pred}");
+            assert!(
+                bytes_rg < bytes_full_scan / 2,
+                "{pred}: row group pruning should skip data pages: {bytes_rg} vs {bytes_full_scan}"
+            );
+            assert!(
+                bytes_page < bytes_full_scan / 2,
+                "{pred}: page pruning should skip data pages: {bytes_page} vs {bytes_full_scan}"
+            );
+        }
+    }
 }

@@ -662,7 +662,7 @@ impl<'a> PageIndexEvaluator<'a> {
 
                 Ok(true)
             },
-            MissingColBehavior::MightMatch,
+            MissingColBehavior::CantMatch,
         )
     }
 }
@@ -726,13 +726,19 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
         reference: &BoundReference,
         _predicate: &BoundPredicate,
     ) -> Result<RowSelection> {
+        let field_id = reference.field().id;
+
         // NaN counts not present in ColumnChunkMetadata Statistics.
-        // Only float columns can be NaN.
-        if reference.field().field_type.is_floating_type() {
-            self.select_all_rows()
-        } else {
-            self.skip_all_rows()
+        // Only stored float columns can be NaN; an absent column reads as null.
+        if !self
+            .iceberg_field_id_to_parquet_column_index
+            .contains_key(&field_id)
+            || !reference.field().field_type.is_floating_type()
+        {
+            return self.skip_all_rows();
         }
+
+        self.select_all_rows()
     }
 
     fn not_nan(
@@ -974,6 +980,13 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
     ) -> Result<RowSelection> {
         let field_id = reference.field().id;
 
+        if !self
+            .iceberg_field_id_to_parquet_column_index
+            .contains_key(&field_id)
+        {
+            return self.skip_all_rows();
+        }
+
         if literals.len() > IN_PREDICATE_LIMIT {
             // skip evaluating the predicate if the number of values is too big
             return self.select_all_rows();
@@ -1043,7 +1056,7 @@ mod tests {
     use parquet::file::metadata::page_index::{PageIndex, PageIndexBuilder, RowGroupPageIndex};
     use parquet::file::metadata::{ColumnIndexBuilder, PageIndexPolicy, ParquetMetaData};
     use parquet::file::page_index::column_index::ColumnIndexMetaData;
-    use parquet::file::properties::WriterProperties;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
     use rand::Rng;
     use tempfile::NamedTempFile;
 
@@ -2769,6 +2782,154 @@ mod tests {
         );
 
         Ok((iceberg_schema, HashMap::from_iter([(1, 0)])))
+    }
+
+    #[test]
+    fn eval_column_not_in_file() -> Result<()> {
+        let (metadata, _temp_file) = create_test_parquet_file()?;
+        let (page_index, row_group_metadata) = get_test_metadata(&metadata);
+        let (iceberg_schema_ref, field_id_map) = build_schema_with_missing_columns()?;
+
+        let mf = || Reference::new("missing_float");
+        let ms = || Reference::new("missing_string");
+        let large_in: Vec<_> = (0..=super::IN_PREDICATE_LIMIT)
+            .map(|i| Datum::float(i as f32))
+            .collect();
+
+        let skip_all = vec![RowSelector::skip(4096)];
+        let select_all = vec![RowSelector::select(4096)];
+        let cases = [
+            (mf().less_than(Datum::float(5.0_f32)), &skip_all),
+            (mf().less_than_or_equal_to(Datum::float(5.0_f32)), &skip_all),
+            (mf().equal_to(Datum::float(5.0_f32)), &skip_all),
+            (mf().greater_than(Datum::float(5.0_f32)), &skip_all),
+            (
+                mf().greater_than_or_equal_to(Datum::float(5.0_f32)),
+                &skip_all,
+            ),
+            (mf().is_not_null(), &skip_all),
+            (mf().is_nan(), &skip_all),
+            (ms().starts_with(Datum::string("a")), &skip_all),
+            (
+                mf().is_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
+                &skip_all,
+            ),
+            (mf().is_in(large_in), &skip_all),
+            (
+                mf().less_than(Datum::float(5.0_f32))
+                    .and(Reference::new("col_float").greater_than(Datum::float(0.0_f32))),
+                &skip_all,
+            ),
+            (mf().is_null(), &select_all),
+            (mf().not_equal_to(Datum::float(5.0_f32)), &select_all),
+            (mf().is_not_nan(), &select_all),
+            (ms().not_starts_with(Datum::string("a")), &select_all),
+            (
+                mf().is_not_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
+                &select_all,
+            ),
+        ];
+
+        for (predicate, expected) in cases {
+            let filter = predicate.bind(iceberg_schema_ref.clone(), false)?;
+            let result = PageIndexEvaluator::eval(
+                &filter,
+                &page_index,
+                row_group_metadata,
+                &field_id_map,
+                iceberg_schema_ref.as_ref(),
+            )?;
+            assert_eq!(&result, expected, "{filter}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn eval_stored_column_without_column_index_selects_all_rows() -> Result<()> {
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("col_float", DataType::Float32, true),
+            Field::new("col_string", DataType::Utf8, true),
+        ]));
+        let temp_file = NamedTempFile::new().unwrap();
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::None)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            temp_file.reopen().unwrap(),
+            arrow_schema.clone(),
+            Some(props),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(arrow_schema, vec![
+            Arc::new(Float32Array::from(vec![Some(1.0_f32), None, Some(2.0_f32)])),
+            Arc::new(StringArray::from(vec![Some("a"), None, Some("b")])),
+        ])
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let opts = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            temp_file.reopen().unwrap(),
+            opts,
+        )
+        .unwrap();
+        let metadata = builder.metadata();
+        let (page_index, row_group_metadata) = get_test_metadata(metadata);
+        assert!(page_index.column_index(0).is_none());
+        assert!(page_index.column_index(1).is_none());
+
+        let (iceberg_schema_ref, field_id_map) = build_iceberg_schema_and_field_map()?;
+        let cf = || Reference::new("col_float");
+        let cs = || Reference::new("col_string");
+        let filters = [
+            cf().less_than(Datum::float(0.0_f32)),
+            cf().less_than_or_equal_to(Datum::float(0.0_f32)),
+            cf().equal_to(Datum::float(99.0_f32)),
+            cf().greater_than(Datum::float(99.0_f32)),
+            cf().greater_than_or_equal_to(Datum::float(99.0_f32)),
+            cf().is_not_null(),
+            cf().is_null(),
+            cf().is_nan(),
+            cs().starts_with(Datum::string("z")),
+            cf().is_in([Datum::float(99.0_f32)]),
+        ];
+
+        for predicate in filters {
+            let filter = predicate.bind(iceberg_schema_ref.clone(), false)?;
+            let result = PageIndexEvaluator::eval(
+                &filter,
+                &page_index,
+                row_group_metadata,
+                &field_id_map,
+                iceberg_schema_ref.as_ref(),
+            )?;
+            assert_eq!(result, vec![RowSelector::select(3)], "{filter}");
+        }
+
+        Ok(())
+    }
+
+    fn build_schema_with_missing_columns() -> Result<(Arc<Schema>, HashMap<i32, usize>)> {
+        let (base_schema, field_id_map) = build_iceberg_schema_and_field_map()?;
+        let mut fields = base_schema.as_struct().fields().to_vec();
+        fields.extend([
+            Arc::new(NestedField::new(
+                3,
+                "missing_float",
+                Type::Primitive(PrimitiveType::Float),
+                false,
+            )),
+            Arc::new(NestedField::new(
+                4,
+                "missing_string",
+                Type::Primitive(PrimitiveType::String),
+                false,
+            )),
+        ]);
+        let schema = Schema::builder().with_fields(fields).build()?;
+        Ok((Arc::new(schema), field_id_map))
     }
 
     fn build_iceberg_schema_and_field_map() -> Result<(Arc<Schema>, HashMap<i32, usize>)> {

@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use fnv::FnvHashSet;
-use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 
 use crate::arrow::{get_parquet_stat_max_as_datum, get_parquet_stat_min_as_datum};
@@ -71,17 +71,26 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         visit(&mut evaluator, filter)
     }
 
-    fn stats_for_field_id(&self, field_id: i32) -> Option<&Statistics> {
+    fn column_metadata(&self, field_id: i32) -> Option<&ColumnChunkMetaData> {
         let parquet_column_index = *self
             .iceberg_field_id_to_parquet_column_index
             .get(&field_id)?;
-        self.row_group_metadata
-            .column(parquet_column_index)
-            .statistics()
+        Some(self.row_group_metadata.column(parquet_column_index))
+    }
+
+    fn stats_for_field_id(&self, field_id: i32) -> Option<&Statistics> {
+        self.column_metadata(field_id)?.statistics()
     }
 
     fn null_count(&self, field_id: i32) -> Option<u64> {
-        self.stats_for_field_id(field_id)?.null_count_opt()
+        let Some(column) = self.column_metadata(field_id) else {
+            // `residual_for_missing_fields` evaluates known partition constants and
+            // `initial-default`s before pruning, so an absent column reads as null
+            // in every row.
+            return Some(self.value_count());
+        };
+
+        column.statistics()?.null_count_opt()
     }
 
     fn value_count(&self) -> u64 {
@@ -248,7 +257,11 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
         ROW_GROUP_MIGHT_MATCH
     }
 
-    fn is_nan(&mut self, _reference: &BoundReference, _predicate: &BoundPredicate) -> Result<bool> {
+    fn is_nan(&mut self, reference: &BoundReference, _predicate: &BoundPredicate) -> Result<bool> {
+        if self.contains_nulls_only(reference.field().id) {
+            return ROW_GROUP_CANT_MATCH;
+        }
+
         // NaN counts not in ColumnChunkMetadata Statistics
         ROW_GROUP_MIGHT_MATCH
     }
@@ -2095,6 +2108,136 @@ mod tests {
 
         assert!(result);
         Ok(())
+    }
+
+    #[test]
+    fn eval_column_not_in_file() -> Result<()> {
+        let row_group_metadata = create_row_group_metadata(
+            1,
+            1,
+            Some(Statistics::float(
+                Some(1.0),
+                Some(5.0),
+                None,
+                Some(0),
+                false,
+            )),
+            1,
+            None,
+        )?;
+        let (iceberg_schema_ref, field_id_map) = build_schema_with_missing_columns()?;
+
+        let mf = || Reference::new("missing_float");
+        let ms = || Reference::new("missing_string");
+        let large_in: Vec<_> = (0..=super::IN_PREDICATE_LIMIT)
+            .map(|i| Datum::float(i as f32))
+            .collect();
+
+        let cases = [
+            (mf().less_than(Datum::float(5.0_f32)), false),
+            (mf().less_than_or_equal_to(Datum::float(5.0_f32)), false),
+            (mf().equal_to(Datum::float(5.0_f32)), false),
+            (mf().greater_than(Datum::float(5.0_f32)), false),
+            (mf().greater_than_or_equal_to(Datum::float(5.0_f32)), false),
+            (mf().is_not_null(), false),
+            (mf().is_nan(), false),
+            (ms().starts_with(Datum::string("a")), false),
+            (
+                mf().is_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
+                false,
+            ),
+            (mf().is_in(large_in), false),
+            (
+                mf().less_than(Datum::float(5.0_f32))
+                    .and(Reference::new("col_float").greater_than(Datum::float(0.0_f32))),
+                false,
+            ),
+            (mf().is_null(), true),
+            (mf().not_equal_to(Datum::float(5.0_f32)), true),
+            (mf().is_not_nan(), true),
+            (ms().not_starts_with(Datum::string("a")), true),
+            (
+                mf().is_not_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
+                true,
+            ),
+            (
+                mf().less_than(Datum::float(5.0_f32))
+                    .or(Reference::new("col_float").greater_than(Datum::float(0.0_f32))),
+                true,
+            ),
+        ];
+
+        for (predicate, expected) in cases {
+            let filter = predicate.bind(iceberg_schema_ref.clone(), false)?;
+            let result = RowGroupMetricsEvaluator::eval(
+                &filter,
+                &row_group_metadata,
+                &field_id_map,
+                iceberg_schema_ref.as_ref(),
+            )?;
+            assert_eq!(result, expected, "{filter}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn eval_stored_column_without_statistics_might_match() -> Result<()> {
+        let row_group_metadata = create_row_group_metadata(1, 1, None, 1, None)?;
+        let (iceberg_schema_ref, field_id_map) = build_iceberg_schema_and_field_map()?;
+
+        let cf = || Reference::new("col_float");
+        let cs = || Reference::new("col_string");
+        let filters = [
+            cf().less_than(Datum::float(5.0_f32)),
+            cf().less_than_or_equal_to(Datum::float(5.0_f32)),
+            cf().equal_to(Datum::float(5.0_f32)),
+            cf().greater_than(Datum::float(5.0_f32)),
+            cf().greater_than_or_equal_to(Datum::float(5.0_f32)),
+            cf().not_equal_to(Datum::float(5.0_f32)),
+            cf().is_null(),
+            cf().is_not_null(),
+            cf().is_nan(),
+            cf().is_not_nan(),
+            cs().starts_with(Datum::string("a")),
+            cs().not_starts_with(Datum::string("a")),
+            cf().is_in([Datum::float(1.0_f32)]),
+            cf().is_not_in([Datum::float(1.0_f32)]),
+        ];
+
+        for predicate in filters {
+            let filter = predicate.bind(iceberg_schema_ref.clone(), false)?;
+            let result = RowGroupMetricsEvaluator::eval(
+                &filter,
+                &row_group_metadata,
+                &field_id_map,
+                iceberg_schema_ref.as_ref(),
+            )?;
+            assert!(result, "{filter}");
+        }
+
+        Ok(())
+    }
+
+    fn build_schema_with_missing_columns() -> Result<(Arc<Schema>, HashMap<i32, usize>)> {
+        let (base_schema, field_id_map) = build_iceberg_schema_and_field_map()?;
+        let mut fields = base_schema.as_struct().fields().to_vec();
+        fields.extend([
+            Arc::new(NestedField::new(
+                3,
+                "missing_float",
+                Type::Primitive(PrimitiveType::Float),
+                false,
+            )),
+            Arc::new(NestedField::new(
+                4,
+                "missing_string",
+                Type::Primitive(PrimitiveType::String),
+                false,
+            )),
+        ]);
+        let schema = Schema::builder().with_fields(fields).build()?;
+        Ok((Arc::new(schema), field_id_map))
     }
 
     fn build_iceberg_schema_and_field_map() -> Result<(Arc<Schema>, HashMap<i32, usize>)> {
