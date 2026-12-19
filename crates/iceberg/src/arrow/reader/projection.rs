@@ -28,11 +28,12 @@ use arrow_schema::{
     DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
-use parquet::basic::{ConvertedType, LogicalType};
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
 use super::{ArrowReader, CollectFieldIdVisitor};
-use crate::arrow::schema::validate_variant_storage;
+use crate::arrow::schema::{
+    arrow_schema_to_schema_auto_assign_ids, is_variant_field, validate_variant_storage,
+};
 use crate::arrow::{VariantExtensionType, arrow_schema_to_schema, arrow_type_to_type};
 use crate::error::{Result, invalid_data};
 use crate::expr::BoundPredicate;
@@ -472,15 +473,15 @@ impl ArrowReader {
                 let projects_struct = iceberg_schema
                     .as_struct()
                     .field_by_id(field_id)
-                    .is_some_and(|field| matches!(field.field_type.as_ref(), Type::Struct(_)))
-                    && arrow_schema
-                        .fields()
-                        .get(index)
-                        .is_some_and(|field| matches!(field.data_type(), DataType::Struct(_)));
-                if projects_struct && !has_parquet_field_id(field) {
-                    // ID-less struct children read as absent. Only the parent's validity is needed.
-                    let mut presence_leaf = start;
-                    return fallback_presence_leaves(field, parquet_schema, &mut presence_leaf);
+                    .is_some_and(|field| matches!(field.field_type.as_ref(), Type::Struct(_)));
+                if projects_struct
+                    && let Some(arrow_field) = arrow_schema.fields().get(index)
+                    && matches!(arrow_field.data_type(), DataType::Struct(_))
+                    && !has_parquet_field_id(field)
+                    && let Some(leaves) =
+                        PresenceWalk::positional_candidate(arrow_field, next_leaf - start)
+                {
+                    return start + leaves.start..start + leaves.end;
                 }
 
                 start..next_leaf
@@ -496,37 +497,6 @@ fn has_parquet_field_id(field: &ParquetType) -> bool {
                 .get_fields()
                 .iter()
                 .any(|child| has_parquet_field_id(child)))
-}
-
-fn fallback_presence_leaves(
-    field: &ParquetType,
-    schema: &SchemaDescriptor,
-    next_leaf: &mut usize,
-) -> Range<usize> {
-    let start = *next_leaf;
-    let info = field.get_basic_info();
-    if field.is_primitive()
-        || matches!(
-            info.converted_type(),
-            ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE
-        )
-        || matches!(
-            info.logical_type_ref(),
-            Some(LogicalType::Map | LogicalType::Variant(_))
-        )
-    {
-        // Maps and Variants need their storage children projected together.
-        *next_leaf += leaf_count(field);
-        return start..*next_leaf;
-    }
-
-    field
-        .get_fields()
-        .iter()
-        .map(|child| fallback_presence_leaves(child, schema, next_leaf))
-        .filter(|leaves| !leaves.is_empty())
-        .min_by_key(|leaves| (schema.columns()[leaves.start].max_rep_level(), leaves.len()))
-        .unwrap_or(start..start)
 }
 
 /// Build the map of parquet field id to Parquet column index in the schema.
@@ -685,7 +655,7 @@ impl ProjectedFields {
 
 struct PresenceCandidate {
     repetition: u32,
-    /// Leaf indexes to read: one leaf, or a whole map.
+    /// Leaf indexes to read, including every storage leaf of indivisible groups.
     leaves: Range<usize>,
 }
 
@@ -700,12 +670,7 @@ fn presence_leaves(
     if projected_structs.is_empty() {
         return Vec::new();
     }
-    let mut walk = PresenceWalk {
-        projected_structs,
-        leaf_field_ids,
-        index: 0,
-        chosen: Vec::new(),
-    };
+    let mut walk = PresenceWalk::new(projected_structs, leaf_field_ids, false);
     for field in fields {
         walk.visit(field, 0, false);
     }
@@ -715,15 +680,61 @@ fn presence_leaves(
 struct PresenceWalk<'a> {
     projected_structs: &'a HashSet<i32>,
     leaf_field_ids: &'a HashSet<i32>,
+    allow_idless: bool,
     index: usize,
     chosen: Vec<PresenceCandidate>,
 }
 
-impl PresenceWalk<'_> {
+impl<'a> PresenceWalk<'a> {
+    fn new(
+        projected_structs: &'a HashSet<i32>,
+        leaf_field_ids: &'a HashSet<i32>,
+        allow_idless: bool,
+    ) -> Self {
+        Self {
+            projected_structs,
+            leaf_field_ids,
+            allow_idless,
+            index: 0,
+            chosen: Vec::new(),
+        }
+    }
+
+    fn positional_candidate(field: &Field, parquet_leaf_count: usize) -> Option<Range<usize>> {
+        let no_ids = HashSet::new();
+        let mut walk = PresenceWalk::new(&no_ids, &no_ids, true);
+        let (_, candidate) = walk.visit(field, 0, true);
+        // Use indexes local to this root, and keep it intact if the layouts disagree.
+        candidate
+            .filter(|_| walk.index == parquet_leaf_count)
+            .map(|candidate| candidate.leaves)
+    }
+
+    fn group_candidate(
+        &self,
+        field: &Field,
+        repetition: u32,
+        start: usize,
+        eligible: bool,
+    ) -> Option<PresenceCandidate> {
+        let readable = eligible
+            && start < self.index
+            && if self.allow_idless {
+                // Validate the storage type even when the nested IDs have to be synthesized.
+                arrow_schema_to_schema_auto_assign_ids(&ArrowSchema::new(vec![field.clone()]))
+                    .is_ok()
+            } else {
+                arrow_type_to_type(field.data_type()).is_ok()
+            };
+        readable.then_some(PresenceCandidate {
+            repetition,
+            leaves: start..self.index,
+        })
+    }
+
     /// Returns whether a selected leaf is under `field`, and if not, the best presence
-    /// candidate. A candidate also goes through the projection's type check, so what it
-    /// reads must convert and every field on its path needs a field id. Candidates are
-    /// only built under a projected struct, since nothing else can use them.
+    /// candidate. Candidates are only built under a projected struct. Field-ID reads
+    /// require each field on the candidate's path to carry an ID.
     fn visit(
         &mut self,
         field: &Field,
@@ -738,6 +749,16 @@ impl PresenceWalk<'_> {
         };
         let id = parquet_field_id(field);
         let (covered, best) = match data_type {
+            DataType::Struct(children) if self.allow_idless && is_variant_field(field) => {
+                let start = self.index;
+                for child in children {
+                    self.visit(child, repetition, false);
+                }
+                (
+                    false,
+                    self.group_candidate(field, repetition, start, in_projected),
+                )
+            }
             DataType::Struct(children) => {
                 let projected = id.is_some_and(|id| self.projected_structs.contains(&id));
                 let mut covered = false;
@@ -771,12 +792,8 @@ impl PresenceWalk<'_> {
                 // Parquet drops a map unless both its key and value are read, so the
                 // candidate is the whole map and its entries need none of their own.
                 let (covered, _) = self.visit(entries, repetition + 1, false);
-                let readable =
-                    in_projected && !covered && arrow_type_to_type(field.data_type()).is_ok();
-                let leaf = readable.then_some(PresenceCandidate {
-                    repetition: repetition + 1,
-                    leaves: start..self.index,
-                });
+                let leaf =
+                    self.group_candidate(field, repetition + 1, start, in_projected && !covered);
                 (covered, leaf)
             }
             _ => {
@@ -792,7 +809,7 @@ impl PresenceWalk<'_> {
                 (covered, leaf)
             }
         };
-        let best = best.filter(|_| !covered && id.is_some());
+        let best = best.filter(|_| !covered && (self.allow_idless || id.is_some()));
         (covered, best)
     }
 }
@@ -2808,6 +2825,30 @@ message schema {
             mask,
             ProjectionMask::leaves(&parquet_schema, [3, 5, 6, 9, 10])
         );
+    }
+
+    #[test]
+    fn test_position_fallback_uses_first_readable_presence_candidate() {
+        let field = Field::new_struct(
+            "nested",
+            vec![
+                Field::new(
+                    "unsupported",
+                    DataType::Timestamp(TimeUnit::Millisecond, None),
+                    true,
+                ),
+                Field::new("variant", DataType::Struct(variant_arrow_fields()), true)
+                    .with_extension_type(crate::arrow::VariantExtensionType),
+                Field::new("value", DataType::Int32, true),
+            ],
+            true,
+        );
+
+        assert_eq!(
+            super::PresenceWalk::positional_candidate(&field, 4),
+            Some(1..3)
+        );
+        assert_eq!(super::PresenceWalk::positional_candidate(&field, 3), None);
     }
 
     #[tokio::test]
