@@ -27,14 +27,14 @@ use super::delete_filter::{DeleteFilter, PosDelLoadAction, PosDelLoadGuard};
 use crate::arrow::delete_file_loader::{
     BasicDeleteFileLoader, evolve_equality_delete_stream, validate_equality_ids,
 };
-use crate::arrow::scan_metrics::ScanMetrics;
+use crate::arrow::scan_metrics::{CountingFileRead, ScanMetrics};
 use crate::arrow::{arrow_primitive_to_literal, arrow_schema_to_schema};
 use crate::delete_vector::DeleteVector;
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::invalid_data;
 use crate::expr::Predicate::AlwaysTrue;
 use crate::expr::{Predicate, Reference};
-use crate::io::FileIO;
+use crate::io::{FileIO, FileRead};
 use crate::runtime::Runtime;
 use crate::scan::{ArrowRecordBatchStream, FileScanTaskDeleteFile};
 use crate::spec::{
@@ -291,6 +291,7 @@ impl CachingDeleteFileLoader {
                                 .parquet_to_batch_stream(
                                     task.file_path(),
                                     task.file_size_in_bytes(),
+                                    task.file_type(),
                                     task.key_metadata(),
                                 )
                                 .await
@@ -327,6 +328,7 @@ impl CachingDeleteFileLoader {
                         .parquet_to_batch_stream(
                             task.file_path(),
                             task.file_size_in_bytes(),
+                            task.file_type(),
                             task.key_metadata(),
                         )
                         .await?,
@@ -426,17 +428,36 @@ impl CachingDeleteFileLoader {
         let input_file = basic_delete_file_loader
             .file_io()
             .new_input(task.file_path())?;
-        let blob = match task.key_metadata() {
-            Some(key_metadata) => {
-                let key_metadata = StandardKeyMetadata::decode(key_metadata)?;
-                EncryptedInputFile::new(input_file, key_metadata)
-                    .reader()
-                    .await?
-                    .read(start..start + len)
-                    .await?
-            }
-            None => input_file.reader().await?.read(start..start + len).await?,
+        let key_metadata = task
+            .key_metadata()
+            .map(StandardKeyMetadata::decode)
+            .transpose()?;
+        let count_reads = |reader| {
+            CountingFileRead::new(
+                reader,
+                basic_delete_file_loader.scan_metrics().clone(),
+                task.file_type(),
+            )
         };
+
+        let blob = match key_metadata {
+            Some(key_metadata) => {
+                // Decryption can read more bytes from the file than the blob we asked for.
+                // Count those file reads before decryption returns just the requested blob.
+                let reader = EncryptedInputFile::new(input_file, key_metadata)
+                    .reader_with_wrapper(count_reads)
+                    .await?;
+                reader.read(start..start + len).await?
+            }
+            None => {
+                let reader = count_reads(input_file.reader().await?);
+                reader.read(start..start + len).await?
+            }
+        };
+
+        basic_delete_file_loader
+            .scan_metrics()
+            .add_delete_files_opened(1);
 
         Ok(DeleteFileContext::DelVec {
             data_file_path,
@@ -965,6 +986,7 @@ mod tests {
             .parquet_to_batch_stream(
                 &eq_delete_file_path,
                 Some(std::fs::metadata(&eq_delete_file_path).unwrap().len()),
+                DataContentType::EqualityDeletes,
                 None,
             )
             .await
@@ -1701,6 +1723,7 @@ mod tests {
             .parquet_to_batch_stream(
                 &delete_file_path,
                 Some(std::fs::metadata(&delete_file_path).unwrap().len()),
+                DataContentType::EqualityDeletes,
                 None,
             )
             .await
@@ -1826,8 +1849,10 @@ mod tests {
             .unwrap();
 
         // Load the deletes - should handle both types without error
+        let scan_metrics = ScanMetrics::new();
         let delete_file_loader =
-            CachingDeleteFileLoader::new(file_io.clone(), 10, Runtime::current());
+            CachingDeleteFileLoader::new(file_io.clone(), 10, Runtime::current())
+                .with_scan_metrics(scan_metrics.clone());
         let delete_filter = delete_file_loader
             .load_deletes(file_scan_task.deletes(), file_scan_task.schema_ref())
             .await
@@ -1843,6 +1868,12 @@ mod tests {
             "Failed to build equality delete predicate: {:?}",
             result.err()
         );
+        assert_eq!(scan_metrics.data_bytes_read(), 0);
+        assert!(scan_metrics.delete_bytes_read() > 0);
+        assert_eq!(scan_metrics.bytes_read(), scan_metrics.delete_bytes_read());
+        assert_eq!(scan_metrics.data_files_opened(), 0);
+        assert_eq!(scan_metrics.delete_files_opened(), 2);
+        assert_eq!(scan_metrics.rows_emitted(), 0);
     }
 
     #[tokio::test]
@@ -1878,7 +1909,12 @@ mod tests {
         let basic_delete_file_loader =
             BasicDeleteFileLoader::new(file_io.clone(), ScanMetrics::new());
         let record_batch_stream = basic_delete_file_loader
-            .parquet_to_batch_stream(&path, Some(std::fs::metadata(&path).unwrap().len()), None)
+            .parquet_to_batch_stream(
+                &path,
+                Some(std::fs::metadata(&path).unwrap().len()),
+                DataContentType::EqualityDeletes,
+                None,
+            )
             .await
             .expect("could not get batch stream");
 
@@ -1998,7 +2034,9 @@ mod tests {
                 .unwrap(),
         );
 
-        let loader = CachingDeleteFileLoader::new(file_io, 10, Runtime::current());
+        let scan_metrics = ScanMetrics::new();
+        let loader = CachingDeleteFileLoader::new(file_io, 10, Runtime::current())
+            .with_scan_metrics(scan_metrics.clone());
         let delete_filter = loader.load_deletes(&[dv], schema).await.unwrap().unwrap();
 
         let delete_vector = delete_filter
@@ -2007,6 +2045,12 @@ mod tests {
         let mut positions: Vec<u64> = delete_vector.lock().unwrap().iter().collect();
         positions.sort_unstable();
         assert_eq!(positions, vec![0, 1, 5]);
+        assert_eq!(scan_metrics.data_bytes_read(), 0);
+        assert_eq!(scan_metrics.delete_bytes_read(), content_size);
+        assert_eq!(scan_metrics.bytes_read(), content_size);
+        assert_eq!(scan_metrics.data_files_opened(), 0);
+        assert_eq!(scan_metrics.delete_files_opened(), 1);
+        assert_eq!(scan_metrics.rows_emitted(), 0);
     }
 
     #[tokio::test]
@@ -2054,7 +2098,9 @@ mod tests {
                 .unwrap(),
         );
 
-        let loader = CachingDeleteFileLoader::new(file_io, 10, Runtime::current());
+        let scan_metrics = ScanMetrics::new();
+        let loader = CachingDeleteFileLoader::new(file_io, 10, Runtime::current())
+            .with_scan_metrics(scan_metrics.clone());
         let delete_filter = loader.load_deletes(&[dv], schema).await.unwrap().unwrap();
 
         let delete_vector = delete_filter
@@ -2063,6 +2109,18 @@ mod tests {
         let mut positions: Vec<u64> = delete_vector.lock().unwrap().iter().collect();
         positions.sort_unstable();
         assert_eq!(positions, vec![2, 4]);
+        assert!(file_size > plaintext_size);
+        assert_eq!(
+            (
+                scan_metrics.data_bytes_read(),
+                scan_metrics.delete_bytes_read(),
+                scan_metrics.bytes_read(),
+                scan_metrics.data_files_opened(),
+                scan_metrics.delete_files_opened(),
+                scan_metrics.rows_emitted(),
+            ),
+            (0, file_size, file_size, 0, 1, 0),
+        );
     }
 
     #[tokio::test]
