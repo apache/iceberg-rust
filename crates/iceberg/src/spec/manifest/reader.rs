@@ -17,34 +17,65 @@
 
 use std::sync::Arc;
 
-use super::Manifest;
+use bytes::Bytes;
+use futures::future::try_join_all;
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+use super::{Manifest, ManifestMetadata};
+use crate::avro::{Part, split};
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::{Result, invalid_data};
 use crate::io::FileIO;
 use crate::io::object_cache::ObjectCache;
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, RuntimeHandle};
 use crate::spec::{ManifestContentType, ManifestEntry, ManifestFile};
+use crate::{Error, ErrorKind};
 
 /// Reads a manifest file referenced by a manifest list entry, transparently
 /// decrypting it when the entry records key metadata and caching the result.
 #[derive(Debug)]
 pub struct ManifestReader {
     file_io: FileIO,
-    /// Manifests are parsed on this runtime's cpu handle, so the Avro decoding
-    /// of many manifests runs in parallel instead of on the calling task.
+    /// Manifests are parsed on this runtime's cpu handle, so many manifests, and
+    /// the parts of a large one, decode in parallel instead of on the calling task.
     runtime: Runtime,
     object_cache: Arc<ObjectCache>,
+    /// How many tasks this reader parses manifests on at once.
+    max_parse_tasks: usize,
+    /// Holds `max_parse_tasks` permits, one per parse task.
+    parse_tasks: Arc<Semaphore>,
 }
 
 impl ManifestReader {
     /// Create a manifest reader that parses manifests on `runtime` and caches
     /// them in `object_cache`.
     pub(crate) fn new(file_io: FileIO, runtime: Runtime, object_cache: Arc<ObjectCache>) -> Self {
+        let max_parse_tasks = runtime.cpu().workers();
         Self {
             file_io,
             runtime,
             object_cache,
+            max_parse_tasks,
+            parse_tasks: Arc::new(Semaphore::new(max_parse_tasks)),
         }
+    }
+
+    /// Parses manifests on at most `tasks` tasks at once, or on one per cpu worker
+    /// if `tasks` is 0, which `try_for_each_concurrent` takes as no limit.
+    pub(crate) fn with_max_parse_tasks(mut self, tasks: usize) -> Self {
+        let workers = self.runtime.cpu().workers();
+        self.max_parse_tasks = if tasks == 0 {
+            workers
+        } else {
+            workers.min(tasks)
+        };
+        self.parse_tasks = Arc::new(Semaphore::new(self.max_parse_tasks));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_parse_tasks(&self) -> usize {
+        self.max_parse_tasks
     }
 
     /// Returns the manifest described by `manifest_file`, reading, decrypting
@@ -57,12 +88,30 @@ impl ManifestReader {
     /// an [`ErrorKind::Unexpected`](crate::ErrorKind::Unexpected) error naming the
     /// manifest.
     pub async fn read(&self, manifest_file: &ManifestFile) -> Result<Arc<Manifest>> {
+        self.read_among(manifest_file, 0).await
+    }
+
+    /// Like [`Self::read`], for one of several manifests read together that hold
+    /// `total_bytes` in all. A large manifest gets parse tasks in proportion to its
+    /// share of those bytes, so many large manifests parse whole.
+    pub(crate) async fn read_among(
+        &self,
+        manifest_file: &ManifestFile,
+        total_bytes: u64,
+    ) -> Result<Arc<Manifest>> {
         self.object_cache
-            .get_or_load_manifest(manifest_file, self.read_uncached(manifest_file))
+            .get_or_load_manifest(
+                manifest_file,
+                self.read_uncached(manifest_file, total_bytes),
+            )
             .await
     }
 
-    async fn read_uncached(&self, manifest_file: &ManifestFile) -> Result<Manifest> {
+    async fn read_uncached(
+        &self,
+        manifest_file: &ManifestFile,
+        total_bytes: u64,
+    ) -> Result<Manifest> {
         let input_file = self.file_io.new_input(&manifest_file.manifest_path)?;
         let key_metadata = manifest_file
             .key_metadata
@@ -78,14 +127,21 @@ impl ManifestReader {
             None => input_file.read().await?,
         };
 
-        let location = manifest_file.manifest_path.clone();
+        let parts = parse_parts(bytes.len(), self.max_parse_tasks, total_bytes);
+        let (cpu, parse_tasks) = (self.runtime.cpu().clone(), self.parse_tasks.clone());
+        let path = manifest_file.manifest_path.clone();
+        // The parse waits for its tasks on the cpu runtime, so a freed task starts the
+        // next parse there instead of waking the caller to spawn it.
         let (metadata, mut entries) = self
             .runtime
             .cpu()
-            .spawn(async move { Manifest::try_from_avro_bytes(&bytes, Some(&location)) })
+            .spawn(async move {
+                let tasks = take_parse_tasks(&parse_tasks, parts).await?;
+                parse(&cpu, bytes, &path, tasks.num_permits()).await
+            })
+            .abort_on_drop()
             .await
-            // A `JoinError` (the parse panicked, or the cpu runtime shut down)
-            // names no manifest; a parse error already does.
+            // A `JoinError` names no manifest; a parse error already does.
             .map_err(|err| err.with_context("manifest", &manifest_file.manifest_path))??;
 
         for entry in &mut entries {
@@ -158,6 +214,105 @@ impl ManifestReader {
 
         Ok(())
     }
+}
+
+/// The total length of `manifests`, as [`ManifestReader::read_among`] takes it.
+pub(crate) fn manifests_length<'a>(manifests: impl IntoIterator<Item = &'a ManifestFile>) -> u64 {
+    manifests
+        .into_iter()
+        .map(|m| u64::try_from(m.manifest_length).unwrap_or(0))
+        .fold(0, u64::saturating_add)
+}
+
+/// Minimum bytes per part when parsing a manifest in parallel.
+///
+/// Each part parses the manifest's header again, about 0.3 ms for a 150-column
+/// table against about 9 ms to decode 512 KiB of entries. On 16 threads, 256 KiB
+/// parts parse a 4 MiB manifest about 10% faster than 512 KiB parts for about 20%
+/// more CPU, and 1 MiB parts are about 40% slower.
+const PARSE_PART_BYTES: usize = 512 << 10;
+
+/// Parts a manifest of `len` bytes is parsed in with `tasks` parse tasks, among
+/// manifests of `total` bytes read together: one per [`PARSE_PART_BYTES`], up to its
+/// share of the tasks, `tasks * len / total` rounded up.
+fn parse_parts(len: usize, tasks: usize, total: u64) -> usize {
+    let len64 = len as u64;
+    let tasks = if total > len64 {
+        // At most `tasks`, because `len64 < total`, so the cast doesn't truncate.
+        (tasks as u128 * u128::from(len64)).div_ceil(u128::from(total)) as usize
+    } else {
+        tasks
+    };
+    (len / PARSE_PART_BYTES).min(tasks)
+}
+
+/// One parse task from `tasks`, waiting for it while all are taken, and up to
+/// `parts` in all if more are free.
+async fn take_parse_tasks(tasks: &Semaphore, parts: usize) -> Result<SemaphorePermit<'_>> {
+    let mut held = tasks.acquire().await.map_err(|err| {
+        Error::new(ErrorKind::Unexpected, "Manifest parse tasks closed").with_source(err)
+    })?;
+    let more = parts.saturating_sub(1).min(tasks.available_permits());
+    if let Ok(more) = u32::try_from(more)
+        && let Ok(extra) = tasks.try_acquire_many(more)
+    {
+        held.merge(extra);
+    }
+    Ok(held)
+}
+
+/// Parses the manifest `bytes` in up to `parts` parts of its Avro blocks at once on
+/// `cpu` (see [`split`]), its entries kept in file order. If the parts don't parse to
+/// the entries their blocks hold, the whole file is parsed on the calling task, as it
+/// is when it doesn't split.
+async fn parse(
+    cpu: &RuntimeHandle,
+    bytes: Bytes,
+    path: &str,
+    parts: usize,
+) -> Result<(ManifestMetadata, Vec<ManifestEntry>)> {
+    // A `JoinError` (the parse panicked, or the cpu runtime shut down) names no
+    // manifest; a parse error already does.
+    let named = |err: Error| err.with_context("manifest", path);
+    if let Some(parts) = split(&bytes, parts) {
+        let parses = parts.into_iter().map(|part| {
+            let (bytes, path) = (bytes.clone(), path.to_string());
+            cpu.spawn(async move { parse_part(&bytes, &part, &path) })
+                .abort_on_drop()
+        });
+        let parsed: Option<Vec<_>> = try_join_all(parses)
+            .await
+            .map_err(named)?
+            .into_iter()
+            .collect();
+        if let Some(parts) = parsed {
+            let mut entries = Vec::with_capacity(parts.iter().map(|(_, e)| e.len()).sum());
+            let mut metadata = None;
+            for (part_metadata, part_entries) in parts {
+                metadata.get_or_insert(part_metadata);
+                entries.extend(part_entries);
+            }
+            if let Some(metadata) = metadata {
+                return Ok((metadata, entries));
+            }
+        }
+    }
+    Manifest::try_from_avro_bytes(&bytes, Some(path))
+}
+
+/// `part` of `bytes` parsed, or `None` if it doesn't parse to the entries its blocks hold.
+fn parse_part(
+    bytes: &[u8],
+    part: &Part,
+    path: &str,
+) -> Option<(ManifestMetadata, Vec<ManifestEntry>)> {
+    Manifest::try_from_avro_blocks(
+        &bytes[..part.header],
+        &bytes[part.blocks.clone()],
+        Some(path),
+    )
+    .ok()
+    .filter(|(_, entries)| entries.len() as u64 == part.objects)
 }
 
 #[cfg(test)]
@@ -415,6 +570,197 @@ mod tests {
 
         assert_eq!(first.entries()[0].sequence_number(), Some(35));
         assert_eq!(second.entries()[0].sequence_number(), Some(36));
+    }
+
+    const BIG_PATH: &str = "memory:///table/metadata/big.avro";
+
+    /// A v2 data manifest of 3,000 entries, which spans several Avro blocks.
+    async fn big_manifest() -> Bytes {
+        let schema = test_schema();
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .build()
+            .unwrap();
+        let io = FileIO::new_with_memory();
+        let mut writer = ManifestWriterBuilder::new(
+            io.new_output(BIG_PATH).unwrap(),
+            Some(1),
+            schema,
+            partition_spec,
+        )
+        .build_v2_data();
+        for i in 0..3000 {
+            let mut entry = test_entry();
+            entry.data_file.file_path = format!("memory:///table/data/{i:05}.parquet");
+            entry.data_file.record_count = i;
+            writer.add_entry(entry).unwrap();
+        }
+        writer.write_manifest_file().await.unwrap();
+        io.new_input(BIG_PATH).unwrap().read().await.unwrap()
+    }
+
+    #[test]
+    fn test_parse_parts() {
+        const MIB: usize = 1 << 20;
+        // (bytes, tasks, bytes read together as a multiple of `bytes`, parts)
+        for (len, tasks, together, parts) in [
+            (MIB - 1, 8, 0, 1),
+            (MIB, 8, 0, 2),
+            (64 * MIB, 8, 0, 8),
+            (64 * MIB, 1, 0, 1),
+            (64 * MIB, 16, 1, 16),
+            (64 * MIB, 16, 4, 4),
+            (64 * MIB, 16, 3, 6),
+            (64 * MIB, 16, 64, 1),
+            (MIB, 16, 4, 2),
+        ] {
+            assert_eq!(
+                parse_parts(len, tasks, len as u64 * together),
+                parts,
+                "{len} bytes, {tasks} tasks, {together}x read together"
+            );
+        }
+    }
+
+    #[test]
+    fn test_manifests_length_saturates() {
+        let mut corrupt = manifest_file(ManifestContentType::Data, None);
+        corrupt.manifest_length = i64::MAX;
+        assert_eq!(manifests_length([&corrupt, &corrupt, &corrupt]), u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn test_take_parse_tasks_stays_within_the_limit() {
+        let workers = |n| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(n)
+                .build()
+                .unwrap()
+        };
+        let (four, two) = (workers(4), workers(2));
+        let reader = uncached_manifest_reader(FileIO::new_with_memory(), Runtime::new(&four));
+        let a = take_parse_tasks(&reader.parse_tasks, 10).await.unwrap();
+        assert_eq!(a.num_permits(), 4);
+        drop(a);
+        let b = take_parse_tasks(&reader.parse_tasks, 1).await.unwrap();
+        let c = take_parse_tasks(&reader.parse_tasks, 10).await.unwrap();
+        assert_eq!((b.num_permits(), c.num_permits()), (1, 3));
+
+        // The cpu runtime's workers cap the limit, and stand in for a limit of 0,
+        // which `try_for_each_concurrent` takes as no limit.
+        for tasks in [4, 0] {
+            let reader = uncached_manifest_reader(FileIO::new_with_memory(), Runtime::new(&two))
+                .with_max_parse_tasks(tasks);
+            assert_eq!(reader.max_parse_tasks, 2, "limit {tasks}");
+        }
+        four.shutdown_background();
+        two.shutdown_background();
+    }
+
+    /// A read waits for a parse task while the reader's tasks are all taken.
+    #[tokio::test]
+    async fn test_read_waits_for_a_parse_task() {
+        let schema = test_schema();
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .build()
+            .unwrap();
+        let io = FileIO::new_with_memory();
+        let mut writer = ManifestWriterBuilder::new(
+            io.new_output("memory:///table/metadata/waits.avro")
+                .unwrap(),
+            Some(1),
+            schema,
+            partition_spec,
+        )
+        .build_v2_data();
+        writer.add_entry(test_entry()).unwrap();
+        let manifest_file = writer.write_manifest_file().await.unwrap();
+        let reader = uncached_manifest_reader(io, test_runtime()).with_max_parse_tasks(1);
+
+        let taken = reader.parse_tasks.acquire().await.unwrap();
+        let mut read = std::pin::pin!(reader.read(&manifest_file));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), read.as_mut())
+                .await
+                .is_err()
+        );
+        drop(taken);
+        read.await.unwrap();
+    }
+
+    /// A manifest parsed in parts of its Avro blocks reads the same entries, in
+    /// order, as one parsed whole, and each part parses on its own.
+    #[tokio::test]
+    async fn test_parse_in_parts_matches_whole_parse() {
+        let testdata = |name| format!("{}/testdata/manifests/{name}", env!("CARGO_MANIFEST_DIR"));
+        let pyiceberg = testdata("pyiceberg-v2-data.avro");
+        // One block, repeated so the file splits. Its header defines a named type twice.
+        let repeated = testdata("repeated-decimal-type-definitions.avro");
+        let one_block = std::fs::read(&repeated).unwrap();
+        let sync = &one_block[one_block.len() - 16..];
+        let block = &one_block[one_block.windows(16).position(|w| w == sync).unwrap() + 16..];
+        let manifests = [
+            (BIG_PATH, big_manifest().await),
+            (
+                pyiceberg.as_str(),
+                std::fs::read(&pyiceberg).unwrap().into(),
+            ),
+            (
+                repeated.as_str(),
+                [&one_block[..], block, block, block].concat().into(),
+            ),
+        ];
+        for (path, bytes) in manifests {
+            let parts = split(&bytes, 4).expect(path);
+            for part in &parts {
+                assert!(parse_part(&bytes, part, path).is_some(), "{path}");
+            }
+            let parsed = parse(test_runtime().cpu(), bytes.clone(), path, 4)
+                .await
+                .unwrap();
+            assert_eq!(
+                parsed,
+                Manifest::try_from_avro_bytes(&bytes, Some(path)).unwrap()
+            );
+        }
+    }
+
+    /// A part that fails to parse fails the read with the whole file's parse error.
+    #[tokio::test]
+    async fn test_parse_returns_whole_file_error_when_a_part_fails() {
+        let mut bytes = big_manifest().await.to_vec();
+        // Skip the object count and size of the second part's first block, and give
+        // its deflate data the reserved block type.
+        let mut at = split(&bytes, 4).unwrap()[1].blocks.start;
+        for _ in 0..2 {
+            while bytes[at] & 0x80 != 0 {
+                at += 1;
+            }
+            at += 1;
+        }
+        bytes[at] |= 0b110;
+        assert!(split(&bytes, 4).is_some());
+
+        let err = parse(
+            test_runtime().cpu(),
+            Bytes::from(bytes.clone()),
+            BIG_PATH,
+            4,
+        )
+        .await
+        .unwrap_err();
+        let whole = Manifest::try_from_avro_bytes(&bytes, Some(BIG_PATH)).unwrap_err();
+        assert_eq!(err.to_string(), whole.to_string());
+    }
+
+    #[tokio::test]
+    async fn test_parse_part_checks_entry_count() {
+        let bytes = big_manifest().await;
+        let mut part = split(&bytes, 4).unwrap().remove(0);
+        assert!(parse_part(&bytes, &part, BIG_PATH).is_some());
+        part.objects += 1;
+        assert!(parse_part(&bytes, &part, BIG_PATH).is_none());
     }
 
     fn test_schema() -> Arc<Schema> {

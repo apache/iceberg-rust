@@ -333,7 +333,9 @@ impl<'a> TableScanBuilder<'a> {
         self
     }
 
-    /// Sets manifest file and manifest entry concurrency for file planning.
+    /// Sets manifest file and manifest entry concurrency for file planning. Manifests
+    /// are parsed on at most `limit` tasks at once, or one per cpu worker if `limit`
+    /// is 0.
     pub fn with_concurrency_limit(mut self, limit: usize) -> Self {
         self.concurrency_limit_manifest_files = limit;
         self.concurrency_limit_manifest_entries = limit;
@@ -467,7 +469,11 @@ impl<'a> TableScanBuilder<'a> {
             case_sensitive: self.case_sensitive,
             predicate: self.filter.map(Arc::new),
             snapshot_bound_predicate,
-            manifest_reader: Arc::new(self.table.manifest_reader()),
+            manifest_reader: Arc::new(
+                self.table
+                    .manifest_reader()
+                    .with_max_parse_tasks(self.concurrency_limit_manifest_files),
+            ),
             field_ids: Arc::new(field_ids),
             name_mapping,
             partition_filter_cache: Arc::new(PartitionFilterCache::new()),
@@ -3905,6 +3911,24 @@ mod tests {
 
         // Assert it finished (didn't timeout)
         assert!(result.is_ok(), "Scan timed out - deadlock detected");
+    }
+
+    /// A scan parses manifests on at most its concurrency limit of tasks, or on one per
+    /// cpu worker if the limit is 0.
+    #[test]
+    fn test_concurrency_limit_caps_manifest_parse_tasks() {
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .build()
+            .unwrap();
+        let table = TableTestFixture::new()
+            .table
+            .with_runtime(Runtime::new(&tokio));
+        for (limit, tasks) in [(1, 1), (0, 4)] {
+            let scan = table.scan().with_concurrency_limit(limit).build().unwrap();
+            let reader = &scan.plan_context.as_ref().unwrap().manifest_reader;
+            assert_eq!(reader.max_parse_tasks(), tasks, "limit {limit}");
+        }
     }
 
     /// Plans `table` under a timeout so a swallowed manifest error shows up as
