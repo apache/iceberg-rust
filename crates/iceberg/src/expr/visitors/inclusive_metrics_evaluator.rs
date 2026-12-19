@@ -2299,6 +2299,7 @@ mod test {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         }
     }
 
@@ -2325,6 +2326,7 @@ mod test {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         }
     }
 
@@ -2387,6 +2389,7 @@ mod test {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         }
     }
 
@@ -2413,6 +2416,7 @@ mod test {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         }
     }
 
@@ -2439,6 +2443,7 @@ mod test {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         }
     }
 
@@ -2465,6 +2470,7 @@ mod test {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         }
     }
 
@@ -2497,6 +2503,7 @@ mod test {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         }
     }
 
@@ -2529,6 +2536,7 @@ mod test {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         }
     }
 
@@ -2561,6 +2569,7 @@ mod test {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         }
     }
 }
