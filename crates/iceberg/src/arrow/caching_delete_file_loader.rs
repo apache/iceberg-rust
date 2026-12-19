@@ -21,9 +21,10 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, Int64Array, StringArray, StructArray};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
-use tokio::sync::oneshot::{Receiver, channel};
+use tokio::sync::futures::OwnedNotified;
+use tokio::sync::oneshot::channel;
 
-use super::delete_filter::{DeleteFilter, PosDelLoadAction, PosDelLoadGuard};
+use super::delete_filter::{DeleteFilter, EqDelLoadAction, PosDelLoadAction, PosDelLoadGuard};
 use crate::arrow::delete_file_loader::{
     BasicDeleteFileLoader, evolve_equality_delete_stream, validate_equality_ids,
 };
@@ -35,7 +36,7 @@ use crate::error::invalid_data;
 use crate::expr::Predicate::AlwaysTrue;
 use crate::expr::{Predicate, Reference};
 use crate::io::FileIO;
-use crate::runtime::Runtime;
+use crate::runtime::{AbortOnDropHandle, Runtime};
 use crate::scan::{ArrowRecordBatchStream, FileScanTaskDeleteFile};
 use crate::spec::{
     DataContentType, DataFileFormat, Datum, ListType, MapType, NestedField, NestedFieldRef,
@@ -58,6 +59,11 @@ pub(crate) struct CachingDeleteFileLoader {
 enum DeleteFileContext {
     ExistingEqDel,
     ExistingPosDel,
+    // An EQ delete that another call is loading.
+    LoadingEqDel {
+        task: FileScanTaskDeleteFile,
+        notified: OwnedNotified,
+    },
     PosDels {
         guard: PosDelLoadGuard,
         stream: ArrowRecordBatchStream,
@@ -92,6 +98,10 @@ enum ParsedDeleteFileContext {
     },
     EqDel,
     ExistingPosDel,
+    LoadingEqDel {
+        task: FileScanTaskDeleteFile,
+        notified: OwnedNotified,
+    },
 }
 
 #[allow(unused_variables)]
@@ -120,9 +130,9 @@ impl CachingDeleteFileLoader {
 
     /// Initiates loading of all deletes for all the specified tasks
     ///
-    /// Returned future completes once all positional deletes and delete vectors
-    /// have loaded. EQ deletes are not waited for in this method but the returned
-    /// DeleteFilter will await their loading when queried for them.
+    /// Returned future completes once all delete files have loaded. An EQ delete this
+    /// call loaded may still be getting stored, so the returned DeleteFilter awaits it
+    /// when queried for it. Dropping the returned future stops the load.
     ///
     ///  * Create a single stream of all delete file tasks irrespective of type,
     ///    so that we can respect the combined concurrency limit
@@ -130,7 +140,9 @@ impl CachingDeleteFileLoader {
     ///  * for positional deletes the load phase instantiates an ArrowRecordBatchStream to
     ///    stream the file contents out
     ///  * for eq deletes, we first check if the EQ delete is already loaded or being loaded by
-    ///    another concurrently processing data file scan task. If it is, we skip it.
+    ///    another concurrently processing data file scan task. If it is loaded, we skip it.
+    ///    If it is being loaded, we wait for that load once the other files have loaded, and
+    ///    check again.
     ///    If not, the DeleteFilter is updated to contain a notifier to prevent other data file
     ///    tasks from starting to load the same equality delete file. We spawn a task to load
     ///    the EQ delete's record batch stream, convert it to a predicate, update the delete filter,
@@ -187,9 +199,7 @@ impl CachingDeleteFileLoader {
         &self,
         delete_file_entries: &[FileScanTaskDeleteFile],
         schema: SchemaRef,
-    ) -> Receiver<Result<DeleteFilter>> {
-        let (tx, rx) = channel();
-
+    ) -> AbortOnDropHandle<Result<DeleteFilter>> {
         let stream_items = delete_file_entries
             .iter()
             .map(|t| {
@@ -206,10 +216,11 @@ impl CachingDeleteFileLoader {
         let del_filter = self.delete_filter.clone();
         let concurrency_limit_data_files = self.concurrency_limit_data_files;
         let basic_delete_file_loader = self.basic_delete_file_loader.clone();
-        self.runtime.io().spawn(async move {
-            let result = async move {
+        self.runtime
+            .io()
+            .spawn(async move {
                 let mut del_filter = del_filter;
-                let basic_delete_file_loader = basic_delete_file_loader.clone();
+                let loader = basic_delete_file_loader.clone();
 
                 let mut results_stream = task_stream
                     .map(move |(task, file_io, del_filter, schema)| {
@@ -229,6 +240,7 @@ impl CachingDeleteFileLoader {
                     })
                     .try_buffer_unordered(concurrency_limit_data_files);
 
+                let mut waiting = Vec::new();
                 while let Some(item) = results_stream.next().await {
                     match item? {
                         ParsedDeleteFileContext::DelVecs { guard, results } => {
@@ -244,19 +256,37 @@ impl CachingDeleteFileLoader {
                         } => {
                             del_filter.upsert_delete_vector(data_file_path, delete_vector);
                         }
+                        ParsedDeleteFileContext::LoadingEqDel { task, notified } => {
+                            waiting.push((task, notified));
+                        }
                         ParsedDeleteFileContext::EqDel
                         | ParsedDeleteFileContext::ExistingPosDel => {}
                     }
                 }
 
+                // Wait for EQ deletes that other calls are loading here rather than in the
+                // stream, so the waits take no slots from this call's other files. If such a
+                // load is dropped, this call loads the file. Waiting for one file at a time
+                // only delays these retries, and keeps them within the concurrency limit.
+                while let Some((task, notified)) = waiting.pop() {
+                    notified.await;
+                    let ctx = Self::load_file_for_task(
+                        &task,
+                        loader.clone(),
+                        del_filter.clone(),
+                        Arc::clone(&schema),
+                    )
+                    .await?;
+                    if let ParsedDeleteFileContext::LoadingEqDel { task, notified } =
+                        Self::parse_file_content_for_task(ctx).await?
+                    {
+                        waiting.push((task, notified));
+                    }
+                }
+
                 Ok(del_filter)
-            }
-            .await;
-
-            let _ = tx.send(result);
-        });
-
-        rx
+            })
+            .abort_on_drop()
     }
 
     async fn load_file_for_task(
@@ -313,8 +343,15 @@ impl CachingDeleteFileLoader {
                 // `Loading` for later reads of it.
                 validate_equality_ids(&schema, &equality_ids_vec)?;
 
-                let Some(notify) = del_filter.try_start_eq_del_load(task.file_path()) else {
-                    return Ok(DeleteFileContext::ExistingEqDel);
+                let notify = match del_filter.try_start_eq_del_load(task.file_path()) {
+                    EqDelLoadAction::AlreadyLoaded => return Ok(DeleteFileContext::ExistingEqDel),
+                    EqDelLoadAction::WaitFor(notified) => {
+                        return Ok(DeleteFileContext::LoadingEqDel {
+                            task: task.clone(),
+                            notified,
+                        });
+                    }
+                    EqDelLoadAction::Load(notify) => notify,
                 };
 
                 let (sender, receiver) = channel();
@@ -452,6 +489,9 @@ impl CachingDeleteFileLoader {
         match ctx {
             DeleteFileContext::ExistingEqDel => Ok(ParsedDeleteFileContext::EqDel),
             DeleteFileContext::ExistingPosDel => Ok(ParsedDeleteFileContext::ExistingPosDel),
+            DeleteFileContext::LoadingEqDel { task, notified } => {
+                Ok(ParsedDeleteFileContext::LoadingEqDel { task, notified })
+            }
             DeleteFileContext::PosDels { guard, stream } => {
                 match Self::parse_positional_deletes_record_batch_stream(stream).await {
                     Ok(del_vecs) => Ok(ParsedDeleteFileContext::DelVecs {
@@ -2343,7 +2383,7 @@ mod tests {
     /// runtime each load would otherwise finish before the next one starts.
     mod gated_storage {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         use bytes::Bytes;
         use futures::stream::BoxStream;
@@ -2360,10 +2400,15 @@ mod tests {
             inner: LocalFsStorage,
             #[serde(skip)]
             open: Arc<AtomicBool>,
+            #[serde(skip)]
+            entered: Arc<AtomicUsize>,
         }
 
         impl GatedStorage {
             async fn wait_for_gate(&self, path: &str) {
+                if path.ends_with("gated.parquet") {
+                    self.entered.fetch_add(1, Ordering::SeqCst);
+                }
                 tokio::task::yield_now().await;
                 while path.ends_with("gated.parquet") && !self.open.load(Ordering::SeqCst) {
                     tokio::task::yield_now().await;
@@ -2425,6 +2470,9 @@ mod tests {
         pub(super) struct GatedStorageFactory {
             #[serde(skip)]
             pub(super) open: Arc<AtomicBool>,
+            /// How many reads of the gated file reached the gate.
+            #[serde(skip)]
+            pub(super) entered: Arc<AtomicUsize>,
         }
 
         #[typetag::serde(name = "test_gated_storage_factory")]
@@ -2433,6 +2481,7 @@ mod tests {
                 Ok(Arc::new(GatedStorage {
                     inner: LocalFsStorage,
                     open: Arc::clone(&self.open),
+                    entered: Arc::clone(&self.entered),
                 }))
             }
         }
@@ -2549,6 +2598,97 @@ mod tests {
             .iter()
             .collect();
         assert_eq!(positions, vec![1, 3]);
+    }
+
+    /// An equality delete file on `y` whose reads `gated_storage` holds until its gate opens.
+    fn gated_eq_delete(tmp_dir: &TempDir) -> (FileScanTaskDeleteFile, SchemaRef) {
+        let file = setup_write_equality_delete_file_1(tmp_dir.path().to_str().unwrap());
+        let path = tmp_dir.path().join("gated.parquet");
+        std::fs::rename(file, &path).unwrap();
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(2, "y", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .unwrap();
+        (
+            eq_delete_task(path.to_str().unwrap(), vec![2]),
+            Arc::new(schema),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_dropped_load_stops_reading() {
+        let tmp_dir = TempDir::new().unwrap();
+        let (delete, schema) = gated_eq_delete(&tmp_dir);
+        let factory = Arc::new(gated_storage::GatedStorageFactory::default());
+        let gate = Arc::clone(&factory.open);
+        let metrics = ScanMetrics::new();
+        let file_io = FileIOBuilder::new(factory).build();
+        let loader = CachingDeleteFileLoader::new(file_io, 1, Runtime::current())
+            .with_scan_metrics(metrics.clone());
+
+        let loading = loader.load_deletes(&[delete], schema);
+        tokio::task::yield_now().await;
+        drop(loading);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        gate.store(true, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(metrics.bytes_read(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_eq_del_waiter_loads_file_after_loading_call_is_dropped() {
+        let tmp_dir = TempDir::new().unwrap();
+        let (delete, schema) = gated_eq_delete(&tmp_dir);
+        let other = setup_write_equality_delete_file_1(tmp_dir.path().to_str().unwrap());
+        let other = eq_delete_task(&other, vec![2]);
+        let factory = Arc::new(gated_storage::GatedStorageFactory::default());
+        let gate = Arc::clone(&factory.open);
+        let entered = Arc::clone(&factory.entered);
+        let file_io = FileIOBuilder::new(factory).build();
+        let loader = CachingDeleteFileLoader::new(file_io, 1, Runtime::current());
+        let filter = loader.delete_filter.clone();
+        let timeout = std::time::Duration::from_secs(5);
+
+        let loading = loader.load_deletes(std::slice::from_ref(&delete), Arc::clone(&schema));
+        tokio::time::timeout(timeout, async {
+            while entered.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("load did not reach storage");
+        // Waits on the load started above, which must not hold up loading `other`.
+        let waiting = loader.load_deletes(&[delete.clone(), other.clone()], schema);
+        tokio::time::timeout(timeout, async {
+            while filter
+                .get_equality_delete_predicate_for_delete_file_path(other.file_path())
+                .await
+                .is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiting held up loading another file");
+        drop(loading);
+        gate.store(true, Ordering::SeqCst);
+
+        let predicate = tokio::time::timeout(timeout, async {
+            let filter = waiting.await.unwrap().unwrap();
+            filter
+                .get_equality_delete_predicate_for_delete_file_path(delete.file_path())
+                .await
+        })
+        .await
+        .expect("waiter did not load the file after the loading call was dropped");
+        assert!(predicate.is_some());
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            2,
+            "waiter did not read the file"
+        );
     }
 
     /// Top-level `f` (id 1) and `s.f` (id 3, in struct `s` with id 2), so a predicate that
