@@ -32,22 +32,74 @@ use crate::spec::{Datum, NestedField, NestedFieldRef, SchemaRef};
 /// Unbound term before binding to a schema.
 pub type Term = Reference;
 
-/// A named reference in an unbound expression.
+/// A reference to a field in an unbound expression, by name or by field ID.
 /// For example, `a` in `a > 10`.
+///
+/// Binding resolves a name in the schema it binds to. A field ID keeps referring to the same
+/// field after the field is renamed, as the [expressions spec](https://github.com/apache/iceberg/blob/13135ae08148b010276fc9c5eb1cfbf2e6e8289c/format/expressions-spec.md?plain=1#L62-L66)
+/// describes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Reference {
-    name: String,
+    #[serde(flatten)]
+    kind: ReferenceKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ReferenceKind {
+    Name { name: String },
+    FieldId { field_id: i32 },
 }
 
 impl Reference {
-    /// Create a new unbound reference.
+    /// Creates a reference to the field named `name`.
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into() }
+        Self {
+            kind: ReferenceKind::Name { name: name.into() },
+        }
     }
 
-    /// Return the name of this reference.
-    pub fn name(&self) -> &str {
-        &self.name
+    /// Creates a reference to the field with ID `field_id`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use iceberg::expr::Reference;
+    ///
+    /// let reference = Reference::from_field_id(1);
+    ///
+    /// assert_eq!(reference.field_id(), Some(1));
+    /// assert_eq!(reference.name(), None);
+    /// ```
+    pub fn from_field_id(field_id: i32) -> Self {
+        Self {
+            kind: ReferenceKind::FieldId { field_id },
+        }
+    }
+
+    /// Returns the name of this reference, or `None` if it refers to a field ID.
+    pub fn name(&self) -> Option<&str> {
+        match &self.kind {
+            ReferenceKind::Name { name } => Some(name),
+            ReferenceKind::FieldId { .. } => None,
+        }
+    }
+
+    /// Returns the field ID of this reference, or `None` if it refers to a name.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use iceberg::expr::Reference;
+    ///
+    /// assert_eq!(Reference::new("a").field_id(), None);
+    /// assert_eq!(Reference::from_field_id(1).field_id(), Some(1));
+    /// ```
+    pub fn field_id(&self) -> Option<i32> {
+        match &self.kind {
+            ReferenceKind::Name { .. } => None,
+            ReferenceKind::FieldId { field_id } => Some(*field_id),
+        }
     }
 }
 
@@ -302,32 +354,45 @@ impl Reference {
 
 impl Display for Reference {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.name)
+        match &self.kind {
+            ReferenceKind::Name { name } => write!(f, "{name}"),
+            ReferenceKind::FieldId { field_id } => write!(f, "#{field_id}"),
+        }
     }
 }
 
 impl Bind for Reference {
     type Bound = BoundReference;
 
+    /// Binds a field ID reference by ID, so `case_sensitive` applies only to names.
     fn bind(&self, schema: SchemaRef, case_sensitive: bool) -> crate::Result<Self::Bound> {
-        let field = if case_sensitive {
-            schema.field_by_name(&self.name)
-        } else {
-            schema.field_by_name_case_insensitive_checked(&self.name)?
+        let (name, field) = match &self.kind {
+            ReferenceKind::Name { name } => {
+                let field = if case_sensitive {
+                    schema.field_by_name(name)
+                } else {
+                    schema.field_by_name_case_insensitive_checked(name)?
+                };
+                let field =
+                    field.ok_or_else(|| invalid_data!("Field {name} not found in schema"))?;
+                (name.clone(), field)
+            }
+            ReferenceKind::FieldId { field_id } => {
+                match (
+                    schema.name_by_field_id(*field_id),
+                    schema.field_by_id(*field_id),
+                ) {
+                    (Some(name), Some(field)) => (name.to_string(), field),
+                    _ => return Err(invalid_data!("Field ID {field_id} not found in schema")),
+                }
+            }
         };
-
-        let field =
-            field.ok_or_else(|| invalid_data!("Field {} not found in schema", self.name))?;
 
         let accessor = schema
             .accessor_by_field_id(field.id)
-            .ok_or_else(|| invalid_data!("Accessor for Field {} not found", self.name))?;
+            .ok_or_else(|| invalid_data!("Accessor for Field {name} not found"))?;
 
-        Ok(BoundReference::new(
-            self.name.clone(),
-            field.clone(),
-            accessor.clone(),
-        ))
+        Ok(BoundReference::new(name, field.clone(), accessor.clone()))
     }
 }
 
@@ -379,9 +444,11 @@ pub type BoundTerm = BoundReference;
 mod tests {
     use std::sync::Arc;
 
+    use serde_json::json;
+
     use crate::expr::accessor::StructAccessor;
     use crate::expr::{Bind, BoundReference, Reference};
-    use crate::spec::{NestedField, PrimitiveType, Schema, SchemaRef, Type};
+    use crate::spec::{NestedField, PrimitiveType, Schema, SchemaRef, StructType, Type};
 
     fn table_schema_simple() -> SchemaRef {
         Arc::new(
@@ -443,6 +510,95 @@ mod tests {
         let error = Reference::new("Id").bind(schema, false).unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::DataInvalid);
         assert!(error.message().contains("case-insensitively"), "{error}");
+    }
+
+    #[test]
+    fn test_bind_reference_by_field_id() {
+        let schema = table_schema_simple();
+        let reference = Reference::from_field_id(2).bind(schema, true).unwrap();
+
+        let expected_ref = BoundReference::new(
+            "bar",
+            NestedField::required(2, "bar", Type::Primitive(PrimitiveType::Int)).into(),
+            Arc::new(StructAccessor::new(1, PrimitiveType::Int)),
+        );
+
+        assert_eq!(expected_ref, reference);
+    }
+
+    #[test]
+    fn test_bind_nested_reference_by_field_id() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(2, "a", PrimitiveType::Int).into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        assert_eq!(
+            Reference::from_field_id(2)
+                .bind(schema.clone(), true)
+                .unwrap(),
+            Reference::new("s.a").bind(schema, true).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_bind_reference_by_field_id_ignores_case_sensitivity() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "id", PrimitiveType::Int).into(),
+                    NestedField::optional(2, "ID", PrimitiveType::Int).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        assert_eq!(
+            Reference::from_field_id(2)
+                .bind(schema.clone(), false)
+                .unwrap(),
+            Reference::new("ID").bind(schema, true).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_bind_reference_by_field_id_failure() {
+        let error = Reference::from_field_id(100)
+            .bind(table_schema_simple(), true)
+            .unwrap_err();
+
+        assert_eq!(error.kind(), crate::ErrorKind::DataInvalid);
+    }
+
+    #[test]
+    fn test_reference_display() {
+        assert_eq!(format!("{}", Reference::new("a.b")), "a.b");
+        assert_eq!(format!("{}", Reference::from_field_id(1)), "#1");
+    }
+
+    #[test]
+    fn test_reference_serde() {
+        for (reference, json) in [
+            (Reference::new("a"), json!({"name": "a"})),
+            (Reference::from_field_id(1), json!({"field_id": 1})),
+        ] {
+            assert_eq!(serde_json::to_value(&reference).unwrap(), json);
+            assert_eq!(
+                serde_json::from_value::<Reference>(json).unwrap(),
+                reference
+            );
+        }
     }
 
     #[test]
