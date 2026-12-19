@@ -220,22 +220,33 @@ impl ArrowReader {
     ) -> Result<Vec<usize>> {
         let row_groups = parquet_metadata.row_groups();
         let mut selected = Vec::new();
-        let end = start + length;
-
-        // Row groups are stored sequentially after the 4-byte magic header.
-        let mut current_byte_offset = 4u64;
+        let end = start.saturating_add(length);
 
         for (idx, row_group) in row_groups.iter().enumerate() {
-            let row_group_size = row_group.compressed_size() as u64;
-            let row_group_midpoint = current_byte_offset + row_group_size / 2;
+            // Bloom filters or padding can separate the column data of successive groups.
+            let group_start = match row_group.columns().first() {
+                Some(column) => {
+                    let data = column.data_page_offset();
+                    column
+                        .dictionary_page_offset()
+                        .filter(|&dict| dict > 0 && dict < data)
+                        .unwrap_or(data)
+                }
+                None => row_group.file_offset().ok_or_else(|| {
+                    invalid_data!("Missing file offset for row group {idx} with no columns")
+                })?,
+            };
+            let group_start = u64::try_from(group_start)
+                .map_err(|_| invalid_data!("Negative page offset for row group {idx}"))?;
+            let size = u64::try_from(row_group.compressed_size())
+                .map_err(|_| invalid_data!("Negative compressed size for row group {idx}"))?;
+            let row_group_midpoint = group_start + size / 2;
 
             // Half-open ownership: a midpoint on a task boundary belongs to the upper task,
             // so exactly one task ever claims a given row group.
             if start <= row_group_midpoint && row_group_midpoint < end {
                 selected.push(idx);
             }
-
-            current_byte_offset += row_group_size;
         }
 
         Ok(selected)
