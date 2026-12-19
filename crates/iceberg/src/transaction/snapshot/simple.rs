@@ -17,17 +17,17 @@
 
 //! Persistent producer for append-shaped snapshot actions.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use uuid::Uuid;
 
 use super::{
     AddedManifests, AttemptContext, OwnedArtifacts, SnapshotCommitInput, current_manifests,
-    generate_snapshot_id, manifest_list_path, validate_partition_value, write_added_manifest,
+    generate_snapshot_id, manifest_list_path, validated_added_files, write_added_manifest,
     write_snapshot_commit,
 };
-use crate::error::{Result, invalid_data};
-use crate::spec::{DataFile, ManifestContentType, ManifestFile, Operation, PartitionSpecRef};
+use crate::error::Result;
+use crate::spec::{DataFile, ManifestContentType, ManifestFile, Operation};
 use crate::table::Table;
 use crate::transaction::ActionCommit;
 use crate::transaction::action::CommitStatus;
@@ -70,11 +70,6 @@ pub(crate) struct SimpleSnapshotProducer {
     /// Metadata files written by this producer (manifests and every attempt's
     /// manifest list), consumed by [`SimpleSnapshotProducer::cleanup`].
     owned_artifacts: OwnedArtifacts,
-}
-
-struct DataFileGroup<'a> {
-    partition_spec: PartitionSpecRef,
-    data_files: Vec<&'a DataFile>,
 }
 
 impl SimpleSnapshotProducer {
@@ -172,7 +167,7 @@ impl SimpleSnapshotProducer {
             return Ok(cached.manifests().to_vec());
         }
 
-        let data_files_by_spec = validated_added_data_files(ctx.table, data_files)?;
+        let data_files_by_spec = validated_added_files(ctx.table, data_files)?;
 
         // TODO(#3499): roll a group over at the target manifest size, and
         // write the resulting manifests concurrently.
@@ -200,47 +195,6 @@ impl SimpleSnapshotProducer {
         );
         Ok(manifests)
     }
-}
-
-fn validated_added_data_files<'a>(
-    table: &Table,
-    data_files: &'a [DataFile],
-) -> Result<Vec<DataFileGroup<'a>>> {
-    let metadata = table.metadata();
-    // BTreeMap keeps added manifests in deterministic partition spec order.
-    let mut data_files_by_spec: BTreeMap<i32, Vec<&DataFile>> = BTreeMap::new();
-    for data_file in data_files {
-        data_files_by_spec
-            .entry(data_file.partition_spec_id)
-            .or_default()
-            .push(data_file);
-    }
-
-    data_files_by_spec
-        .into_iter()
-        .map(|(spec_id, data_files)| {
-            let partition_spec = metadata.partition_spec_by_id(spec_id).ok_or_else(|| {
-                invalid_data!(
-                    "Cannot find partition spec {} for data file {}",
-                    spec_id,
-                    data_files[0].file_path()
-                )
-            })?;
-            let partition_type = partition_spec.partition_type(metadata.current_schema())?;
-            for data_file in &data_files {
-                validate_partition_value(data_file.partition(), &partition_type).map_err(
-                    |err| {
-                        err.with_context("file_path", data_file.file_path())
-                            .with_context("partition_spec_id", spec_id.to_string())
-                    },
-                )?;
-            }
-            Ok(DataFileGroup {
-                partition_spec: partition_spec.clone(),
-                data_files,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
