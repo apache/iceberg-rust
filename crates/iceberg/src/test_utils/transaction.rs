@@ -48,6 +48,51 @@ pub(crate) fn data_file(table: &Table, path: &str, record_count: u64) -> DataFil
         .unwrap()
 }
 
+pub(crate) fn delete_file(table: &Table, path: &str) -> DataFile {
+    DataFileBuilder::default()
+        .content(DataContentType::PositionDeletes)
+        .file_path(path.to_string())
+        .file_format(DataFileFormat::Parquet)
+        .file_size_in_bytes(50)
+        .record_count(1)
+        .partition_spec_id(table.metadata().default_partition_spec_id())
+        .partition(Struct::from_iter([Some(Literal::long(300))]))
+        .build()
+        .unwrap()
+}
+
+/// A deletion vector for `data_path`: one blob of a Puffin file, located
+/// by offset and size.
+pub(crate) fn deletion_vector(table: &Table, path: &str, data_path: &str, offset: i64) -> DataFile {
+    DataFileBuilder::default()
+        .content(DataContentType::PositionDeletes)
+        .file_path(path.to_string())
+        .file_format(DataFileFormat::Puffin)
+        .file_size_in_bytes(200)
+        .record_count(1)
+        .partition_spec_id(table.metadata().default_partition_spec_id())
+        .partition(Struct::from_iter([Some(Literal::long(300))]))
+        .referenced_data_file(Some(data_path.to_string()))
+        .content_offset(Some(offset))
+        .content_size_in_bytes(Some(10))
+        .build()
+        .unwrap()
+}
+
+pub(crate) fn equality_delete_file(table: &Table, path: &str) -> DataFile {
+    DataFileBuilder::default()
+        .content(DataContentType::EqualityDeletes)
+        .file_path(path.to_string())
+        .file_format(DataFileFormat::Parquet)
+        .file_size_in_bytes(50)
+        .record_count(1)
+        .partition_spec_id(table.metadata().default_partition_spec_id())
+        .partition(Struct::from_iter([Some(Literal::long(300))]))
+        .equality_ids(Some(vec![1]))
+        .build()
+        .unwrap()
+}
+
 /// Commits `data_files` to `table` through a fresh producer, returning the
 /// table with every update applied, as `TableCommit::apply` would.
 pub(crate) async fn append_to(table: &Table, data_files: Vec<DataFile>) -> Table {

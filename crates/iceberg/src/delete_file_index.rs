@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, RwLock};
@@ -54,7 +55,7 @@ enum DeleteFileIndexState {
 }
 
 #[derive(Debug)]
-struct PopulatedDeleteFileIndex {
+pub(crate) struct PopulatedDeleteFileIndex {
     global_equality_deletes: Vec<Arc<DeleteFileContext>>,
     eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
     pos_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
@@ -93,6 +94,57 @@ fn referenced_data_file(data_file: &DataFile) -> Option<String> {
         PrimitiveLiteral::String(path) => Some(path.clone()),
         _ => None,
     }
+}
+
+/// Whether an equality delete file can match a row of `data_file`, judged by
+/// both files' column statistics for the delete file's equality fields.
+///
+/// Returns `false` only when the statistics rule a match out: for some
+/// equality field, one file holds only nulls and the other none, or the value
+/// ranges do not overlap. Missing statistics, and bounds that cannot be
+/// compared, keep the delete file.
+///
+/// The index has no schema, so every field is treated as optional. That can
+/// only keep a delete file that a required field would rule out.
+fn can_contain_eq_deletes_for_file(data_file: &DataFile, delete_file: &DataFile) -> bool {
+    let Some(equality_ids) = &delete_file.equality_ids else {
+        return true;
+    };
+
+    for id in equality_ids {
+        let data_nulls = data_file.null_value_counts().get(id);
+        let delete_nulls = delete_file.null_value_counts().get(id);
+        let contains_null = |nulls: Option<&u64>| nulls.is_none_or(|nulls| *nulls > 0);
+        let all_non_null = |nulls: Option<&u64>| nulls == Some(&0);
+        let all_null =
+            |nulls: Option<&u64>, values: Option<&u64>| nulls.is_some() && nulls == values;
+
+        if contains_null(data_nulls) && contains_null(delete_nulls) {
+            continue;
+        }
+        if all_null(data_nulls, data_file.value_counts().get(id)) && all_non_null(delete_nulls) {
+            return false;
+        }
+        if all_null(delete_nulls, delete_file.value_counts().get(id)) && all_non_null(data_nulls) {
+            return false;
+        }
+
+        let (Some(data_lower), Some(data_upper), Some(delete_lower), Some(delete_upper)) = (
+            data_file.lower_bounds().get(id),
+            data_file.upper_bounds().get(id),
+            delete_file.lower_bounds().get(id),
+            delete_file.upper_bounds().get(id),
+        ) else {
+            continue;
+        };
+        if data_lower.partial_cmp(delete_upper) == Some(Ordering::Greater)
+            || delete_lower.partial_cmp(data_upper) == Some(Ordering::Greater)
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Rebuilds an owned `Error` from the boxed `Error` cached in `DeleteFileIndexState::Failed`.
@@ -217,7 +269,7 @@ impl PopulatedDeleteFileIndex {
     ///    their manifest entry.
     /// 4. Equality deletes stored with an unpartitioned spec are applied as global
     ///    deletes, per the spec. All other equality deletes are indexed by partition.
-    fn new(files: Vec<DeleteFileContext>) -> Result<PopulatedDeleteFileIndex> {
+    pub(crate) fn new(files: Vec<DeleteFileContext>) -> Result<PopulatedDeleteFileIndex> {
         let mut eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>> =
             HashMap::default();
         let mut pos_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>> =
@@ -310,7 +362,7 @@ impl PopulatedDeleteFileIndex {
     /// spec guarantees a DV is only ever written at or after the sequence number of the data
     /// file it applies to, so either violation means the delete manifest is inconsistent, not
     /// that the DV simply doesn't apply.
-    fn get_deletes_for_data_file(
+    pub(crate) fn get_deletes_for_data_file(
         &self,
         data_file: &DataFile,
         seq_num: Option<i64>,
@@ -322,6 +374,7 @@ impl PopulatedDeleteFileIndex {
             seq_num
                 .map(|seq_num| delete.manifest_entry.sequence_number() > Some(seq_num))
                 .unwrap_or_else(|| true)
+                && can_contain_eq_deletes_for_file(data_file, delete.manifest_entry.data_file())
         }) {
             results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
         }
@@ -333,6 +386,7 @@ impl PopulatedDeleteFileIndex {
                     .map(|seq_num| delete.manifest_entry.sequence_number() > Some(seq_num))
                     .unwrap_or_else(|| true)
                     && data_file.partition_spec_id == delete.partition_spec_id
+                    && can_contain_eq_deletes_for_file(data_file, delete.manifest_entry.data_file())
             }) {
                 results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
             }
@@ -413,6 +467,7 @@ impl PopulatedDeleteFileIndex {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use uuid::Uuid;
 
     use super::*;
@@ -1479,6 +1534,97 @@ mod tests {
 
     // A V3 deletion vector: a PositionDeletes entry stored as a Puffin blob, scoped to a single
     // data file via referenced_data_file.
+    /// Sets the statistics of field 1, the equality field of the test delete files.
+    fn with_stats(
+        mut file: DataFile,
+        null_count: Option<u64>,
+        value_count: Option<u64>,
+        bounds: Option<(Datum, Datum)>,
+    ) -> DataFile {
+        file.null_value_counts.extend(null_count.map(|n| (1, n)));
+        file.value_counts.extend(value_count.map(|n| (1, n)));
+        if let Some((lower, upper)) = bounds {
+            file.lower_bounds.insert(1, lower);
+            file.upper_bounds.insert(1, upper);
+        }
+        file
+    }
+
+    fn longs(lower: i64, upper: i64) -> Option<(Datum, Datum)> {
+        Some((Datum::long(lower), Datum::long(upper)))
+    }
+
+    type Stats = (Option<u64>, Option<u64>, Option<(Datum, Datum)>);
+
+    #[rstest]
+    #[case::ranges_touch((Some(0), Some(100), longs(1, 10)), (Some(0), Some(1), longs(10, 20)), true)]
+    #[case::deletes_above_data((Some(0), Some(100), longs(1, 10)), (Some(0), Some(1), longs(11, 20)), false)]
+    #[case::deletes_below_data((Some(0), Some(100), longs(1, 10)), (Some(0), Some(1), longs(-5, 0)), false)]
+    #[case::both_hold_nulls((Some(1), Some(100), longs(1, 10)), (Some(1), Some(2), longs(11, 20)), true)]
+    #[case::data_all_null((Some(100), Some(100), None), (Some(0), Some(1), longs(5, 5)), false)]
+    #[case::deletes_all_null((Some(0), Some(100), longs(1, 10)), (Some(1), Some(1), None), false)]
+    #[case::data_without_stats((None, None, None), (Some(0), Some(1), longs(11, 20)), true)]
+    #[case::bounds_of_different_types(
+        (Some(0), Some(100), Some((Datum::int(1), Datum::int(10)))),
+        (Some(0), Some(1), longs(11, 20)),
+        true
+    )]
+    fn test_can_contain_eq_deletes_for_file(
+        #[case] data: Stats,
+        #[case] delete: Stats,
+        #[case] expected: bool,
+    ) {
+        let data_file = with_stats(build_unpartitioned_data_file(), data.0, data.1, data.2);
+        let delete_file = with_stats(
+            build_unpartitioned_eq_delete(),
+            delete.0,
+            delete.1,
+            delete.2,
+        );
+
+        assert_eq!(
+            can_contain_eq_deletes_for_file(&data_file, &delete_file),
+            expected
+        );
+    }
+
+    #[test]
+    fn test_equality_deletes_outside_data_file_bounds_are_skipped() {
+        let partition = Struct::from_iter([Some(Literal::long(100))]);
+        let out_of_range = |file| with_stats(file, Some(0), Some(1), longs(11, 20));
+        let global = out_of_range(build_unpartitioned_eq_delete());
+        let partitioned = out_of_range(build_partitioned_eq_delete(&partition, 1));
+        let in_range = with_stats(
+            build_partitioned_eq_delete(&partition, 1),
+            Some(0),
+            Some(1),
+            longs(5, 6),
+        );
+        let context = |file: &DataFile, spec: Option<Arc<PartitionSpec>>| DeleteFileContext {
+            manifest_entry: build_added_manifest_entry(5, file).into(),
+            partition_spec_id: file.partition_spec_id,
+            partition_spec: spec,
+        };
+        let index = PopulatedDeleteFileIndex::new(vec![
+            context(&global, unpartitioned_spec()),
+            context(&partitioned, identity_spec(1, PrimitiveType::Long)),
+            context(&in_range, identity_spec(1, PrimitiveType::Long)),
+        ])
+        .unwrap();
+
+        let data_file = with_stats(
+            build_partitioned_data_file(&partition, 1),
+            Some(0),
+            Some(100),
+            longs(1, 10),
+        );
+        let deletes = index
+            .get_deletes_for_data_file(&data_file, Some(1))
+            .unwrap();
+        let paths: Vec<&str> = deletes.iter().map(|d| d.file_path()).collect();
+        assert_eq!(paths, vec![in_range.file_path()]);
+    }
+
     fn build_deletion_vector(
         referenced_data_file: &str,
         partition: &Struct,

@@ -62,16 +62,21 @@ pub enum ErrorKind {
     /// This error is returned when given iceberg feature is not supported.
     FeatureUnsupported,
 
-    /// A catalog commit failed.
+    /// A commit failed.
     Commit(CommitErrorKind),
 }
 
-/// The kind of a failed catalog commit, by whether the commit was applied.
+/// The kind of a failed commit, by whether the commit was applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CommitErrorKind {
     /// The commit was not applied, for example because the table changed
     /// since it was loaded.
+    ///
+    /// A conflict that is not retryable is not resolved by reloading the
+    /// table and committing the same changes again, for example when a
+    /// commit made since a snapshot action read the table conflicts with
+    /// the action's changes.
     Conflict,
 
     /// The commit may or may not have been applied, for example because the
