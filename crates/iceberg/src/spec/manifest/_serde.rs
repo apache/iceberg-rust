@@ -25,6 +25,7 @@
 //! `test_parse_v1_manifest_without_each_field` check each field.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_derive::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -303,6 +304,10 @@ struct BytesEntry {
     value: serde_bytes::ByteBuf,
 }
 
+/// Whether a bound that cannot be decoded has been logged at warn level (later ones are logged at
+/// debug level, as a table can have one on many of its files).
+static WARNED_UNDECODABLE_BOUND: AtomicBool = AtomicBool::new(false);
+
 fn parse_bytes_entry(v: Vec<BytesEntry>, schema: &Schema) -> Result<HashMap<i32, Datum>, Error> {
     let mut m = HashMap::with_capacity(v.len());
     for entry in v {
@@ -317,7 +322,35 @@ fn parse_bytes_entry(v: Vec<BytesEntry>, schema: &Schema) -> Result<HashMap<i32,
                 .as_primitive_type()
                 .ok_or_else(|| invalid_data!("field {} is not a primitive type", field.name))?
                 .clone();
-            m.insert(entry.key, Datum::try_from_bytes(&entry.value, data_type)?);
+            // A bound that does not decode (e.g. a string bound truncated inside a multi-byte
+            // UTF-8 character) is skipped: bounds are optional, and a missing bound only means
+            // the column's values in this file are not used for pruning. Not a position delete
+            // file's `file_path` bound, though: it says which data file the deletes apply to.
+            match Datum::try_from_bytes(&entry.value, data_type) {
+                Ok(datum) => {
+                    m.insert(entry.key, datum);
+                }
+                Err(err) if entry.key == metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    if WARNED_UNDECODABLE_BOUND.swap(true, Ordering::Relaxed) {
+                        tracing::debug!(
+                            "Skipping a bound of field {} ({}) that cannot be decoded: {err}",
+                            entry.key,
+                            field.name
+                        );
+                    } else {
+                        tracing::warn!(
+                            "Skipping a bound of field {} ({}) that cannot be decoded: {err}. \
+                             The bound is not used to prune files. Later bounds like this are \
+                             logged at debug level.",
+                            entry.key,
+                            field.name
+                        );
+                    }
+                }
+            }
         }
         // We ignore the entry if the field is not found in schema or metadata columns (schema evolution).
     }
@@ -382,6 +415,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::avro::{assert_deflate_codec, define_named_types_repeatedly};
+    use crate::metadata_columns;
     use crate::spec::manifest::_serde::{I64Entry, parse_i64_entry};
     use crate::spec::{
         DataContentType, DataFile, DataFileFormat, Datum, FormatVersion, Literal, NestedField,
@@ -478,6 +512,84 @@ mod tests {
         .unwrap();
 
         assert_eq!(data_files, actual_data_file);
+    }
+
+    /// A bound whose bytes do not decode as the field's type is dropped, so the rest of the
+    /// manifest still loads. Writers that truncate string bounds by bytes can leave a lower bound
+    /// that ends inside a multi-byte UTF-8 character.
+    #[test]
+    fn test_read_data_files_skips_undecodable_bounds() {
+        let schema = schema();
+        let mut data_files = data_files();
+        // 14 ASCII bytes and the first 2 of the 3 bytes of '\u{20ac}': not valid UTF-8.
+        data_files[0]
+            .lower_bounds
+            .insert(2, Datum::binary(b"bound-cut-here\xE2\x82".to_vec()));
+        // 3 bytes for an `int` bound, which needs 4.
+        data_files[0]
+            .upper_bounds
+            .insert(1, Datum::binary(vec![1, 2, 3]));
+
+        let mut buffer = Vec::new();
+        write_data_files_to_avro(
+            &mut buffer,
+            data_files.clone(),
+            &StructType::new(vec![]),
+            FormatVersion::V2,
+        )
+        .unwrap();
+
+        let actual = read_data_files_from_avro(
+            &mut Cursor::new(buffer),
+            &schema,
+            0,
+            &StructType::new(vec![]),
+            FormatVersion::V2,
+        )
+        .unwrap();
+
+        let mut expected = data_files;
+        expected[0].lower_bounds.remove(&2);
+        expected[0].upper_bounds.remove(&1);
+        assert_eq!(actual, expected);
+    }
+
+    /// A position delete file's `file_path` bounds say which data file it applies to, so dropping
+    /// them could apply it by partition instead, or not at all. A read with one that does not
+    /// decode still fails.
+    #[test]
+    fn test_read_data_files_fails_on_undecodable_delete_file_path_bound() {
+        let schema = schema();
+        let mut data_files = data_files();
+        data_files[0].content = DataContentType::PositionDeletes;
+        let cut = Datum::binary(b"s3://bucket/data/cut-here\xE2\x82".to_vec());
+        data_files[0].lower_bounds.insert(
+            metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH,
+            cut.clone(),
+        );
+        data_files[0]
+            .upper_bounds
+            .insert(metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH, cut);
+
+        let mut buffer = Vec::new();
+        write_data_files_to_avro(
+            &mut buffer,
+            data_files,
+            &StructType::new(vec![]),
+            FormatVersion::V2,
+        )
+        .unwrap();
+
+        let actual = read_data_files_from_avro(
+            &mut Cursor::new(buffer),
+            &schema,
+            0,
+            &StructType::new(vec![]),
+            FormatVersion::V2,
+        );
+
+        let err = actual.unwrap_err().to_string();
+        assert!(err.contains("utf-8"), "{err}");
     }
 
     /// apache-avro 0.22 checks the writer schema for repeated names only when
