@@ -22,7 +22,7 @@ use typed_builder::TypedBuilder;
 
 use super::{FormatVersion, ManifestContentType, PartitionSpec, Schema};
 use crate::error::{Result, invalid_data};
-use crate::spec::{PartitionField, SchemaId, SchemaRef};
+use crate::spec::{PartitionField, SchemaId, SchemaRef, UnboundPartitionSpec};
 
 /// Meta data of a manifest that is stored in the key-value metadata of the Avro file
 #[derive(Debug, PartialEq, Clone, Eq, TypedBuilder)]
@@ -80,10 +80,11 @@ impl ManifestMetadata {
                 })
                 .transpose()?
                 .unwrap_or(0);
-            PartitionSpec::builder(schema.clone())
-                .with_spec_id(spec_id)
-                .add_unbound_fields(fields.into_iter().map(|f| f.into_unbound()))?
-                .build()?
+            UnboundPartitionSpec {
+                spec_id: Some(spec_id),
+                fields: fields.into_iter().map(|f| f.into_unbound()).collect(),
+            }
+            .bind(schema.clone())?
         };
         let format_version = if let Some(bs) = meta.get("format-version") {
             serde_json::from_slice::<FormatVersion>(bs).map_err(|err| {
@@ -135,6 +136,8 @@ impl ManifestMetadata {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
     fn metadata_without_schema_id() -> HashMap<String, Vec<u8>> {
@@ -163,5 +166,38 @@ mod tests {
         meta.insert("schema-id".to_string(), b"5".to_vec());
 
         assert_eq!(ManifestMetadata::parse(&meta).unwrap().schema_id(), 5);
+    }
+
+    #[rstest]
+    #[case::two_time_granularities_of_one_column(
+        r#"[{"name":"ts_day","transform":"day","source-id":1,"field-id":1000},
+            {"name":"ts_hour","transform":"hour","source-id":1,"field-id":1001}]"#
+    )]
+    #[case::field_named_after_its_source_column(
+        r#"[{"name":"id","transform":"bucket[4]","source-id":2,"field-id":1000}]"#
+    )]
+    fn test_parse_binds_partition_spec_produced_by_spec_evolution(#[case] fields: &str) {
+        let schema = r#"{"type":"struct","schema-id":0,"fields":[
+            {"id":1,"name":"ts","required":true,"type":"timestamptz"},
+            {"id":2,"name":"id","required":true,"type":"long"}]}"#;
+        let meta = HashMap::from([
+            ("schema".to_string(), schema.as_bytes().to_vec()),
+            ("partition-spec".to_string(), fields.as_bytes().to_vec()),
+            ("partition-spec-id".to_string(), b"1".to_vec()),
+            ("format-version".to_string(), b"2".to_vec()),
+            ("content".to_string(), b"data".to_vec()),
+        ]);
+
+        let metadata = ManifestMetadata::parse(&meta).unwrap();
+
+        let expected = ManifestMetadata {
+            schema: Arc::new(serde_json::from_str(schema).unwrap()),
+            schema_id: 0,
+            partition_spec: serde_json::from_str(&format!(r#"{{"spec-id":1,"fields":{fields}}}"#))
+                .unwrap(),
+            format_version: FormatVersion::V2,
+            content: ManifestContentType::Data,
+        };
+        assert_eq!(metadata, expected);
     }
 }
