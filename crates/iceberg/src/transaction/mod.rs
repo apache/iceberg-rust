@@ -80,7 +80,9 @@ pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
-use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate};
+use crate::{
+    Catalog, CommitErrorKind, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate,
+};
 
 /// Table transaction.
 pub struct Transaction {
@@ -201,6 +203,17 @@ impl Transaction {
     ///
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
+    ///
+    /// An attempt is retried when its error is retryable. Once the commit has
+    /// succeeded, or has failed and will not be retried, the metadata files
+    /// the actions wrote that the result does not need are deleted on a
+    /// best-effort basis. Files are deleted after a failure only when the
+    /// returned error is [`CommitErrorKind::Conflict`]; after any other error
+    /// the commit may have been applied, and nothing is deleted.
+    ///
+    /// The deletes run in the background on the table's IO runtime. When
+    /// `commit` returns they may not have finished, and they may never run
+    /// if the runtime shuts down.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -220,7 +233,7 @@ impl Transaction {
         let backoff = Self::build_backoff(table_props)?;
         let tx = self;
 
-        (|mut tx: Transaction| async {
+        let (tx, result) = (|mut tx: Transaction| async {
             let result = tx.do_commit(catalog).await;
             (tx, result)
         })
@@ -228,8 +241,32 @@ impl Transaction {
         .sleep(tokio::time::sleep)
         .context(tx)
         .when(|e| e.retryable())
-        .await
-        .1
+        .await;
+
+        let (status, table) = match &result {
+            Ok(committed) => (CommitStatus::Committed, committed.clone()),
+            Err(e) if e.kind() == ErrorKind::Commit(CommitErrorKind::Conflict) => {
+                (CommitStatus::Failed, tx.table)
+            }
+            Err(_) => (CommitStatus::Unknown, tx.table),
+        };
+        Self::spawn_cleanup(tx.actions, table, status);
+
+        result
+    }
+
+    /// Spawns every action's cleanup on `table`'s IO runtime, unless `status`
+    /// is [`CommitStatus::Unknown`].
+    fn spawn_cleanup(actions: Vec<TransactionActionEntry>, table: Table, status: CommitStatus) {
+        if status == CommitStatus::Unknown {
+            return;
+        }
+        // Dropping the handle leaves the task running.
+        drop(table.runtime().io().clone().spawn(async move {
+            for entry in actions {
+                entry.cleanup(&table, status).await;
+            }
+        }));
     }
 
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
