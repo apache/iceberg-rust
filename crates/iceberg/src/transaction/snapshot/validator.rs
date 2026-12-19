@@ -60,7 +60,6 @@ pub(crate) struct CommitValidator<'a> {
     table: &'a Table,
     /// The snapshot the action read the table at. `None` checks every
     /// snapshot of the table.
-    #[builder(default)]
     starting_snapshot_id: Option<i64>,
 }
 
@@ -430,7 +429,46 @@ mod tests {
             .await
             .unwrap();
         let err = validator.assert_no_new_deletes_for(&[a]).await.unwrap_err();
-        assert_eq!(err.kind(), CONFLICT);
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                CONFLICT,
+                "Cannot commit, found new delete for replaced data file: test/a.parquet"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delete_carried_over_by_a_manifest_rewrite_is_not_new() {
+        let base = make_v2_minimal_table();
+        let a = data_file(&base, "test/a.parquet", 1);
+        let table = append_to(&base, vec![a.clone()]).await;
+        let removed = delete_file(&base, "test/removed-deletes.parquet");
+        let started = commit(
+            &table,
+            MergingIntent::builder()
+                .operation(Operation::Delete)
+                .added_delete_files(vec![
+                    removed.clone(),
+                    delete_file(&base, "test/kept-deletes.parquet"),
+                ])
+                .build(),
+        )
+        .await;
+        // Rewrites the delete manifest: the kept delete file becomes `Existing`.
+        let current = commit(
+            &started,
+            MergingIntent::builder()
+                .operation(Operation::Delete)
+                .removed_delete_files(vec![removed])
+                .build(),
+        )
+        .await;
+
+        validate_from(&current, &started)
+            .assert_no_new_deletes_for(&[a])
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -509,6 +547,10 @@ mod tests {
 
         validator
             .assert_data_files_exist(&required, true)
+            .await
+            .unwrap();
+        validator
+            .assert_data_files_exist(&paths(&["test/b.parquet"]), false)
             .await
             .unwrap();
     }

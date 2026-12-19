@@ -1424,8 +1424,6 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
-    /// A deletion vector for `data_path`: one blob of a Puffin file, located
-    /// by offset and size.
     #[tokio::test]
     async fn test_deletion_vector_rejected_on_v2_table() {
         let table = make_v2_minimal_table();

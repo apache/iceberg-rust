@@ -61,6 +61,8 @@ pub(crate) fn delete_file(table: &Table, path: &str) -> DataFile {
         .unwrap()
 }
 
+/// A deletion vector for `data_path`: one blob of a Puffin file, located
+/// by offset and size.
 pub(crate) fn deletion_vector(table: &Table, path: &str, data_path: &str, offset: i64) -> DataFile {
     DataFileBuilder::default()
         .content(DataContentType::PositionDeletes)
