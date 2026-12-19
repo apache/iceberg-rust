@@ -2655,12 +2655,10 @@ message schema {
         }
     }
 
-    /// Test reading Parquet files without field IDs with nested types (struct).
-    /// Java's pruneColumnsFallback() projects entire top-level columns including nested content,
-    /// but only top-level fields get fallback ids, so struct fields read as null.
     #[tokio::test]
-    async fn test_read_parquet_without_field_ids_reads_struct_fields_as_null() {
-        use arrow_array::{Int32Array, StructArray};
+    async fn test_read_parquet_without_field_ids_preserves_struct_validity() {
+        use arrow_array::{Int32Array, StructArray, new_null_array};
+        use arrow_buffer::NullBuffer;
         use arrow_schema::Fields;
 
         let schema = Arc::new(
@@ -2668,7 +2666,7 @@ message schema {
                 .with_schema_id(1)
                 .with_fields(vec![
                     NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-                    NestedField::required(
+                    NestedField::optional(
                         2,
                         "person",
                         Type::Struct(StructType::new(vec![
@@ -2688,38 +2686,32 @@ message schema {
                 .unwrap(),
         );
 
+        let person_fields = Fields::from(vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new("age", DataType::Int32, true),
+        ]);
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int32, false),
-            Field::new(
-                "person",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("name", DataType::Utf8, false),
-                    Field::new("age", DataType::Int32, false),
-                ])),
-                false,
-            ),
+            Field::new("person", DataType::Struct(person_fields.clone()), true),
         ]));
 
         let tmp_dir = TempDir::new().unwrap();
         let table_location = tmp_dir.path().to_str().unwrap().to_string();
         let file_io = FileIO::new_with_fs();
 
-        let id_data = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
-        let name_data = Arc::new(StringArray::from(vec!["Alice", "Bob"])) as ArrayRef;
-        let age_data = Arc::new(Int32Array::from(vec![30, 25])) as ArrayRef;
-        let person_data = Arc::new(StructArray::from(vec![
-            (
-                Arc::new(Field::new("name", DataType::Utf8, false)),
-                name_data,
-            ),
-            (
-                Arc::new(Field::new("age", DataType::Int32, false)),
-                age_data,
-            ),
-        ])) as ArrayRef;
+        let id_data = Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef;
+        let validity = NullBuffer::from(vec![true, false, true]);
+        let person_data = Arc::new(StructArray::new(
+            person_fields,
+            vec![
+                Arc::new(StringArray::from(vec![Some("Alice"), None, None])),
+                Arc::new(Int32Array::from(vec![Some(30), None, Some(25)])),
+            ],
+            Some(validity.clone()),
+        )) as ArrayRef;
 
         let to_write =
-            RecordBatch::try_new(arrow_schema.clone(), vec![id_data, person_data]).unwrap();
+            RecordBatch::try_new(arrow_schema, vec![id_data.clone(), person_data]).unwrap();
 
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
@@ -2761,21 +2753,19 @@ message schema {
             .unwrap();
 
         assert_eq!(result.len(), 1);
-        let batch = &result[0];
-        assert_eq!(batch.num_rows(), 2);
-        assert_eq!(batch.num_columns(), 2);
-
-        let id_array = batch
-            .column(0)
-            .as_primitive::<arrow_array::types::Int32Type>();
-        assert_eq!(id_array.value(0), 1);
-        assert_eq!(id_array.value(1), 2);
-
-        let person_array = batch.column(1).as_struct();
-        assert_eq!(person_array.num_columns(), 2);
-        assert_eq!(person_array.null_count(), 0);
-        assert_eq!(person_array.column(0).null_count(), 2);
-        assert_eq!(person_array.column(1).null_count(), 2);
+        let expected_schema = crate::arrow::schema_to_arrow_schema(&schema).unwrap();
+        let DataType::Struct(expected_fields) = expected_schema.field(1).data_type() else {
+            unreachable!()
+        };
+        let expected_person = Arc::new(StructArray::new(
+            expected_fields.clone(),
+            expected_fields
+                .iter()
+                .map(|field| new_null_array(field.data_type(), 3))
+                .collect(),
+            Some(validity),
+        )) as ArrayRef;
+        assert_eq!(result[0].columns(), [id_data, expected_person]);
     }
 
     /// Test reading Parquet files without field IDs with schema evolution - column added in the middle.
