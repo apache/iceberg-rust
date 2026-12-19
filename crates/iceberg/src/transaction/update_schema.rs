@@ -343,6 +343,24 @@ fn rebuild_field(
     }
 }
 
+/// Returns whether the field ID belongs to a list element or map key/value.
+fn is_list_or_map_field(fields: &[NestedFieldRef], field_id: i32) -> bool {
+    fields.iter().any(|field| match field.field_type.as_ref() {
+        Type::Struct(s) => is_list_or_map_field(s.fields(), field_id),
+        Type::List(l) => {
+            l.element_field.id == field_id
+                || is_list_or_map_field(std::slice::from_ref(&l.element_field), field_id)
+        }
+        Type::Map(m) => {
+            m.key_field.id == field_id
+                || m.value_field.id == field_id
+                || is_list_or_map_field(std::slice::from_ref(&m.key_field), field_id)
+                || is_list_or_map_field(std::slice::from_ref(&m.value_field), field_id)
+        }
+        Type::Primitive(_) | Type::Variant(_) => false,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Name mapping update
 // ---------------------------------------------------------------------------
@@ -442,6 +460,13 @@ impl StatelessAction for UpdateSchemaAction {
                         )
                     })
                     .and_then(|field| {
+                        if is_list_or_map_field(base_schema.as_struct().fields(), field.id) {
+                            return Err(Error::new(
+                                ErrorKind::PreconditionFailed,
+                                format!("Cannot delete list element or map key/value: {name}"),
+                            ));
+                        }
+
                         match base_schema
                             .identifier_field_ids()
                             .find(|id| *id == field.id)
@@ -953,6 +978,21 @@ mod tests {
             "error should mention the missing column, got: {}",
             err.message()
         );
+    }
+
+    #[tokio::test]
+    async fn test_delete_list_element_or_map_key_or_value_fails() {
+        let table = make_v2_table_with_nested();
+
+        for name in ["tags.element", "props.key", "props.value"] {
+            let action = Transaction::new(&table).update_schema().delete_column(name);
+
+            let err = match commit_with_fresh_state(action, &table).await {
+                Err(e) => e,
+                Ok(_) => panic!("should reject deleting {name}"),
+            };
+            assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        }
     }
 
     #[tokio::test]
