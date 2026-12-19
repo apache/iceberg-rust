@@ -266,9 +266,24 @@ impl FromStr for AzureStoragePath {
             filesystem: filesystem.to_string(),
             account_name: account_name.to_string(),
             endpoint_suffix: endpoint_suffix.to_string(),
-            path: url.path().to_string(),
+            path: raw_path(path).to_string(),
         })
     }
+}
+
+/// The path of `location` as written, starting at the `/` after the authority.
+///
+/// `Url::path` percent-encodes characters such as spaces, `^` and non-ASCII
+/// letters, so its length can differ from the path in `location`.
+/// `AzureStoragePath::relative_path` slices `location` by this length, so it
+/// must come from the location itself.
+fn raw_path(location: &str) -> &str {
+    let after_scheme = location
+        .split_once("://")
+        .map_or(location, |(_, rest)| rest);
+    after_scheme
+        .find('/')
+        .map_or("", |start| &after_scheme[start..])
 }
 
 fn parse_azure_storage_endpoint(url: &Url) -> Result<(&str, &str, &str)> {
@@ -495,6 +510,27 @@ mod tests {
                     assert!(result.is_err(), "Test case {name} expected error.");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_azdls_relative_path_keeps_characters_url_encodes() {
+        let config = AzdlsConfig {
+            account_name: Some("myaccount".to_string()),
+            endpoint: Some("https://myaccount.dfs.core.windows.net".to_string()),
+            ..Default::default()
+        };
+        let many_accents = format!("wh/{}/file.parquet", "\u{e9}".repeat(20));
+        for relative in [
+            "wh/dir^x/file.parquet",
+            "wh/dir x/file.parquet",
+            "wh/caf\u{e9}/file.parquet",
+            "wh/100%25/file.parquet",
+            many_accents.as_str(),
+        ] {
+            let absolute = format!("abfss://myfs@myaccount.dfs.core.windows.net/{relative}");
+            let (_, relative_path) = azdls_create_operator(&absolute, &config).unwrap();
+            assert_eq!(relative_path, relative, "{absolute}");
         }
     }
 
