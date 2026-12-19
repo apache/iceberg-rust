@@ -445,7 +445,12 @@ impl Literal {
                     // Java writes every `i32` day, chrono parses only part of them.
                     let days = match NaiveDate::parse_from_str(&s, "%Y-%m-%d") {
                         Ok(date) => date::date_to_days(&date),
-                        Err(err) => date::iso_string_to_days(&s).ok_or(err)?,
+                        Err(err) => date::iso_string_to_days(&s).ok_or_else(|| {
+                            invalid_data!(
+                                "Can't parse {s:?} as date: not an ISO-8601 date, or outside the i32 days from 1970-01-01"
+                            )
+                            .with_source(err)
+                        })?,
                     };
                     Ok(Some(Literal::Primitive(PrimitiveLiteral::Int(days))))
                 }
@@ -467,7 +472,12 @@ impl Literal {
                 (PrimitiveType::Timestamp, JsonValue::String(s)) => {
                     let micros = match NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S%.f") {
                         Ok(datetime) => timestamp::datetime_to_microseconds(&datetime),
-                        Err(err) => timestamp::iso_string_to_microseconds(&s).ok_or(err)?,
+                        Err(err) => timestamp::iso_string_to_microseconds(&s).ok_or_else(|| {
+                            invalid_data!(
+                                "Can't parse {s:?} as timestamp: not an ISO-8601 timestamp, or outside the i64 microseconds from 1970-01-01T00:00:00"
+                            )
+                            .with_source(err)
+                        })?,
                     };
                     Ok(Some(Literal::Primitive(PrimitiveLiteral::Long(micros))))
                 }
@@ -480,7 +490,12 @@ impl Literal {
                             Err(err) => s
                                 .strip_suffix("+00:00")
                                 .and_then(timestamp::iso_string_to_microseconds)
-                                .ok_or(err)?,
+                                .ok_or_else(|| {
+                                    invalid_data!(
+                                        "Can't parse {s:?} as timestamptz: not an ISO-8601 timestamp ending in +00:00, or outside the i64 microseconds from 1970-01-01T00:00:00+00:00"
+                                    )
+                                    .with_source(err)
+                                })?,
                         };
                     Ok(Some(Literal::Primitive(PrimitiveLiteral::Long(micros))))
                 }
