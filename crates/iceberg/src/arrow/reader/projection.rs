@@ -31,7 +31,9 @@ use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
 use super::{ArrowReader, CollectFieldIdVisitor};
-use crate::arrow::schema::validate_variant_storage;
+use crate::arrow::schema::{
+    arrow_schema_to_schema_auto_assign_ids, is_variant_field, validate_variant_storage,
+};
 use crate::arrow::{VariantExtensionType, arrow_schema_to_schema, arrow_type_to_type};
 use crate::error::{Result, invalid_data};
 use crate::expr::BoundPredicate;
@@ -110,7 +112,12 @@ impl ArrowReader {
 
         if use_fallback {
             // Position-based projection necessary because file lacks embedded field IDs
-            Self::get_arrow_projection_mask_fallback(field_ids, parquet_schema)
+            Self::get_arrow_projection_mask_fallback(
+                field_ids,
+                iceberg_schema_of_task,
+                parquet_schema,
+                arrow_schema,
+            )
         } else {
             // Field-ID-based projection using embedded field IDs from Parquet metadata
 
@@ -426,30 +433,61 @@ impl ArrowReader {
 
     /// Fallback projection for Parquet files without field IDs.
     /// Uses position-based matching: field ID N → column position N-1.
-    /// Projects entire top-level columns (including nested content) for iceberg-java compatibility.
     fn get_arrow_projection_mask_fallback(
         field_ids: &[i32],
+        iceberg_schema: &Schema,
         parquet_schema: &SchemaDescriptor,
+        arrow_schema: &ArrowSchemaRef,
     ) -> Result<ProjectionMask> {
-        // Position-based: field_id N → column N-1 (field IDs are 1-indexed)
         let parquet_root_fields = parquet_schema.root_schema().get_fields();
-        let mut root_indices = vec![];
-
-        for field_id in field_ids.iter() {
-            let parquet_pos = (*field_id - 1) as usize;
-
-            if parquet_pos < parquet_root_fields.len() {
-                root_indices.push(parquet_pos);
-            }
-            // RecordBatchTransformer adds missing columns with NULL values
-        }
-
+        let root_indices: HashSet<_> = field_ids
+            .iter()
+            .filter_map(|&field_id| usize::try_from(field_id).ok()?.checked_sub(1))
+            .filter(|&index| index < parquet_root_fields.len())
+            .collect();
         if root_indices.is_empty() {
-            Ok(ProjectionMask::all())
-        } else {
-            Ok(ProjectionMask::roots(parquet_schema, root_indices))
+            return Ok(ProjectionMask::all());
         }
+
+        let mut next_leaf = 0;
+        let leaves = parquet_root_fields
+            .iter()
+            .enumerate()
+            .flat_map(|(index, field)| {
+                let start = next_leaf;
+                next_leaf += leaf_count(field);
+                if !root_indices.contains(&index) {
+                    return start..start;
+                }
+
+                let field_id = (index + 1) as i32;
+                let projects_struct = iceberg_schema
+                    .as_struct()
+                    .field_by_id(field_id)
+                    .is_some_and(|field| matches!(field.field_type.as_ref(), Type::Struct(_)));
+                if projects_struct
+                    && let Some(arrow_field) = arrow_schema.fields().get(index)
+                    && matches!(arrow_field.data_type(), DataType::Struct(_))
+                    && !has_parquet_field_id(field)
+                    && let Some(leaves) =
+                        PresenceWalk::positional_candidate(arrow_field, next_leaf - start)
+                {
+                    return start + leaves.start..start + leaves.end;
+                }
+
+                start..next_leaf
+            });
+        Ok(ProjectionMask::leaves(parquet_schema, leaves))
     }
+}
+
+fn has_parquet_field_id(field: &ParquetType) -> bool {
+    field.get_basic_info().has_id()
+        || (field.is_group()
+            && field
+                .get_fields()
+                .iter()
+                .any(|child| has_parquet_field_id(child)))
 }
 
 /// Build the map of parquet field id to Parquet column index in the schema.
@@ -608,7 +646,7 @@ impl ProjectedFields {
 
 struct PresenceCandidate {
     repetition: u32,
-    /// Leaf indexes to read: one leaf, or a whole map.
+    /// Leaf indexes to read, including every storage leaf of indivisible groups.
     leaves: Range<usize>,
 }
 
@@ -623,12 +661,7 @@ fn presence_leaves(
     if projected_structs.is_empty() {
         return Vec::new();
     }
-    let mut walk = PresenceWalk {
-        projected_structs,
-        leaf_field_ids,
-        index: 0,
-        chosen: Vec::new(),
-    };
+    let mut walk = PresenceWalk::new(projected_structs, leaf_field_ids, false);
     for field in fields {
         walk.visit(field, 0, false);
     }
@@ -638,15 +671,61 @@ fn presence_leaves(
 struct PresenceWalk<'a> {
     projected_structs: &'a HashSet<i32>,
     leaf_field_ids: &'a HashSet<i32>,
+    allow_idless: bool,
     index: usize,
     chosen: Vec<PresenceCandidate>,
 }
 
-impl PresenceWalk<'_> {
+impl<'a> PresenceWalk<'a> {
+    fn new(
+        projected_structs: &'a HashSet<i32>,
+        leaf_field_ids: &'a HashSet<i32>,
+        allow_idless: bool,
+    ) -> Self {
+        Self {
+            projected_structs,
+            leaf_field_ids,
+            allow_idless,
+            index: 0,
+            chosen: Vec::new(),
+        }
+    }
+
+    fn positional_candidate(field: &Field, parquet_leaf_count: usize) -> Option<Range<usize>> {
+        let no_ids = HashSet::new();
+        let mut walk = PresenceWalk::new(&no_ids, &no_ids, true);
+        let (_, candidate) = walk.visit(field, 0, true);
+        // Use indexes local to this root, and keep it intact if the layouts disagree.
+        candidate
+            .filter(|_| walk.index == parquet_leaf_count)
+            .map(|candidate| candidate.leaves)
+    }
+
+    fn group_candidate(
+        &self,
+        field: &Field,
+        repetition: u32,
+        start: usize,
+        eligible: bool,
+    ) -> Option<PresenceCandidate> {
+        let readable = eligible
+            && start < self.index
+            && if self.allow_idless {
+                // Validate the storage type even when the nested IDs have to be synthesized.
+                arrow_schema_to_schema_auto_assign_ids(&ArrowSchema::new(vec![field.clone()]))
+                    .is_ok()
+            } else {
+                arrow_type_to_type(field.data_type()).is_ok()
+            };
+        readable.then_some(PresenceCandidate {
+            repetition,
+            leaves: start..self.index,
+        })
+    }
+
     /// Returns whether a selected leaf is under `field`, and if not, the best presence
-    /// candidate. A candidate also goes through the projection's type check, so what it
-    /// reads must convert and every field on its path needs a field id. Candidates are
-    /// only built under a projected struct, since nothing else can use them.
+    /// candidate. Candidates are only built under a projected struct. Field-ID reads
+    /// require each field on the candidate's path to carry an ID.
     fn visit(
         &mut self,
         field: &Field,
@@ -661,6 +740,16 @@ impl PresenceWalk<'_> {
         };
         let id = parquet_field_id(field);
         let (covered, best) = match data_type {
+            DataType::Struct(children) if self.allow_idless && is_variant_field(field) => {
+                let start = self.index;
+                for child in children {
+                    self.visit(child, repetition, false);
+                }
+                (
+                    false,
+                    self.group_candidate(field, repetition, start, in_projected),
+                )
+            }
             DataType::Struct(children) => {
                 let projected = id.is_some_and(|id| self.projected_structs.contains(&id));
                 let mut covered = false;
@@ -694,12 +783,8 @@ impl PresenceWalk<'_> {
                 // Parquet drops a map unless both its key and value are read, so the
                 // candidate is the whole map and its entries need none of their own.
                 let (covered, _) = self.visit(entries, repetition + 1, false);
-                let readable =
-                    in_projected && !covered && arrow_type_to_type(field.data_type()).is_ok();
-                let leaf = readable.then_some(PresenceCandidate {
-                    repetition: repetition + 1,
-                    leaves: start..self.index,
-                });
+                let leaf =
+                    self.group_candidate(field, repetition + 1, start, in_projected && !covered);
                 (covered, leaf)
             }
             _ => {
@@ -715,7 +800,7 @@ impl PresenceWalk<'_> {
                 (covered, leaf)
             }
         };
-        let best = best.filter(|_| !covered && id.is_some());
+        let best = best.filter(|_| !covered && (self.allow_idless || id.is_some()));
         (covered, best)
     }
 }
@@ -2655,12 +2740,112 @@ message schema {
         }
     }
 
-    /// Test reading Parquet files without field IDs with nested types (struct).
-    /// Java's pruneColumnsFallback() projects entire top-level columns including nested content,
-    /// but only top-level fields get fallback ids, so struct fields read as null.
+    #[test]
+    fn test_position_fallback_projects_struct_presence_leaves() {
+        let parquet_schema = SchemaDescriptor::new(Arc::new(
+            parse_message_type(
+                "
+                message file {
+                    optional int32 unprojected;
+                    optional group mixed_children {
+                        optional group labels (MAP) {
+                            repeated group key_value {
+                                required binary key (UTF8);
+                                optional int32 value;
+                            }
+                        }
+                        optional group nested {
+                            optional int32 value;
+                            optional int64 other;
+                        }
+                    }
+                    optional group maps_only {
+                        optional group first (MAP) {
+                            repeated group key_value {
+                                required binary key (UTF8);
+                                optional int32 value;
+                            }
+                        }
+                        optional group second (MAP) {
+                            repeated group key_value {
+                                required int32 key;
+                                optional int32 value;
+                            }
+                        }
+                    }
+                    optional group partial {
+                        optional int32 value = 20;
+                        optional int64 other;
+                    }
+                }
+                ",
+            )
+            .unwrap(),
+        ));
+        let arrow_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
+        let iceberg_schema = Schema::builder()
+            .with_fields(
+                [(2, "mixed_children"), (3, "maps_only"), (4, "partial")].map(|(id, name)| {
+                    NestedField::optional(
+                        id,
+                        name,
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(
+                                id * 5,
+                                "value",
+                                Type::Primitive(PrimitiveType::Int),
+                            )
+                            .into(),
+                        ])),
+                    )
+                    .into()
+                }),
+            )
+            .build()
+            .unwrap();
+        let mask = ArrowReader::get_arrow_projection_mask(
+            &[2, 3, 4],
+            &iceberg_schema,
+            &parquet_schema,
+            &arrow_schema,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            mask,
+            ProjectionMask::leaves(&parquet_schema, [3, 5, 6, 9, 10])
+        );
+    }
+
+    #[test]
+    fn test_position_fallback_uses_first_readable_presence_candidate() {
+        let field = Field::new_struct(
+            "nested",
+            vec![
+                Field::new(
+                    "unsupported",
+                    DataType::Timestamp(TimeUnit::Millisecond, None),
+                    true,
+                ),
+                Field::new("variant", DataType::Struct(variant_arrow_fields()), true)
+                    .with_extension_type(crate::arrow::VariantExtensionType),
+                Field::new("value", DataType::Int32, true),
+            ],
+            true,
+        );
+
+        assert_eq!(
+            super::PresenceWalk::positional_candidate(&field, 4),
+            Some(1..3)
+        );
+        assert_eq!(super::PresenceWalk::positional_candidate(&field, 3), None);
+    }
+
     #[tokio::test]
-    async fn test_read_parquet_without_field_ids_reads_struct_fields_as_null() {
-        use arrow_array::{Int32Array, StructArray};
+    async fn test_read_parquet_without_field_ids_preserves_struct_validity() {
+        use arrow_array::{Int32Array, StructArray, new_null_array};
+        use arrow_buffer::NullBuffer;
         use arrow_schema::Fields;
 
         let schema = Arc::new(
@@ -2668,7 +2853,7 @@ message schema {
                 .with_schema_id(1)
                 .with_fields(vec![
                     NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-                    NestedField::required(
+                    NestedField::optional(
                         2,
                         "person",
                         Type::Struct(StructType::new(vec![
@@ -2688,38 +2873,32 @@ message schema {
                 .unwrap(),
         );
 
+        let person_fields = Fields::from(vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new("age", DataType::Int32, true),
+        ]);
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int32, false),
-            Field::new(
-                "person",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("name", DataType::Utf8, false),
-                    Field::new("age", DataType::Int32, false),
-                ])),
-                false,
-            ),
+            Field::new("person", DataType::Struct(person_fields.clone()), true),
         ]));
 
         let tmp_dir = TempDir::new().unwrap();
         let table_location = tmp_dir.path().to_str().unwrap().to_string();
         let file_io = FileIO::new_with_fs();
 
-        let id_data = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
-        let name_data = Arc::new(StringArray::from(vec!["Alice", "Bob"])) as ArrayRef;
-        let age_data = Arc::new(Int32Array::from(vec![30, 25])) as ArrayRef;
-        let person_data = Arc::new(StructArray::from(vec![
-            (
-                Arc::new(Field::new("name", DataType::Utf8, false)),
-                name_data,
-            ),
-            (
-                Arc::new(Field::new("age", DataType::Int32, false)),
-                age_data,
-            ),
-        ])) as ArrayRef;
+        let id_data = Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef;
+        let validity = NullBuffer::from(vec![true, false, true]);
+        let person_data = Arc::new(StructArray::new(
+            person_fields,
+            vec![
+                Arc::new(StringArray::from(vec![Some("Alice"), None, None])),
+                Arc::new(Int32Array::from(vec![Some(30), None, Some(25)])),
+            ],
+            Some(validity.clone()),
+        )) as ArrayRef;
 
         let to_write =
-            RecordBatch::try_new(arrow_schema.clone(), vec![id_data, person_data]).unwrap();
+            RecordBatch::try_new(arrow_schema, vec![id_data.clone(), person_data]).unwrap();
 
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
@@ -2761,21 +2940,19 @@ message schema {
             .unwrap();
 
         assert_eq!(result.len(), 1);
-        let batch = &result[0];
-        assert_eq!(batch.num_rows(), 2);
-        assert_eq!(batch.num_columns(), 2);
-
-        let id_array = batch
-            .column(0)
-            .as_primitive::<arrow_array::types::Int32Type>();
-        assert_eq!(id_array.value(0), 1);
-        assert_eq!(id_array.value(1), 2);
-
-        let person_array = batch.column(1).as_struct();
-        assert_eq!(person_array.num_columns(), 2);
-        assert_eq!(person_array.null_count(), 0);
-        assert_eq!(person_array.column(0).null_count(), 2);
-        assert_eq!(person_array.column(1).null_count(), 2);
+        let expected_schema = crate::arrow::schema_to_arrow_schema(&schema).unwrap();
+        let DataType::Struct(expected_fields) = expected_schema.field(1).data_type() else {
+            unreachable!()
+        };
+        let expected_person = Arc::new(StructArray::new(
+            expected_fields.clone(),
+            expected_fields
+                .iter()
+                .map(|field| new_null_array(field.data_type(), 3))
+                .collect(),
+            Some(validity),
+        )) as ArrayRef;
+        assert_eq!(result[0].columns(), [id_data, expected_person]);
     }
 
     /// Test reading Parquet files without field IDs with schema evolution - column added in the middle.
