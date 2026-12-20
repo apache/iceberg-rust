@@ -2424,52 +2424,6 @@ mod tests {
     }
 
     #[test]
-    fn eval_eq_prunes_millisecond_timestamp_pages() -> Result<()> {
-        let (metadata, _temp_file) =
-            create_parquet_file_from_values(&[-1_500, 1_000, 2_000], |v| {
-                Arc::new(TimestampMillisecondArray::from(v))
-            })?;
-        let (page_index, row_group_metadata) = get_test_metadata(&metadata);
-        let iceberg_schema = Arc::new(
-            Schema::builder()
-                .with_fields([Arc::new(NestedField::required(
-                    1,
-                    "ts",
-                    Type::Primitive(PrimitiveType::Timestamp),
-                ))])
-                .build()?,
-        );
-        let field_id_map = HashMap::from_iter([(1, 0)]);
-
-        for (micros, expected) in [
-            (2_000_000, vec![
-                RowSelector::skip(2048),
-                RowSelector::select(1024),
-            ]),
-            (-1_500_000, vec![
-                RowSelector::select(1024),
-                RowSelector::skip(2048),
-            ]),
-        ] {
-            let filter = Reference::new("ts")
-                .equal_to(Datum::timestamp_micros(micros))
-                .bind(iceberg_schema.clone(), false)?;
-
-            let result = PageIndexEvaluator::eval(
-                &filter,
-                &page_index,
-                row_group_metadata,
-                &field_id_map,
-                iceberg_schema.as_ref(),
-            )?;
-
-            assert_eq!(result, expected, "ts = {micros}");
-        }
-
-        Ok(())
-    }
-
-    #[test]
     fn eval_timestamp_pages_across_parquet_units() -> Result<()> {
         use crate::spec::PrimitiveLiteral;
 
@@ -2498,7 +2452,7 @@ mod tests {
             )
         };
 
-        // MILLIS pages under TimestampNs / TimestamptzNs, including an overflowing page.
+        // MILLIS pages, where page 2 fits in micros but overflows nanos.
         let (millis_meta, _f1) =
             create_parquet_file_from_values(&[-1_500, 1_000, 9_223_372_036_855], |v| {
                 Arc::new(TimestampMillisecondArray::from(v))
@@ -2538,6 +2492,28 @@ mod tests {
             })?;
         for us_type in [PrimitiveType::Timestamp, PrimitiveType::Timestamptz] {
             let us = |v| Datum::new(us_type.clone(), PrimitiveLiteral::Long(v));
+            // MILLIS pages under Timestamp / Timestamptz: page 2 (9_223_372_036_855 ms) fits in
+            // micros, so it is pruned too.
+            assert_eq!(
+                eval_pages(
+                    &millis_meta,
+                    us_type.clone(),
+                    Reference::new("col").equal_to(us(-1_500_000))
+                )?,
+                vec![RowSelector::select(1024), RowSelector::skip(2048)]
+            );
+            assert_eq!(
+                eval_pages(
+                    &millis_meta,
+                    us_type.clone(),
+                    Reference::new("col").equal_to(us(1_000_000))
+                )?,
+                vec![
+                    RowSelector::skip(1024),
+                    RowSelector::select(1024),
+                    RowSelector::skip(1024),
+                ]
+            );
             assert_eq!(
                 eval_pages(
                     &nanos_meta,

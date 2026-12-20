@@ -209,12 +209,16 @@ impl ArrowReader {
         // A millisecond column whose Iceberg type differs from the table's would otherwise be
         // dropped and read as nulls.
         for field in projected_arrow_schema.flattened_fields() {
-            if let DataType::Timestamp(TimeUnit::Millisecond, _) = field.data_type()
+            let mut value_type = field.data_type();
+            while let DataType::Dictionary(_, inner) = value_type {
+                value_type = inner.as_ref();
+            }
+            if let DataType::Timestamp(TimeUnit::Millisecond, _) = value_type
                 && let Some(field_id) = parquet_field_id(field)
                 && leaf_field_id_set.contains(&field_id)
                 && let Some(table_field) = iceberg_schema_of_task.field_by_id(field_id)
             {
-                let file_type = arrow_type_to_type(field.data_type())?;
+                let file_type = arrow_type_to_type(value_type)?;
                 if file_type != *table_field.field_type {
                     return Err(invalid_data!(
                         "Cannot read column {} (field id {field_id}) as {}: the file stores {} which reads as {file_type}",
@@ -1185,6 +1189,84 @@ message schema {
             .unwrap(),
         ));
         let arrow_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "ts", Type::Primitive(table_type.clone())).into(),
+            ])
+            .build()
+            .unwrap();
+
+        let result = ArrowReader::get_arrow_projection_mask(
+            &[1, 2],
+            &schema,
+            &parquet_schema,
+            &arrow_schema,
+            false,
+        );
+
+        match rejected {
+            None => assert_eq!(
+                result.unwrap(),
+                ProjectionMask::leaves(&parquet_schema, vec![0, 1])
+            ),
+            Some(file_type) => {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::DataInvalid);
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "DataInvalid => Cannot read column ts (field id 2) as {table_type}: the file stores {file_type}"
+                    )
+                );
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::naive_under_timestamp(None, PrimitiveType::Timestamp, None)]
+    #[case::naive_under_timestamptz(
+        None,
+        PrimitiveType::Timestamptz,
+        Some("Dictionary(Int32, Timestamp(ms)) which reads as timestamp")
+    )]
+    #[case::utc_under_timestamptz(Some("UTC"), PrimitiveType::Timestamptz, None)]
+    #[case::utc_under_timestamp(
+        Some("UTC"),
+        PrimitiveType::Timestamp,
+        Some("Dictionary(Int32, Timestamp(ms, \"UTC\")) which reads as timestamptz")
+    )]
+    fn test_arrow_projection_mask_dictionary_millisecond_column_must_match_table_type(
+        #[case] tz: Option<&str>,
+        #[case] table_type: PrimitiveType,
+        #[case] rejected: Option<&str>,
+    ) {
+        let declared = if tz.is_some() {
+            "TIMESTAMP(MILLIS,true)"
+        } else {
+            "TIMESTAMP(MILLIS,false)"
+        };
+        let parquet_schema = SchemaDescriptor::new(Arc::new(
+            parse_message_type(&format!(
+                "message schema {{ required int32 id = 1; optional int64 ts ({declared}) = 2; }}"
+            ))
+            .unwrap(),
+        ));
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(field_id_meta(1)),
+            Field::new(
+                "ts",
+                DataType::Dictionary(
+                    Box::new(DataType::Int32),
+                    Box::new(DataType::Timestamp(
+                        TimeUnit::Millisecond,
+                        tz.map(Into::into),
+                    )),
+                ),
+                true,
+            )
+            .with_metadata(field_id_meta(2)),
+        ]));
         let schema = Schema::builder()
             .with_fields(vec![
                 NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),

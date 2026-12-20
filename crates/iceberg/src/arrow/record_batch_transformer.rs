@@ -1620,9 +1620,9 @@ mod test {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
     use arrow_array::{
-        Array, ArrayRef, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array,
-        LargeListArray, ListArray, MapArray, RecordBatch, StringArray, StructArray,
-        TimestampMillisecondArray, new_null_array,
+        Array, ArrayRef, Date32Array, DictionaryArray, Float32Array, Float64Array, Int32Array,
+        Int64Array, LargeListArray, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, new_null_array,
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_cast::cast;
@@ -1702,6 +1702,20 @@ mod test {
 
         let err = transform_top_level(column, file_column).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[test]
+    fn promote_dictionary_millisecond_timestamp_to_microseconds() {
+        let column = NestedField::optional(2, "ts", Type::Primitive(PrimitiveType::Timestamp));
+        let keys = Int32Array::from(vec![Some(0), None, Some(1)]);
+        let values = Arc::new(TimestampMillisecondArray::from(vec![-1_500, 2_000])) as ArrayRef;
+        let file_column = Arc::new(DictionaryArray::<Int32Type>::new(keys, values)) as ArrayRef;
+
+        let out = transform_top_level(column, file_column).unwrap();
+        assert_eq!(
+            out.as_ref(),
+            &TimestampMicrosecondArray::from(vec![Some(-1_500_000), None, Some(2_000_000)])
+        );
     }
 
     #[test]
