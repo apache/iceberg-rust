@@ -37,8 +37,13 @@ use crate::{Error, Result};
 /// combination, and each distinct delete file once. Deserialized tasks with the same combination
 /// share its schema in memory.
 ///
+/// Serializing compares each task with every distinct combination so far. A scan plans few of
+/// them, but if every task had its own predicate, for example, the schema would be written once
+/// per task and the time to serialize would be quadratic in the number of tasks.
+///
 /// Like [`FileScanTask`], needs a serialization format that writes field names, because absent
-/// fields are left out.
+/// fields are left out. Also like [`FileScanTask`], the serialized form includes the key metadata
+/// of encrypted files, which holds the *plaintext* DEK for the standard encryption scheme.
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "GroupsSerde")]
 pub struct FileScanTaskGroups(Vec<Vec<FileScanTask>>);
