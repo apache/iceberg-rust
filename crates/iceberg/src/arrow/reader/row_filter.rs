@@ -275,11 +275,14 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use arrow_array::{
-        ArrayRef, Date32Array, Decimal128Array, Float32Array, Int32Array, Int64Array,
-        LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+        ArrayRef, Date32Array, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
+        Float32Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        TimestampMicrosecondArray,
     };
+    use arrow_buffer::i256;
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use parquet::basic::Compression;
     use parquet::file::metadata::page_index::PageIndexProvider;
@@ -614,6 +617,122 @@ mod tests {
             ]))),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_read_projected_decimal_widths() {
+        let decimal32: ArrayRef = Arc::new(
+            Decimal32Array::from(vec![-4200, 4200])
+                .with_precision_and_scale(9, 2)
+                .unwrap(),
+        );
+        let decimal64: ArrayRef = Arc::new(
+            Decimal64Array::from(vec![-5_000_000_000, 5_000_000_000])
+                .with_precision_and_scale(18, 2)
+                .unwrap(),
+        );
+        let max_decimal = 10_i128.pow(38) - 1;
+        let decimal256: ArrayRef = Arc::new(
+            Decimal256Array::from(vec![
+                Some(i256::from_i128(-max_decimal)),
+                Some(i256::from_i128(max_decimal)),
+                None,
+            ])
+            .with_precision_and_scale(38, 2)
+            .unwrap(),
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(false)
+                    .build(),
+            )
+            .build();
+        for (column, precision, values) in [
+            (decimal32.clone(), 9, vec![Some(-4200), Some(4200)]),
+            (decimal32, 12, vec![Some(-4200), Some(4200)]),
+            (decimal64, 18, vec![
+                Some(-5_000_000_000),
+                Some(5_000_000_000),
+            ]),
+            (decimal256, 38, vec![
+                Some(-max_decimal),
+                Some(max_decimal),
+                None,
+            ]),
+        ] {
+            let path = tmp.path().join(format!("{precision}.parquet"));
+            let source_type = column.data_type().clone();
+            let nullable = column.null_count() > 0;
+            let file_schema = Arc::new(ArrowSchema::new(vec![
+                field_with_id("amount", source_type.clone(), 5).with_nullable(nullable),
+            ]));
+            let batch = RecordBatch::try_new(file_schema.clone(), vec![column]).unwrap();
+            write_row_groups(path.to_str().unwrap(), file_schema, vec![batch], false);
+
+            let parquet =
+                ParquetRecordBatchReaderBuilder::try_new(File::open(&path).unwrap()).unwrap();
+            assert_eq!(parquet.schema().field(0).data_type(), &source_type);
+
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_fields([Arc::new(NestedField::new(
+                        5,
+                        "amount",
+                        Type::decimal(precision.into(), 2).unwrap(),
+                        !nullable,
+                    ))])
+                    .build()
+                    .unwrap(),
+            );
+            let output_schema = Arc::new(ArrowSchema::new(vec![
+                field_with_id("amount", DataType::Decimal128(precision, 2), 5)
+                    .with_nullable(nullable),
+            ]));
+            let predicate = Reference::new("amount")
+                .less_than(Datum::decimal_from_mantissa(0, precision.into(), 2).unwrap())
+                .bind(schema.clone(), true)
+                .unwrap();
+            let matching_values = vec![values[0]];
+            for (predicate, expected_values) in [(None, values), (Some(predicate), matching_values)]
+            {
+                let filtered = predicate.is_some();
+                let task = FileScanTask::builder()
+                    .with_file_size_in_bytes(path.metadata().unwrap().len())
+                    .with_start(0)
+                    .with_length(0)
+                    .with_data_file_path(path.to_str().unwrap().to_string())
+                    .with_data_file_format(DataFileFormat::Parquet)
+                    .with_schema(schema.clone())
+                    .with_project_field_ids(vec![5])
+                    .with_predicate(predicate)
+                    .with_case_sensitive(true)
+                    .build()
+                    .unwrap();
+                let tasks = Box::pin(futures::stream::iter([Ok(task)])) as FileScanTaskStream;
+                let batches: Vec<RecordBatch> = reader
+                    .clone()
+                    .read(tasks)
+                    .unwrap()
+                    .stream()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                let expected = RecordBatch::try_new(output_schema.clone(), vec![Arc::new(
+                    Decimal128Array::from(expected_values)
+                        .with_precision_and_scale(precision, 2)
+                        .unwrap(),
+                )])
+                .unwrap();
+                assert_eq!(
+                    collapse(&batches),
+                    Some(expected),
+                    "{source_type}, precision={precision}, filtered={filtered}"
+                );
+            }
+        }
     }
 
     /// Verifies that file splits respect byte ranges and only read specific row groups.

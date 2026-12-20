@@ -715,8 +715,16 @@ impl ArrowSchemaVisitor for ArrowSchemaConverter {
             }
             DataType::Float32 => Ok(Type::Primitive(PrimitiveType::Float)),
             DataType::Float64 => Ok(Type::Primitive(PrimitiveType::Double)),
-            DataType::Decimal128(p, s) => Type::decimal(*p as u32, *s as u32)
-                .map_err(|e| invalid_data!("Failed to create decimal type").with_source(e)),
+            DataType::Decimal32(precision, scale)
+            | DataType::Decimal64(precision, scale)
+            | DataType::Decimal128(precision, scale)
+            | DataType::Decimal256(precision, scale) => {
+                let scale = u32::try_from(*scale).map_err(|err| {
+                    invalid_data!("Decimal scale must be non-negative: {scale}").with_source(err)
+                })?;
+                Type::decimal(u32::from(*precision), scale)
+                    .map_err(|err| invalid_data!("Failed to create decimal type").with_source(err))
+            }
             DataType::Date32 => Ok(Type::Primitive(PrimitiveType::Date)),
             DataType::Time64(unit) if unit == &TimeUnit::Microsecond => {
                 Ok(Type::Primitive(PrimitiveType::Time))
@@ -1964,6 +1972,47 @@ mod tests {
         let schema = iceberg_schema_for_arrow_schema_to_schema_test();
         let converted_schema = arrow_schema_to_schema(&arrow_schema).unwrap();
         pretty_assertions::assert_eq!(converted_schema, schema);
+    }
+
+    #[test]
+    fn test_arrow_schema_to_schema_converts_decimal_widths() {
+        let arrow_schema = ArrowSchema::new(vec![
+            simple_field("small", DataType::Decimal32(9, 2), false, "1"),
+            simple_field("medium", DataType::Decimal64(18, 0), true, "2"),
+            simple_field("wide", DataType::Decimal256(38, 4), false, "3"),
+        ]);
+        let expected = Schema::builder()
+            .with_fields([
+                NestedField::required(1, "small", Type::decimal(9, 2).unwrap()).into(),
+                NestedField::optional(2, "medium", Type::decimal(18, 0).unwrap()).into(),
+                NestedField::required(3, "wide", Type::decimal(38, 4).unwrap()).into(),
+            ])
+            .build()
+            .unwrap();
+
+        assert_eq!(arrow_schema_to_schema(&arrow_schema).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_arrow_type_to_type_rejects_unrepresentable_decimals() {
+        for (data_type, message) in [
+            (
+                DataType::Decimal256(39, 2),
+                "Decimals with precision larger than 38 are not supported: 39",
+            ),
+            (
+                DataType::Decimal32(9, -2),
+                "Decimal scale must be non-negative: -2",
+            ),
+            (
+                DataType::Decimal128(38, -1),
+                "Decimal scale must be non-negative: -1",
+            ),
+        ] {
+            let err = arrow_type_to_type(&data_type).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+            assert!(err.to_string().contains(message), "{data_type}: {err}");
+        }
     }
 
     #[test]
