@@ -2964,6 +2964,105 @@ message schema {
         assert_eq!(result[0].columns(), [id_data, expected_person]);
     }
 
+    #[tokio::test]
+    async fn test_read_parquet_without_field_ids_preserves_struct_validity_from_list() {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use serde_json::json;
+
+        let list = |name, element| Field::new(name, DataType::List(Arc::new(element)), true);
+        let file_fields = vec![Arc::new(Field::new_struct(
+            "s",
+            vec![
+                list(
+                    "deep",
+                    list("element", Field::new("element", DataType::Int32, true)),
+                ),
+                list("shallow", Field::new("element", DataType::Int32, true)),
+            ],
+            true,
+        ))];
+        let file_batch = serde_arrow::to_record_batch(
+            &file_fields,
+            &json!([
+                {"s": null},
+                {"s": {"deep": [[1]], "shallow": null}},
+                {"s": {"deep": null, "shallow": []}},
+                {"s": {"deep": [[3]], "shallow": [1, 2]}}
+            ]),
+        )
+        .unwrap();
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(2, "value", Type::Primitive(PrimitiveType::Int))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let expected_schema = crate::arrow::schema_to_arrow_schema(&schema).unwrap();
+        let expected = serde_arrow::to_record_batch(
+            &expected_schema.fields().to_vec(),
+            &json!([
+                {"s": null},
+                {"s": {"value": null}},
+                {"s": {"value": null}},
+                {"s": {"value": null}}
+            ]),
+        )
+        .unwrap();
+
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = tmp_dir.path().join("lists.parquet");
+        let mut writer =
+            ArrowWriter::try_new(File::create(&file_path).unwrap(), file_batch.schema(), None)
+                .unwrap();
+        writer.write(&file_batch).unwrap();
+        writer.close().unwrap();
+
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&file_path).unwrap()).unwrap();
+        let parquet_schema = builder.parquet_schema();
+        let mask = ArrowReader::get_arrow_projection_mask(
+            &[1],
+            &schema,
+            parquet_schema,
+            builder.schema(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(mask, ProjectionMask::leaves(parquet_schema, [1]));
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&file_path).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(file_path.to_str().unwrap().to_string())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema)
+            .with_project_field_ids(vec![1])
+            .with_case_sensitive(false)
+            .build()
+            .unwrap())])) as FileScanTaskStream;
+        let result = reader
+            .read(tasks)
+            .unwrap()
+            .stream()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap();
+        assert_eq!(result, vec![expected]);
+    }
+
     /// Test reading Parquet files without field IDs with schema evolution - column added in the middle.
     /// When a new column is inserted between existing columns in the schema order,
     /// the fallback projection must correctly map field IDs to output positions.
