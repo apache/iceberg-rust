@@ -191,7 +191,7 @@ impl<'a> CowRewriteBuilder<'a> {
     /// tables with position delete files rewritten by `rewrite_table_path` before Iceberg
     /// Java 1.12.0 (<https://github.com/apache/iceberg/issues/12554>). The Parquet
     /// delete-file loader then resolves the size with one extra metadata request per delete
-    /// file.
+    /// file per rewritten data file.
     pub fn with_ignore_delete_file_sizes(mut self, ignore_delete_file_sizes: bool) -> Self {
         self.ignore_delete_file_sizes = ignore_delete_file_sizes;
         self
