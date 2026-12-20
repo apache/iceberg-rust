@@ -497,17 +497,32 @@ impl PromotePlan {
         match self {
             PromotePlan::PassThrough => Ok(Arc::clone(array)),
             PromotePlan::Cast(target_type) => {
-                cast_with_options(array.as_ref(), target_type, &CastOptions {
+                let options = CastOptions {
                     safe: false,
                     ..Default::default()
-                })
-                .map_err(|e| {
+                };
+                let cast_err = |e| {
                     invalid_data!(
                         "cannot promote a value from {} to {target_type}",
                         array.data_type()
                     )
                     .with_source(e)
-                })
+                };
+                match cast_with_options(array.as_ref(), target_type, &options) {
+                    Ok(casted) => Ok(casted),
+                    Err(_) if matches!(array.data_type(), DataType::Dictionary(_, _)) => {
+                        // Arrow casts a dictionary's entire values buffer before applying keys,
+                        // so an unreferenced overflowing entry fails unless decoded first.
+                        let mut decoded = Arc::clone(array);
+                        while let DataType::Dictionary(_, value_type) = decoded.data_type() {
+                            let next =
+                                cast(decoded.as_ref(), value_type.as_ref()).map_err(cast_err)?;
+                            decoded = next;
+                        }
+                        cast_with_options(decoded.as_ref(), target_type, &options).map_err(cast_err)
+                    }
+                    Err(e) => Err(cast_err(e)),
+                }
             }
             PromotePlan::Struct {
                 fields,
@@ -1716,6 +1731,31 @@ mod test {
             out.as_ref(),
             &TimestampMicrosecondArray::from(vec![Some(-1_500_000), None, Some(2_000_000)])
         );
+    }
+
+    #[test]
+    fn promote_dictionary_millisecond_timestamp_ignores_unused_overflowing_entry() {
+        let column = NestedField::optional(2, "ts", Type::Primitive(PrimitiveType::Timestamp));
+        let keys = Int32Array::from(vec![Some(0), None]);
+        let values = Arc::new(TimestampMillisecondArray::from(vec![2_000, i64::MAX])) as ArrayRef;
+        let file_column = Arc::new(DictionaryArray::<Int32Type>::new(keys, values)) as ArrayRef;
+
+        let out = transform_top_level(column, file_column).unwrap();
+        assert_eq!(
+            out.as_ref(),
+            &TimestampMicrosecondArray::from(vec![Some(2_000_000), None])
+        );
+    }
+
+    #[test]
+    fn promote_dictionary_millisecond_timestamp_referenced_overflow_errors() {
+        let column = NestedField::optional(2, "ts", Type::Primitive(PrimitiveType::Timestamp));
+        let keys = Int32Array::from(vec![Some(0), Some(1)]);
+        let values = Arc::new(TimestampMillisecondArray::from(vec![2_000, i64::MAX])) as ArrayRef;
+        let file_column = Arc::new(DictionaryArray::<Int32Type>::new(keys, values)) as ArrayRef;
+
+        let err = transform_top_level(column, file_column).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
     #[test]
