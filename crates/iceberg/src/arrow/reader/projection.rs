@@ -3010,7 +3010,7 @@ message schema {
         );
         let expected_schema = crate::arrow::schema_to_arrow_schema(&schema).unwrap();
         let expected = serde_arrow::to_record_batch(
-            &expected_schema.fields().to_vec(),
+            expected_schema.fields(),
             &json!([
                 {"s": null},
                 {"s": {"value": null}},
