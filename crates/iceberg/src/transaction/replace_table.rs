@@ -250,8 +250,11 @@ fn layout(metadata: &TableMetadata) -> (&StructType, &PartitionSpecRef, &SortOrd
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use super::ReplaceTable;
+    use crate::catalog::MockCatalog;
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
@@ -262,7 +265,10 @@ mod tests {
     use crate::test_utils::commit_with_fresh_state;
     use crate::transaction::tests::{make_v2_table, make_v3_minimal_table_in_catalog};
     use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
-    use crate::{Catalog, ErrorKind, TableCommit, TableCreation, TableRequirement, TableUpdate};
+    use crate::{
+        Catalog, CommitErrorKind, Error, ErrorKind, TableCommit, TableCreation, TableIdent,
+        TableRequirement, TableUpdate, UpdateTableResult,
+    };
 
     fn replacement_schema() -> Schema {
         Schema::builder()
@@ -316,17 +322,58 @@ mod tests {
         (tx, staged)
     }
 
-    #[tokio::test]
-    async fn test_replace_table_commits_new_contents_and_keeps_history() {
-        let catalog = new_memory_catalog().await;
-        let table = make_v3_minimal_table_in_catalog(&catalog).await;
-        let table = append(&table, "test/old.parquet", &catalog).await;
+    /// Creates a v2 table partitioned by `identity(x)`, as v2 can't hold the v3 fixture's defaults.
+    async fn make_v2_table_in_catalog(catalog: &impl Catalog) -> Table {
+        let ident =
+            TableIdent::from_strs([format!("ns-{}", uuid::Uuid::new_v4()), "t".into()]).unwrap();
+        catalog
+            .create_namespace(ident.namespace(), HashMap::new())
+            .await
+            .unwrap();
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "x", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::required(2, "y", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .unwrap();
+        let spec = UnboundPartitionSpec::builder()
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("x")
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap()
+            .build();
+        catalog
+            .create_table(
+                ident.namespace(),
+                TableCreation::builder()
+                    .name(ident.name().to_string())
+                    .schema(schema)
+                    .partition_spec(spec)
+                    .format_version(FormatVersion::V2)
+                    .build(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn assert_replace_commits_new_contents_and_keeps_history(
+        catalog: &impl Catalog,
+        table: Table,
+    ) {
+        let table = append(&table, "test/old.parquet", catalog).await;
 
         let (tx, staged) = replace_with_new_contents(&table);
-        let replaced = tx.commit(&catalog).await.unwrap();
+        let replaced = tx.commit(catalog).await.unwrap();
 
         let metadata = replaced.metadata();
         let current = metadata.current_snapshot().unwrap();
+        assert_eq!(metadata.format_version(), table.metadata().format_version());
         assert_eq!(metadata.uuid(), table.metadata().uuid());
         assert_eq!(
             metadata.current_schema(),
@@ -337,6 +384,94 @@ mod tests {
         assert_eq!(
             current.summary().additional_properties["total-data-files"],
             "1"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_replace_table_commits_new_contents_and_keeps_history_on_v3() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        assert_replace_commits_new_contents_and_keeps_history(&catalog, table).await;
+    }
+
+    #[tokio::test]
+    async fn test_replace_table_commits_new_contents_and_keeps_history_on_v2() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v2_table_in_catalog(&catalog).await;
+        assert_replace_commits_new_contents_and_keeps_history(&catalog, table).await;
+    }
+
+    #[tokio::test]
+    async fn test_replace_table_retry_rederives_the_replacement_against_the_refreshed_table() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let refreshed = append(&table, "test/concurrent.parquet", &catalog).await;
+        let (tx, staged) = replace_with_new_contents(&table);
+
+        let mut mock = MockCatalog::new();
+        let loads = AtomicU32::new(0);
+        let (first, second) = (table.clone(), refreshed.clone());
+        mock.expect_load_table().times(2).returning_st(move |_| {
+            let loaded = if loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                first.clone()
+            } else {
+                second.clone()
+            };
+            Box::pin(async move { Ok(loaded) })
+        });
+        let removed_refs = Arc::new(Mutex::new(Vec::new()));
+        let recorded = removed_refs.clone();
+        let commits = AtomicU32::new(0);
+        mock.expect_update_table()
+            .times(2)
+            .returning_st(move |mut commit| {
+                if commits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Box::pin(async {
+                        Err(Error::new(
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
+                            "Commit conflict",
+                        )
+                        .with_retryable(true))
+                    });
+                }
+                let updates = commit.take_updates();
+                recorded.lock().unwrap().extend(
+                    updates
+                        .iter()
+                        .filter(|update| matches!(update, TableUpdate::RemoveSnapshotRef { .. }))
+                        .cloned(),
+                );
+                let committed = TableCommit::builder()
+                    .ident(commit.identifier().clone())
+                    .updates(updates)
+                    .requirements(commit.take_requirements())
+                    .build()
+                    .apply(refreshed.clone());
+                Box::pin(async move { UpdateTableResult::from_table(&committed?) })
+            });
+        let replaced = tx.commit(&mock).await.unwrap();
+
+        let metadata = replaced.metadata();
+        assert_eq!(*removed_refs.lock().unwrap(), vec![
+            TableUpdate::RemoveSnapshotRef {
+                ref_name: MAIN_BRANCH.to_string(),
+            }
+        ]);
+        assert_eq!(
+            metadata.current_snapshot().unwrap().parent_snapshot_id(),
+            None
+        );
+        assert_eq!(
+            metadata.current_schema().as_struct(),
+            staged.metadata().current_schema().as_struct()
+        );
+        assert_eq!(
+            metadata.default_partition_spec(),
+            staged.metadata().default_partition_spec()
+        );
+        assert_eq!(
+            metadata.default_sort_order(),
+            staged.metadata().default_sort_order()
         );
     }
 
