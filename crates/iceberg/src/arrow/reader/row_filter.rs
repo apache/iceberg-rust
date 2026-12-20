@@ -287,8 +287,11 @@ mod tests {
     use parquet::basic::Compression;
     use parquet::data_type::{FixedLenByteArray, FixedLenByteArrayType};
     use parquet::file::metadata::page_index::PageIndexProvider;
-    use parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataBuilder};
+    use parquet::file::metadata::{
+        FileMetaData, ParquetMetaData, ParquetMetaDataBuilder, ParquetMetaDataWriter,
+    };
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use parquet::file::statistics::Statistics;
     use parquet::file::writer::SerializedFileWriter;
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
@@ -741,33 +744,7 @@ mod tests {
     async fn test_pruning_with_sign_extended_decimal256_bounds() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("decimal256.parquet");
-        let parquet_schema = parse_message_type(
-            "message schema { required fixed_len_byte_array(17) v (DECIMAL(38,2)) = 1; }",
-        )
-        .unwrap();
-        let mut writer = SerializedFileWriter::new(
-            File::create(&path).unwrap(),
-            Arc::new(parquet_schema),
-            Default::default(),
-        )
-        .unwrap();
-        for values in [&[-4200, 4200][..], &[4300]] {
-            let values = values
-                .iter()
-                .map(|&value| {
-                    FixedLenByteArray::from(i256::from_i128(value).to_be_bytes()[15..].to_vec())
-                })
-                .collect::<Vec<_>>();
-            let mut group = writer.next_row_group().unwrap();
-            let mut column = group.next_column().unwrap().unwrap();
-            column
-                .typed::<FixedLenByteArrayType>()
-                .write_batch(&values, None, None)
-                .unwrap();
-            column.close().unwrap();
-            group.close().unwrap();
-        }
-        writer.close().unwrap();
+        write_wide_decimal_row_groups(&path, 17, &[&[-4200, 4200], &[4300]]);
 
         let datum = |value| Datum::decimal_from_mantissa(value, 38, 2).unwrap();
         let predicate = Reference::new("v")
@@ -796,6 +773,90 @@ mod tests {
         )])
         .unwrap();
         assert_eq!(collapse(&batches), Some(expected));
+    }
+
+    #[tokio::test]
+    async fn test_pruning_with_unreliable_wide_decimal_bounds() {
+        let tmp = TempDir::new().unwrap();
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let schema = value_schema(Type::decimal(38, 2).unwrap());
+        let predicate =
+            Reference::new("v").greater_than(Datum::decimal_from_mantissa(100, 38, 2).unwrap());
+        let output_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
+            "v",
+            DataType::Decimal128(38, 2),
+            1,
+        )]));
+        let expected = RecordBatch::try_new(output_schema, vec![Arc::new(
+            Decimal128Array::from(vec![255])
+                .with_precision_and_scale(38, 2)
+                .unwrap(),
+        )])
+        .unwrap();
+
+        let mut actual = Vec::new();
+        for (name, width, min, max, deprecated) in [
+            (
+                "truncated",
+                18,
+                wide_decimal_bytes(1, 18),
+                wide_decimal_bytes(1, 17),
+                false,
+            ),
+            (
+                "deprecated",
+                17,
+                wide_decimal_bytes(255, 17),
+                wide_decimal_bytes(1, 17),
+                true,
+            ),
+        ] {
+            let path = tmp.path().join(format!("{name}.parquet"));
+            write_wide_decimal_row_groups(&path, width, &[&[1, 255]]);
+            let file =
+                ParquetRecordBatchReaderBuilder::try_new(File::open(&path).unwrap()).unwrap();
+            let metadata = file.metadata();
+            let group = metadata.row_group(0).clone();
+            let column = group
+                .column(0)
+                .clone()
+                .into_builder()
+                .set_statistics(Statistics::fixed_len_byte_array(
+                    Some(min),
+                    Some(max),
+                    None,
+                    Some(0),
+                    deprecated,
+                ))
+                .build()
+                .unwrap();
+            let group = group
+                .into_builder()
+                .set_column_metadata(vec![column])
+                .build()
+                .unwrap();
+            let metadata = ParquetMetaData::new(metadata.file_metadata().clone(), vec![group]);
+            let footer = File::options().append(true).open(&path).unwrap();
+            ParquetMetaDataWriter::new(footer, &metadata)
+                .finish()
+                .unwrap();
+
+            let (batches, _) = read_once(
+                reader.clone(),
+                path.to_str().unwrap(),
+                schema.clone(),
+                vec![1],
+                predicate.clone(),
+                None,
+                vec![],
+            )
+            .await;
+            actual.push((name, collapse(&batches)));
+        }
+        assert_eq!(actual, vec![
+            ("truncated", Some(expected.clone())),
+            ("deprecated", Some(expected))
+        ]);
     }
 
     /// Verifies that file splits respect byte ranges and only read specific row groups.
@@ -1944,6 +2005,39 @@ mod tests {
             PARQUET_FIELD_ID_META_KEY.to_string(),
             id.to_string(),
         )]))
+    }
+
+    fn wide_decimal_bytes(value: i128, width: usize) -> FixedLenByteArray {
+        let bytes = i256::from_i128(value).to_be_bytes();
+        FixedLenByteArray::from(bytes[bytes.len() - width..].to_vec())
+    }
+
+    fn write_wide_decimal_row_groups(path: &std::path::Path, width: usize, groups: &[&[i128]]) {
+        let schema = parse_message_type(&format!(
+            "message schema {{ required fixed_len_byte_array({width}) v (DECIMAL(38,2)) = 1; }}"
+        ))
+        .unwrap();
+        let mut writer = SerializedFileWriter::new(
+            File::create(path).unwrap(),
+            Arc::new(schema),
+            Default::default(),
+        )
+        .unwrap();
+        for values in groups {
+            let values: Vec<_> = values
+                .iter()
+                .map(|&value| wide_decimal_bytes(value, width))
+                .collect();
+            let mut group = writer.next_row_group().unwrap();
+            let mut column = group.next_column().unwrap().unwrap();
+            column
+                .typed::<FixedLenByteArrayType>()
+                .write_batch(&values, None, None)
+                .unwrap();
+            column.close().unwrap();
+            group.close().unwrap();
+        }
+        writer.close().unwrap();
     }
 
     /// Writes one row group per batch, optionally with bloom filters.

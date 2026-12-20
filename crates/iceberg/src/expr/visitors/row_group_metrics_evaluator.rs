@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use fnv::FnvHashSet;
-use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 
 use crate::arrow::{get_parquet_stat_max_as_datum, get_parquet_stat_min_as_datum};
@@ -71,17 +71,17 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         visit(&mut evaluator, filter)
     }
 
-    fn stats_for_field_id(&self, field_id: i32) -> Option<&Statistics> {
+    fn column_for_field_id(&self, field_id: i32) -> Option<&ColumnChunkMetaData> {
         let parquet_column_index = *self
             .iceberg_field_id_to_parquet_column_index
             .get(&field_id)?;
-        self.row_group_metadata
-            .column(parquet_column_index)
-            .statistics()
+        Some(self.row_group_metadata.column(parquet_column_index))
     }
 
     fn null_count(&self, field_id: i32) -> Option<u64> {
-        self.stats_for_field_id(field_id)?.null_count_opt()
+        self.column_for_field_id(field_id)?
+            .statistics()?
+            .null_count_opt()
     }
 
     fn value_count(&self) -> u64 {
@@ -107,8 +107,10 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         &self,
         field_id: i32,
     ) -> Result<Option<(&Statistics, PrimitiveType)>> {
-        let Some(stats) = self.stats_for_field_id(field_id) else {
-            // No statistics for column
+        let Some(column) = self.column_for_field_id(field_id) else {
+            return Ok(None);
+        };
+        let Some(stats) = column.statistics() else {
             return Ok(None);
         };
 
@@ -131,6 +133,23 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
                 ),
             ));
         };
+
+        if matches!(primitive_type, PrimitiveType::Decimal { .. })
+            && matches!(stats, Statistics::FixedLenByteArray(_))
+        {
+            let Ok(width) = usize::try_from(column.column_descr().type_length()) else {
+                return Ok(None);
+            };
+            // A truncated two's-complement prefix may decode to a different decimal value.
+            if width == 0
+                || [stats.min_bytes_opt(), stats.max_bytes_opt()]
+                    .into_iter()
+                    .flatten()
+                    .any(|bound| bound.len() != width)
+            {
+                return Ok(None);
+            }
+        }
 
         Ok(Some((stats, primitive_type.clone())))
     }

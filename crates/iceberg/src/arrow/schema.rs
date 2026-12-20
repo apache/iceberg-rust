@@ -1098,17 +1098,24 @@ pub(crate) fn get_arrow_datum(datum: &Datum) -> Result<Arc<dyn ArrowDatum + Send
 }
 
 /// Deprecated `min`/`max` statistics, written by parquet-mr before 1.10, use signed byte order,
-/// which is wrong for types Parquet compares as unsigned bytes. Like parquet-java, only trust
-/// them when `min` equals `max`.
+/// so for types with a different sort order only trust them when `min` equals `max`.
 fn has_unreliable_deprecated_bounds(primitive_type: &PrimitiveType, stats: &Statistics) -> bool {
+    if !stats.is_min_max_deprecated() || stats.min_bytes_opt() == stats.max_bytes_opt() {
+        return false;
+    }
     matches!(
         primitive_type,
         PrimitiveType::String
             | PrimitiveType::Binary
             | PrimitiveType::Fixed(_)
             | PrimitiveType::Uuid
-    ) && stats.is_min_max_deprecated()
-        && stats.min_bytes_opt() != stats.max_bytes_opt()
+    ) || matches!(
+        (primitive_type, stats),
+        (
+            PrimitiveType::Decimal { .. },
+            Statistics::FixedLenByteArray(_)
+        )
+    )
 }
 
 fn fixed_decimal_bound_to_datum(primitive_type: &PrimitiveType, bytes: &[u8]) -> Result<Datum> {
