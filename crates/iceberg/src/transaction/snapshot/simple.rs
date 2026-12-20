@@ -17,16 +17,16 @@
 
 //! Persistent producer for append-shaped snapshot actions.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
 use super::{
     AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
-    manifest_list_path, validate_partition_value, write_added_manifest, write_snapshot_commit,
+    manifest_list_path, validated_added_files, write_added_manifest, write_snapshot_commit,
 };
-use crate::error::{Result, invalid_data};
-use crate::spec::{DataFile, ManifestContentType, ManifestFile, Operation, PartitionSpecRef};
+use crate::error::Result;
+use crate::spec::{DataFile, ManifestContentType, ManifestFile, Operation};
 use crate::table::Table;
 use crate::transaction::ActionCommit;
 
@@ -71,11 +71,6 @@ pub(crate) struct SimpleSnapshotProducer {
     // this set.
     #[allow(dead_code)]
     owned_artifacts: HashSet<String>,
-}
-
-struct DataFileGroup<'a> {
-    partition_spec: PartitionSpecRef,
-    data_files: Vec<&'a DataFile>,
 }
 
 impl SimpleSnapshotProducer {
@@ -156,7 +151,7 @@ impl SimpleSnapshotProducer {
             return Ok(cached.manifests().to_vec());
         }
 
-        let data_files_by_spec = validated_added_data_files(ctx.table, data_files)?;
+        let data_files_by_spec = validated_added_files(ctx.table, data_files)?;
 
         // TODO(#3499): roll a group over at the target manifest size, and
         // write the resulting manifests concurrently.
@@ -186,51 +181,9 @@ impl SimpleSnapshotProducer {
     }
 }
 
-fn validated_added_data_files<'a>(
-    table: &Table,
-    data_files: &'a [DataFile],
-) -> Result<Vec<DataFileGroup<'a>>> {
-    let metadata = table.metadata();
-    // BTreeMap keeps added manifests in deterministic partition spec order.
-    let mut data_files_by_spec: BTreeMap<i32, Vec<&DataFile>> = BTreeMap::new();
-    for data_file in data_files {
-        data_files_by_spec
-            .entry(data_file.partition_spec_id)
-            .or_default()
-            .push(data_file);
-    }
-
-    data_files_by_spec
-        .into_iter()
-        .map(|(spec_id, data_files)| {
-            let partition_spec = metadata.partition_spec_by_id(spec_id).ok_or_else(|| {
-                invalid_data!(
-                    "Cannot find partition spec {} for data file {}",
-                    spec_id,
-                    data_files[0].file_path()
-                )
-            })?;
-            let partition_type = partition_spec.partition_type(metadata.current_schema())?;
-            for data_file in &data_files {
-                validate_partition_value(data_file.partition(), &partition_type).map_err(
-                    |err| {
-                        err.with_context("file_path", data_file.file_path())
-                            .with_context("partition_spec_id", spec_id.to_string())
-                    },
-                )?;
-            }
-            Ok(DataFileGroup {
-                partition_spec: partition_spec.clone(),
-                data_files,
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use uuid::Uuid;
 
@@ -368,7 +321,12 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let rebased = table.clone().with_metadata(Arc::new(metadata)).unwrap();
+        let rebased = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
 
         let mut second = producer.apply(&rebased).await.unwrap();
         let second_snapshot = added_snapshot(&mut second);
@@ -459,7 +417,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let rebased = table.with_metadata(Arc::new(metadata)).unwrap();
+        let rebased = table.into_builder().metadata(metadata).build().unwrap();
         let err = state
             .apply(&rebased)
             .await
@@ -488,7 +446,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = table.with_metadata(Arc::new(metadata)).unwrap();
+        let table = table.into_builder().metadata(metadata).build().unwrap();
         let mut unpartitioned_file = partitioned_file.clone();
         unpartitioned_file.file_path = "test/2.parquet".to_string();
         unpartitioned_file.partition_spec_id = table.metadata().default_partition_spec_id();
@@ -508,7 +466,12 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let upgraded = table.clone().with_metadata(Arc::new(metadata)).unwrap();
+        let upgraded = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
         assert_eq!(
             upgraded.metadata().current_schema_id(),
             table.metadata().current_schema_id()

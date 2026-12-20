@@ -312,13 +312,41 @@ async fn test_catalog_update_table_properties_unsupported(#[case] kind: CatalogK
     Ok(())
 }
 
-// Common behavior: dropping a missing table should error.
+// Common behavior: loading a missing table reports `TableNotFound`.
 #[rstest]
 #[case::rest_catalog(CatalogKind::Rest)]
 #[case::glue_catalog(CatalogKind::Glue)]
 #[case::hms_catalog(CatalogKind::Hms)]
 #[case::sql_catalog(CatalogKind::Sql)]
 #[case::s3tables_catalog(CatalogKind::S3Tables)]
+#[case::memory_catalog(CatalogKind::Memory)]
+#[tokio::test]
+async fn test_catalog_load_table_missing_errors(#[case] kind: CatalogKind) -> Result<()> {
+    let Some(harness) = load_catalog(kind).await else {
+        return Ok(());
+    };
+    let catalog = harness.catalog;
+    let namespace = NamespaceIdent::new(normalize_test_name_with_parts!(
+        "catalog_load_table_missing_errors",
+        harness.label
+    ));
+
+    cleanup_namespace_dyn(catalog.as_ref(), &namespace).await;
+    catalog.create_namespace(&namespace, HashMap::new()).await?;
+
+    let table_ident = TableIdent::new(namespace, "missing".to_string());
+    let err = catalog.load_table(&table_ident).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TableNotFound);
+    Ok(())
+}
+
+// Common behavior: dropping a missing table reports `TableNotFound`.
+// S3 Tables doesn't support `drop_table`.
+#[rstest]
+#[case::rest_catalog(CatalogKind::Rest)]
+#[case::glue_catalog(CatalogKind::Glue)]
+#[case::hms_catalog(CatalogKind::Hms)]
+#[case::sql_catalog(CatalogKind::Sql)]
 #[case::memory_catalog(CatalogKind::Memory)]
 #[tokio::test]
 async fn test_catalog_drop_table_missing_errors(#[case] kind: CatalogKind) -> Result<()> {
@@ -335,7 +363,8 @@ async fn test_catalog_drop_table_missing_errors(#[case] kind: CatalogKind) -> Re
     catalog.create_namespace(&namespace, HashMap::new()).await?;
 
     let table_ident = TableIdent::new(namespace.clone(), "missing".to_string());
-    assert!(catalog.drop_table(&table_ident).await.is_err());
+    let err = catalog.drop_table(&table_ident).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TableNotFound);
     Ok(())
 }
 

@@ -26,7 +26,7 @@ use uuid::Uuid;
 use super::manifest_filter::ManifestFilterManager;
 use super::{
     AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
-    manifest_list_path, validate_partition_value, write_added_manifest, write_snapshot_commit,
+    manifest_list_path, validated_added_files, write_added_manifest, write_snapshot_commit,
 };
 use crate::error::{Result, invalid_data};
 use crate::spec::{
@@ -229,36 +229,6 @@ impl MergingSnapshotProducer {
         .await
     }
 
-    /// Checks that every added file is written under the table's default
-    /// partition spec with a compatible partition value, and that every added
-    /// delete file is in a format the table's version allows.
-    ///
-    /// Runs against the table the manifests are written for; a later rebase
-    /// does not invalidate manifests already written under a spec the table
-    /// still has.
-    fn validate_added_files(intent: &MergingIntent, table: &Table) -> Result<()> {
-        let metadata = table.metadata();
-        let format_version = metadata.format_version();
-        for file in intent.added_delete_files() {
-            validate_delete_file_format(file, format_version)?;
-        }
-        for file in intent
-            .added_data_files()
-            .iter()
-            .chain(intent.added_delete_files())
-        {
-            // TODO(#3500): accept any spec known to the table and group the
-            // files by spec when writing manifests.
-            if metadata.default_partition_spec_id() != file.partition_spec_id {
-                return Err(invalid_data!(
-                    "File partition spec id does not match table default partition spec id"
-                ));
-            }
-            validate_partition_value(file.partition(), metadata.default_partition_type())?;
-        }
-        Ok(())
-    }
-
     fn snapshot_id(&mut self, table: &Table) -> i64 {
         *self
             .snapshot_id
@@ -274,7 +244,7 @@ impl MergingSnapshotProducer {
 
     /// Returns the manifests for the added files, writing them only if no
     /// reusable set exists for the current format version. Data and delete
-    /// files go into separate manifests.
+    /// files are grouped separately by partition spec.
     async fn added_manifests(
         intent: &MergingIntent,
         cache: &mut Option<AddedManifests>,
@@ -289,30 +259,32 @@ impl MergingSnapshotProducer {
             return Ok(cached.manifests().to_vec());
         }
 
-        Self::validate_added_files(intent, ctx.table)?;
+        for file in intent.added_delete_files() {
+            validate_delete_file_format(file, format_version)?;
+        }
+        let data_files_by_spec = validated_added_files(ctx.table, intent.added_data_files())?;
+        let delete_files_by_spec = validated_added_files(ctx.table, intent.added_delete_files())?;
 
         let mut manifests = Vec::new();
-        for (content, files) in [
-            (ManifestContentType::Data, intent.added_data_files()),
-            (ManifestContentType::Deletes, intent.added_delete_files()),
+        for (content, groups) in [
+            (ManifestContentType::Data, data_files_by_spec),
+            (ManifestContentType::Deletes, delete_files_by_spec),
         ] {
-            if files.is_empty() {
-                continue;
+            // TODO(#3499): roll at the target size and write concurrently.
+            for group in groups {
+                let path = ctx.next_manifest_path()?;
+                manifests.push(
+                    write_added_manifest(
+                        ctx.table,
+                        path,
+                        ctx.snapshot_id,
+                        content,
+                        group.partition_spec.spec_id(),
+                        group.data_files.iter().copied(),
+                    )
+                    .await?,
+                );
             }
-            // TODO(#3500): group by partition spec. TODO(#3499): roll at the
-            // target size and write concurrently.
-            let path = ctx.next_manifest_path()?;
-            manifests.push(
-                write_added_manifest(
-                    ctx.table,
-                    path,
-                    ctx.snapshot_id,
-                    content,
-                    ctx.table.metadata().default_partition_spec_id(),
-                    files,
-                )
-                .await?,
-            );
         }
 
         *cache = Some(
@@ -354,13 +326,13 @@ mod tests {
 
     use super::{MergingIntent, MergingSnapshotProducer};
     use crate::spec::{
-        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestContentType,
-        ManifestStatus, Operation, SnapshotRef, Struct,
+        DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
+        ManifestContentType, ManifestStatus, Operation, SnapshotRef, Struct,
     };
     use crate::table::Table;
     use crate::test_utils::{append_to, data_file};
     use crate::transaction::tests::{
-        make_v1_table, make_v2_minimal_table, with_bucket_partition_spec,
+        make_v1_table, make_v2_minimal_table, make_v3_minimal_table, with_bucket_partition_spec,
     };
     use crate::{ErrorKind, TableUpdate};
 
@@ -489,6 +461,225 @@ mod tests {
         assert_eq!(summary.get("added-records").unwrap(), "3");
     }
 
+    #[tokio::test]
+    async fn test_added_files_are_grouped_by_content_and_partition_spec() {
+        for base in [
+            make_v1_table(),
+            make_v2_minimal_table(),
+            make_v3_minimal_table(),
+        ] {
+            let old_file = data_file(&base, "test/old.parquet", 3);
+            let other_old_file = data_file(&base, "test/other-old.parquet", 5);
+            let table = with_bucket_partition_spec(base.clone());
+            let mut new_file = data_file(&table, "test/new.parquet", 7);
+            new_file.partition =
+                Struct::from_iter([Some(Literal::long(300)), Some(Literal::int(3))]);
+            let new_spec_id = new_file.partition_spec_id;
+            let mut i = intent(Operation::Overwrite);
+            i.added_data_files = vec![new_file.clone(), old_file.clone(), other_old_file.clone()];
+            let mut expected = vec![
+                (ManifestContentType::Data, 0, vec![old_file, other_old_file]),
+                (ManifestContentType::Data, new_spec_id, vec![new_file]),
+            ];
+            let format_version = table.metadata().format_version();
+            let mut total_size = 300;
+            if format_version != FormatVersion::V1 {
+                let old_eq = equality_delete_file(&base, "test/old-eq.parquet");
+                let old_pos = if format_version == FormatVersion::V2 {
+                    delete_file(&base, "test/old-pos.parquet")
+                } else {
+                    deletion_vector(&base, "test/old-dv.puffin", "test/old.parquet", 4)
+                };
+                let mut new_eq = equality_delete_file(&table, "test/new-eq.parquet");
+                new_eq.partition = expected[1].2[0].partition.clone();
+                let mut new_pos = if format_version == FormatVersion::V2 {
+                    delete_file(&table, "test/new-pos.parquet")
+                } else {
+                    deletion_vector(&table, "test/new-dv.puffin", "test/new.parquet", 4)
+                };
+                new_pos.partition = new_eq.partition.clone();
+                total_size += 100 + 2 * old_pos.file_size_in_bytes();
+                i.added_delete_files = vec![
+                    new_eq.clone(),
+                    old_eq.clone(),
+                    new_pos.clone(),
+                    old_pos.clone(),
+                ];
+                expected.extend([
+                    (ManifestContentType::Deletes, 0, vec![old_eq, old_pos]),
+                    (ManifestContentType::Deletes, new_spec_id, vec![
+                        new_eq, new_pos,
+                    ]),
+                ]);
+            }
+
+            let mut producer = MergingSnapshotProducer::new(i);
+            let snapshot = added_snapshot(&mut producer.apply(&table).await.unwrap());
+            let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+            let mut actual = Vec::new();
+            for manifest_file in list.entries() {
+                let manifest = table.manifest_reader().read(manifest_file).await.unwrap();
+                assert_eq!(
+                    manifest.metadata().partition_spec(),
+                    table
+                        .metadata()
+                        .partition_spec_by_id(manifest_file.partition_spec_id)
+                        .unwrap()
+                        .as_ref()
+                );
+                let files = manifest
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.data_file().clone())
+                    .collect::<Vec<_>>();
+                actual.push((
+                    manifest_file.content,
+                    manifest_file.partition_spec_id,
+                    files,
+                ));
+            }
+            if let Some(mut row_id) = snapshot.first_row_id() {
+                for (content, _, files) in &mut expected {
+                    if *content == ManifestContentType::Data {
+                        for file in files {
+                            file.first_row_id = Some(row_id.try_into().unwrap());
+                            row_id += file.record_count();
+                        }
+                    }
+                }
+            }
+            assert_eq!(actual, expected);
+
+            let deletes = if format_version == FormatVersion::V1 {
+                "0"
+            } else {
+                "4"
+            };
+            let mut expected_summary = HashMap::from([
+                ("added-data-files".to_string(), "3".to_string()),
+                ("added-records".to_string(), "15".to_string()),
+                ("added-files-size".to_string(), total_size.to_string()),
+                ("changed-partition-count".to_string(), "2".to_string()),
+                ("total-data-files".to_string(), "3".to_string()),
+                ("total-delete-files".to_string(), deletes.to_string()),
+                ("total-records".to_string(), "15".to_string()),
+                ("total-files-size".to_string(), total_size.to_string()),
+                ("total-position-deletes".to_string(), "0".to_string()),
+                ("total-equality-deletes".to_string(), "0".to_string()),
+                (
+                    "iceberg-version".to_string(),
+                    format!("Apache Iceberg Rust {}", env!("CARGO_PKG_VERSION")),
+                ),
+            ]);
+            if format_version != FormatVersion::V1 {
+                expected_summary.extend([
+                    ("added-delete-files".to_string(), "4".to_string()),
+                    ("added-position-delete-files".to_string(), "2".to_string()),
+                    ("added-equality-delete-files".to_string(), "2".to_string()),
+                    ("added-position-deletes".to_string(), "2".to_string()),
+                    ("added-equality-deletes".to_string(), "2".to_string()),
+                    ("total-position-deletes".to_string(), "2".to_string()),
+                    ("total-equality-deletes".to_string(), "2".to_string()),
+                ]);
+            }
+            assert_eq!(snapshot.summary().additional_properties, expected_summary);
+
+            let retry = added_snapshot(&mut producer.apply(&table).await.unwrap());
+            let retry_list = table.manifest_list_reader(&retry).load().await.unwrap();
+            assert_eq!(retry_list.entries(), list.entries());
+            assert_eq!(retry.summary(), snapshot.summary());
+            assert_eq!(producer.manifest_counter as usize, expected.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_added_files_use_original_spec_after_default_changes() {
+        let table = make_v2_minimal_table();
+        let mut i = intent(Operation::Overwrite);
+        i.added_data_files = vec![data_file(&table, "test/a.parquet", 3)];
+        i.added_delete_files = vec![delete_file(&table, "test/deletes.parquet")];
+        let mut producer = MergingSnapshotProducer::new(i);
+        let first = added_snapshot(&mut producer.apply(&table).await.unwrap());
+        let first_list = table.manifest_list_reader(&first).load().await.unwrap();
+        let rebased = with_bucket_partition_spec(table);
+        let second = added_snapshot(&mut producer.apply(&rebased).await.unwrap());
+        let second_list = rebased.manifest_list_reader(&second).load().await.unwrap();
+        assert_eq!(second_list.entries(), first_list.entries());
+        assert_eq!(second.summary(), first.summary());
+        assert_eq!(producer.manifest_counter, 2);
+    }
+
+    #[tokio::test]
+    async fn test_added_files_reject_unknown_partition_specs() {
+        let table = make_v2_minimal_table();
+        for mut file in [
+            data_file(&table, "test/unknown.parquet", 1),
+            equality_delete_file(&table, "test/unknown-eq.parquet"),
+            delete_file(&table, "test/unknown-pos.parquet"),
+        ] {
+            file.partition_spec_id = 123;
+            let expected_message = format!(
+                "Cannot find partition spec 123 for data file {}",
+                file.file_path()
+            );
+            let mut i = intent(Operation::Overwrite);
+            i.added_data_files = vec![data_file(&table, "test/valid.parquet", 1)];
+            if file.content_type() == DataContentType::Data {
+                i.added_data_files.push(file);
+            } else {
+                i.added_delete_files.push(file);
+            }
+            let mut producer = MergingSnapshotProducer::new(i);
+            let err = producer.apply(&table).await.err().unwrap();
+            assert_eq!(
+                (err.kind(), err.message(), producer.manifest_counter),
+                (ErrorKind::DataInvalid, expected_message.as_str(), 0)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_added_files_validate_their_own_partition_type() {
+        let base = make_v2_minimal_table();
+        let table = with_bucket_partition_spec(base.clone());
+        for file in [
+            data_file(&base, "test/invalid.parquet", 1),
+            equality_delete_file(&base, "test/invalid-eq.parquet"),
+            delete_file(&base, "test/invalid-pos.parquet"),
+        ] {
+            for partition in [
+                Struct::from_iter([Some(Literal::long(300)), Some(Literal::int(3))]),
+                Struct::from_iter([Some(Literal::string("invalid"))]),
+            ] {
+                let file = DataFile {
+                    partition,
+                    ..file.clone()
+                };
+                let expected_message = format!(
+                    "DataInvalid, context: {{ file_path: {}, partition_spec_id: 0 }} => {}",
+                    file.file_path(),
+                    if file.partition().fields().len() == 1 {
+                        "Partition value is not compatible partition type"
+                    } else {
+                        "Partition value is not compatible with partition type"
+                    }
+                );
+                let mut i = intent(Operation::Overwrite);
+                if file.content_type() == DataContentType::Data {
+                    i.added_data_files.push(file);
+                } else {
+                    i.added_delete_files.push(file);
+                }
+                let mut producer = MergingSnapshotProducer::new(i);
+                let err = producer.apply(&table).await.err().unwrap();
+                assert_eq!(
+                    (err.kind(), err.to_string(), producer.manifest_counter),
+                    (ErrorKind::DataInvalid, expected_message, 0)
+                );
+            }
+        }
+    }
+
     /// A retry reuses both the rewritten and the added manifests; only the
     /// manifest list is written again.
     #[tokio::test]
@@ -534,15 +725,18 @@ mod tests {
     /// was written under cannot reuse that manifest.
     #[tokio::test]
     async fn test_retry_rejects_removed_partition_spec() {
-        let base = with_bucket_partition_spec(make_v2_minimal_table());
-        let mut file = data_file(&base, "test/x.parquet", 1);
+        let base = make_v2_minimal_table();
+        let data = data_file(&base, "test/x.parquet", 1);
+        let base = with_bucket_partition_spec(base);
+        let mut file = delete_file(&base, "test/deletes.parquet");
         file.partition = Struct::from_iter([Some(Literal::long(300)), Some(Literal::int(3))]);
 
-        let mut i = intent(Operation::Append);
-        i.added_data_files = vec![file];
+        let mut i = intent(Operation::Overwrite);
+        i.added_data_files = vec![data];
+        i.added_delete_files = vec![file];
         let mut producer = MergingSnapshotProducer::new(i);
         producer.apply(&base).await.unwrap();
-        let cached = &producer.added_manifests.as_ref().unwrap().manifests()[0];
+        let cached = &producer.added_manifests.as_ref().unwrap().manifests()[1];
         let expected_message = format!(
             "Cannot find partition spec {} for cached manifest {}",
             cached.partition_spec_id, cached.manifest_path
@@ -559,7 +753,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let rebased = base.with_metadata(std::sync::Arc::new(metadata)).unwrap();
+        let rebased = base.into_builder().metadata(metadata).build().unwrap();
         let err = producer
             .apply(&rebased)
             .await
@@ -650,7 +844,9 @@ mod tests {
                 .unwrap()
                 .metadata;
             s1.clone()
-                .with_metadata(std::sync::Arc::new(metadata))
+                .into_builder()
+                .metadata(metadata)
+                .build()
                 .unwrap()
         };
 
@@ -818,7 +1014,9 @@ mod tests {
             .metadata;
         let evolved = table
             .clone()
-            .with_metadata(std::sync::Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
         assert_ne!(
             evolved.metadata().current_schema_id(),
@@ -944,7 +1142,9 @@ mod tests {
             .metadata;
         let promoted = table
             .clone()
-            .with_metadata(std::sync::Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
 
         let mut i = intent(Operation::Delete);
@@ -1030,6 +1230,64 @@ mod tests {
             snapshot.first_row_id(),
             Some(table.metadata().next_row_id())
         );
+    }
+
+    #[tokio::test]
+    async fn test_added_data_file_with_first_row_id_fails() {
+        let table = make_v2_minimal_table();
+        let mut i = intent(Operation::Overwrite);
+        i.added_data_files = vec![DataFile {
+            first_row_id: Some(5),
+            ..data_file(&table, "test/a.parquet", 5)
+        }];
+        let err = MergingSnapshotProducer::new(i)
+            .apply(&table)
+            .await
+            .err()
+            .expect("a caller-set first_row_id on an added file must fail");
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::DataInvalid,
+                "Cannot add data file test/a.parquet with first_row_id 5: first_row_id must not be assigned for added files"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_added_file_inherits_first_row_id_on_v3() {
+        use crate::transaction::tests::make_v3_minimal_table;
+
+        let base = make_v3_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/a.parquet", 5)]).await;
+
+        let mut i = intent(Operation::Overwrite);
+        i.removed_data_files = vec![data_file(&base, "test/a.parquet", 5)];
+        i.added_data_files = vec![data_file(&base, "test/b.parquet", 5)];
+        let mut commit = MergingSnapshotProducer::new(i).apply(&table).await.unwrap();
+        let snapshot = added_snapshot(&mut commit);
+
+        let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+        let mut first_row_ids = Vec::new();
+        for manifest_file in list.entries() {
+            let manifest = table.manifest_reader().read(manifest_file).await.unwrap();
+            for entry in manifest.entries() {
+                first_row_ids.push((
+                    entry.status(),
+                    entry.file_path().to_string(),
+                    entry.data_file().first_row_id(),
+                ));
+            }
+        }
+        // a.parquet held row ids 0..5, so the snapshot's range starts at 5.
+        assert_eq!(first_row_ids, vec![
+            (
+                ManifestStatus::Deleted,
+                "test/a.parquet".to_string(),
+                Some(0)
+            ),
+            (ManifestStatus::Added, "test/b.parquet".to_string(), Some(5)),
+        ]);
     }
 
     /// Every manifest the producer writes, including rewrites, is recorded as
@@ -1321,13 +1579,16 @@ mod tests {
         ])
         .await;
 
+        let table = with_bucket_partition_spec(table);
+        let mut new_file = data_file(&table, "test/y.parquet", 1);
+        new_file.partition = Struct::from_iter([Some(Literal::long(300)), Some(Literal::int(3))]);
         let mut i = intent(Operation::Overwrite);
         i.removed_data_files = vec![data_file(&base, "test/a.parquet", 1)];
-        i.added_data_files = vec![data_file(&base, "test/x.parquet", 1)];
+        i.added_data_files = vec![new_file, data_file(&base, "test/x.parquet", 1)];
         let mut producer = MergingSnapshotProducer::new(i);
         let mut first = producer.apply(&table).await.unwrap();
         let first = added_snapshot(&mut first);
-        assert_eq!(producer.manifest_counter, 2);
+        assert_eq!(producer.manifest_counter, 3);
 
         let metadata = table
             .metadata()
@@ -1340,12 +1601,14 @@ mod tests {
             .metadata;
         let upgraded = table
             .clone()
-            .with_metadata(std::sync::Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
 
         let mut second = producer.apply(&upgraded).await.unwrap();
         let second = added_snapshot(&mut second);
-        assert_eq!(producer.manifest_counter, 4);
+        assert_eq!(producer.manifest_counter, 6);
 
         let own_paths = |list: std::sync::Arc<crate::spec::ManifestList>, snapshot_id: i64| {
             let mut p: Vec<_> = list
@@ -1361,8 +1624,8 @@ mod tests {
         let second_list = upgraded.manifest_list_reader(&second).load().await.unwrap();
         let first_paths = own_paths(first_list, first.snapshot_id());
         let second_paths = own_paths(second_list.clone(), second.snapshot_id());
-        assert_eq!(first_paths.len(), 2);
-        assert_eq!(second_paths.len(), 2);
+        assert_eq!(first_paths.len(), 3);
+        assert_eq!(second_paths.len(), 3);
         assert!(first_paths.iter().all(|p| !second_paths.contains(p)));
 
         // Under v2 the added entry inherits the new sequence number, while the
@@ -1374,7 +1637,7 @@ mod tests {
         {
             let manifest = upgraded.manifest_reader().read(m).await.unwrap();
             for entry in manifest.entries() {
-                let expected = if entry.file_path() == "test/x.parquet" {
+                let expected = if entry.status() == ManifestStatus::Added {
                     second.sequence_number()
                 } else {
                     0

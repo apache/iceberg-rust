@@ -2498,6 +2498,51 @@ fn test_datum_decimal_with_precision_accepts_value_that_fits_digit_precision() {
 }
 
 #[test]
+fn test_datum_decimal_from_mantissa_accepts_values_that_fit_the_precision() {
+    let max_38 = 10i128.pow(38) - 1;
+    for (mantissa, precision) in [(99_999, 5), (-99_999, 5), (max_38, 38), (-max_38, 38)] {
+        assert_eq!(
+            Datum::decimal_from_mantissa(mantissa, precision, 2).unwrap(),
+            Datum::new(
+                PrimitiveType::Decimal {
+                    precision,
+                    scale: 2
+                },
+                PrimitiveLiteral::Int128(mantissa),
+            )
+        );
+    }
+}
+
+#[test]
+fn test_datum_decimal_from_mantissa_rejects_values_too_large_for_the_precision() {
+    let errors = [100_000, -100_000].map(|mantissa| {
+        Datum::decimal_from_mantissa(mantissa, 5, 2)
+            .unwrap_err()
+            .to_string()
+    });
+
+    assert_eq!(errors, [
+        "DataInvalid => Decimal value 1000.00 is too large for precision 5",
+        "DataInvalid => Decimal value -1000.00 is too large for precision 5",
+    ]);
+}
+
+#[test]
+fn test_datum_decimal_from_mantissa_rejects_invalid_precisions() {
+    let errors = [0, 39].map(|precision| {
+        Datum::decimal_from_mantissa(1, precision, 2)
+            .unwrap_err()
+            .to_string()
+    });
+
+    assert_eq!(errors, [
+        "DataInvalid => Decimal precision must be greater than zero",
+        "DataInvalid => Decimals with precision larger than 38 are not supported: 39",
+    ]);
+}
+
+#[test]
 fn test_datum_to_decimal_rejects_scale_change() {
     let target_type = Primitive(PrimitiveType::Decimal {
         precision: 9,
