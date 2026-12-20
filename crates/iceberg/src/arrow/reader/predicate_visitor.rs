@@ -896,31 +896,13 @@ impl PredicateConverter<'_> {
                 .as_ref()
                 .is_none_or(|(cached_type, _)| cached_type != column_type)
             {
-                let cast_array = try_cast_array(&literals_array, column_type)?;
+                let cast_array = try_cast_array(literals_array.as_ref(), column_type)?;
                 let in_set = InSet::from_array(&cast_array);
                 cached = Some((column_type.clone(), in_set));
             }
             let (_, in_set) = cached.as_ref().expect("populated above");
             in_set.eval(&left, negate)
         }))
-    }
-}
-
-#[inline]
-fn canonical_f32_bits(v: f32) -> u32 {
-    if v == 0.0 {
-        0.0f32.to_bits()
-    } else {
-        v.to_bits()
-    }
-}
-
-#[inline]
-fn canonical_f64_bits(v: f64) -> u64 {
-    if v == 0.0 {
-        0.0f64.to_bits()
-    } else {
-        v.to_bits()
     }
 }
 
@@ -1001,8 +983,7 @@ impl InSet {
                     .values()
                     .iter()
                     .copied()
-                    .filter(|v| !v.is_nan())
-                    .map(canonical_f32_bits)
+                    .map(f32::to_bits)
                     .collect(),
             ),
             DataType::Float64 => Self::Float64(
@@ -1011,8 +992,7 @@ impl InSet {
                     .values()
                     .iter()
                     .copied()
-                    .filter(|v| !v.is_nan())
-                    .map(canonical_f64_bits)
+                    .map(f64::to_bits)
                     .collect(),
             ),
             DataType::Utf8 => Self::Utf8(
@@ -1153,19 +1133,11 @@ impl InSet {
             }
             Self::Float32(set) => {
                 let arr = column.as_primitive::<Float32Type>();
-                BooleanBuffer::from_iter(
-                    arr.values()
-                        .iter()
-                        .map(|&v| !v.is_nan() && set.contains(&canonical_f32_bits(v))),
-                )
+                BooleanBuffer::from_iter(arr.values().iter().map(|v| set.contains(&v.to_bits())))
             }
             Self::Float64(set) => {
                 let arr = column.as_primitive::<Float64Type>();
-                BooleanBuffer::from_iter(
-                    arr.values()
-                        .iter()
-                        .map(|&v| !v.is_nan() && set.contains(&canonical_f64_bits(v))),
-                )
+                BooleanBuffer::from_iter(arr.values().iter().map(|v| set.contains(&v.to_bits())))
             }
             Self::Utf8(set) => match column.data_type() {
                 DataType::Utf8 => {
@@ -1258,11 +1230,11 @@ impl InSet {
 /// column's Arrow type unless the two differ in representation only. Cast it in that case,
 /// failing rather than letting a lossy cast turn it into null.
 fn try_cast_array(
-    array: &ArrayRef,
+    array: &dyn Array,
     column_type: &DataType,
 ) -> std::result::Result<ArrayRef, ArrowError> {
     if array.data_type() == column_type {
-        return Ok(Arc::clone(array));
+        return Ok(array.slice(0, array.len()));
     }
 
     // `safe: false` makes arrow return an error where the default would produce null.
@@ -1284,11 +1256,7 @@ fn try_cast_literal(
         return Ok(Arc::clone(literal));
     }
 
-    let options = CastOptions {
-        safe: false,
-        ..Default::default()
-    };
-    let literal_array = cast_with_options(literal_array, column_type, &options)?;
+    let literal_array = try_cast_array(literal_array, column_type)?;
     Ok(Arc::new(Scalar::new(literal_array)))
 }
 
@@ -1899,6 +1867,7 @@ mod tests {
             "f",
             Arc::new(Float64Array::from(vec![
                 Some(-0.0),
+                Some(0.0),
                 Some(1.0),
                 Some(f64::NAN),
                 None,
@@ -1915,7 +1884,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             in_res,
-            BooleanArray::from(vec![Some(true), Some(false), Some(false), None])
+            BooleanArray::from(vec![
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(true),
+                None,
+            ])
         );
 
         let not_in_res = apply_predicate_to_batch(
@@ -1927,7 +1902,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             not_in_res,
-            BooleanArray::from(vec![Some(false), Some(true), Some(true), None])
+            BooleanArray::from(vec![
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+                None,
+            ])
         );
     }
 
