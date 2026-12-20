@@ -270,16 +270,13 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_BUCKET: ${{ secrets.HF_BUCKET }}
           HF_DATASET: ${{ secrets.HF_DATASET }}
+          ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/iceberg-verification
         run: |
           if [ "${{ matrix.test-suite.name }}" = "default" ]; then
             cargo nextest run ${{ matrix.test-suite.args }}
           else
             cargo test --no-fail-fast ${{ matrix.test-suite.args }}
           fi
-
-      - name: Run Iceberg verification fixtures
-        if: matrix.test-suite.name == 'default'
-        run: ICEBERG_VERIFICATION_DIR="$GITHUB_WORKSPACE/iceberg-verification" cargo nextest run -p iceberg --test iceberg_verification --success-output immediate
 
       - name: Stop Docker containers
         if: always() && matrix.test-suite.name == 'default'
