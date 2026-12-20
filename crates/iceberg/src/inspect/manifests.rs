@@ -469,13 +469,13 @@ mod tests {
             "fields": [{"source-id": 1, "field-id": 1000, "name": "x_zorder", "transform": "zorder"}]
         }))
         .unwrap();
-        // The int bound 200 is not valid UTF-8, so it cannot be decoded as the String result type.
-        let bound = Datum::int(200).to_bytes().unwrap();
+        // The stored values are ints, not the String result type: the lower bound 1 happens to be
+        // valid UTF-8 and the upper bound 200 is not.
         let summary = FieldSummary {
             contains_null: false,
             contains_nan: None,
-            lower_bound: Some(bound.clone()),
-            upper_bound: Some(bound),
+            lower_bound: Some(Datum::int(1).to_bytes().unwrap()),
+            upper_bound: Some(Datum::int(200).to_bytes().unwrap()),
         };
         let partition_struct = StructType::new(vec![
             NestedField::optional(1000, "x_zorder", Type::Primitive(PrimitiveType::String)).into(),

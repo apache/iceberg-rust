@@ -45,8 +45,8 @@ use crate::spec::{
     DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
     ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
     Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
-    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, set_iceberg_version,
-    update_snapshot_summaries,
+    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, Transform,
+    set_iceberg_version, update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -390,6 +390,19 @@ fn validated_added_files<'a>(
                     data_files[0].file_path()
                 )
             })?;
+            if let Some(field) = partition_spec
+                .fields()
+                .iter()
+                .find(|field| field.transform == Transform::Unknown)
+            {
+                return Err(Error::new(
+                    ErrorKind::FeatureUnsupported,
+                    format!(
+                        "Cannot write data files using partition spec {spec_id}: partition field '{}' uses an unknown transform",
+                        field.name
+                    ),
+                ));
+            }
             let partition_type = partition_spec.partition_type(metadata.current_schema())?;
             for data_file in &data_files {
                 validate_partition_value(data_file.partition(), &partition_type).map_err(

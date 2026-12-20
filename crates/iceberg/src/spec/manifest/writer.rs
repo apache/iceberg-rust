@@ -34,8 +34,9 @@ use crate::spec::manifest::_serde::{ManifestEntryV1, ManifestEntryV2, ManifestEn
 use crate::spec::manifest::{manifest_schema_v1, manifest_schema_v2, manifest_schema_v3};
 use crate::spec::{
     DataContentType, DataFile, FieldSummary, ManifestEntry, ManifestFile, ManifestMetadata,
-    ManifestStatus, PrimitiveLiteral, SchemaRef, StructType, Type,
+    ManifestStatus, PrimitiveLiteral, SchemaRef, StructType, Transform, Type,
 };
+use crate::{Error, ErrorKind};
 
 /// Placeholder for snapshot ID. The field with this value must be replaced
 /// with the actual snapshot ID before it is committed.
@@ -423,8 +424,31 @@ impl ManifestWriter {
         Ok(())
     }
 
+    /// Transform names that iceberg-rust does not recognize are not kept, so the
+    /// manifest's `partition-spec` header would replace each of them with `unknown`.
+    fn validate_no_unknown_transforms(&self) -> Result<()> {
+        let spec = &self.metadata.partition_spec;
+        if let Some(field) = spec
+            .fields()
+            .iter()
+            .find(|field| field.transform == Transform::Unknown)
+        {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                format!(
+                    "Cannot write manifest {}: partition field '{}' in spec {} uses an unknown transform",
+                    self.location,
+                    field.name,
+                    spec.spec_id()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Write manifest file and return it.
     pub async fn write_manifest_file(mut self) -> Result<ManifestFile> {
+        self.validate_no_unknown_transforms()?;
         // Create the avro writer
         let partition_type = self
             .metadata
@@ -949,6 +973,51 @@ mod tests {
             )),
         ])
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_write_manifest_rejects_unknown_partition_transform() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "name", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("name", "name_zorder", Transform::Unknown)
+            .unwrap()
+            .build()
+            .unwrap();
+        let tmp_dir = TempDir::new().unwrap();
+        let path = tmp_dir.path().join("manifest.avro");
+        let output_file = FileIO::new_with_fs()
+            .new_output(path.to_str().unwrap())
+            .unwrap();
+        let mut writer = ManifestWriterBuilder::new(output_file, Some(1), schema, partition_spec)
+            .build_v2_data();
+        writer
+            .add_file(
+                DataFileBuilder::default()
+                    .content(DataContentType::Data)
+                    .file_path("s3://bucket/table/data/a.parquet".to_string())
+                    .file_format(DataFileFormat::Parquet)
+                    .partition(Struct::from_iter([Some(Literal::string("a"))]))
+                    .record_count(1)
+                    .file_size_in_bytes(1)
+                    .partition_spec_id(0)
+                    .build()
+                    .unwrap(),
+                1,
+            )
+            .unwrap();
+
+        let err = writer.write_manifest_file().await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
+        assert!(!path.exists());
     }
 
     /// Writes a manifest with one added data file and returns the field names

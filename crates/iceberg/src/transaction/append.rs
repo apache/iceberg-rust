@@ -164,7 +164,7 @@ mod tests {
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
         MAIN_BRANCH, ManifestEntry, ManifestListWriter, ManifestStatus, ManifestWriterBuilder,
-        SnapshotRef, Struct, TableMetadata, TableProperties,
+        PartitionSpec, SnapshotRef, Struct, TableMetadata, TableProperties, Transform,
     };
     use crate::table::Table;
     use crate::test_utils::{
@@ -507,6 +507,51 @@ mod tests {
             .err()
             .expect("delete files must be rejected");
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_rejects_unknown_partition_transform() {
+        let base = make_v2_minimal_table();
+        let spec = PartitionSpec::builder(base.metadata().current_schema().clone())
+            .add_partition_field("z", "z_zorder", Transform::Unknown)
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_unbound();
+        let metadata = base
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_default_partition_spec(spec)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = base.into_builder().metadata(metadata).build().unwrap();
+        let data_file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/1.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .partition(Struct::from_iter([Some(Literal::string("a"))]))
+            .build()
+            .unwrap();
+
+        let tx = Transaction::new(&table);
+        let action = tx.fast_append().add_data_files(vec![data_file]);
+        let err = commit_with_fresh_state(action, &table)
+            .await
+            .err()
+            .expect("a spec with an unknown transform must be rejected");
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::FeatureUnsupported,
+                "Cannot write data files using partition spec 1: partition field 'z_zorder' uses an unknown transform"
+            )
+        );
     }
 
     #[tokio::test]
