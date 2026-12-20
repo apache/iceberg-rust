@@ -1898,6 +1898,79 @@ mod tests {
         );
     }
 
+    /// Multi-literal `IN` / `NOT IN` must agree with the `=` / `!=` kernel path (bitwise float
+    /// equality: `-0.0 != 0.0`, `NaN == NaN`), which bloom-filter pruning relies on.
+    #[test]
+    fn test_predicate_converter_in_matches_eq_kernel_for_floats() {
+        use arrow_array::{Float32Array, Float64Array};
+
+        let literal_sets: [&[f64]; 3] = [&[0.0, f64::NAN, 1.5], &[-0.0, 2.0], &[f64::NAN, -1.0]];
+        let values = [
+            Some(-0.0),
+            Some(0.0),
+            Some(1.5),
+            Some(2.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            None,
+        ];
+
+        for (iceberg_type, message_type) in [
+            (PrimitiveType::Float, "message schema { optional float f = 1; }"),
+            (PrimitiveType::Double, "message schema { optional double f = 1; }"),
+        ] {
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::optional(1, "f", Type::Primitive(iceberg_type.clone()))
+                            .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            );
+            let column: ArrayRef = match iceberg_type {
+                PrimitiveType::Float => Arc::new(Float32Array::from(
+                    values.iter().map(|v| v.map(|v| v as f32)).collect::<Vec<_>>(),
+                )),
+                _ => Arc::new(Float64Array::from(values.to_vec())),
+            };
+            let batch = RecordBatch::try_from_iter([("f", column)]).unwrap();
+            let datum = |v: f64| match iceberg_type {
+                PrimitiveType::Float => Datum::float(v as f32),
+                _ => Datum::double(v),
+            };
+
+            for literals in literal_sets {
+                let run = |predicate: Predicate| {
+                    apply_predicate_to_batch(predicate, schema.clone(), message_type, batch.clone())
+                        .unwrap()
+                };
+                let eq_chain = literals
+                    .iter()
+                    .map(|&v| Reference::new("f").equal_to(datum(v)))
+                    .reduce(Predicate::or)
+                    .unwrap();
+                let not_eq_chain = literals
+                    .iter()
+                    .map(|&v| Reference::new("f").not_equal_to(datum(v)))
+                    .reduce(Predicate::and)
+                    .unwrap();
+
+                assert_eq!(
+                    run(Reference::new("f").is_in(literals.iter().map(|&v| datum(v)))),
+                    run(eq_chain),
+                    "IN {literals:?} on {iceberg_type:?}"
+                );
+                assert_eq!(
+                    run(Reference::new("f").is_not_in(literals.iter().map(|&v| datum(v)))),
+                    run(not_eq_chain),
+                    "NOT IN {literals:?} on {iceberg_type:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_predicate_converter_in_rejects_lossy_literal_cast() {
         let schema = Arc::new(
