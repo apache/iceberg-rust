@@ -1139,134 +1139,112 @@ message schema {
     }
 
     #[rstest]
-    #[case::naive_under_timestamp("TIMESTAMP(MILLIS,false)", PrimitiveType::Timestamp, None)]
-    #[case::utc_under_timestamptz("TIMESTAMP(MILLIS,true)", PrimitiveType::Timestamptz, None)]
-    #[case::legacy_under_timestamptz("TIMESTAMP_MILLIS", PrimitiveType::Timestamptz, None)]
+    #[case::naive_under_timestamp("TIMESTAMP(MILLIS,false)", false, PrimitiveType::Timestamp, None)]
+    #[case::utc_under_timestamptz(
+        "TIMESTAMP(MILLIS,true)",
+        false,
+        PrimitiveType::Timestamptz,
+        None
+    )]
+    #[case::legacy_under_timestamptz("TIMESTAMP_MILLIS", false, PrimitiveType::Timestamptz, None)]
     #[case::naive_under_timestamptz(
         "TIMESTAMP(MILLIS,false)",
+        false,
         PrimitiveType::Timestamptz,
         Some("Timestamp(ms) which reads as timestamp")
     )]
     #[case::utc_under_timestamp(
         "TIMESTAMP(MILLIS,true)",
+        false,
         PrimitiveType::Timestamp,
         Some("Timestamp(ms, \"UTC\") which reads as timestamptz")
     )]
     #[case::legacy_under_timestamp(
         "TIMESTAMP_MILLIS",
+        false,
         PrimitiveType::Timestamp,
         Some("Timestamp(ms, \"UTC\") which reads as timestamptz")
     )]
     #[case::naive_under_timestamp_ns(
         "TIMESTAMP(MILLIS,false)",
+        false,
         PrimitiveType::TimestampNs,
         Some("Timestamp(ms) which reads as timestamp")
     )]
     #[case::naive_under_timestamptz_ns(
         "TIMESTAMP(MILLIS,false)",
+        false,
         PrimitiveType::TimestamptzNs,
         Some("Timestamp(ms) which reads as timestamp")
     )]
     #[case::utc_under_timestamp_ns(
         "TIMESTAMP(MILLIS,true)",
+        false,
         PrimitiveType::TimestampNs,
         Some("Timestamp(ms, \"UTC\") which reads as timestamptz")
     )]
     #[case::utc_under_timestamptz_ns(
         "TIMESTAMP(MILLIS,true)",
+        false,
         PrimitiveType::TimestamptzNs,
         Some("Timestamp(ms, \"UTC\") which reads as timestamptz")
     )]
-    fn test_arrow_projection_mask_millisecond_column_must_match_table_type(
-        #[case] declared: &str,
-        #[case] table_type: PrimitiveType,
-        #[case] rejected: Option<&str>,
-    ) {
-        let parquet_schema = SchemaDescriptor::new(Arc::new(
-            parse_message_type(&format!(
-                "message schema {{ required int32 id = 1; optional int64 ts ({declared}) = 2; }}"
-            ))
-            .unwrap(),
-        ));
-        let arrow_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
-        let schema = Schema::builder()
-            .with_fields(vec![
-                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-                NestedField::optional(2, "ts", Type::Primitive(table_type.clone())).into(),
-            ])
-            .build()
-            .unwrap();
-
-        let result = ArrowReader::get_arrow_projection_mask(
-            &[1, 2],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            false,
-        );
-
-        match rejected {
-            None => assert_eq!(
-                result.unwrap(),
-                ProjectionMask::leaves(&parquet_schema, vec![0, 1])
-            ),
-            Some(file_type) => {
-                let err = result.unwrap_err();
-                assert_eq!(err.kind(), ErrorKind::DataInvalid);
-                assert_eq!(
-                    err.to_string(),
-                    format!(
-                        "DataInvalid => Cannot read column ts (field id 2) as {table_type}: the file stores {file_type}"
-                    )
-                );
-            }
-        }
-    }
-
-    #[rstest]
-    #[case::naive_under_timestamp(None, PrimitiveType::Timestamp, None)]
-    #[case::naive_under_timestamptz(
-        None,
+    #[case::dict_naive_under_timestamp(
+        "TIMESTAMP(MILLIS,false)",
+        true,
+        PrimitiveType::Timestamp,
+        None
+    )]
+    #[case::dict_naive_under_timestamptz(
+        "TIMESTAMP(MILLIS,false)",
+        true,
         PrimitiveType::Timestamptz,
         Some("Dictionary(Int32, Timestamp(ms)) which reads as timestamp")
     )]
-    #[case::utc_under_timestamptz(Some("UTC"), PrimitiveType::Timestamptz, None)]
-    #[case::utc_under_timestamp(
-        Some("UTC"),
+    #[case::dict_utc_under_timestamptz(
+        "TIMESTAMP(MILLIS,true)",
+        true,
+        PrimitiveType::Timestamptz,
+        None
+    )]
+    #[case::dict_utc_under_timestamp(
+        "TIMESTAMP(MILLIS,true)",
+        true,
         PrimitiveType::Timestamp,
         Some("Dictionary(Int32, Timestamp(ms, \"UTC\")) which reads as timestamptz")
     )]
-    fn test_arrow_projection_mask_dictionary_millisecond_column_must_match_table_type(
-        #[case] tz: Option<&str>,
+    fn test_arrow_projection_mask_millisecond_column_must_match_table_type(
+        #[case] declared: &str,
+        #[case] dictionary: bool,
         #[case] table_type: PrimitiveType,
         #[case] rejected: Option<&str>,
     ) {
-        let declared = if tz.is_some() {
-            "TIMESTAMP(MILLIS,true)"
-        } else {
-            "TIMESTAMP(MILLIS,false)"
-        };
         let parquet_schema = SchemaDescriptor::new(Arc::new(
             parse_message_type(&format!(
                 "message schema {{ required int32 id = 1; optional int64 ts ({declared}) = 2; }}"
             ))
             .unwrap(),
         ));
-        let arrow_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("id", DataType::Int32, false).with_metadata(field_id_meta(1)),
-            Field::new(
-                "ts",
-                DataType::Dictionary(
-                    Box::new(DataType::Int32),
-                    Box::new(DataType::Timestamp(
-                        TimeUnit::Millisecond,
-                        tz.map(Into::into),
-                    )),
-                ),
-                true,
-            )
-            .with_metadata(field_id_meta(2)),
-        ]));
+        let base_arrow_schema = parquet_to_arrow_schema(&parquet_schema, None).unwrap();
+        let arrow_schema = Arc::new(if dictionary {
+            let fields: Vec<Field> = base_arrow_schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    if f.name() == "ts" {
+                        f.as_ref().clone().with_data_type(DataType::Dictionary(
+                            Box::new(DataType::Int32),
+                            Box::new(f.data_type().clone()),
+                        ))
+                    } else {
+                        f.as_ref().clone()
+                    }
+                })
+                .collect();
+            ArrowSchema::new_with_metadata(fields, base_arrow_schema.metadata().clone())
+        } else {
+            base_arrow_schema
+        });
         let schema = Schema::builder()
             .with_fields(vec![
                 NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),

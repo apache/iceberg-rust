@@ -2233,32 +2233,26 @@ mod tests {
         assert_eq!(rows(&on), 1);
     }
 
+    type IdTsRow = (i32, Option<i64>);
+
     async fn read_id_and_ts(
         reader: ArrowReader,
         path: &str,
         schema: SchemaRef,
         predicate: &Predicate,
         project_ts: bool,
-    ) -> Vec<(i32, Option<i64>)> {
-        let task = FileScanTask::builder()
-            .with_file_size_in_bytes(std::fs::metadata(path).unwrap().len())
-            .with_start(0)
-            .with_length(0)
-            .with_data_file_path(path.to_string())
-            .with_data_file_format(DataFileFormat::Parquet)
-            .with_schema(schema.clone())
-            .with_project_field_ids(if project_ts { vec![1, 2] } else { vec![1] })
-            .with_predicate(Some(predicate.clone().bind(schema, true).unwrap()))
-            .with_case_sensitive(true)
-            .build()
-            .unwrap();
-        let batches: Vec<RecordBatch> = reader
-            .read(Box::pin(futures::stream::iter(vec![Ok(task)])))
-            .unwrap()
-            .stream()
-            .try_collect()
-            .await
-            .unwrap();
+    ) -> Vec<IdTsRow> {
+        let project_field_ids = if project_ts { vec![1, 2] } else { vec![1] };
+        let (batches, _) = read_once(
+            reader,
+            path,
+            schema,
+            project_field_ids,
+            predicate.clone(),
+            None,
+            vec![],
+        )
+        .await;
 
         let mut rows = vec![];
         for batch in &batches {
@@ -2277,6 +2271,69 @@ mod tests {
         rows
     }
 
+    async fn assert_timestamp_column_in_every_pruning_mode(
+        path: &str,
+        primitive_type: PrimitiveType,
+        ts_array: ArrayRef,
+        cases: &[(Predicate, Vec<IdTsRow>)],
+        project_ts_values: &[bool],
+        label: &str,
+    ) {
+        let ids: Vec<i32> = (0..ts_array.len() as i32).collect();
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("id", DataType::Int32, 1),
+            field_with_id("ts", ts_array.data_type().clone(), 2),
+        ]));
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
+            Arc::new(Int32Array::from(ids)),
+            ts_array,
+        ])
+        .unwrap();
+        write_row_groups(path, arrow_schema, vec![batch], true);
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::required(2, "ts", Type::Primitive(primitive_type)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        for (mode, row_group_filtering, row_selection, bloom_filter) in [
+            ("default", true, false, false),
+            ("page index only", false, true, false),
+            ("bloom filter only", false, false, true),
+            ("all off", false, false, false),
+        ] {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_row_group_filtering_enabled(row_group_filtering)
+                        .with_row_selection_enabled(row_selection)
+                        .with_bloom_filter_enabled(bloom_filter)
+                        .build(),
+                )
+                .build();
+            for (predicate, expected) in cases {
+                for &project_ts in project_ts_values {
+                    let rows =
+                        read_id_and_ts(reader.clone(), path, schema.clone(), predicate, project_ts)
+                            .await;
+                    let expected: Vec<_> = expected
+                        .iter()
+                        .map(|&(id, ts)| (id, if project_ts { ts } else { None }))
+                        .collect();
+                    assert_eq!(
+                        rows, expected,
+                        "{label} {mode} {predicate} project_ts={project_ts}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_millisecond_timestamp_column_in_every_pruning_mode() {
         let tmp = TempDir::new().unwrap();
@@ -2286,77 +2343,31 @@ mod tests {
             (PrimitiveType::Timestamp, None),
             (PrimitiveType::Timestamptz, Some("UTC")),
         ] {
-            let ts =
-                TimestampMillisecondArray::from(vec![-1_500, 1_000, 2_000]).with_timezone_opt(tz);
-            let arrow_schema = Arc::new(ArrowSchema::new(vec![
-                field_with_id("id", DataType::Int32, 1),
-                field_with_id("ts", ts.data_type().clone(), 2),
-            ]));
-            let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
-                Arc::new(Int32Array::from(vec![0, 1, 2])),
-                Arc::new(ts),
-            ])
-            .unwrap();
-            write_row_groups(&path, arrow_schema, vec![batch], true);
-
-            let schema = Arc::new(
-                Schema::builder()
-                    .with_fields(vec![
-                        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-                        NestedField::required(2, "ts", Type::Primitive(primitive_type.clone()))
-                            .into(),
-                    ])
-                    .build()
-                    .unwrap(),
-            );
+            let ts = Arc::new(
+                TimestampMillisecondArray::from(vec![-1_500, 1_000, 2_000]).with_timezone_opt(tz),
+            ) as ArrayRef;
             let micros = |v| Datum::new(primitive_type.clone(), PrimitiveLiteral::Long(v));
             let cases = [
                 (Reference::new("ts").equal_to(micros(2_000_000)), vec![(
-                    2, 2_000_000,
+                    2,
+                    Some(2_000_000),
                 )]),
                 (Reference::new("ts").less_than(micros(1_000_500)), vec![
-                    (0, -1_500_000),
-                    (1, 1_000_000),
+                    (0, Some(-1_500_000)),
+                    (1, Some(1_000_000)),
                 ]),
                 (Reference::new("ts").equal_to(micros(1_000_500)), vec![]),
             ];
-
-            for (mode, row_group_filtering, row_selection, bloom_filter) in [
-                ("default", true, false, false),
-                ("page index only", false, true, false),
-                ("bloom filter only", false, false, true),
-                ("all off", false, false, false),
-            ] {
-                let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
-                    .with_options(
-                        ReaderOptions::builder()
-                            .with_row_group_filtering_enabled(row_group_filtering)
-                            .with_row_selection_enabled(row_selection)
-                            .with_bloom_filter_enabled(bloom_filter)
-                            .build(),
-                    )
-                    .build();
-                for (predicate, expected) in &cases {
-                    for project_ts in [false, true] {
-                        let rows = read_id_and_ts(
-                            reader.clone(),
-                            &path,
-                            schema.clone(),
-                            predicate,
-                            project_ts,
-                        )
-                        .await;
-                        let expected: Vec<_> = expected
-                            .iter()
-                            .map(|&(id, ts)| (id, project_ts.then_some(ts)))
-                            .collect();
-                        assert_eq!(
-                            rows, expected,
-                            "{primitive_type} {mode} {predicate} project_ts={project_ts}"
-                        );
-                    }
-                }
-            }
+            let label = primitive_type.to_string();
+            assert_timestamp_column_in_every_pruning_mode(
+                &path,
+                primitive_type,
+                ts,
+                &cases,
+                &[false, true],
+                &label,
+            )
+            .await;
         }
     }
 
@@ -2392,35 +2403,17 @@ mod tests {
                     primitive_type,
                     unit_name
                 );
-                let arrow_schema = Arc::new(ArrowSchema::new(vec![
-                    field_with_id("id", DataType::Int32, 1),
-                    field_with_id("ts", ts_array.data_type().clone(), 2),
-                ]));
-                let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
-                    Arc::new(Int32Array::from(vec![0, 1, 2])),
-                    ts_array,
-                ])
-                .unwrap();
-                write_row_groups(&path, arrow_schema, vec![batch], true);
-
-                let schema = Arc::new(
-                    Schema::builder()
-                        .with_fields(vec![
-                            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
-                                .into(),
-                            NestedField::required(2, "ts", Type::Primitive(primitive_type.clone()))
-                                .into(),
-                        ])
-                        .build()
-                        .unwrap(),
-                );
                 let ns = |v| Datum::new(primitive_type.clone(), PrimitiveLiteral::Long(v));
                 let cases = [
-                    (Reference::new("ts").equal_to(ns(2_000 * factor)), vec![2]),
-                    (Reference::new("ts").equal_to(ns(-1_500 * factor)), vec![0]),
+                    (Reference::new("ts").equal_to(ns(2_000 * factor)), vec![(
+                        2, None,
+                    )]),
+                    (Reference::new("ts").equal_to(ns(-1_500 * factor)), vec![(
+                        0, None,
+                    )]),
                     (
                         Reference::new("ts").less_than(ns(1_000 * factor + 500)),
-                        vec![0, 1],
+                        vec![(0, None), (1, None)],
                     ),
                     (
                         Reference::new("ts").equal_to(ns(1_000 * factor + 500)),
@@ -2428,36 +2421,19 @@ mod tests {
                     ),
                     (
                         Reference::new("ts").is_in([ns(1_000 * factor + 500), ns(-1_500 * factor)]),
-                        vec![0],
+                        vec![(0, None)],
                     ),
                 ];
-
-                for (mode, row_group_filtering, row_selection, bloom_filter) in [
-                    ("default", true, false, false),
-                    ("page index only", false, true, false),
-                    ("bloom filter only", false, false, true),
-                    ("all off", false, false, false),
-                ] {
-                    let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
-                        .with_options(
-                            ReaderOptions::builder()
-                                .with_row_group_filtering_enabled(row_group_filtering)
-                                .with_row_selection_enabled(row_selection)
-                                .with_bloom_filter_enabled(bloom_filter)
-                                .build(),
-                        )
-                        .build();
-                    for (predicate, expected_ids) in &cases {
-                        let rows =
-                            read_id_and_ts(reader.clone(), &path, schema.clone(), predicate, false)
-                                .await;
-                        let actual_ids: Vec<i32> = rows.into_iter().map(|(id, _)| id).collect();
-                        assert_eq!(
-                            actual_ids, *expected_ids,
-                            "{primitive_type} {unit_name} {mode} {predicate}"
-                        );
-                    }
-                }
+                let label = format!("{primitive_type} {unit_name}");
+                assert_timestamp_column_in_every_pruning_mode(
+                    &path,
+                    primitive_type.clone(),
+                    ts_array,
+                    &cases,
+                    &[false],
+                    &label,
+                )
+                .await;
             }
         }
     }
@@ -2474,65 +2450,27 @@ mod tests {
                 "{}/ts_nanos_{primitive_type}.parquet",
                 tmp.path().to_str().unwrap()
             );
-            let ts = TimestampNanosecondArray::from(vec![-1_500_500, 1_000_500, 2_000_000])
-                .with_timezone_opt(tz);
-            let arrow_schema = Arc::new(ArrowSchema::new(vec![
-                field_with_id("id", DataType::Int32, 1),
-                field_with_id("ts", ts.data_type().clone(), 2),
-            ]));
-            let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
-                Arc::new(Int32Array::from(vec![0, 1, 2])),
-                Arc::new(ts),
-            ])
-            .unwrap();
-            write_row_groups(&path, arrow_schema, vec![batch], true);
-
-            let schema = Arc::new(
-                Schema::builder()
-                    .with_fields(vec![
-                        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-                        NestedField::required(2, "ts", Type::Primitive(primitive_type.clone()))
-                            .into(),
-                    ])
-                    .build()
-                    .unwrap(),
-            );
-            let predicate = Reference::new("ts").equal_to(Datum::new(
-                primitive_type.clone(),
-                PrimitiveLiteral::Long(1_000),
-            ));
-
-            for (mode, row_group_filtering, row_selection, bloom_filter) in [
-                ("default", true, false, false),
-                ("page index only", false, true, false),
-                ("bloom filter only", false, false, true),
-                ("all off", false, false, false),
-            ] {
-                let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
-                    .with_options(
-                        ReaderOptions::builder()
-                            .with_row_group_filtering_enabled(row_group_filtering)
-                            .with_row_selection_enabled(row_selection)
-                            .with_bloom_filter_enabled(bloom_filter)
-                            .build(),
-                    )
-                    .build();
-                for project_ts in [false, true] {
-                    let rows = read_id_and_ts(
-                        reader.clone(),
-                        &path,
-                        schema.clone(),
-                        &predicate,
-                        project_ts,
-                    )
-                    .await;
-                    assert_eq!(
-                        rows,
-                        vec![(1, project_ts.then_some(1_000))],
-                        "{primitive_type} {mode} project_ts={project_ts}"
-                    );
-                }
-            }
+            let ts = Arc::new(
+                TimestampNanosecondArray::from(vec![-1_500_500, 1_000_500, 2_000_000])
+                    .with_timezone_opt(tz),
+            ) as ArrayRef;
+            let cases = [(
+                Reference::new("ts").equal_to(Datum::new(
+                    primitive_type.clone(),
+                    PrimitiveLiteral::Long(1_000),
+                )),
+                vec![(1, Some(1_000))],
+            )];
+            let label = primitive_type.to_string();
+            assert_timestamp_column_in_every_pruning_mode(
+                &path,
+                primitive_type,
+                ts,
+                &cases,
+                &[false, true],
+                &label,
+            )
+            .await;
         }
     }
 

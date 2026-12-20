@@ -480,14 +480,6 @@ impl MinMaxColAggregator {
             .or_insert(Some(datum));
     }
 
-    fn drop_state_min(&mut self, field_id: i32) {
-        self.lower_bounds.insert(field_id, None);
-    }
-
-    fn drop_state_max(&mut self, field_id: i32) {
-        self.upper_bounds.insert(field_id, None);
-    }
-
     /// Update bounds from a column chunk.
     fn update(&mut self, field_id: i32, column: &ColumnChunkMetaData) -> Result<()> {
         let Some(ty) = self
@@ -556,7 +548,9 @@ impl MinMaxColAggregator {
                         self.update_state_min(field_id, min_datum);
                     }
                 }
-                None if is_int64_timestamp => self.drop_state_min(field_id),
+                None if is_int64_timestamp => {
+                    self.lower_bounds.insert(field_id, None);
+                }
                 None => {
                     return Err(Error::new(
                         ErrorKind::Unexpected,
@@ -573,7 +567,9 @@ impl MinMaxColAggregator {
                         self.update_state_max(field_id, max_datum);
                     }
                 }
-                None if is_int64_timestamp => self.drop_state_max(field_id),
+                None if is_int64_timestamp => {
+                    self.upper_bounds.insert(field_id, None);
+                }
                 None => {
                     return Err(Error::new(
                         ErrorKind::Unexpected,
@@ -3436,36 +3432,17 @@ mod tests {
         assert_eq!(upper_bounds, HashMap::from([(0, Datum::float(2.5_f32))]));
     }
 
-    #[test]
-    fn test_parquet_to_data_file_scales_millisecond_timestamp_bounds() {
-        let schema = Arc::new(
-            Schema::builder()
-                .with_fields(vec![
-                    NestedField::required(1, "ts", Type::Primitive(PrimitiveType::Timestamp))
-                        .into(),
-                ])
-                .build()
-                .unwrap(),
-        );
-        let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(TimeUnit::Millisecond, None),
-            false,
-        )]));
-        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(
-            TimestampMillisecondArray::from(vec![-1_500, 2_000]),
-        )])
-        .unwrap();
+    fn data_file_from_batch(schema: SchemaRef, batch: &RecordBatch) -> DataFile {
         let mut buf = Vec::new();
-        let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema, None).unwrap();
-        writer.write(&batch).unwrap();
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
+        writer.write(batch).unwrap();
         writer.close().unwrap();
         let metadata = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buf))
             .unwrap()
             .metadata()
             .clone();
 
-        let data_file = ParquetWriter::parquet_to_data_file_builder(
+        ParquetWriter::parquet_to_data_file_builder(
             schema,
             metadata,
             0,
@@ -3477,16 +3454,97 @@ mod tests {
         .unwrap()
         .partition_spec_id(0)
         .build()
-        .unwrap();
+        .unwrap()
+    }
 
-        assert_eq!(
-            data_file.lower_bounds(),
-            &HashMap::from([(1, Datum::timestamp_micros(-1_500_000))])
-        );
-        assert_eq!(
-            data_file.upper_bounds(),
-            &HashMap::from([(1, Datum::timestamp_micros(2_000_000))])
-        );
+    #[test]
+    fn test_parquet_to_data_file_scales_timestamp_bounds() {
+        let cases: Vec<(PrimitiveType, ArrayRef, i64, i64)> = vec![
+            (
+                PrimitiveType::Timestamp,
+                Arc::new(TimestampMillisecondArray::from(vec![-1_500, 2_000])),
+                -1_500_000,
+                2_000_000,
+            ),
+            (
+                PrimitiveType::Timestamptz,
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![-1_500, 2_000])
+                        .with_timezone_opt(Some("UTC")),
+                ),
+                -1_500_000,
+                2_000_000,
+            ),
+            (
+                PrimitiveType::TimestampNs,
+                Arc::new(TimestampMillisecondArray::from(vec![-1_500, 2_000])),
+                -1_500_000_000,
+                2_000_000_000,
+            ),
+            (
+                PrimitiveType::TimestampNs,
+                Arc::new(arrow_array::TimestampMicrosecondArray::from(vec![
+                    -1_500, 2_000,
+                ])),
+                -1_500_000,
+                2_000_000,
+            ),
+            (
+                PrimitiveType::TimestamptzNs,
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![-1_500, 2_000])
+                        .with_timezone_opt(Some("UTC")),
+                ),
+                -1_500_000_000,
+                2_000_000_000,
+            ),
+            (
+                PrimitiveType::TimestamptzNs,
+                Arc::new(
+                    arrow_array::TimestampMicrosecondArray::from(vec![-1_500, 2_000])
+                        .with_timezone_opt(Some("UTC")),
+                ),
+                -1_500_000,
+                2_000_000,
+            ),
+        ];
+
+        for (primitive_type, ts_array, expected_min, expected_max) in cases {
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::required(1, "ts", Type::Primitive(primitive_type.clone()))
+                            .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            );
+            let arrow_type = ts_array.data_type().clone();
+            let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+                "ts",
+                arrow_type.clone(),
+                false,
+            )]));
+            let batch = RecordBatch::try_new(arrow_schema, vec![ts_array]).unwrap();
+            let data_file = data_file_from_batch(schema, &batch);
+
+            assert_eq!(
+                data_file.lower_bounds(),
+                &HashMap::from([(
+                    1,
+                    Datum::new(primitive_type.clone(), PrimitiveLiteral::Long(expected_min))
+                )]),
+                "{primitive_type} {arrow_type}"
+            );
+            assert_eq!(
+                data_file.upper_bounds(),
+                &HashMap::from([(
+                    1,
+                    Datum::new(primitive_type.clone(), PrimitiveLiteral::Long(expected_max))
+                )]),
+                "{primitive_type} {arrow_type}"
+            );
+        }
     }
 
     #[test]
@@ -3511,33 +3569,12 @@ mod tests {
                 Field::new("id", DataType::Int32, false),
                 Field::new("ts", ts.data_type().clone(), false),
             ]));
-            let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
+            let batch = RecordBatch::try_new(arrow_schema, vec![
                 Arc::new(Int32Array::from(vec![10, 20])),
                 Arc::new(ts),
             ])
             .unwrap();
-            let mut buf = Vec::new();
-            let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema, None).unwrap();
-            writer.write(&batch).unwrap();
-            writer.close().unwrap();
-            let metadata = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buf))
-                .unwrap()
-                .metadata()
-                .clone();
-
-            let data_file = ParquetWriter::parquet_to_data_file_builder(
-                schema,
-                metadata,
-                0,
-                "ts_nanos.parquet".to_string(),
-                HashMap::new(),
-                None,
-                &MetricsModes::default(),
-            )
-            .unwrap()
-            .partition_spec_id(0)
-            .build()
-            .unwrap();
+            let data_file = data_file_from_batch(schema, &batch);
 
             assert_eq!(
                 data_file.lower_bounds(),
@@ -3553,92 +3590,32 @@ mod tests {
     }
 
     #[test]
-    fn test_parquet_to_data_file_scales_timestamp_ns_bounds() {
-        for (primitive_type, tz) in [
-            (PrimitiveType::TimestampNs, None),
-            (PrimitiveType::TimestamptzNs, Some("UTC")),
-        ] {
-            for (factor, ts_array, expected_min, expected_max) in [
-                (
-                    1_000_000_i64,
-                    Arc::new(
-                        TimestampMillisecondArray::from(vec![-1_500, 2_000]).with_timezone_opt(tz),
-                    ) as ArrayRef,
-                    -1_500_000_000_i64,
-                    2_000_000_000_i64,
-                ),
-                (
-                    1_000_i64,
-                    Arc::new(
-                        arrow_array::TimestampMicrosecondArray::from(vec![-1_500, 2_000])
-                            .with_timezone_opt(tz),
-                    ) as ArrayRef,
-                    -1_500_000_i64,
-                    2_000_000_i64,
-                ),
-            ] {
-                let schema = Arc::new(
-                    Schema::builder()
-                        .with_fields(vec![
-                            NestedField::required(1, "ts", Type::Primitive(primitive_type.clone()))
-                                .into(),
-                        ])
-                        .build()
-                        .unwrap(),
-                );
-                let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
-                    "ts",
-                    ts_array.data_type().clone(),
-                    false,
-                )]));
-                let batch = RecordBatch::try_new(arrow_schema.clone(), vec![ts_array]).unwrap();
-                let mut buf = Vec::new();
-                let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema, None).unwrap();
-                writer.write(&batch).unwrap();
-                writer.close().unwrap();
-                let metadata = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buf))
-                    .unwrap()
-                    .metadata()
-                    .clone();
-
-                let data_file = ParquetWriter::parquet_to_data_file_builder(
-                    schema,
-                    metadata,
-                    0,
-                    "ts_ns.parquet".to_string(),
-                    HashMap::new(),
-                    None,
-                    &MetricsModes::default(),
-                )
-                .unwrap()
-                .partition_spec_id(0)
-                .build()
-                .unwrap();
-
-                let expected_min =
-                    Datum::new(primitive_type.clone(), PrimitiveLiteral::Long(expected_min));
-                let expected_max =
-                    Datum::new(primitive_type.clone(), PrimitiveLiteral::Long(expected_max));
-                assert_eq!(
-                    data_file.lower_bounds(),
-                    &HashMap::from([(1, expected_min)]),
-                    "{primitive_type} factor={factor}"
-                );
-                assert_eq!(
-                    data_file.upper_bounds(),
-                    &HashMap::from([(1, expected_max)]),
-                    "{primitive_type} factor={factor}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn test_min_max_aggregator_poisons_overflowed_timestamp_bound_per_side() {
-        for (primitive_type, factor, overflow_pos, overflow_neg) in [
-            (PrimitiveType::Timestamp, 1_000_i64, i64::MAX, i64::MIN),
+        for (primitive_type, tz, factor, overflow_pos, overflow_neg) in [
+            (
+                PrimitiveType::Timestamp,
+                None,
+                1_000_i64,
+                i64::MAX,
+                i64::MIN,
+            ),
+            (
+                PrimitiveType::Timestamptz,
+                Some("UTC".into()),
+                1_000_i64,
+                i64::MAX,
+                i64::MIN,
+            ),
             (
                 PrimitiveType::TimestampNs,
+                None,
+                1_000_000_i64,
+                9_223_372_036_855_i64,
+                -9_223_372_036_855_i64,
+            ),
+            (
+                PrimitiveType::TimestamptzNs,
+                Some("UTC".into()),
                 1_000_000_i64,
                 9_223_372_036_855_i64,
                 -9_223_372_036_855_i64,
@@ -3656,11 +3633,7 @@ mod tests {
                     .unwrap(),
             );
             let arrow_schema = arrow_schema::Schema::new(vec![
-                Field::new(
-                    "ts",
-                    DataType::Timestamp(TimeUnit::Millisecond, None),
-                    false,
-                ),
+                Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, tz), false),
                 Field::new("id", DataType::Int32, false),
             ]);
             let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
@@ -3692,45 +3665,63 @@ mod tests {
             };
             let ts_datum = |v| Datum::new(primitive_type.clone(), PrimitiveLiteral::Long(v));
 
-            // Max-only overflow across all row-group orderings: lower bound stays exact,
-            // upper bound is dropped, and the other field's bounds are unaffected.
-            for (name, chunks, id_max) in [
-                ("valid -> overflow", vec![(10, 20), (5, overflow_pos)], 11),
-                ("overflow -> valid", vec![(5, overflow_pos), (10, 20)], 11),
+            // Overflow on one side poisons only that side across all row-group orderings;
+            // the opposite side and other fields remain exact.
+            for (name, chunks, expected_min, expected_max, id_max) in [
                 (
-                    "valid -> overflow -> valid",
+                    "single chunk max overflow",
+                    vec![(10, overflow_pos)],
+                    Some(10 * factor),
+                    None,
+                    10,
+                ),
+                (
+                    "max valid -> overflow",
+                    vec![(10, 20), (5, overflow_pos)],
+                    Some(5 * factor),
+                    None,
+                    11,
+                ),
+                (
+                    "max overflow -> valid",
+                    vec![(5, overflow_pos), (10, 20)],
+                    Some(5 * factor),
+                    None,
+                    11,
+                ),
+                (
+                    "max valid -> overflow -> valid",
                     vec![(10, 20), (5, overflow_pos), (15, 30)],
+                    Some(5 * factor),
+                    None,
                     12,
                 ),
-            ] {
-                let mut agg = MinMaxColAggregator::new(schema.clone());
-                for (i, (min, max)) in chunks.into_iter().enumerate() {
-                    agg.update(1, &ts_chunk(min, max)).unwrap();
-                    agg.update(2, &id_chunk(i as i32, (i as i32) + 10)).unwrap();
-                }
-                let (lower, upper) = agg.produce();
-                assert_eq!(
-                    lower.get(&1),
-                    Some(&ts_datum(5 * factor)),
-                    "{primitive_type} max-overflow {name}"
-                );
-                assert_eq!(upper.get(&1), None, "{primitive_type} max-overflow {name}");
-                assert_eq!(lower.get(&2), Some(&Datum::int(0)));
-                assert_eq!(
-                    upper.get(&2),
-                    Some(&Datum::int(id_max)),
-                    "{primitive_type} max-overflow {name}"
-                );
-            }
-
-            // Min-only overflow across all row-group orderings: lower bound is dropped,
-            // upper bound stays exact, and the other field's bounds are unaffected.
-            for (name, chunks, id_max) in [
-                ("valid -> overflow", vec![(10, 20), (overflow_neg, 25)], 11),
-                ("overflow -> valid", vec![(overflow_neg, 25), (10, 20)], 11),
                 (
-                    "valid -> overflow -> valid",
+                    "single chunk min overflow",
+                    vec![(overflow_neg, 25)],
+                    None,
+                    Some(25 * factor),
+                    10,
+                ),
+                (
+                    "min valid -> overflow",
+                    vec![(10, 20), (overflow_neg, 25)],
+                    None,
+                    Some(25 * factor),
+                    11,
+                ),
+                (
+                    "min overflow -> valid",
+                    vec![(overflow_neg, 25), (10, 20)],
+                    None,
+                    Some(25 * factor),
+                    11,
+                ),
+                (
+                    "min valid -> overflow -> valid",
                     vec![(10, 20), (overflow_neg, 25), (15, 30)],
+                    None,
+                    Some(30 * factor),
                     12,
                 ),
             ] {
@@ -3740,22 +3731,21 @@ mod tests {
                     agg.update(2, &id_chunk(i as i32, (i as i32) + 10)).unwrap();
                 }
                 let (lower, upper) = agg.produce();
-                let expected_max = if name == "valid -> overflow -> valid" {
-                    30 * factor
-                } else {
-                    25 * factor
-                };
-                assert_eq!(lower.get(&1), None, "{primitive_type} min-overflow {name}");
                 assert_eq!(
-                    upper.get(&1),
-                    Some(&ts_datum(expected_max)),
-                    "{primitive_type} min-overflow {name}"
+                    lower.get(&1).cloned(),
+                    expected_min.map(&ts_datum),
+                    "{primitive_type} {name}"
+                );
+                assert_eq!(
+                    upper.get(&1).cloned(),
+                    expected_max.map(&ts_datum),
+                    "{primitive_type} {name}"
                 );
                 assert_eq!(lower.get(&2), Some(&Datum::int(0)));
                 assert_eq!(
                     upper.get(&2),
                     Some(&Datum::int(id_max)),
-                    "{primitive_type} min-overflow {name}"
+                    "{primitive_type} {name}"
                 );
             }
         }
@@ -3814,70 +3804,6 @@ mod tests {
                 ErrorKind::Unexpected,
                 "field_id={field_id} min={min:?} max={max:?}"
             );
-        }
-
-        // Unrepresentable Int64 timestamp bounds cleanly drop only the affected side.
-        for (primitive_type, tz, factor, overflow_max) in [
-            (PrimitiveType::Timestamp, None, 1_000_i64, i64::MAX),
-            (
-                PrimitiveType::Timestamptz,
-                Some("UTC".into()),
-                1_000_i64,
-                i64::MAX,
-            ),
-            (
-                PrimitiveType::TimestampNs,
-                None,
-                1_000_000_i64,
-                9_223_372_036_855_i64,
-            ),
-            (
-                PrimitiveType::TimestamptzNs,
-                Some("UTC".into()),
-                1_000_000_i64,
-                9_223_372_036_855_i64,
-            ),
-        ] {
-            let ts_schema = Arc::new(
-                Schema::builder()
-                    .with_schema_id(1)
-                    .with_fields(vec![
-                        NestedField::required(1, "ts", Type::Primitive(primitive_type.clone()))
-                            .into(),
-                    ])
-                    .build()
-                    .unwrap(),
-            );
-            let ts_arrow = arrow_schema::Schema::new(vec![Field::new(
-                "ts",
-                DataType::Timestamp(TimeUnit::Millisecond, tz),
-                false,
-            )]);
-            let ts_parquet = parquet::arrow::ArrowSchemaConverter::new()
-                .convert(&ts_arrow)
-                .unwrap();
-            let chunk = ColumnChunkMetaData::builder(ts_parquet.column(0))
-                .set_statistics(Statistics::Int64(ValueStatistics::new(
-                    Some(10),
-                    Some(overflow_max),
-                    None,
-                    None,
-                    false,
-                )))
-                .build()
-                .unwrap();
-            let mut agg = MinMaxColAggregator::new(ts_schema);
-            agg.update(1, &chunk).unwrap();
-            let (lower, upper) = agg.produce();
-            assert_eq!(
-                lower.get(&1),
-                Some(&Datum::new(
-                    primitive_type.clone(),
-                    PrimitiveLiteral::Long(10 * factor),
-                )),
-                "{primitive_type}"
-            );
-            assert_eq!(upper.get(&1), None, "{primitive_type}");
         }
     }
 

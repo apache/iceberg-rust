@@ -81,12 +81,10 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         Some(self.row_group_metadata.column(parquet_column_index))
     }
 
-    fn stats_for_field_id(&self, field_id: i32) -> Option<&Statistics> {
-        self.column_for_field_id(field_id)?.statistics()
-    }
-
     fn null_count(&self, field_id: i32) -> Option<u64> {
-        self.stats_for_field_id(field_id)?.null_count_opt()
+        self.column_for_field_id(field_id)?
+            .statistics()?
+            .null_count_opt()
     }
 
     fn value_count(&self) -> u64 {
@@ -111,7 +109,7 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
     fn stats_and_type_for_field_id(
         &self,
         field_id: i32,
-    ) -> Result<Option<(&Statistics, PrimitiveType, Option<TimeUnit>)>> {
+    ) -> Result<Option<(&Statistics, &PrimitiveType, Option<TimeUnit>)>> {
         let Some(column) = self.column_for_field_id(field_id) else {
             return Ok(None);
         };
@@ -142,7 +140,7 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
 
         Ok(Some((
             stats,
-            primitive_type.clone(),
+            primitive_type,
             parquet_timestamp_unit(column.column_descr()),
         )))
     }
@@ -154,7 +152,7 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
             return Ok(None);
         };
 
-        get_parquet_stat_min_as_datum(&primitive_type, stats, timestamp_unit)
+        get_parquet_stat_min_as_datum(primitive_type, stats, timestamp_unit)
     }
 
     fn max_value(&self, field_id: i32) -> Result<Option<Datum>> {
@@ -164,7 +162,7 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
             return Ok(None);
         };
 
-        get_parquet_stat_max_as_datum(&primitive_type, stats, timestamp_unit)
+        get_parquet_stat_max_as_datum(primitive_type, stats, timestamp_unit)
     }
 
     fn visit_inequality(
