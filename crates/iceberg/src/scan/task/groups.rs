@@ -262,22 +262,23 @@ fn index_of<'a>(shared: &mut Vec<SharedFields<'a>>, fields: SharedFields<'a>) ->
 #[derive(Default)]
 struct DeleteFiles<'a> {
     files: Vec<Cow<'a, FileScanTaskDeleteFile>>,
-    indexes: HashMap<(&'a str, Option<u64>), usize>,
+    indexes: HashMap<(&'a str, Option<u64>), Vec<usize>>,
 }
 
 impl<'a> DeleteFiles<'a> {
     /// Returns the index of `file`, adding it if absent.
     fn index_of(&mut self, file: &'a FileScanTaskDeleteFile) -> usize {
         let key = (file.file_path.as_str(), file.content_offset);
-        match self.indexes.get(&key) {
-            Some(&index) if *self.files[index] == *file => index,
-            _ => {
-                let index = self.files.len();
+        let candidates = self.indexes.entry(key).or_default();
+        candidates
+            .iter()
+            .copied()
+            .find(|&index| *self.files[index] == *file)
+            .unwrap_or_else(|| {
                 self.files.push(Cow::Borrowed(file));
-                self.indexes.insert(key, index);
-                index
-            }
-        }
+                candidates.push(self.files.len() - 1);
+                self.files.len() - 1
+            })
     }
 }
 
@@ -398,7 +399,7 @@ mod tests {
         };
         let groups = FileScanTaskGroups::new(vec![
             vec![task(vec![delete(4, 1), delete(8, 1)])],
-            vec![task(vec![delete(4, 1), delete(8, 2)])],
+            vec![task(vec![delete(8, 2), delete(8, 1)])],
         ]);
 
         let json = to_json(&groups);
@@ -409,7 +410,7 @@ mod tests {
         );
         assert_eq!([0, 1].map(|group| &json["groups"][group][0]["deletes"]), [
             &json!([0, 1]),
-            &json!([0, 2])
+            &json!([2, 1])
         ]);
         assert_eq!(serde_round_trip(&groups).groups(), groups.groups());
     }
@@ -437,9 +438,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_files_planned_by_a_scan_share_fields() {
+    async fn test_files_planned_by_a_scan_share_fields_per_sort_order() {
         let mut fixture = TableTestFixture::new();
-        fixture.setup_manifest_files().await;
+        fixture
+            .setup_manifest_files_with_sort_order_ids([Some(3), None, Some(3), None])
+            .await;
         let scan = fixture
             .table
             .scan()
@@ -447,7 +450,9 @@ mod tests {
             .build()
             .unwrap();
         let tasks = scan.plan_files().await.unwrap();
-        let groups = FileScanTaskGroups::new(vec![tasks.try_collect().await.unwrap()]);
+        let mut tasks: Vec<_> = tasks.try_collect().await.unwrap();
+        tasks.sort_by(|a, b| a.data_file_path.cmp(&b.data_file_path));
+        let groups = FileScanTaskGroups::new(vec![tasks]);
 
         let json = to_json(&groups);
 
@@ -457,7 +462,7 @@ mod tests {
             .iter()
             .map(|task| &task["shared"])
             .collect();
-        assert_eq!(shared, [0, 0]);
+        assert_eq!(shared, [0, 1, 0, 1]);
         assert_eq!(serde_round_trip(&groups).groups(), groups.groups());
     }
 
