@@ -826,20 +826,25 @@ mod tests {
     use futures::{StreamExt, TryStreamExt, stream};
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
     use uuid::Uuid;
 
     use super::{resolve_column_stats_columns, resolve_field_id};
     use crate::arrow::{
         ArrowReaderBuilder, ArrowReaderOptions, ParquetReadOptions, schema_to_arrow_schema,
     };
-    use crate::expr::{BoundPredicate, Reference};
+    use crate::expr::{Bind, BoundPredicate, Reference};
     use crate::io::FileIO;
     use crate::memory::tests::new_memory_catalog;
     use crate::metadata_columns::{
         RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
         RESERVED_COL_NAME_POS, RESERVED_COL_NAME_SPEC_ID, RESERVED_FIELD_ID_POS,
     };
-    use crate::scan::{FileScanTask, FileScanTaskColumnStats, FileScanTaskDeleteFile, TableScan};
+    use crate::scan::{
+        FileScanTask, FileScanTaskColumnStats, FileScanTaskDeleteFile, FileScanTaskGroups,
+        TableScan,
+    };
     use crate::spec::{
         DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, ListType, Literal,
         MAIN_BRANCH, ManifestEntry, ManifestListWriter, ManifestStatus, ManifestWriterBuilder,
@@ -3116,12 +3121,16 @@ mod tests {
         )
     }
 
+    pub(super) fn serde_round_trip<T: Serialize + DeserializeOwned>(value: &T) -> T {
+        serde_json::from_str(&serde_json::to_string(value).unwrap()).unwrap()
+    }
+
     fn assert_file_scan_task_serde_round_trip(task: FileScanTask) {
         // Regression test for https://github.com/apache/iceberg-rust/issues/3089.
-        let serialized = serde_json::to_string(&task).unwrap();
-        let deserialized: FileScanTask = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(serde_round_trip(&task), task);
 
-        assert_eq!(task, deserialized);
+        let groups = FileScanTaskGroups::new(vec![vec![task]]);
+        assert_eq!(serde_round_trip(&groups).groups(), groups.groups());
     }
 
     fn file_scan_task_with_partition(
@@ -3208,8 +3217,7 @@ mod tests {
         assert_file_scan_task_serde_round_trip(task);
     }
 
-    #[test]
-    fn test_file_scan_task_serde_with_all_optional_fields() {
+    pub(super) fn file_scan_task_with_all_optional_fields() -> FileScanTask {
         let schema = file_scan_task_test_schema(PrimitiveType::Long);
         let partition_spec = Arc::new(
             PartitionSpec::builder(schema.clone())
@@ -3233,11 +3241,19 @@ mod tests {
                 .build(&schema)
                 .unwrap(),
         );
-        let task = FileScanTask::builder()
+        let predicate = Reference::new("x")
+            .greater_than(Datum::long(5))
+            .bind(schema.clone(), true)
+            .unwrap();
+        FileScanTask::builder()
             .with_data_file_path("data_file_path".to_string())
             .with_file_size_in_bytes(123)
             .with_start(10)
             .with_length(100)
+            .with_record_count(Some(10))
+            .with_first_row_id(Some(1000))
+            .with_data_sequence_number(Some(5))
+            .with_predicate(Some(predicate))
             .with_project_field_ids(vec![1])
             .with_schema(schema)
             .with_data_file_format(DataFileFormat::Parquet)
@@ -3291,8 +3307,12 @@ mod tests {
             .with_case_sensitive(true)
             .with_key_metadata(Some(vec![1, 2, 3].into_boxed_slice()))
             .build()
-            .unwrap();
-        assert_file_scan_task_serde_round_trip(task);
+            .unwrap()
+    }
+
+    #[test]
+    fn test_file_scan_task_serde_with_all_optional_fields() {
+        assert_file_scan_task_serde_round_trip(file_scan_task_with_all_optional_fields());
     }
 
     #[test]
