@@ -20,7 +20,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::types::{Decimal128Type, validate_decimal_precision_and_scale};
+use arrow_array::types::{
+    Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType,
+    validate_decimal_precision_and_scale,
+};
 use arrow_array::{
     BinaryArray, BooleanArray, Date32Array, Datum as ArrowDatum, Decimal128Array,
     FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array, Int64Array, Scalar, StringArray,
@@ -526,6 +529,17 @@ impl ArrowSchemaConverter {
         }
     }
 
+    fn decimal<T: DecimalType>(precision: u8, scale: i8) -> Result<Type> {
+        validate_decimal_precision_and_scale::<T>(precision, scale).map_err(|err| {
+            invalid_data!("Invalid precision or scale for {}", T::PREFIX).with_source(err)
+        })?;
+        let scale = u32::try_from(scale).map_err(|err| {
+            invalid_data!("Decimal scale must be non-negative: {scale}").with_source(err)
+        })?;
+        Type::decimal(u32::from(precision), scale)
+            .map_err(|err| invalid_data!("Failed to create decimal type").with_source(err))
+    }
+
     fn get_field_id(&mut self, field: &FieldRef) -> Result<i32> {
         if self.reassign_field_ids_from.is_some() {
             // Field IDs will be reassigned by the schema builder.
@@ -715,15 +729,17 @@ impl ArrowSchemaVisitor for ArrowSchemaConverter {
             }
             DataType::Float32 => Ok(Type::Primitive(PrimitiveType::Float)),
             DataType::Float64 => Ok(Type::Primitive(PrimitiveType::Double)),
-            DataType::Decimal32(precision, scale)
-            | DataType::Decimal64(precision, scale)
-            | DataType::Decimal128(precision, scale)
-            | DataType::Decimal256(precision, scale) => {
-                let scale = u32::try_from(*scale).map_err(|err| {
-                    invalid_data!("Decimal scale must be non-negative: {scale}").with_source(err)
-                })?;
-                Type::decimal(u32::from(*precision), scale)
-                    .map_err(|err| invalid_data!("Failed to create decimal type").with_source(err))
+            DataType::Decimal32(precision, scale) => {
+                Self::decimal::<Decimal32Type>(*precision, *scale)
+            }
+            DataType::Decimal64(precision, scale) => {
+                Self::decimal::<Decimal64Type>(*precision, *scale)
+            }
+            DataType::Decimal128(precision, scale) => {
+                Self::decimal::<Decimal128Type>(*precision, *scale)
+            }
+            DataType::Decimal256(precision, scale) => {
+                Self::decimal::<Decimal256Type>(*precision, *scale)
             }
             DataType::Date32 => Ok(Type::Primitive(PrimitiveType::Date)),
             DataType::Time64(unit) if unit == &TimeUnit::Microsecond => {
@@ -1095,6 +1111,20 @@ fn has_unreliable_deprecated_bounds(primitive_type: &PrimitiveType, stats: &Stat
         && stats.min_bytes_opt() != stats.max_bytes_opt()
 }
 
+fn fixed_decimal_bound_to_datum(primitive_type: &PrimitiveType, bytes: &[u8]) -> Result<Datum> {
+    let (prefix, suffix) = bytes.split_at(bytes.len().saturating_sub(size_of::<i128>()));
+    let value = i128_from_be_bytes(suffix)
+        .filter(|&value| {
+            let sign_byte = if value < 0 { 0xff } else { 0 };
+            !suffix.is_empty() && prefix.iter().all(|&byte| byte == sign_byte)
+        })
+        .ok_or_else(|| invalid_data!("Can't convert bytes to i128: {bytes:?}"))?;
+    Ok(Datum::new(
+        primitive_type.clone(),
+        PrimitiveLiteral::Int128(value),
+    ))
+}
+
 pub(crate) fn get_parquet_stat_min_as_datum(
     primitive_type: &PrimitiveType,
     stats: &Statistics,
@@ -1168,24 +1198,10 @@ pub(crate) fn get_parquet_stat_min_as_datum(
                 ),
             ))
         }
-        (
-            PrimitiveType::Decimal {
-                precision: _,
-                scale: _,
-            },
-            Statistics::FixedLenByteArray(stats),
-        ) => {
-            let Some(bytes) = stats.min_bytes_opt() else {
-                return Ok(None);
-            };
-            Some(Datum::new(
-                primitive_type.clone(),
-                PrimitiveLiteral::Int128(
-                    i128_from_be_bytes(bytes)
-                        .ok_or_else(|| invalid_data!("Can't convert bytes to i128: {bytes:?}"))?,
-                ),
-            ))
-        }
+        (PrimitiveType::Decimal { .. }, Statistics::FixedLenByteArray(stats)) => stats
+            .min_bytes_opt()
+            .map(|bytes| fixed_decimal_bound_to_datum(primitive_type, bytes))
+            .transpose()?,
         (
             PrimitiveType::Decimal {
                 precision: _,
@@ -1321,24 +1337,10 @@ pub(crate) fn get_parquet_stat_max_as_datum(
                 ),
             ))
         }
-        (
-            PrimitiveType::Decimal {
-                precision: _,
-                scale: _,
-            },
-            Statistics::FixedLenByteArray(stats),
-        ) => {
-            let Some(bytes) = stats.max_bytes_opt() else {
-                return Ok(None);
-            };
-            Some(Datum::new(
-                primitive_type.clone(),
-                PrimitiveLiteral::Int128(
-                    i128_from_be_bytes(bytes)
-                        .ok_or_else(|| invalid_data!("Can't convert bytes to i128: {bytes:?}"))?,
-                ),
-            ))
-        }
+        (PrimitiveType::Decimal { .. }, Statistics::FixedLenByteArray(stats)) => stats
+            .max_bytes_opt()
+            .map(|bytes| fixed_decimal_bound_to_datum(primitive_type, bytes))
+            .transpose()?,
         (
             PrimitiveType::Decimal {
                 precision: _,
@@ -2012,6 +2014,20 @@ mod tests {
             let err = arrow_type_to_type(&data_type).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::DataInvalid);
             assert!(err.to_string().contains(message), "{data_type}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_arrow_type_to_type_rejects_invalid_decimal_metadata() {
+        for data_type in [
+            DataType::Decimal32(10, 2),
+            DataType::Decimal32(9, 10),
+            DataType::Decimal64(19, 2),
+            DataType::Decimal128(9, 10),
+            DataType::Decimal256(9, 10),
+        ] {
+            let err = arrow_type_to_type(&data_type).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid, "{data_type}: {err}");
         }
     }
 
@@ -3444,6 +3460,26 @@ mod tests {
         let stats = decimal_byte_array_stats(vec![0x01], vec![0; 17]);
         let err = decimal_bounds(&stats).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[test]
+    fn test_fixed_decimal_stats_out_of_range_bound_errors() {
+        use parquet::data_type::FixedLenByteArray;
+
+        let mut positive_overflow = vec![0; 17];
+        positive_overflow[1] = 0x80;
+        let mut negative_overflow = vec![0xff; 17];
+        negative_overflow[1] = 0x7f;
+        for (min, max) in [
+            (Some(FixedLenByteArray::from(negative_overflow)), None),
+            (None, Some(FixedLenByteArray::from(positive_overflow))),
+        ] {
+            let stats = Statistics::fixed_len_byte_array(min, max, None, Some(0), false);
+            assert_eq!(
+                decimal_bounds(&stats).unwrap_err().kind(),
+                ErrorKind::DataInvalid
+            );
+        }
     }
 
     /// Every field is rebuilt without metadata, at any depth and inside any

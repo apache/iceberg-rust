@@ -285,9 +285,11 @@ mod tests {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use parquet::basic::Compression;
+    use parquet::data_type::{FixedLenByteArray, FixedLenByteArrayType};
     use parquet::file::metadata::page_index::PageIndexProvider;
     use parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataBuilder};
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use parquet::file::writer::SerializedFileWriter;
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
     use tempfile::TempDir;
@@ -733,6 +735,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_pruning_with_sign_extended_decimal256_bounds() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("decimal256.parquet");
+        let parquet_schema = parse_message_type(
+            "message schema { required fixed_len_byte_array(17) v (DECIMAL(38,2)) = 1; }",
+        )
+        .unwrap();
+        let mut writer = SerializedFileWriter::new(
+            File::create(&path).unwrap(),
+            Arc::new(parquet_schema),
+            Default::default(),
+        )
+        .unwrap();
+        for values in [&[-4200, 4200][..], &[4300]] {
+            let values = values
+                .iter()
+                .map(|&value| {
+                    FixedLenByteArray::from(i256::from_i128(value).to_be_bytes()[15..].to_vec())
+                })
+                .collect::<Vec<_>>();
+            let mut group = writer.next_row_group().unwrap();
+            let mut column = group.next_column().unwrap().unwrap();
+            column
+                .typed::<FixedLenByteArrayType>()
+                .write_batch(&values, None, None)
+                .unwrap();
+            column.close().unwrap();
+            group.close().unwrap();
+        }
+        writer.close().unwrap();
+
+        let datum = |value| Datum::decimal_from_mantissa(value, 38, 2).unwrap();
+        let predicate = Reference::new("v")
+            .greater_than(datum(-5000))
+            .and(Reference::new("v").less_than(datum(0)));
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let (batches, _) = read_once(
+            reader,
+            path.to_str().unwrap(),
+            value_schema(Type::decimal(38, 2).unwrap()),
+            vec![1],
+            predicate,
+            None,
+            vec![],
+        )
+        .await;
+        let output_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
+            "v",
+            DataType::Decimal128(38, 2),
+            1,
+        )]));
+        let expected = RecordBatch::try_new(output_schema, vec![Arc::new(
+            Decimal128Array::from(vec![-4200])
+                .with_precision_and_scale(38, 2)
+                .unwrap(),
+        )])
+        .unwrap();
+        assert_eq!(collapse(&batches), Some(expected));
     }
 
     /// Verifies that file splits respect byte ranges and only read specific row groups.

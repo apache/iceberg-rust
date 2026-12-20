@@ -1054,7 +1054,7 @@ mod tests {
                 HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "2".to_string())]),
             ),
             // Precision is beyond the supported range
-            Field::new("c3", DataType::Decimal128(39, 3), true).with_metadata(HashMap::from([(
+            Field::new("c3", DataType::Decimal256(39, 3), true).with_metadata(HashMap::from([(
                 PARQUET_FIELD_ID_META_KEY.to_string(),
                 "3".to_string(),
             )])),
