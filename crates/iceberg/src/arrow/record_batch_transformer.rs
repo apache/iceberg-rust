@@ -4251,29 +4251,32 @@ mod test {
 
     #[test]
     fn rejects_unknown_and_nested_projected_field_id() {
-        let snapshot_schema = Arc::new(
-            Schema::builder()
-                .with_schema_id(0)
-                .with_fields(vec![
-                    NestedField::optional(
-                        1,
-                        "s",
-                        Type::Struct(StructType::new(vec![
-                            NestedField::optional(2, "nested", Type::Primitive(PrimitiveType::Int))
-                                .into(),
-                        ])),
-                    )
-                    .into(),
-                ])
-                .build()
-                .unwrap(),
-        );
-        let empty_batch = RecordBatch::new_empty(Arc::new(ArrowSchema::empty()));
+        let snapshot_schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::optional(
+                    1,
+                    "s",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(2, "nested", Type::Primitive(PrimitiveType::Int))
+                            .into(),
+                    ])),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+        let source_schema = Arc::new(ArrowSchema::empty());
 
         for bad_id in [999, 2] {
-            let mut tx =
-                RecordBatchTransformerBuilder::new(snapshot_schema.clone(), &[bad_id]).build();
-            let err = tx.process_record_batch(empty_batch.clone()).unwrap_err();
+            let err = RecordBatchTransformer::generate_batch_transform(
+                &source_schema,
+                &snapshot_schema,
+                &[bad_id],
+                &HashMap::new(),
+                &std::collections::HashSet::new(),
+            )
+            .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Unexpected);
         }
     }
