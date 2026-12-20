@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 
-use crate::error::{CommitErrorKind, Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::spec::{
     FormatVersion, MAIN_BRANCH, PartitionSpecRef, Schema, SortOrder, SortOrderRef, StructType,
     TableMetadata, TableMetadataBuildResult, UnboundPartitionSpec,
@@ -37,7 +37,7 @@ use crate::{TableRequirement, TableUpdate};
 /// [`ReplaceTableAction::staged_table`] and add them with a later action, such as
 /// [`FastAppendAction`](crate::transaction::FastAppendAction).
 ///
-/// Committing fails with a [`CommitErrorKind::Conflict`], without retrying, if since the
+/// Committing fails with [`ErrorKind::PreconditionFailed`], without retrying, if since the
 /// transaction started the table was dropped and recreated, a concurrent change assigned new
 /// column or partition field ids, or a concurrent change would give the replacement's partition
 /// spec or sort order a different id than its staged table.
@@ -150,7 +150,7 @@ impl StatelessAction for ReplaceTable {
         // Catches the table being dropped and recreated under the same name.
         if base.uuid() != original.uuid() {
             return Err(Error::new(
-                ErrorKind::Commit(CommitErrorKind::Conflict),
+                ErrorKind::PreconditionFailed,
                 "Cannot replace table: it was recreated since the transaction started",
             )
             .with_context("expected", original.uuid())
@@ -161,7 +161,7 @@ impl StatelessAction for ReplaceTable {
             != (original.last_column_id(), original.last_partition_id())
         {
             return Err(Error::new(
-                ErrorKind::Commit(CommitErrorKind::Conflict),
+                ErrorKind::PreconditionFailed,
                 "Cannot replace table: a concurrent change assigned new column or partition field ids",
             ));
         }
@@ -206,7 +206,7 @@ impl StatelessAction for ReplaceTable {
         // Catches the catalog renumbering the staged spec or sort order the data files reference.
         if layout(&staged.metadata) != layout(&builder.build()?.metadata) {
             return Err(Error::new(
-                ErrorKind::Commit(CommitErrorKind::Conflict),
+                ErrorKind::PreconditionFailed,
                 "Cannot replace table: a concurrent change would give the replacement different ids than its staged table",
             ));
         }
@@ -262,10 +262,7 @@ mod tests {
     use crate::test_utils::commit_with_fresh_state;
     use crate::transaction::tests::{make_v2_table, make_v3_minimal_table_in_catalog};
     use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
-    use crate::{
-        Catalog, CommitErrorKind, ErrorKind, TableCommit, TableCreation, TableRequirement,
-        TableUpdate,
-    };
+    use crate::{Catalog, ErrorKind, TableCommit, TableCreation, TableRequirement, TableUpdate};
 
     fn replacement_schema() -> Schema {
         Schema::builder()
@@ -382,7 +379,7 @@ mod tests {
             .unwrap();
         let err = tx.commit(&catalog).await.unwrap_err();
 
-        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert_eq!(
             err.message(),
             "Cannot replace table: a concurrent change assigned new column or partition field ids"
@@ -563,7 +560,7 @@ mod tests {
             .unwrap();
         let err = tx.commit(&catalog).await.unwrap_err();
 
-        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert_eq!(
             err.message(),
             "Cannot replace table: a concurrent change would give the replacement different ids than its staged table"
@@ -594,7 +591,7 @@ mod tests {
             .unwrap();
         let err = tx.commit(&catalog).await.unwrap_err();
 
-        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert_eq!(
             err.message(),
             "Cannot replace table: it was recreated since the transaction started"
