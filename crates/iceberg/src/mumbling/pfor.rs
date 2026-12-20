@@ -135,6 +135,84 @@ fn decode_chunk(data: &[u8], out: &mut [u8]) -> Result<usize> {
     Ok(chunk_size)
 }
 
+/// Appends `values` encoded to `out`.
+///
+/// Each chunk takes the primary bit width with the smallest encoded size,
+/// the larger width on ties, and stores the original values when that width
+/// is 8. These are the Java encoder's choices, so the bytes match it.
+pub(crate) fn encode(values: &[u8], out: &mut Vec<u8>) {
+    for chunk in values.chunks(CHUNK_SIZE) {
+        encode_chunk(chunk, out);
+    }
+}
+
+fn encode_chunk(values: &[u8], out: &mut Vec<u8>) {
+    let count = values.len();
+    let base = values.iter().copied().min().unwrap_or(0);
+    let normalized = || values.iter().map(move |value| value - base);
+    let max_width = (u8::BITS
+        - normalized()
+            .fold(0, |bits, value| bits | value)
+            .leading_zeros()) as u8;
+    let exceptions_for = |width: u8| {
+        normalized()
+            .filter(|&value| u16::from(value) >> width != 0)
+            .count()
+    };
+
+    let (mut b1, mut best_size) = (0, usize::MAX);
+    for width in 0..=max_width {
+        let exception_count = exceptions_for(width);
+        let size = bytes_for_bits(count * usize::from(width))
+            + exception_count
+            + bytes_for_bits(exception_count * usize::from(max_width - width));
+        if size <= best_size {
+            (b1, best_size) = (width, size);
+        }
+    }
+
+    if b1 == 8 {
+        out.extend_from_slice(&[0x08, 0x00, 0x00]);
+        out.extend_from_slice(values);
+        return;
+    }
+
+    let b2 = max_width - b1;
+    // The minimum normalizes to 0, so at most 255 values are exceptions.
+    let exception_count = exceptions_for(b1) as u8;
+    out.extend_from_slice(&[(b2 << 4) | b1, exception_count, base]);
+    pack(normalized(), b1, out);
+    let exceptions = || {
+        normalized()
+            .enumerate()
+            .filter(move |&(_, value)| value >> b1 != 0)
+    };
+    out.extend(exceptions().map(|(offset, _)| offset as u8));
+    let exception_values: Vec<u8> = exceptions().map(|(_, value)| value >> b1).collect();
+    pack(exception_values.into_iter(), b2, out);
+}
+
+/// Appends the low `width` bits of each value, most significant bit first,
+/// padded with zeros to a byte.
+fn pack(values: impl ExactSizeIterator<Item = u8>, width: u8, out: &mut Vec<u8>) {
+    if width == 0 {
+        return;
+    }
+    let start = out.len();
+    out.resize(start + bytes_for_bits(values.len() * usize::from(width)), 0);
+    let mask = (1u16 << width) - 1;
+    for (index, value) in values.enumerate() {
+        let bit_pos = index * usize::from(width);
+        let byte_pos = start + bit_pos / 8;
+        let shift = 16 - (bit_pos % 8) as u16 - u16::from(width);
+        let [high, low] = ((u16::from(value) & mask) << shift).to_be_bytes();
+        out[byte_pos] |= high;
+        if low != 0 {
+            out[byte_pos + 1] |= low;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +358,80 @@ mod tests {
                 "Invalid PFOR value at index 1: 256 exceeds 255"
             )
         );
+    }
+
+    fn encode_all(values: &[u8]) -> Vec<u8> {
+        let mut out = vec![];
+        encode(values, &mut out);
+        out
+    }
+
+    #[test]
+    fn test_encode_spec_examples() {
+        let examples: [(Vec<u8>, &[u8]); 4] = [
+            (vec![0; 256], &[0x00, 0x00, 0x00]),
+            (vec![5; 51], &[0x00, 0x00, 0x05]),
+            (vec![0, 0, 0, 0, 0xFF, 0, 0, 0xFE], &[
+                0x80, 0x02, 0x00, 0x04, 0x07, 0xFF, 0xFE,
+            ]),
+            (vec![6, 7, 8], &[0x02, 0x00, 0x06, 0x18]),
+        ];
+        for (values, encoded) in examples {
+            assert_eq!(encode_all(&values), encoded);
+        }
+    }
+
+    #[test]
+    fn test_encode_ties_take_larger_width() {
+        // The spec's example 5 encodes these with b1 = 2 and one exception.
+        // b1 = 5 has the same size, and Java takes the larger width.
+        assert_eq!(encode_all(&[6, 34, 8, 7]), [
+            0x05, 0x00, 0x06, 0x07, 0x04, 0x10
+        ]);
+    }
+
+    #[test]
+    fn test_encode_java_fixtures() {
+        for (values, encoded) in fixtures::pfor() {
+            assert_eq!(encode_all(&values), encoded, "values: {values:?}");
+        }
+    }
+
+    #[test]
+    fn test_encode_every_primary_width() {
+        for width in 0..=8u8 {
+            let values: Vec<u8> = (0..300u16).map(|i| (i % (1 << width)) as u8).collect();
+            let encoded = encode_all(&values);
+            assert_eq!(encoded[0], width, "width {width}");
+            assert_eq!(
+                decode_all(&encoded, values.len()).unwrap(),
+                (values, encoded.len())
+            );
+        }
+    }
+
+    #[test]
+    fn test_encode_round_trip() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..500 {
+            let len: usize = rng.random_range(0..1000);
+            let max = rng.random_range(0..=u8::MAX);
+            let outlier_every = rng.random_range(1..50);
+            let values: Vec<u8> = (0..len)
+                .map(|i| {
+                    if i % outlier_every == 0 {
+                        rng.random_range(0..=u8::MAX)
+                    } else {
+                        rng.random_range(0..=max)
+                    }
+                })
+                .collect();
+            let encoded = encode_all(&values);
+            assert!(encoded.len() <= 3 * len.div_ceil(CHUNK_SIZE) + len);
+            assert_eq!(decode_all(&encoded, len).unwrap(), (values, encoded.len()));
+        }
     }
 }

@@ -22,6 +22,7 @@
 
 mod pfor;
 pub(crate) mod reader;
+pub(crate) mod writer;
 
 const VERSION: u8 = 1;
 const HEADER_SIZE: usize = 6;

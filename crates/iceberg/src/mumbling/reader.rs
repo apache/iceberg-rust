@@ -184,6 +184,11 @@ impl<'a> MumblingBitmap<'a> {
         })
     }
 
+    /// Returns each container's index and bytes.
+    pub(super) fn containers(&self) -> impl Iterator<Item = (usize, &'a [u8])> + '_ {
+        (0..self.container_count()).map(|index| (index, self.container(index)))
+    }
+
     fn container_count(&self) -> usize {
         self.offsets.len() - 1
     }
@@ -194,7 +199,7 @@ impl<'a> MumblingBitmap<'a> {
 }
 
 /// Bit 0 of a dense container is the most significant bit of its first byte.
-fn dense_contains(container: &[u8], pos_in_container: u8) -> bool {
+pub(super) fn dense_contains(container: &[u8], pos_in_container: u8) -> bool {
     container[usize::from(pos_in_container / 8)] & (0x80 >> (pos_in_container % 8)) != 0
 }
 
