@@ -34,13 +34,12 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet_variant_compute::{VariantArray, unshred_variant};
 
 use crate::arrow::schema::{
-    get_field_id_from_metadata, is_variant_field, try_get_field_id_from_metadata,
-    validate_variant_storage,
+    field_to_arrow_field, get_field_id_from_metadata, is_variant_field,
+    try_get_field_id_from_metadata, validate_variant_storage,
 };
 use crate::arrow::value::{create_primitive_array_repeated, create_primitive_array_single_element};
 use crate::arrow::{
-    datum_to_arrow_type_with_ree, primitive_type_to_arrow_type_with_ree, schema_to_arrow_schema,
-    type_to_arrow_type,
+    datum_to_arrow_type_with_ree, primitive_type_to_arrow_type_with_ree, type_to_arrow_type,
 };
 use crate::error::invalid_data;
 use crate::metadata_columns::{
@@ -944,11 +943,7 @@ impl RecordBatchTransformer {
         constant_fields: &HashMap<i32, ColumnConstant>,
         virtual_fields: &HashSet<i32>,
     ) -> Result<BatchTransform> {
-        let mapped_unprojected_arrow_schema = Arc::new(schema_to_arrow_schema(snapshot_schema)?);
-        let field_id_to_mapped_schema_map =
-            Self::build_field_id_to_arrow_schema_map(&mapped_unprojected_arrow_schema)?;
-
-        // Create a new arrow schema by selecting fields from mapped_unprojected,
+        // Create a new arrow schema by selecting only the projected fields,
         // in the order of the field ids in projected_iceberg_field_ids
         let fields: Result<Vec<_>> = projected_iceberg_field_ids
             .iter()
@@ -1032,12 +1027,12 @@ impl RecordBatchTransformer {
                 }
 
                 // Regular fields and identity-partitioned constant fields both exist in the
-                // table schema, so use the mapped Arrow field as-is.
-                Ok(field_id_to_mapped_schema_map
-                    .get(field_id)
-                    .ok_or(Error::new(ErrorKind::Unexpected, "field not found"))?
-                    .0
-                    .clone())
+                // table schema.
+                let iceberg_field = snapshot_schema
+                    .as_struct()
+                    .field_by_id(*field_id)
+                    .ok_or_else(|| Error::new(ErrorKind::Unexpected, "field not found"))?;
+                Ok(Arc::new(field_to_arrow_field(iceberg_field)?))
             })
             .collect();
 
@@ -1054,9 +1049,9 @@ impl RecordBatchTransformer {
             SchemaComparison::Different => Ok(BatchTransform::Modify {
                 operations: Self::generate_transform_operations(
                     source_schema,
+                    &target_schema,
                     snapshot_schema,
                     projected_iceberg_field_ids,
-                    field_id_to_mapped_schema_map,
                     constant_fields,
                     virtual_fields,
                 )?,
@@ -1151,9 +1146,9 @@ impl RecordBatchTransformer {
 
     fn generate_transform_operations(
         source_schema: &ArrowSchemaRef,
+        target_schema: &ArrowSchemaRef,
         snapshot_schema: &IcebergSchema,
         projected_iceberg_field_ids: &[i32],
-        field_id_to_mapped_schema_map: HashMap<i32, (FieldRef, usize)>,
         constant_fields: &HashMap<i32, ColumnConstant>,
         virtual_fields: &HashSet<i32>,
     ) -> Result<Vec<ColumnSource>> {
@@ -1162,7 +1157,8 @@ impl RecordBatchTransformer {
 
         projected_iceberg_field_ids
             .iter()
-            .map(|field_id| {
+            .zip(target_schema.fields())
+            .map(|(field_id, target_field)| {
                 match constant_fields.get(field_id) {
                     Some(ColumnConstant::Struct(pc))
                         if *field_id == RESERVED_FIELD_ID_PARTITION =>
@@ -1185,7 +1181,7 @@ impl RecordBatchTransformer {
                             ),
                         ));
                     }
-                    Some(ColumnConstant::Scalar(datum)) => {
+                    Some(ColumnConstant::Scalar(_)) => {
                         // Metadata/virtual fields (like _file, _spec_id) never exist in the
                         // data file, so they always use their pre-computed constant value.
                         //
@@ -1199,23 +1195,9 @@ impl RecordBatchTransformer {
                             field_id_to_source_schema_map.contains_key(field_id);
 
                         if is_metadata || !present_in_file {
-                            let arrow_type = if is_metadata {
-                                datum_to_arrow_type_with_ree(datum)
-                            } else {
-                                field_id_to_mapped_schema_map
-                                    .get(field_id)
-                                    .ok_or(Error::new(
-                                        ErrorKind::Unexpected,
-                                        "could not find field in schema",
-                                    ))?
-                                    .0
-                                    .data_type()
-                                    .clone()
-                            };
-
                             return Ok(ColumnSource::ConstantLookup {
                                 field_id: *field_id,
-                                target_type: arrow_type,
+                                target_type: target_field.data_type().clone(),
                             });
                         }
                         // Identity partition field present in the file -- fall through
@@ -1260,13 +1242,6 @@ impl RecordBatchTransformer {
                     return Ok(ColumnSource::PassThrough { source_index: *source_index });
                 }
 
-                let (target_field, _) =
-                    field_id_to_mapped_schema_map
-                        .get(field_id)
-                        .ok_or(Error::new(
-                            ErrorKind::Unexpected,
-                            format!("could not find field {field_id} in schema"),
-                        ))?;
                 let target_type = target_field.data_type();
 
                 let iceberg_field = snapshot_schema.field_by_id(*field_id).ok_or(Error::new(
@@ -1615,12 +1590,15 @@ mod test {
     use arrow_cast::cast;
     use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 
-    use super::{field_with_id, schema_to_arrow_schema};
+    use super::field_with_id;
     use crate::ErrorKind;
     use crate::arrow::record_batch_transformer::{
         PromotePlan, RecordBatchTransformer, RecordBatchTransformerBuilder,
     };
-    use crate::arrow::{DEFAULT_MAP_FIELD_NAME, VariantExtensionType, build_partition_constant};
+    use crate::arrow::{
+        DEFAULT_MAP_FIELD_NAME, VariantExtensionType, build_partition_constant,
+        schema_to_arrow_schema,
+    };
     use crate::spec::{
         ListType, Literal, MapType, NestedField, PrimitiveType, Schema, Struct, StructType, Type,
     };
@@ -4269,5 +4247,34 @@ mod test {
             .unwrap();
         assert!(month_col.is_null(0));
         assert!(month_col.is_null(1));
+    }
+
+    #[test]
+    fn rejects_unknown_and_nested_projected_field_id() {
+        let snapshot_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(2, "nested", Type::Primitive(PrimitiveType::Int))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let empty_batch = RecordBatch::new_empty(Arc::new(ArrowSchema::empty()));
+
+        for bad_id in [999, 2] {
+            let mut tx =
+                RecordBatchTransformerBuilder::new(snapshot_schema.clone(), &[bad_id]).build();
+            let err = tx.process_record_batch(empty_batch.clone()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Unexpected);
+        }
     }
 }

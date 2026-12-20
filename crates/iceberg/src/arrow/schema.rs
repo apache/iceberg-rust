@@ -1001,6 +1001,16 @@ pub fn schema_to_arrow_schema(schema: &Schema) -> Result<ArrowSchema> {
     }
 }
 
+/// Convert an iceberg field to an arrow field.
+pub(crate) fn field_to_arrow_field(field: &NestedFieldRef) -> Result<Field> {
+    let mut converter = ToArrowSchemaConverter;
+    let value = crate::spec::visit_type(&field.field_type, &mut converter)?;
+    match converter.field(field, value)? {
+        ArrowSchemaOrFieldOrType::Field(field) => Ok(field),
+        _ => unreachable!(),
+    }
+}
+
 /// Convert iceberg type to an arrow type.
 pub fn type_to_arrow_type(ty: &Type) -> Result<DataType> {
     let mut converter = ToArrowSchemaConverter;
