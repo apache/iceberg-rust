@@ -1553,6 +1553,7 @@ pub fn iceberg::scan::TableScanBuilder<'a>::select(self, column_names: impl core
 pub fn iceberg::scan::TableScanBuilder<'a>::select_all(self) -> Self
 pub fn iceberg::scan::TableScanBuilder<'a>::select_empty(self) -> Self
 pub fn iceberg::scan::TableScanBuilder<'a>::snapshot_id(self, snapshot_id: i64) -> Self
+pub fn iceberg::scan::TableScanBuilder<'a>::use_ref(self, ref_name: impl core::convert::Into<alloc::string::String>) -> Self
 pub fn iceberg::scan::TableScanBuilder<'a>::with_case_sensitive(self, case_sensitive: bool) -> Self
 pub fn iceberg::scan::TableScanBuilder<'a>::with_column_stats(self, column_names: impl core::iter::traits::collect::IntoIterator<Item = impl alloc::string::ToString>) -> Self
 pub fn iceberg::scan::TableScanBuilder<'a>::with_concurrency_limit(self, limit: usize) -> Self
@@ -2568,6 +2569,15 @@ impl serde_core::ser::Serialize for iceberg::spec::MetadataLog
 pub fn iceberg::spec::MetadataLog::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for iceberg::spec::MetadataLog
 pub fn iceberg::spec::MetadataLog::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct iceberg::spec::MetricsModeConfig
+impl core::cmp::Eq for iceberg::spec::MetricsModeConfig
+impl core::cmp::PartialEq for iceberg::spec::MetricsModeConfig
+pub fn iceberg::spec::MetricsModeConfig::eq(&self, other: &iceberg::spec::MetricsModeConfig) -> bool
+impl core::default::Default for iceberg::spec::MetricsModeConfig
+pub fn iceberg::spec::MetricsModeConfig::default() -> Self
+impl core::fmt::Debug for iceberg::spec::MetricsModeConfig
+pub fn iceberg::spec::MetricsModeConfig::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for iceberg::spec::MetricsModeConfig
 pub struct iceberg::spec::NameMapping
 impl iceberg::spec::NameMapping
 pub fn iceberg::spec::NameMapping::fields(&self) -> &[iceberg::spec::MappedField]
@@ -3035,6 +3045,7 @@ pub fn iceberg::spec::TableMetadata::partition_statistics_for_snapshot(&self, sn
 pub fn iceberg::spec::TableMetadata::partition_statistics_iter(&self) -> impl core::iter::traits::exact_size::ExactSizeIterator<Item = &iceberg::spec::PartitionStatisticsFile>
 pub fn iceberg::spec::TableMetadata::properties(&self) -> &std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>
 pub async fn iceberg::spec::TableMetadata::read_from(file_io: &iceberg::io::FileIO, metadata_location: impl core::convert::AsRef<str>) -> iceberg::Result<iceberg::spec::TableMetadata>
+pub fn iceberg::spec::TableMetadata::refs(&self) -> &std::collections::hash::map::HashMap<alloc::string::String, iceberg::spec::SnapshotReference>
 pub fn iceberg::spec::TableMetadata::schema_by_id(&self, schema_id: iceberg::spec::SchemaId) -> core::option::Option<&iceberg::spec::SchemaRef>
 pub fn iceberg::spec::TableMetadata::schemas_iter(&self) -> impl core::iter::traits::exact_size::ExactSizeIterator<Item = &iceberg::spec::SchemaRef>
 pub fn iceberg::spec::TableMetadata::snapshot_by_id(&self, snapshot_id: i64) -> core::option::Option<&iceberg::spec::SnapshotRef>
@@ -3204,6 +3215,7 @@ pub fn iceberg::spec::TableProperties<'properties>::max_ref_age_ms(&self) -> ice
 pub fn iceberg::spec::TableProperties<'properties>::max_snapshot_age_ms(&self) -> iceberg::Result<i64>
 pub fn iceberg::spec::TableProperties<'properties>::metadata_compression_codec(&self) -> iceberg::Result<iceberg::compression::CompressionCodec>
 pub fn iceberg::spec::TableProperties<'properties>::metadata_delete_after_commit_enabled(&self) -> iceberg::Result<bool>
+pub fn iceberg::spec::TableProperties<'properties>::metrics_modes(&self) -> iceberg::Result<iceberg::spec::MetricsModeConfig>
 pub fn iceberg::spec::TableProperties<'properties>::min_snapshots_to_keep(&self) -> iceberg::Result<usize>
 pub fn iceberg::spec::TableProperties<'properties>::new(properties: &'properties std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>) -> Self
 pub fn iceberg::spec::TableProperties<'properties>::parquet_compression_codec(&self) -> iceberg::Result<iceberg::compression::CompressionCodec>
@@ -3863,8 +3875,20 @@ impl<B, L, F> iceberg::writer::IcebergWriterBuilder for iceberg::writer::base_wr
 pub type iceberg::writer::base_writer::position_delete_writer::PositionDeleteFileWriterBuilder<B, L, F>::R = iceberg::writer::base_writer::position_delete_writer::PositionDeleteFileWriter<B, L, F>
 pub fn iceberg::writer::base_writer::position_delete_writer::PositionDeleteFileWriterBuilder<B, L, F>::build<'life0, 'async_trait>(&'life0 self, partition_key: core::option::Option<iceberg::spec::PartitionKey>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<Self::R>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub macro iceberg::ensure_data_valid!
+#[non_exhaustive] pub enum iceberg::CommitErrorKind
+pub iceberg::CommitErrorKind::Conflict
+pub iceberg::CommitErrorKind::StateUnknown
+impl core::clone::Clone for iceberg::CommitErrorKind
+pub fn iceberg::CommitErrorKind::clone(&self) -> iceberg::CommitErrorKind
+impl core::cmp::Eq for iceberg::CommitErrorKind
+impl core::cmp::PartialEq for iceberg::CommitErrorKind
+pub fn iceberg::CommitErrorKind::eq(&self, other: &iceberg::CommitErrorKind) -> bool
+impl core::fmt::Debug for iceberg::CommitErrorKind
+pub fn iceberg::CommitErrorKind::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for iceberg::CommitErrorKind
+impl core::marker::StructuralPartialEq for iceberg::CommitErrorKind
 #[non_exhaustive] pub enum iceberg::ErrorKind
-pub iceberg::ErrorKind::CatalogCommitConflicts
+pub iceberg::ErrorKind::Commit(iceberg::CommitErrorKind)
 pub iceberg::ErrorKind::DataInvalid
 pub iceberg::ErrorKind::FeatureUnsupported
 pub iceberg::ErrorKind::NamespaceAlreadyExists

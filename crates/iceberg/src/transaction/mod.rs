@@ -307,7 +307,10 @@ mod tests {
     use crate::table::{StaticTable, Table};
     use crate::test_utils::{make_encrypted_table, test_runtime};
     use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
-    use crate::{Catalog, Error, ErrorKind, Labels, TableCreation, TableIdent, TableRequirement};
+    use crate::{
+        Catalog, CommitErrorKind, Error, ErrorKind, Labels, TableCreation, TableIdent,
+        TableRequirement,
+    };
 
     pub fn make_v1_table() -> Table {
         let file = File::open(format!(
@@ -518,10 +521,11 @@ mod tests {
                     attempts.fetch_add(1, Ordering::SeqCst);
                     if attempts.load(Ordering::SeqCst) <= success_after_attempts {
                         Box::pin(async move {
-                            Err(
-                                Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict")
-                                    .with_retryable(true),
+                            Err(Error::new(
+                                ErrorKind::Commit(CommitErrorKind::Conflict),
+                                "Commit conflict",
                             )
+                            .with_retryable(true))
                         })
                     } else {
                         Box::pin(async move { UpdateTableResult::from_table(&make_v2_table()) })
@@ -529,10 +533,11 @@ mod tests {
                 } else {
                     // Always fail with retryable error
                     Box::pin(async move {
-                        Err(
-                            Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict")
-                                .with_retryable(true),
+                        Err(Error::new(
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
+                            "Commit conflict",
                         )
+                        .with_retryable(true))
                     })
                 }
             });
@@ -619,7 +624,7 @@ mod tests {
         // Verify the result
         assert!(result.is_err(), "Transaction should fail after max retries");
         if let Err(err) = result {
-            assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+            assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
             assert_eq!(err.message(), "Commit conflict");
             assert!(err.retryable(), "Error should be retryable");
         }
