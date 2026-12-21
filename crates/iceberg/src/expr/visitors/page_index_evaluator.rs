@@ -30,7 +30,7 @@ use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::{BoundPredicate, BoundReference};
-use crate::spec::decimal_utils::i128_from_be_bytes;
+use crate::spec::decimal_utils::decimal_from_fixed_length_bytes;
 use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType, Schema};
 use crate::{Error, ErrorKind, Result};
 
@@ -171,8 +171,7 @@ impl<'a> PageIndexEvaluator<'a> {
             .columns()
             .get(parquet_column_index)
             .map(|column| column.column_descr().type_length())
-            .filter(|&len| len > 0)
-            .map(|len| len as usize);
+            .filter(|&len| len > 0);
 
         // `UINT_32` (and narrower unsigned) columns store their page bounds as
         // INT32 bits ordered as unsigned values.
@@ -258,7 +257,7 @@ impl<'a> PageIndexEvaluator<'a> {
         field_id: i32,
         predicate: F,
         field_type: &PrimitiveType,
-        type_length: Option<usize>,
+        type_length: Option<i32>,
         unsigned: bool,
         column_index: &ColumnIndexMetaData,
         row_counts: &[usize],
@@ -438,16 +437,10 @@ impl<'a> PageIndexEvaluator<'a> {
                     .enumerate()
                     .zip(row_counts.iter())
                 {
-                    // An undecodable bound (only a non-conforming writer
-                    // produces one, see fixed_len_byte_array_decimal_bound_to_datum)
-                    // means this column's page index can't be trusted, so skip
-                    // pruning for the whole column rather than abort the scan.
                     let decode = |val: &[u8]| {
-                        Self::fixed_len_byte_array_decimal_bound_to_datum(
-                            field_type,
-                            val,
-                            type_length,
-                        )
+                        decimal_from_fixed_length_bytes(val, type_length).map(|value| {
+                            Datum::new(field_type.clone(), PrimitiveLiteral::Int128(value))
+                        })
                     };
                     let (min, max) = match (
                         min.map(decode).transpose(),
@@ -589,42 +582,6 @@ impl<'a> PageIndexEvaluator<'a> {
                 format!("Unsupported primitive type for BYTE_ARRAY page bound: {field_type}"),
             )),
         }
-    }
-
-    /// Converts a `FIXED_LEN_BYTE_ARRAY` decimal page bound into a [`Datum`].
-    /// Parquet stores Iceberg decimals with precision > 18 as big-endian
-    /// two's-complement `FIXED_LEN_BYTE_ARRAY` of width `type_length`.
-    ///
-    /// Returns an error for a bound whose width differs from `type_length`.
-    /// Conforming writers never truncate a decimal column index (a truncated
-    /// two's-complement prefix would not preserve numeric order), so a short
-    /// bound comes from a non-conforming writer and would decode to the wrong
-    /// value. Reject it rather than prune on a bad bound.
-    fn fixed_len_byte_array_decimal_bound_to_datum(
-        field_type: &PrimitiveType,
-        bytes: &[u8],
-        type_length: usize,
-    ) -> Result<Datum> {
-        if bytes.len() != type_length {
-            return Err(Error::new(
-                ErrorKind::DataInvalid,
-                format!(
-                    "Truncated FIXED_LEN_BYTE_ARRAY decimal page bound: {} bytes (expected {type_length})",
-                    bytes.len()
-                ),
-            ));
-        }
-
-        let value = i128_from_be_bytes(bytes).ok_or_else(|| {
-            Error::new(
-                ErrorKind::DataInvalid,
-                format!("Can't convert bytes to i128: {bytes:?}"),
-            )
-        })?;
-        Ok(Datum::new(
-            field_type.clone(),
-            PrimitiveLiteral::Int128(value),
-        ))
     }
 
     fn visit_inequality(
@@ -1032,9 +989,10 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        ArrayRef, Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array,
-        LargeBinaryArray, RecordBatch, StringArray, UInt32Array,
+        ArrayRef, Decimal128Array, Decimal256Array, FixedSizeBinaryArray, Float32Array,
+        Float64Array, Int32Array, LargeBinaryArray, RecordBatch, StringArray, UInt32Array,
     };
+    use arrow_buffer::i256;
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::{
@@ -2318,6 +2276,45 @@ mod tests {
         assert_eq!(result, vec![
             RowSelector::skip(2048),
             RowSelector::select(1024)
+        ]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn eval_prunes_pages_with_sign_extended_decimal_bounds() -> Result<()> {
+        let (metadata, _temp_file) =
+            create_parquet_file_from_values(&[-400, -200, 300, 500], |values| {
+                Arc::new(
+                    Decimal256Array::from_iter_values(values.into_iter().map(i256::from_i128))
+                        .with_precision_and_scale(39, 2)
+                        .unwrap(),
+                )
+            })?;
+        let (page_index, row_group_metadata) = get_test_metadata(&metadata);
+        assert_eq!(
+            row_group_metadata.column(0).column_descr().type_length(),
+            17
+        );
+        let (iceberg_schema, field_id_map) = build_decimal_schema_and_field_map(38, 2)?;
+
+        let filter = Reference::new("col_decimal")
+            .greater_than(decimal_datum(-300, 2, 38)?)
+            .and(Reference::new("col_decimal").less_than(decimal_datum(400, 2, 38)?))
+            .bind(iceberg_schema.clone(), false)?;
+
+        let result = PageIndexEvaluator::eval(
+            &filter,
+            &page_index,
+            row_group_metadata,
+            &field_id_map,
+            iceberg_schema.as_ref(),
+        )?;
+
+        assert_eq!(result, vec![
+            RowSelector::skip(1024),
+            RowSelector::select(2048),
+            RowSelector::skip(1024),
         ]);
 
         Ok(())

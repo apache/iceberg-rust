@@ -203,6 +203,29 @@ pub fn i128_to_be_bytes_min(value: i128) -> Vec<u8> {
     bytes[start..].to_vec()
 }
 
+/// Check that a Parquet decimal bound matches the column's declared fixed width.
+pub(crate) fn has_fixed_decimal_width(bytes: &[u8], type_length: i32) -> bool {
+    !bytes.is_empty() && i32::try_from(bytes.len()).ok() == Some(type_length)
+}
+
+/// Decode a Parquet fixed-length decimal bound that fits in an `i128`.
+pub(crate) fn decimal_from_fixed_length_bytes(bytes: &[u8], type_length: i32) -> Result<i128> {
+    if !has_fixed_decimal_width(bytes, type_length) {
+        return Err(invalid_data!(
+            "Invalid FIXED_LEN_BYTE_ARRAY decimal bound width: {} bytes (declared {type_length})",
+            bytes.len()
+        ));
+    }
+
+    let (prefix, suffix) = bytes.split_at(bytes.len().saturating_sub(size_of::<i128>()));
+    i128_from_be_bytes(suffix)
+        .filter(|&value| {
+            let sign_byte = if value < 0 { 0xff } else { 0 };
+            prefix.iter().all(|&byte| byte == sign_byte)
+        })
+        .ok_or_else(|| invalid_data!("Can't convert bytes to i128: {bytes:?}"))
+}
+
 /// Encode an i128 as exactly `len` big-endian two's complement bytes, matching a
 /// Parquet `FIXED_LEN_BYTE_ARRAY` column of that declared `type_length`.
 ///
@@ -388,6 +411,24 @@ mod tests {
                 Some(val),
                 "Round trip failed for {val}"
             );
+        }
+    }
+
+    #[test]
+    fn test_decimal_from_fixed_length_bytes_accepts_sign_extension() {
+        for value in [i128::MIN, -4200, 0, 4300, i128::MAX] {
+            let sign_byte = if value < 0 { 0xff } else { 0 };
+            let mut bytes = [sign_byte; 18];
+            bytes[2..].copy_from_slice(&value.to_be_bytes());
+            assert_eq!(decimal_from_fixed_length_bytes(&bytes, 18).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn test_decimal_from_fixed_length_bytes_rejects_invalid_width() {
+        for (bytes, type_length) in [(&[1][..], 2), (&[0, 1][..], 1), (&[][..], 0)] {
+            let err = decimal_from_fixed_length_bytes(bytes, type_length).unwrap_err();
+            assert_eq!(err.kind(), crate::ErrorKind::DataInvalid);
         }
     }
 

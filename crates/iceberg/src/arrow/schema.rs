@@ -39,7 +39,9 @@ use parquet_geospatial::{WkbEdges, WkbMetadata, WkbType, WkbTypeHint};
 use uuid::Uuid;
 
 use crate::error::{Result, invalid_data};
-use crate::spec::decimal_utils::i128_from_be_bytes;
+use crate::spec::decimal_utils::{
+    decimal_from_fixed_length_bytes, has_fixed_decimal_width, i128_from_be_bytes,
+};
 use crate::spec::geospatial::EdgeInterpolationAlgorithm;
 use crate::spec::{
     Datum, FIRST_FIELD_ID, GeographyType, GeometryType, LIST_FIELD_NAME, ListType,
@@ -1118,23 +1120,32 @@ fn has_unreliable_deprecated_bounds(primitive_type: &PrimitiveType, stats: &Stat
     )
 }
 
-fn fixed_decimal_bound_to_datum(primitive_type: &PrimitiveType, bytes: &[u8]) -> Result<Datum> {
-    let (prefix, suffix) = bytes.split_at(bytes.len().saturating_sub(size_of::<i128>()));
-    let value = i128_from_be_bytes(suffix)
-        .filter(|&value| {
-            let sign_byte = if value < 0 { 0xff } else { 0 };
-            !suffix.is_empty() && prefix.iter().all(|&byte| byte == sign_byte)
-        })
-        .ok_or_else(|| invalid_data!("Can't convert bytes to i128: {bytes:?}"))?;
-    Ok(Datum::new(
+fn fixed_decimal_bound_to_datum(
+    primitive_type: &PrimitiveType,
+    bytes: Option<&[u8]>,
+    other_bound: Option<&[u8]>,
+    type_length: i32,
+) -> Result<Option<Datum>> {
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    // A truncated two's-complement prefix invalidates the column's bounds.
+    if !has_fixed_decimal_width(bytes, type_length)
+        || other_bound.is_some_and(|bound| !has_fixed_decimal_width(bound, type_length))
+    {
+        return Ok(None);
+    }
+    let value = decimal_from_fixed_length_bytes(bytes, type_length)?;
+    Ok(Some(Datum::new(
         primitive_type.clone(),
         PrimitiveLiteral::Int128(value),
-    ))
+    )))
 }
 
 pub(crate) fn get_parquet_stat_min_as_datum(
     primitive_type: &PrimitiveType,
     stats: &Statistics,
+    type_length: i32,
 ) -> Result<Option<Datum>> {
     if has_unreliable_deprecated_bounds(primitive_type, stats) {
         return Ok(None);
@@ -1205,10 +1216,14 @@ pub(crate) fn get_parquet_stat_min_as_datum(
                 ),
             ))
         }
-        (PrimitiveType::Decimal { .. }, Statistics::FixedLenByteArray(stats)) => stats
-            .min_bytes_opt()
-            .map(|bytes| fixed_decimal_bound_to_datum(primitive_type, bytes))
-            .transpose()?,
+        (PrimitiveType::Decimal { .. }, Statistics::FixedLenByteArray(stats)) => {
+            fixed_decimal_bound_to_datum(
+                primitive_type,
+                stats.min_bytes_opt(),
+                stats.max_bytes_opt(),
+                type_length,
+            )?
+        }
         (
             PrimitiveType::Decimal {
                 precision: _,
@@ -1274,6 +1289,7 @@ pub(crate) fn get_parquet_stat_min_as_datum(
 pub(crate) fn get_parquet_stat_max_as_datum(
     primitive_type: &PrimitiveType,
     stats: &Statistics,
+    type_length: i32,
 ) -> Result<Option<Datum>> {
     if has_unreliable_deprecated_bounds(primitive_type, stats) {
         return Ok(None);
@@ -1344,10 +1360,14 @@ pub(crate) fn get_parquet_stat_max_as_datum(
                 ),
             ))
         }
-        (PrimitiveType::Decimal { .. }, Statistics::FixedLenByteArray(stats)) => stats
-            .max_bytes_opt()
-            .map(|bytes| fixed_decimal_bound_to_datum(primitive_type, bytes))
-            .transpose()?,
+        (PrimitiveType::Decimal { .. }, Statistics::FixedLenByteArray(stats)) => {
+            fixed_decimal_bound_to_datum(
+                primitive_type,
+                stats.max_bytes_opt(),
+                stats.min_bytes_opt(),
+                type_length,
+            )?
+        }
         (
             PrimitiveType::Decimal {
                 precision: _,
@@ -2912,11 +2932,11 @@ mod tests {
             PrimitiveType::Geography(GeographyType::default()),
         ] {
             assert_eq!(
-                get_parquet_stat_min_as_datum(&primitive_type, &stats).unwrap(),
+                get_parquet_stat_min_as_datum(&primitive_type, &stats, -1).unwrap(),
                 None
             );
             assert_eq!(
-                get_parquet_stat_max_as_datum(&primitive_type, &stats).unwrap(),
+                get_parquet_stat_max_as_datum(&primitive_type, &stats, -1).unwrap(),
                 None
             );
         }
@@ -2938,8 +2958,8 @@ mod tests {
         };
         let string_bounds = |stats: &Statistics| {
             (
-                get_parquet_stat_min_as_datum(&PrimitiveType::String, stats).unwrap(),
-                get_parquet_stat_max_as_datum(&PrimitiveType::String, stats).unwrap(),
+                get_parquet_stat_min_as_datum(&PrimitiveType::String, stats, -1).unwrap(),
+                get_parquet_stat_max_as_datum(&PrimitiveType::String, stats, -1).unwrap(),
             )
         };
 
@@ -3400,14 +3420,17 @@ mod tests {
         )
     }
 
-    fn decimal_bounds(stats: &Statistics) -> Result<(Option<Datum>, Option<Datum>)> {
+    fn decimal_bounds(
+        stats: &Statistics,
+        type_length: i32,
+    ) -> Result<(Option<Datum>, Option<Datum>)> {
         let ty = PrimitiveType::Decimal {
             precision: 38,
             scale: 2,
         };
         Ok((
-            get_parquet_stat_min_as_datum(&ty, stats)?,
-            get_parquet_stat_max_as_datum(&ty, stats)?,
+            get_parquet_stat_min_as_datum(&ty, stats, type_length)?,
+            get_parquet_stat_max_as_datum(&ty, stats, type_length)?,
         ))
     }
 
@@ -3425,13 +3448,13 @@ mod tests {
     fn test_byte_array_decimal_stats_short_bounds() {
         // Minimal-length big-endian two's-complement: -1234 and 1234.
         let stats = decimal_byte_array_stats(vec![0xFB, 0x2E], vec![0x04, 0xD2]);
-        let (min, max) = decimal_bounds(&stats).unwrap();
+        let (min, max) = decimal_bounds(&stats, -1).unwrap();
         assert_eq!(min, Some(decimal_datum(-1234)));
         assert_eq!(max, Some(decimal_datum(1234)));
 
         // Single-byte bounds: sign bit set must sign-extend, not zero-extend.
         let stats = decimal_byte_array_stats(vec![0x80], vec![0x7F]);
-        let (min, max) = decimal_bounds(&stats).unwrap();
+        let (min, max) = decimal_bounds(&stats, -1).unwrap();
         assert_eq!(min, Some(decimal_datum(-128)));
         assert_eq!(max, Some(decimal_datum(127)));
     }
@@ -3442,7 +3465,7 @@ mod tests {
             i128::MIN.to_be_bytes().to_vec(),
             i128::MAX.to_be_bytes().to_vec(),
         );
-        let (min, max) = decimal_bounds(&stats).unwrap();
+        let (min, max) = decimal_bounds(&stats, -1).unwrap();
         assert_eq!(min, Some(decimal_datum(i128::MIN)));
         assert_eq!(max, Some(decimal_datum(i128::MAX)));
     }
@@ -3450,22 +3473,22 @@ mod tests {
     #[test]
     fn test_byte_array_decimal_stats_empty_bound_errors() {
         let stats = decimal_byte_array_stats(vec![], vec![0x01]);
-        let err = decimal_bounds(&stats).unwrap_err();
+        let err = decimal_bounds(&stats, -1).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
 
         let stats = decimal_byte_array_stats(vec![0x01], vec![]);
-        let err = decimal_bounds(&stats).unwrap_err();
+        let err = decimal_bounds(&stats, -1).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
     #[test]
     fn test_byte_array_decimal_stats_oversized_bound_errors() {
         let stats = decimal_byte_array_stats(vec![0; 17], vec![0x01]);
-        let err = decimal_bounds(&stats).unwrap_err();
+        let err = decimal_bounds(&stats, -1).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
 
         let stats = decimal_byte_array_stats(vec![0x01], vec![0; 17]);
-        let err = decimal_bounds(&stats).unwrap_err();
+        let err = decimal_bounds(&stats, -1).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
@@ -3483,7 +3506,7 @@ mod tests {
         ] {
             let stats = Statistics::fixed_len_byte_array(min, max, None, Some(0), false);
             assert_eq!(
-                decimal_bounds(&stats).unwrap_err().kind(),
+                decimal_bounds(&stats, 17).unwrap_err().kind(),
                 ErrorKind::DataInvalid
             );
         }

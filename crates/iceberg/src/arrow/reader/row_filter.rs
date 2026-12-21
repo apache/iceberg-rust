@@ -750,17 +750,32 @@ mod tests {
         let predicate = Reference::new("v")
             .greater_than(datum(-5000))
             .and(Reference::new("v").less_than(datum(0)));
-        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
-        let (batches, _) = read_once(
-            reader,
-            path.to_str().unwrap(),
-            value_schema(Type::decimal(38, 2).unwrap()),
-            vec![1],
-            predicate,
-            None,
-            vec![],
-        )
-        .await;
+        let schema = value_schema(Type::decimal(38, 2).unwrap());
+        let read = |row_group_filtering_enabled| {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_row_group_filtering_enabled(row_group_filtering_enabled)
+                        .build(),
+                )
+                .with_parquet_options(
+                    ParquetReadOptions::builder()
+                        .with_metadata_size_hint(8)
+                        .build(),
+                )
+                .build();
+            read_once(
+                reader,
+                path.to_str().unwrap(),
+                schema.clone(),
+                vec![1],
+                predicate.clone(),
+                None,
+                vec![],
+            )
+        };
+        let (pruned, bytes_pruned) = read(true).await;
+        let (unpruned, bytes_unpruned) = read(false).await;
         let output_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
             "v",
             DataType::Decimal128(38, 2),
@@ -772,7 +787,12 @@ mod tests {
                 .unwrap(),
         )])
         .unwrap();
-        assert_eq!(collapse(&batches), Some(expected));
+        assert_eq!(collapse(&pruned), Some(expected.clone()));
+        assert_eq!(collapse(&unpruned), Some(expected));
+        assert!(
+            bytes_pruned < bytes_unpruned,
+            "{bytes_pruned} vs {bytes_unpruned}"
+        );
     }
 
     #[tokio::test]
