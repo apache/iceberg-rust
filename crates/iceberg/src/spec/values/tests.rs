@@ -2653,6 +2653,58 @@ fn test_datum_to_human_string_float_matches_java() {
     assert_eq!(float(f32::from_bits(0x4a00_0001)), "2097152.2");
 }
 
+/// Expected values are the output of Java's `DateTimeUtil` ISO formatters and
+/// `BinaryUtil.toHumanString`, which partition paths use.
+#[test]
+fn test_datum_to_human_string_temporal_and_binary_matches_java() {
+    // 2017-11-16T22:31:08.123456 UTC, in micros and nanos.
+    let micros = 1_510_871_468_123_456;
+    let nanos = 1_510_871_468_123_456_789;
+
+    assert_eq!(
+        Datum::timestamp_micros(micros).to_human_string(),
+        "2017-11-16T22:31:08.123456"
+    );
+    assert_eq!(
+        Datum::timestamptz_micros(micros).to_human_string(),
+        "2017-11-16T22:31:08.123456+00:00"
+    );
+    assert_eq!(
+        Datum::timestamp_nanos(nanos).to_human_string(),
+        "2017-11-16T22:31:08.123456789"
+    );
+    assert_eq!(
+        Datum::timestamptz_nanos(nanos).to_human_string(),
+        "2017-11-16T22:31:08.123456789+00:00"
+    );
+
+    // Trailing zeros are dropped, and a zero fraction has no decimal point.
+    assert_eq!(
+        Datum::timestamp_micros(1_510_871_460_120_000).to_human_string(),
+        "2017-11-16T22:31:00.12"
+    );
+    assert_eq!(
+        Datum::timestamp_micros(1_510_871_460_000_000).to_human_string(),
+        "2017-11-16T22:31:00"
+    );
+    assert_eq!(
+        Datum::timestamptz_micros(1_510_871_460_000_000).to_human_string(),
+        "2017-11-16T22:31:00+00:00"
+    );
+
+    // Before the epoch, the fraction is still the positive part of the second.
+    assert_eq!(
+        Datum::timestamp_micros(-315_619_199_500_000).to_human_string(),
+        "1960-01-01T00:00:00.5"
+    );
+
+    // Binary and fixed use standard Base64 with padding.
+    assert_eq!(Datum::binary([0x01, 0x02, 0xFF]).to_human_string(), "AQL/");
+    assert_eq!(Datum::fixed([0x01, 0x02, 0xFF]).to_human_string(), "AQL/");
+    assert_eq!(Datum::binary([0x01]).to_human_string(), "AQ==");
+    assert_eq!(Datum::binary([]).to_human_string(), "");
+}
+
 #[test]
 fn test_datum_promote_date() {
     // 2024-01-02 is 19_724 days after the epoch. Day 106_751 fits in timestamp_ns;

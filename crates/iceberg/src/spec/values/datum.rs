@@ -21,7 +21,9 @@ use std::cmp::Ordering;
 use std::fmt::{Display, Formatter, LowerExp};
 use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
 use ordered_float::{Float, OrderedFloat};
 use serde::de::{self, MapAccess};
 use serde::ser::SerializeStruct;
@@ -1306,14 +1308,61 @@ impl Datum {
     /// For string literals, this returns the raw string value without quotes.
     /// Float and double literals are formatted like Java's `Float.toString` /
     /// `Double.toString` (JDK 19+).
+    /// Timestamps are formatted like Java's `DateTimeUtil` ISO strings, and binary
+    /// and fixed literals are standard Base64 with padding, matching `BinaryUtil`.
+    /// These forms are used in partition paths, so they must match Java exactly.
     /// For all other literals, it falls back to [`to_string()`](ToString::to_string).
     pub fn to_human_string(&self) -> String {
-        match self.literal() {
-            PrimitiveLiteral::String(s) => s.to_string(),
-            PrimitiveLiteral::Float(val) => human_float(val.0),
-            PrimitiveLiteral::Double(val) => human_float(val.0),
+        match (&self.r#type, self.literal()) {
+            (_, PrimitiveLiteral::String(s)) => s.to_string(),
+            (_, PrimitiveLiteral::Float(val)) => human_float(val.0),
+            (_, PrimitiveLiteral::Double(val)) => human_float(val.0),
+            (PrimitiveType::Timestamp, PrimitiveLiteral::Long(micros)) => {
+                human_datetime(timestamp::microseconds_to_datetime(*micros), 6)
+            }
+            (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(micros)) => {
+                human_datetimetz(timestamptz::microseconds_to_datetimetz(*micros), 6)
+            }
+            (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(nanos)) => {
+                human_datetime(timestamp::nanoseconds_to_datetime(*nanos), 9)
+            }
+            (PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(nanos)) => {
+                human_datetimetz(timestamptz::nanoseconds_to_datetimetz(*nanos), 9)
+            }
+            (_, PrimitiveLiteral::Binary(bytes)) => BASE64_STANDARD.encode(bytes),
             _ => self.to_string(),
         }
+    }
+}
+
+/// Formats a timestamp like Java's `DateTimeUtil.microsToIsoTimestamp` and
+/// `nanosToIsoTimestamp`: `yyyy-MM-ddTHH:mm:ss`, followed by up to `fraction_digits`
+/// fractional digits with trailing zeros removed.
+fn human_datetime(datetime: NaiveDateTime, fraction_digits: usize) -> String {
+    let seconds = datetime.format("%Y-%m-%dT%H:%M:%S");
+    let fraction = human_fraction(datetime.nanosecond(), fraction_digits);
+    format!("{seconds}{fraction}")
+}
+
+/// Formats a timestamp with zone like Java's `DateTimeUtil.microsToIsoTimestamptz` and
+/// `nanosToIsoTimestamptz`. Iceberg stores these values in UTC, so the offset is always
+/// `+00:00`.
+fn human_datetimetz(datetime: DateTime<Utc>, fraction_digits: usize) -> String {
+    format!(
+        "{}+00:00",
+        human_datetime(datetime.naive_utc(), fraction_digits)
+    )
+}
+
+/// Returns the first `digits` digits of `nanos` as a fraction of a second, with trailing
+/// zeros removed. A zero fraction is empty, so no decimal point is written.
+fn human_fraction(nanos: u32, digits: usize) -> String {
+    let all_digits = format!("{nanos:09}");
+    let trimmed = all_digits[..digits].trim_end_matches('0');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(".{trimmed}")
     }
 }
 
