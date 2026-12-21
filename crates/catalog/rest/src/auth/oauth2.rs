@@ -29,7 +29,7 @@ use reqwest::header::HeaderMap;
 use tokio::sync::Mutex;
 
 use super::{AuthManager, AuthSession, HttpRequest};
-use crate::client::HttpClient;
+use crate::client::{HttpClient, response_parse_error};
 use crate::properties::{
     REST_CATALOG_PROP_AUDIENCE, REST_CATALOG_PROP_CREDENTIAL, REST_CATALOG_PROP_OAUTH2_SERVER_URI,
     REST_CATALOG_PROP_RESOURCE, REST_CATALOG_PROP_SCOPE, REST_CATALOG_PROP_TOKEN,
@@ -268,8 +268,10 @@ impl OAuth2Manager {
             *self.token.lock().await = Some(token.clone());
         }
 
+        let explicit_headers = RestHeaders::explicit_from_properties(props)?;
+        let header_authorization = explicit_headers.contains_key(http::header::AUTHORIZATION);
         let mut extra_headers = self.init_params.extra_headers.clone();
-        extra_headers.extend(RestHeaders::explicit_from_properties(props)?);
+        extra_headers.extend(explicit_headers);
 
         let mut extra_oauth_params = self.init_params.extra_oauth_params.clone();
         extra_oauth_params.extend(properties.explicit_oauth_params());
@@ -291,6 +293,7 @@ impl OAuth2Manager {
 
         Ok(OAuth2Session {
             token: self.token.clone(),
+            header_authorization,
             // A configured token takes precedence over the credential: the
             // token cell is pre-seeded, and the credential only comes into
             // play once that token is gone.
@@ -336,6 +339,9 @@ fn attach_bearer(req: &mut HttpRequest, token: &SensitiveString) -> Result<()> {
 /// # TODO: Support automatic token refreshing.
 struct OAuth2Session {
     token: Arc<Mutex<Option<SensitiveString>>>,
+    /// Whether a `header.authorization` property is set, which wins over the
+    /// token, as in Java.
+    header_authorization: bool,
     token_source: TokenSource,
 }
 
@@ -389,14 +395,9 @@ impl ClientCredentialsConfig {
 
         let auth_res: TokenResponse = if status == StatusCode::OK {
             Ok(serde_json::from_slice(body).map_err(|e| {
-                Error::new(
-                    ErrorKind::Unexpected,
-                    "Failed to parse response from rest catalog server!",
-                )
-                .with_context("operation", "auth")
-                .with_context("url", self.token_endpoint.clone())
-                .with_context("json", String::from_utf8_lossy(body))
-                .with_source(e)
+                response_parse_error(e)
+                    .with_context("operation", "auth")
+                    .with_context("url", self.token_endpoint.clone())
             })?)
         } else {
             let e: ErrorResponse = serde_json::from_slice(body).map_err(|e| {
@@ -436,8 +437,8 @@ impl AuthSession for OAuth2Session {
         };
 
         match token {
-            Some(token) => attach_bearer(req, &token),
-            None => Ok(()),
+            Some(token) if !self.header_authorization => attach_bearer(req, &token),
+            _ => Ok(()),
         }
     }
 }
@@ -582,5 +583,44 @@ mod tests {
             req.headers().get("authorization").unwrap(),
             "Bearer tok-static"
         );
+    }
+
+    #[tokio::test]
+    async fn test_token_response_parse_error_omits_body() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/v1/oauth/tokens")
+            .with_status(200)
+            .with_body(
+                r#"{"access_token": "tok-leaked", "token_type": "Bearer", "expires_in": "3599"}"#,
+            )
+            .create_async()
+            .await;
+        let manager = OAuth2Manager::new(format!("{}/v1/oauth/tokens", server.url()))
+            .with_credential(Some("client1".to_string()), "secret1".to_string());
+        let session = manager
+            .init_session(&test_client(), &HashMap::new())
+            .await
+            .unwrap();
+        let mut req = HttpRequest::new(
+            Client::new()
+                .get("https://rest.example.com/v1/config")
+                .build()
+                .unwrap(),
+        );
+
+        let err = session.authenticate(&mut req).await.unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::Unexpected,
+                "Failed to parse response from rest catalog server; the body is omitted because it may contain credentials"
+            )
+        );
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("tok-leaked"), "{text}");
+        }
+        mock.assert_async().await;
     }
 }

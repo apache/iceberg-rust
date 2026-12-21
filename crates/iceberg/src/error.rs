@@ -62,8 +62,24 @@ pub enum ErrorKind {
     /// This error is returned when given iceberg feature is not supported.
     FeatureUnsupported,
 
-    /// Catalog commit failed due to outdated metadata
-    CatalogCommitConflicts,
+    /// A catalog commit failed.
+    Commit(CommitErrorKind),
+}
+
+/// The kind of a failed catalog commit, by whether the commit was applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CommitErrorKind {
+    /// The commit was not applied, for example because the table changed
+    /// since it was loaded.
+    Conflict,
+
+    /// The commit may or may not have been applied, for example because the
+    /// catalog failed with a server error or the response was lost.
+    ///
+    /// An error of this kind is never retryable. Reload the table to learn
+    /// whether the commit was applied.
+    StateUnknown,
 }
 
 impl ErrorKind {
@@ -84,7 +100,8 @@ impl From<ErrorKind> for &'static str {
             ErrorKind::NamespaceAlreadyExists => "NamespaceAlreadyExists",
             ErrorKind::NamespaceNotFound => "NamespaceNotFound",
             ErrorKind::PreconditionFailed => "PreconditionFailed",
-            ErrorKind::CatalogCommitConflicts => "CatalogCommitConflicts",
+            ErrorKind::Commit(CommitErrorKind::Conflict) => "CommitConflict",
+            ErrorKind::Commit(CommitErrorKind::StateUnknown) => "CommitStateUnknown",
         }
     }
 }
