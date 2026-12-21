@@ -2785,6 +2785,7 @@ pub fn iceberg::spec::Snapshot::snapshot_id(&self) -> i64
 pub fn iceberg::spec::Snapshot::summary(&self) -> &iceberg::spec::Summary
 pub fn iceberg::spec::Snapshot::timestamp(&self) -> iceberg::Result<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
 pub fn iceberg::spec::Snapshot::timestamp_ms(&self) -> i64
+pub fn iceberg::spec::Snapshot::with_timestamp_ms(self, timestamp_ms: i64) -> Self
 impl core::clone::Clone for iceberg::spec::Snapshot
 pub fn iceberg::spec::Snapshot::clone(&self) -> iceberg::spec::Snapshot
 impl core::cmp::Eq for iceberg::spec::Snapshot
@@ -3393,6 +3394,7 @@ pub fn iceberg::spec::ViewVersion::timestamp(&self) -> iceberg::Result<chrono::d
 pub fn iceberg::spec::ViewVersion::timestamp_ms(&self) -> i64
 pub fn iceberg::spec::ViewVersion::version_id(&self) -> iceberg::spec::ViewVersionId
 pub fn iceberg::spec::ViewVersion::with_schema_id(self, schema_id: iceberg::spec::SchemaId) -> Self
+pub fn iceberg::spec::ViewVersion::with_timestamp_ms(self, timestamp_ms: i64) -> Self
 pub fn iceberg::spec::ViewVersion::with_version_id(self, version_id: i32) -> Self
 impl core::clone::Clone for iceberg::spec::ViewVersion
 pub fn iceberg::spec::ViewVersion::clone(&self) -> iceberg::spec::ViewVersion

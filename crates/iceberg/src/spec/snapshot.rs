@@ -216,6 +216,14 @@ impl Snapshot {
     pub fn encryption_key_id(&self) -> Option<&str> {
         self.encryption_key_id.as_deref()
     }
+
+    /// Change the timestamp of this snapshot, in milliseconds since epoch.
+    pub fn with_timestamp_ms(self, timestamp_ms: i64) -> Self {
+        Self {
+            timestamp_ms,
+            ..self
+        }
+    }
 }
 
 pub(super) mod _serde {
@@ -696,5 +704,33 @@ mod tests {
         assert_eq!(v2_snapshot.snapshot_id(), 1111111111);
         assert_eq!(v2_snapshot.parent_snapshot_id(), None);
         assert_eq!(v2_snapshot.schema_id(), None);
+    }
+
+    #[test]
+    fn test_with_timestamp_ms_changes_only_the_timestamp() {
+        let snapshot = |timestamp_ms| {
+            Snapshot::builder()
+                .with_snapshot_id(2)
+                .with_parent_snapshot_id(Some(1))
+                .with_sequence_number(2)
+                .with_timestamp_ms(timestamp_ms)
+                .with_manifest_list("s3://bucket/manifest-list.avro")
+                .with_summary(Summary {
+                    operation: Operation::Append,
+                    additional_properties: HashMap::from([(
+                        "added-records".to_string(),
+                        "100".to_string(),
+                    )]),
+                })
+                .with_schema_id(1)
+                .with_encryption_key_id(Some("key-1".to_string()))
+                .with_row_range(10, 100)
+                .build()
+        };
+
+        assert_eq!(
+            snapshot(1515100955770).with_timestamp_ms(1515100955771),
+            snapshot(1515100955771)
+        );
     }
 }
