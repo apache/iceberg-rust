@@ -498,10 +498,13 @@ mod tests {
                     deletion_vector(&table, "test/new-dv.puffin", "test/new.parquet", 4)
                 };
                 new_pos.partition = new_eq.partition.clone();
-                total_size += 100
-                    + 2 * old_pos
-                        .content_size_in_bytes()
-                        .map_or(old_pos.file_size_in_bytes(), |size| size as u64);
+                // A deletion vector counts its blob, not its Puffin file.
+                let pos_delete_size = if format_version == FormatVersion::V2 {
+                    50
+                } else {
+                    10
+                };
+                total_size += 100 + 2 * pos_delete_size;
                 i.added_delete_files = vec![
                     new_eq.clone(),
                     old_eq.clone(),

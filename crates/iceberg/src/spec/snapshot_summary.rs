@@ -1028,11 +1028,13 @@ mod tests {
             Some(-1),
             6,
         );
+        // A position delete that is not a deletion vector counts its whole file,
+        // even with a content size.
         let pos_delete = position_delete(
             "s3://bucket/data/deletes.parquet",
             DataFileFormat::Parquet,
             100,
-            None,
+            Some(7),
             4,
         );
 
