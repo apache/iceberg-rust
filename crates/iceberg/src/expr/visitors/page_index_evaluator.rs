@@ -2958,7 +2958,7 @@ mod tests {
                         "nested_default_float",
                         Type::Primitive(PrimitiveType::Float),
                     )
-                    .with_initial_default(Literal::float(1.0)),
+                    .with_initial_default(Literal::float(1.0_f32)),
                 )])),
             )),
         ]);
