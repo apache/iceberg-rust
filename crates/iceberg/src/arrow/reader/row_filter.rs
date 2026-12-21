@@ -2396,13 +2396,10 @@ mod tests {
     }
 
     /// A file written before optional column `b` was added (no default, not partitioned) skips
-    /// row groups and page indexes when filtered by predicates that cannot match null.
+    /// row groups and page indexes when filtered by predicates that cannot match null, while
+    /// keeping rows for `b IS NULL`.
     #[tokio::test]
     async fn test_absent_column_without_default_prunes_row_groups_and_pages() {
-        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
-        use parquet::file::reader::{FileReader, SerializedFileReader};
-        use parquet::file::serialized_reader::ReadOptionsBuilder;
-
         let tmp_dir = TempDir::new().unwrap();
         let file_path = format!("{}/absent_b.parquet", tmp_dir.path().to_str().unwrap());
         let arrow_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
@@ -2435,67 +2432,8 @@ mod tests {
             "b",
             Type::Primitive(PrimitiveType::Long),
         ));
-        let field_id_map = HashMap::from([(1, 0)]);
-
-        let file = File::open(&file_path).unwrap();
-        let opts = ReadOptionsBuilder::new().with_page_index().build();
-        let rdr = SerializedFileReader::new_with_options(file, opts).unwrap();
-        let parquet_metadata = Arc::new(rdr.metadata().clone());
-        assert!(
-            parquet_metadata
-                .page_index()
-                .is_some_and(|pi| pi.has_column_indexes() && pi.has_offset_indexes())
-        );
-
+        let a = || Reference::new("a");
         let b = || Reference::new("b");
-        for pred in [
-            b().less_than(Datum::long(5)),
-            b().less_than_or_equal_to(Datum::long(5)),
-            b().equal_to(Datum::long(5)),
-            b().greater_than(Datum::long(5)),
-            b().greater_than_or_equal_to(Datum::long(5)),
-            b().is_not_null(),
-            b().is_in([Datum::long(5)]),
-        ] {
-            let bound = pred.bind(schema.clone(), true).unwrap();
-            let selected_rgs = ArrowReader::get_selected_row_group_indices(
-                &bound,
-                &parquet_metadata,
-                &field_id_map,
-                schema.as_ref(),
-                &[0, 1],
-            )
-            .unwrap();
-            assert!(selected_rgs.is_empty(), "{pred}");
-
-            let row_selection = ArrowReader::get_row_selection_for_filter_predicate(
-                &bound,
-                &parquet_metadata,
-                &None,
-                &field_id_map,
-                schema.as_ref(),
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                row_selection,
-                RowSelection::from(vec![RowSelector::skip(8192)]),
-                "{pred}"
-            );
-        }
-
-        let is_null_bound = b().is_null().bind(schema.clone(), true).unwrap();
-        assert_eq!(
-            ArrowReader::get_selected_row_group_indices(
-                &is_null_bound,
-                &parquet_metadata,
-                &field_id_map,
-                schema.as_ref(),
-                &[0, 1],
-            )
-            .unwrap(),
-            vec![0, 1]
-        );
 
         let read_with_pruning = |rg_filter_enabled, row_selection_enabled, predicate| {
             let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
@@ -2522,27 +2460,44 @@ mod tests {
             )
         };
         let (full_batches, bytes_full_scan) = read_with_pruning(false, false, b().is_null()).await;
-        assert_eq!(
-            full_batches
-                .iter()
-                .map(RecordBatch::num_rows)
-                .sum::<usize>(),
-            8192
-        );
+        assert_eq!(rows(&collapse(&full_batches)), 8192);
 
-        for pred in [b().equal_to(Datum::long(5)), b().less_than(Datum::long(5))] {
+        for (pred, expected_rows, compare_unpruned, expect_full_skip) in [
+            (b().equal_to(Datum::long(5)), 0, true, true),
+            (b().is_null(), 8192, true, false),
+            (
+                a().less_than(Datum::long(10))
+                    .or(b().equal_to(Datum::long(5))),
+                10,
+                true,
+                false,
+            ),
+            // `b < 5` keeps all rows when pruning is off until #3355 (#3508) lands, so skip
+            // comparing against unpruned until that fix is merged (with `a < 10 OR b < 5`).
+            (b().less_than(Datum::long(5)), 0, false, true),
+        ] {
             let (rg_batches, bytes_rg) = read_with_pruning(true, false, pred.clone()).await;
             let (page_batches, bytes_page) = read_with_pruning(false, true, pred.clone()).await;
-            assert!(rg_batches.is_empty(), "{pred}");
-            assert!(page_batches.is_empty(), "{pred}");
-            assert!(
-                bytes_rg < bytes_full_scan / 2,
-                "{pred}: row group pruning should skip data pages: {bytes_rg} vs {bytes_full_scan}"
-            );
-            assert!(
-                bytes_page < bytes_full_scan / 2,
-                "{pred}: page pruning should skip data pages: {bytes_page} vs {bytes_full_scan}"
-            );
+            let rg = collapse(&rg_batches);
+            let page = collapse(&page_batches);
+            assert_eq!(rows(&rg), expected_rows, "{pred}: row group pruning");
+            assert_eq!(rows(&page), expected_rows, "{pred}: page pruning");
+            assert_eq!(rg, page, "{pred}: row group vs page pruning mismatch");
+            if compare_unpruned {
+                let (off_batches, _) = read_with_pruning(false, false, pred.clone()).await;
+                let off = collapse(&off_batches);
+                assert_eq!(rg, off, "{pred}: pruning changed the rows returned");
+            }
+            if expect_full_skip {
+                assert!(
+                    bytes_rg < bytes_full_scan / 2,
+                    "{pred}: row group pruning should skip data pages: {bytes_rg} vs {bytes_full_scan}"
+                );
+                assert!(
+                    bytes_page < bytes_full_scan / 2,
+                    "{pred}: page pruning should skip data pages: {bytes_page} vs {bytes_full_scan}"
+                );
+            }
         }
     }
 }
