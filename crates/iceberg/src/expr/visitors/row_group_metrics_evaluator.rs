@@ -26,6 +26,7 @@ use parquet::file::statistics::Statistics;
 use crate::arrow::{get_parquet_stat_max_as_datum, get_parquet_stat_min_as_datum};
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::{BoundPredicate, BoundReference};
+use crate::spec::decimal_utils::decimal_from_fixed_length_bytes;
 use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType, Schema};
 use crate::{Error, ErrorKind, Result};
 
@@ -134,11 +135,19 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
             ));
         };
 
-        Ok(Some((
-            stats,
-            primitive_type.clone(),
-            column.column_descr().type_length(),
-        )))
+        let type_length = column.column_descr().type_length();
+        if type_length > size_of::<i128>() as i32
+            && let (PrimitiveType::Decimal { .. }, Statistics::FixedLenByteArray(bounds)) =
+                (primitive_type, stats)
+            && [bounds.min_bytes_opt(), bounds.max_bytes_opt()]
+                .into_iter()
+                .flatten()
+                .any(|bound| decimal_from_fixed_length_bytes(bound, type_length).is_err())
+        {
+            return Ok(None);
+        }
+
+        Ok(Some((stats, primitive_type.clone(), type_length)))
     }
 
     fn min_value(&self, field_id: i32) -> Result<Option<Datum>> {

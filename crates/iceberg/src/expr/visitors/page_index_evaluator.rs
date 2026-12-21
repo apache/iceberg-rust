@@ -989,10 +989,9 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        ArrayRef, Decimal128Array, Decimal256Array, FixedSizeBinaryArray, Float32Array,
-        Float64Array, Int32Array, LargeBinaryArray, RecordBatch, StringArray, UInt32Array,
+        ArrayRef, Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array,
+        LargeBinaryArray, RecordBatch, StringArray, UInt32Array,
     };
-    use arrow_buffer::i256;
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::{
@@ -2276,45 +2275,6 @@ mod tests {
         assert_eq!(result, vec![
             RowSelector::skip(2048),
             RowSelector::select(1024)
-        ]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn eval_prunes_pages_with_sign_extended_decimal_bounds() -> Result<()> {
-        let (metadata, _temp_file) =
-            create_parquet_file_from_values(&[-400, -200, 300, 500], |values| {
-                Arc::new(
-                    Decimal256Array::from_iter_values(values.into_iter().map(i256::from_i128))
-                        .with_precision_and_scale(39, 2)
-                        .unwrap(),
-                )
-            })?;
-        let (page_index, row_group_metadata) = get_test_metadata(&metadata);
-        assert_eq!(
-            row_group_metadata.column(0).column_descr().type_length(),
-            17
-        );
-        let (iceberg_schema, field_id_map) = build_decimal_schema_and_field_map(38, 2)?;
-
-        let filter = Reference::new("col_decimal")
-            .greater_than(decimal_datum(-300, 2, 38)?)
-            .and(Reference::new("col_decimal").less_than(decimal_datum(400, 2, 38)?))
-            .bind(iceberg_schema.clone(), false)?;
-
-        let result = PageIndexEvaluator::eval(
-            &filter,
-            &page_index,
-            row_group_metadata,
-            &field_id_map,
-            iceberg_schema.as_ref(),
-        )?;
-
-        assert_eq!(result, vec![
-            RowSelector::skip(1024),
-            RowSelector::select(2048),
-            RowSelector::skip(1024),
         ]);
 
         Ok(())
