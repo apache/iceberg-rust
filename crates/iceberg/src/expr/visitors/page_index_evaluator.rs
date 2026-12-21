@@ -29,6 +29,7 @@ use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
+use crate::expr::visitors::missing_field_reads_as_null;
 use crate::expr::{BoundPredicate, BoundReference};
 use crate::spec::decimal_utils::i128_from_be_bytes;
 use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType, Schema};
@@ -135,11 +136,21 @@ impl<'a> PageIndexEvaluator<'a> {
         let Some(&parquet_column_index) =
             self.iceberg_field_id_to_parquet_column_index.get(&field_id)
         else {
-            // if the snapshot's column is not present in the row group,
-            // exit early
+            // Skip all rows only when the missing column reads as null in every row;
+            // nested fields with an initial-default still reach here and may match.
             return match missing_col_behavior {
-                MissingColBehavior::CantMatch => self.skip_all_rows(),
-                MissingColBehavior::MightMatch => self.select_all_rows(),
+                MissingColBehavior::CantMatch
+                    if missing_field_reads_as_null(
+                        field_id,
+                        self.iceberg_field_id_to_parquet_column_index,
+                        self.snapshot_schema,
+                    ) =>
+                {
+                    self.skip_all_rows()
+                }
+                MissingColBehavior::CantMatch | MissingColBehavior::MightMatch => {
+                    self.select_all_rows()
+                }
             };
         };
 
@@ -729,11 +740,13 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
         let field_id = reference.field().id;
 
         // NaN counts not present in ColumnChunkMetadata Statistics.
-        // Only stored float columns can be NaN; an absent column reads as null.
-        if !self
-            .iceberg_field_id_to_parquet_column_index
-            .contains_key(&field_id)
-            || !reference.field().field_type.is_floating_type()
+        // Only stored float columns (or nested missing fields with defaults) can be NaN;
+        // a missing column without a default reads as null.
+        if missing_field_reads_as_null(
+            field_id,
+            self.iceberg_field_id_to_parquet_column_index,
+            self.snapshot_schema,
+        ) || !reference.field().field_type.is_floating_type()
         {
             return self.skip_all_rows();
         }
@@ -980,10 +993,11 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
     ) -> Result<RowSelection> {
         let field_id = reference.field().id;
 
-        if !self
-            .iceberg_field_id_to_parquet_column_index
-            .contains_key(&field_id)
-        {
+        if missing_field_reads_as_null(
+            field_id,
+            self.iceberg_field_id_to_parquet_column_index,
+            self.snapshot_schema,
+        ) {
             return self.skip_all_rows();
         }
 
@@ -1063,7 +1077,7 @@ mod tests {
     use super::PageIndexEvaluator;
     use crate::expr::{Bind, Predicate, Reference};
     use crate::spec::decimal_utils::decimal_from_i128_with_scale;
-    use crate::spec::{Datum, NestedField, PrimitiveType, Schema, Type};
+    use crate::spec::{Datum, Literal, NestedField, PrimitiveType, Schema, StructType, Type};
     use crate::{ErrorKind, Result};
 
     /// Helper function to create a test parquet file with page indexes
@@ -2792,6 +2806,7 @@ mod tests {
 
         let mf = || Reference::new("missing_float");
         let ms = || Reference::new("missing_string");
+        let nd = || Reference::new("missing_struct.nested_default_float");
         let large_in: Vec<_> = (0..=super::IN_PREDICATE_LIMIT)
             .map(|i| Datum::float(i as f32))
             .collect();
@@ -2814,7 +2829,7 @@ mod tests {
                 mf().is_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
                 &skip_all,
             ),
-            (mf().is_in(large_in), &skip_all),
+            (mf().is_in(large_in.clone()), &skip_all),
             (
                 mf().less_than(Datum::float(5.0_f32))
                     .and(Reference::new("col_float").greater_than(Datum::float(0.0_f32))),
@@ -2828,6 +2843,13 @@ mod tests {
                 mf().is_not_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
                 &select_all,
             ),
+            (nd().less_than(Datum::float(5.0_f32)), &select_all),
+            (nd().equal_to(Datum::float(1.0_f32)), &select_all),
+            (nd().is_not_null(), &select_all),
+            (nd().is_nan(), &select_all),
+            (nd().is_in([Datum::float(1.0_f32)]), &select_all),
+            (nd().is_in(large_in), &select_all),
+            (nd().is_null(), &select_all),
         ];
 
         for (predicate, expected) in cases {
@@ -2926,6 +2948,18 @@ mod tests {
                 "missing_string",
                 Type::Primitive(PrimitiveType::String),
                 false,
+            )),
+            Arc::new(NestedField::optional(
+                5,
+                "missing_struct",
+                Type::Struct(StructType::new(vec![Arc::new(
+                    NestedField::optional(
+                        6,
+                        "nested_default_float",
+                        Type::Primitive(PrimitiveType::Float),
+                    )
+                    .with_initial_default(Literal::float(1.0)),
+                )])),
             )),
         ]);
         let schema = Schema::builder().with_fields(fields).build()?;

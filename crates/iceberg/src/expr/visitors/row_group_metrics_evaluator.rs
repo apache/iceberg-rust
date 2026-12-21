@@ -25,6 +25,7 @@ use parquet::file::statistics::Statistics;
 
 use crate::arrow::{get_parquet_stat_max_as_datum, get_parquet_stat_min_as_datum};
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
+use crate::expr::visitors::missing_field_reads_as_null;
 use crate::expr::{BoundPredicate, BoundReference};
 use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType, Schema};
 use crate::{Error, ErrorKind, Result};
@@ -84,10 +85,16 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
 
     fn null_count(&self, field_id: i32) -> Option<u64> {
         let Some(column) = self.column_metadata(field_id) else {
-            // `residual_for_missing_fields` evaluates known partition constants and
-            // `initial-default`s before pruning, so an absent column reads as null
-            // in every row.
-            return Some(self.value_count());
+            // `residual_for_missing_fields` folds top-level partition constants and
+            // `initial-default`s before pruning, so an absent column without a default
+            // reads as null in every row. A nested absent field with a default reads as
+            // its default when its parent struct is present, so its null count is unknown.
+            return missing_field_reads_as_null(
+                field_id,
+                self.iceberg_field_id_to_parquet_column_index,
+                self.snapshot_schema,
+            )
+            .then(|| self.value_count());
         };
 
         column.statistics()?.null_count_opt()
@@ -558,7 +565,7 @@ mod tests {
 
     use super::RowGroupMetricsEvaluator;
     use crate::expr::{Bind, Predicate, Reference};
-    use crate::spec::{Datum, NestedField, PrimitiveType, Schema, Type};
+    use crate::spec::{Datum, Literal, NestedField, PrimitiveType, Schema, StructType, Type};
     use crate::{ErrorKind, Result};
 
     #[test]
@@ -655,6 +662,60 @@ mod tests {
         )?;
 
         assert!(!result);
+        Ok(())
+    }
+
+    #[test]
+    fn eval_false_for_meta_all_null_filter_is_nan() -> Result<()> {
+        let row_group_metadata = create_row_group_metadata(
+            1,
+            1,
+            Some(Statistics::float(None, None, None, Some(1), false)),
+            1,
+            None,
+        )?;
+
+        let (iceberg_schema_ref, field_id_map) = build_iceberg_schema_and_field_map()?;
+
+        let filter = Reference::new("col_float")
+            .is_nan()
+            .bind(iceberg_schema_ref.clone(), false)?;
+
+        let result = RowGroupMetricsEvaluator::eval(
+            &filter,
+            &row_group_metadata,
+            &field_id_map,
+            iceberg_schema_ref.as_ref(),
+        )?;
+
+        assert!(!result);
+        Ok(())
+    }
+
+    #[test]
+    fn eval_true_for_meta_one_non_null_filter_is_nan() -> Result<()> {
+        let row_group_metadata = create_row_group_metadata(
+            2,
+            2,
+            Some(Statistics::float(None, None, None, Some(1), false)),
+            2,
+            None,
+        )?;
+
+        let (iceberg_schema_ref, field_id_map) = build_iceberg_schema_and_field_map()?;
+
+        let filter = Reference::new("col_float")
+            .is_nan()
+            .bind(iceberg_schema_ref.clone(), false)?;
+
+        let result = RowGroupMetricsEvaluator::eval(
+            &filter,
+            &row_group_metadata,
+            &field_id_map,
+            iceberg_schema_ref.as_ref(),
+        )?;
+
+        assert!(result);
         Ok(())
     }
 
@@ -2129,6 +2190,7 @@ mod tests {
 
         let mf = || Reference::new("missing_float");
         let ms = || Reference::new("missing_string");
+        let nd = || Reference::new("missing_struct.nested_default_float");
         let large_in: Vec<_> = (0..=super::IN_PREDICATE_LIMIT)
             .map(|i| Datum::float(i as f32))
             .collect();
@@ -2165,6 +2227,12 @@ mod tests {
                     .or(Reference::new("col_float").greater_than(Datum::float(0.0_f32))),
                 true,
             ),
+            (nd().less_than(Datum::float(5.0_f32)), true),
+            (nd().equal_to(Datum::float(1.0_f32)), true),
+            (nd().is_not_null(), true),
+            (nd().is_nan(), true),
+            (nd().is_in([Datum::float(1.0_f32)]), true),
+            (nd().is_null(), true),
         ];
 
         for (predicate, expected) in cases {
@@ -2234,6 +2302,18 @@ mod tests {
                 "missing_string",
                 Type::Primitive(PrimitiveType::String),
                 false,
+            )),
+            Arc::new(NestedField::optional(
+                5,
+                "missing_struct",
+                Type::Struct(StructType::new(vec![Arc::new(
+                    NestedField::optional(
+                        6,
+                        "nested_default_float",
+                        Type::Primitive(PrimitiveType::Float),
+                    )
+                    .with_initial_default(Literal::float(1.0)),
+                )])),
             )),
         ]);
         let schema = Schema::builder().with_fields(fields).build()?;

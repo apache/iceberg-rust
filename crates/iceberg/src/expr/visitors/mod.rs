@@ -15,9 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::HashMap;
+
 use fnv::FnvHashSet;
 
-use crate::spec::{Datum, PrimitiveType};
+use crate::spec::{Datum, PrimitiveType, Schema};
 
 pub(crate) mod bloom_filter_evaluator;
 pub(crate) mod bound_predicate_visitor;
@@ -71,6 +73,23 @@ pub(crate) fn all_literals_outside_bounds(
 /// finite bound is still a valid prune.
 pub(crate) fn finite_bound(bound: Option<&Datum>) -> Option<&Datum> {
     bound.filter(|datum| !datum.is_nan())
+}
+
+/// Returns true if a column absent from a Parquet file reads as `null` in every row.
+///
+/// `residual_for_missing_fields` folds top-level partition constants and `initial-default`s before
+/// pruning, while nested fields still reach the evaluators. A missing field with an
+/// `initial-default` reads as that default whenever its parent struct is present, so it must not
+/// be treated as all-null.
+pub(crate) fn missing_field_reads_as_null(
+    field_id: i32,
+    field_id_map: &HashMap<i32, usize>,
+    snapshot_schema: &Schema,
+) -> bool {
+    !field_id_map.contains_key(&field_id)
+        && snapshot_schema
+            .field_by_id(field_id)
+            .is_some_and(|field| field.initial_default.is_none())
 }
 
 #[cfg(test)]
