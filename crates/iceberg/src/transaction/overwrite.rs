@@ -269,13 +269,15 @@ mod tests {
         let file = data_file(&table, "test/a.parquet", 1);
         let table = append(&catalog, &table, vec![file.clone()]).await;
 
-        let action = Transaction::new(&table)
-            .overwrite()
-            .delete_data_files([file.clone()])
-            .add_data_files([file]);
-        let err = commit_with_fresh_state(action, &table).await.err().unwrap();
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(err.message().contains("test/a.parquet"), "{err}");
+        for deleted in [vec![], vec![file.clone()]] {
+            let action = Transaction::new(&table)
+                .overwrite()
+                .delete_data_files(deleted)
+                .add_data_files([file.clone()]);
+            let err = commit_with_fresh_state(action, &table).await.err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+            assert!(err.message().contains("test/a.parquet"), "{err}");
+        }
     }
 
     #[tokio::test]
