@@ -284,7 +284,8 @@ impl Transaction {
             .metadata(result.metadata_ref())
             .metadata_location(result.metadata_location().to_string())
             .build()?
-            .with_labels(refreshed.labels().cloned()))
+            .with_labels(refreshed.labels().cloned())
+            .with_read_restrictions(refreshed.read_restrictions().cloned()))
     }
 }
 
@@ -889,6 +890,47 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.labels(), Some(&loaded_labels));
+    }
+
+    #[tokio::test]
+    async fn test_commit_carries_loaded_read_restrictions() {
+        let base_table = make_v2_table();
+        let loaded_restrictions: crate::ReadRestrictions =
+            serde_json::from_value(serde_json::json!({
+                "required-column-projections": [{"field-id": 1, "action": "replace-with-null"}]
+            }))
+            .unwrap();
+        let loaded_table = base_table
+            .clone()
+            .with_read_restrictions(Some(loaded_restrictions.clone()));
+        let updated_table = make_v2_table();
+
+        let mut mock_catalog = MockCatalog::new();
+        mock_catalog
+            .expect_load_table()
+            .times(1)
+            .returning_st(move |_| {
+                let loaded_table = loaded_table.clone();
+                Box::pin(async move { Ok(loaded_table) })
+            });
+        mock_catalog
+            .expect_update_table()
+            .times(1)
+            .returning_st(move |_| {
+                let updated_table = updated_table.clone();
+                Box::pin(async move { UpdateTableResult::from_table(&updated_table) })
+            });
+
+        let table = create_test_transaction(&base_table)
+            .commit(&mock_catalog)
+            .await
+            .unwrap();
+
+        assert_eq!(table.read_restrictions(), Some(&loaded_restrictions));
+        assert_eq!(
+            table.scan().build().unwrap_err().kind(),
+            ErrorKind::FeatureUnsupported
+        );
     }
 
     #[tokio::test]

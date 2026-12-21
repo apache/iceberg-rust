@@ -343,7 +343,26 @@ impl<'a> TableScanBuilder<'a> {
     }
 
     /// Build the table scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::FeatureUnsupported`] if the table has read restrictions,
+    /// which this client cannot enforce yet.
     pub fn build(self) -> Result<TableScan> {
+        if self
+            .table
+            .read_restrictions()
+            .is_some_and(|restrictions| !restrictions.is_empty())
+        {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                format!(
+                    "Table {} has read restrictions this client cannot enforce yet; refusing to scan it to avoid returning unrestricted data",
+                    self.table.identifier()
+                ),
+            ));
+        }
+
         let selected_snapshot = match self.snapshot_selection {
             Some(SnapshotSelection::SnapshotId(id)) => {
                 Some((id, format!("Snapshot with id {id} not found")))
@@ -819,7 +838,10 @@ mod tests {
     };
     use crate::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
     use crate::writer::{IcebergWriter, IcebergWriterBuilder};
-    use crate::{Catalog, ErrorKind, NamespaceIdent, Result, Runtime, TableCreation, TableIdent};
+    use crate::{
+        Catalog, ErrorKind, NamespaceIdent, ReadRestrictions, Result, Runtime, TableCreation,
+        TableIdent,
+    };
 
     #[tokio::test]
     async fn test_table_scan_columns() {
@@ -1120,6 +1142,50 @@ mod tests {
         let err = table.scan().as_of_time(0).build().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.message().contains("No snapshot history"));
+    }
+
+    #[test]
+    fn test_table_scan_build_refuses_read_restrictions() {
+        let restrictions: ReadRestrictions = serde_json::from_value(serde_json::json!({
+            "required-column-projections": [{"field-id": 1, "action": "replace-with-null"}]
+        }))
+        .unwrap();
+        for table in [
+            TableTestFixture::new().table,
+            TableTestFixture::new_empty().table,
+        ] {
+            let restricted = table.with_read_restrictions(Some(restrictions.clone()));
+            let err = restricted.scan().build().unwrap_err();
+
+            let expected_message = format!(
+                "Table {} has read restrictions this client cannot enforce yet; refusing to scan it to avoid returning unrestricted data",
+                restricted.identifier()
+            );
+            assert_eq!(
+                (err.kind(), err.message()),
+                (ErrorKind::FeatureUnsupported, expected_message.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn test_table_scan_build_accepts_absent_or_empty_read_restrictions() {
+        let empty: ReadRestrictions = serde_json::from_value(serde_json::json!({})).unwrap();
+        for table in [
+            TableTestFixture::new().table,
+            TableTestFixture::new_empty().table,
+        ] {
+            let expected = table.scan().build().unwrap();
+            for restrictions in [None, Some(empty.clone())] {
+                let scan = table
+                    .clone()
+                    .with_read_restrictions(restrictions)
+                    .scan()
+                    .build()
+                    .unwrap();
+                assert_eq!(scan.snapshot(), expected.snapshot());
+            }
+        }
     }
 
     #[test]

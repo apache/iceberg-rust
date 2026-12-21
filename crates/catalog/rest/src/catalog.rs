@@ -63,23 +63,6 @@ fn is_short_lived_credential(key: &str) -> bool {
     key == S3_SESSION_TOKEN || key == GCS_TOKEN || key.starts_with(ADLS_SAS_TOKEN)
 }
 
-/// Fails closed when the catalog returned restrictions this client cannot enforce.
-fn check_read_restrictions(result: &LoadTableResult, table: &TableIdent) -> Result<()> {
-    if result
-        .read_restrictions
-        .as_ref()
-        .is_some_and(|restrictions| !restrictions.is_empty())
-    {
-        return Err(Error::new(
-            ErrorKind::FeatureUnsupported,
-            format!(
-                "The catalog returned read restrictions for table {table} that this client cannot enforce yet; refusing to load the table to avoid returning unrestricted data"
-            ),
-        ));
-    }
-    Ok(())
-}
-
 /// Builder for [`RestCatalog`], the [`Catalog`]-compatible façade over a
 /// [`RestSessionCatalog`].
 ///
@@ -1011,8 +994,6 @@ impl SessionCatalog for RestSessionCatalog {
             }
         };
 
-        check_read_restrictions(&response, &table_ident)?;
-
         let metadata_location = response.metadata_location.as_ref().ok_or(Error::new(
             ErrorKind::DataInvalid,
             "Metadata location missing in `create_table` response!",
@@ -1036,6 +1017,9 @@ impl SessionCatalog for RestSessionCatalog {
         }
         if let Some(labels) = response.labels {
             table_builder = table_builder.labels(labels);
+        }
+        if let Some(read_restrictions) = response.read_restrictions {
+            table_builder = table_builder.read_restrictions(read_restrictions);
         }
 
         if let Some(metadata_location) = response.metadata_location {
@@ -1105,13 +1089,6 @@ impl SessionCatalog for RestSessionCatalog {
             }
         };
 
-        if let Err(error) = check_read_restrictions(&response, table_ident) {
-            // Drop any cached entry so a later load cannot revalidate its
-            // pre-restriction etag.
-            client.invalidate_table(context, table_ident);
-            return Err(error);
-        }
-
         let vends_credentials = response
             .storage_credentials
             .as_ref()
@@ -1139,6 +1116,9 @@ impl SessionCatalog for RestSessionCatalog {
         }
         if let Some(labels) = response.labels {
             table_builder = table_builder.labels(labels);
+        }
+        if let Some(read_restrictions) = response.read_restrictions {
+            table_builder = table_builder.read_restrictions(read_restrictions);
         }
 
         let table = if let Some(metadata_location) = response.metadata_location {
@@ -1273,8 +1253,6 @@ impl SessionCatalog for RestSessionCatalog {
             }
         };
 
-        check_read_restrictions(&response, table_ident)?;
-
         let metadata_location = response.metadata_location.as_ref().ok_or(Error::new(
             ErrorKind::DataInvalid,
             "Metadata location missing in `register_table` response!",
@@ -1299,6 +1277,9 @@ impl SessionCatalog for RestSessionCatalog {
         }
         if let Some(labels) = response.labels {
             table_builder = table_builder.labels(labels);
+        }
+        if let Some(read_restrictions) = response.read_restrictions {
+            table_builder = table_builder.read_restrictions(read_restrictions);
         }
         table_builder.build()
     }
@@ -5611,9 +5592,9 @@ mod tests {
         body.to_string()
     }
 
-    const UNENFORCEABLE_READ_RESTRICTIONS_ERROR: (ErrorKind, &str) = (
+    const UNENFORCEABLE_READ_RESTRICTIONS_SCAN_ERROR: (ErrorKind, &str) = (
         ErrorKind::FeatureUnsupported,
-        "The catalog returned read restrictions for table ns1.test1 that this client cannot enforce yet; refusing to load the table to avoid returning unrestricted data",
+        "Table ns1.test1 has read restrictions this client cannot enforce yet; refusing to scan it to avoid returning unrestricted data",
     );
 
     #[tokio::test]
@@ -5648,12 +5629,13 @@ mod tests {
                     "s3://warehouse/database/table/metadata/00001-5f2f8166-244c-4eae-ac36-384ecdec81fc.gz.metadata.json"
                 )
             );
+            table.scan().build().unwrap();
             load.assert_async().await;
         }
     }
 
     #[tokio::test]
-    async fn test_load_table_with_read_restrictions_fails_closed() {
+    async fn test_load_table_with_read_restrictions_scan_fails_closed() {
         let restricting = [
             json!({"required-column-projections": [
                 {"field-id": 1, "action": "replace-with-null"},
@@ -5673,14 +5655,15 @@ mod tests {
             let catalog =
                 session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
 
-            let err = catalog
+            let table = catalog
                 .load_table(&SessionContext::empty(), &test_table_ident())
                 .await
-                .unwrap_err();
+                .unwrap();
 
+            let err = table.scan().build().unwrap_err();
             assert_eq!(
                 (err.kind(), err.message()),
-                UNENFORCEABLE_READ_RESTRICTIONS_ERROR
+                UNENFORCEABLE_READ_RESTRICTIONS_SCAN_ERROR
             );
             load.assert_async().await;
         }
@@ -5718,7 +5701,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_table_with_read_restrictions_fails_closed() {
+    async fn test_create_table_with_read_restrictions_scan_fails_closed() {
         let mut server = Server::new_async().await;
         let _config = create_config_mock(&mut server).await;
         let create = server
@@ -5739,24 +5722,25 @@ mod tests {
             .schema(Schema::builder().build().unwrap())
             .build();
 
-        let err = catalog
+        let table = catalog
             .create_table(
                 &SessionContext::empty(),
                 &NamespaceIdent::from_strs(["ns1"]).unwrap(),
                 creation,
             )
             .await
-            .unwrap_err();
+            .unwrap();
 
+        let err = table.scan().build().unwrap_err();
         assert_eq!(
             (err.kind(), err.message()),
-            UNENFORCEABLE_READ_RESTRICTIONS_ERROR
+            UNENFORCEABLE_READ_RESTRICTIONS_SCAN_ERROR
         );
         create.assert_async().await;
     }
 
     #[tokio::test]
-    async fn test_register_table_with_read_restrictions_fails_closed() {
+    async fn test_register_table_with_read_restrictions_scan_fails_closed() {
         let mut server = Server::new_async().await;
         let _config = create_config_mock(&mut server).await;
         let register = server
@@ -5773,34 +5757,32 @@ mod tests {
         let catalog =
             session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
 
-        let err = catalog
+        let table = catalog
             .register_table(
                 &SessionContext::empty(),
                 &test_table_ident(),
                 "s3://warehouse/database/table/metadata/00001-5f2f8166-244c-4eae-ac36-384ecdec81fc.gz.metadata.json".to_string(),
             )
             .await
-            .unwrap_err();
+            .unwrap();
 
+        let err = table.scan().build().unwrap_err();
         assert_eq!(
             (err.kind(), err.message()),
-            UNENFORCEABLE_READ_RESTRICTIONS_ERROR
+            UNENFORCEABLE_READ_RESTRICTIONS_SCAN_ERROR
         );
         register.assert_async().await;
     }
 
     #[tokio::test]
-    async fn test_load_table_with_read_restrictions_does_not_reuse_cached_table() {
+    async fn test_load_table_with_read_restrictions_stays_restricted_on_not_modified() {
         let mut server = Server::new_async().await;
         let _config = create_config_mock(&mut server).await;
-        let unrestricted = load_table_mock(&mut server, Matcher::Missing, 200, Some("\"v1\""))
-            .await
-            .expect(2);
         let restricted = server
             .mock("GET", "/v1/namespaces/ns1/tables/test1")
-            .match_header("if-none-match", "\"v1\"")
+            .match_header("if-none-match", Matcher::Missing)
             .with_status(200)
-            .with_header("etag", "\"v2\"")
+            .with_header("etag", "\"v1\"")
             .with_body(testdata_with_read_restrictions(
                 "load_table_response.json",
                 json!({"required-row-filter": {"type": "eq",
@@ -5810,21 +5792,25 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
+        let not_modified = load_table_mock(&mut server, "\"v1\"".into(), 304, None)
+            .await
+            .expect(1);
         let catalog =
             session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
         let context = SessionContext::empty();
         let ident = test_table_ident();
 
-        catalog.load_table(&context, &ident).await.unwrap();
-        let err = catalog.load_table(&context, &ident).await.unwrap_err();
-        assert_eq!(
-            (err.kind(), err.message()),
-            UNENFORCEABLE_READ_RESTRICTIONS_ERROR
-        );
-        catalog.load_table(&context, &ident).await.unwrap();
+        for _ in 0..2 {
+            let table = catalog.load_table(&context, &ident).await.unwrap();
+            let err = table.scan().build().unwrap_err();
+            assert_eq!(
+                (err.kind(), err.message()),
+                UNENFORCEABLE_READ_RESTRICTIONS_SCAN_ERROR
+            );
+        }
 
-        unrestricted.assert_async().await;
         restricted.assert_async().await;
+        not_modified.assert_async().await;
     }
 
     #[tokio::test]
