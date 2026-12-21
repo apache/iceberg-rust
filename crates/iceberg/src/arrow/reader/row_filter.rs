@@ -1025,26 +1025,22 @@ mod tests {
         }
         writer.close().unwrap();
 
-        // Locate the middle row group's exact midpoint. Row groups are stored back to back after
-        // the 4-byte magic header.
         let metadata = SerializedFileReader::new(File::open(&file_path).unwrap())
             .unwrap()
             .metadata()
             .clone();
         assert_eq!(metadata.num_row_groups(), 3);
-        let rg1_start = 4 + metadata.row_group(0).compressed_size() as u64;
-        let rg1_size = metadata.row_group(1).compressed_size() as u64;
-        let rg1_midpoint = rg1_start + rg1_size / 2;
-        let file_end = rg1_start + rg1_size + metadata.row_group(2).compressed_size() as u64;
+        let middle = metadata.row_group(1);
+        let (start, _) = middle.column(0).byte_range();
+        let rg1_midpoint = start + middle.compressed_size() as u64 / 2;
 
         let file_size = std::fs::metadata(&file_path).unwrap().len();
         let file_io = FileIO::new_with_fs();
         let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
 
-        // Two splits meeting exactly at rg1's midpoint. The lower split ends there, the upper
-        // starts there; the middle row group must fall to the upper split alone.
+        // Only the split starting at the middle row group's midpoint should read that group.
         let mut per_split = Vec::new();
-        for (start, end) in [(0, rg1_midpoint), (rg1_midpoint, file_end)] {
+        for (start, end) in [(0, rg1_midpoint), (rg1_midpoint, file_size)] {
             let task = FileScanTask::builder()
                 .with_file_size_in_bytes(file_size)
                 .with_start(start)
