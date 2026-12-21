@@ -17,7 +17,7 @@
 
 //! The module contains the file writer for parquet file format.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
@@ -49,7 +49,7 @@ use crate::spec::{
     DataContentType, DataFileBuilder, DataFileFormat, Datum, ListType, Literal, MapType,
     MetricsModes, NestedFieldRef, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema,
     SchemaRef, SchemaVisitor, Struct, StructType, TableMetadata, TableProperties, Type,
-    VariantType, visit_schema,
+    VariantType, index_parents, visit_schema,
 };
 use crate::transform::create_transform_function;
 use crate::writer::{CurrentFileStatus, DataFile};
@@ -177,6 +177,31 @@ fn invalid_level_error(codec: &str, source: impl Into<anyhow::Error>) -> Error {
     invalid_data!("Invalid {codec} compression level").with_source(source)
 }
 
+/// Field ids nested in a list or map, which get no value, null, or NaN counts. A Parquet leaf
+/// gets a level entry for each empty or null collection, and the Arrow child array that
+/// `NanValueCountVisitor` scans holds values under null slots and outside a slice.
+fn field_ids_in_list_or_map(schema: &Schema) -> Result<HashSet<i32>> {
+    let id_to_parent = index_parents(schema.as_struct())?;
+    let in_list_or_map = |mut field_id: i32| {
+        while let Some(&parent) = id_to_parent.get(&field_id) {
+            if schema
+                .field_by_id(parent)
+                .is_some_and(|field| !field.field_type.is_struct())
+            {
+                return true;
+            }
+            field_id = parent;
+        }
+        false
+    };
+    Ok(schema
+        .field_id_to_fields()
+        .keys()
+        .copied()
+        .filter(|&field_id| in_list_or_map(field_id))
+        .collect())
+}
+
 impl FileWriterBuilder for ParquetWriterBuilder {
     type R = ParquetWriter;
 
@@ -209,6 +234,7 @@ impl FileWriterBuilder for ParquetWriterBuilder {
             .keys()
             .copied()
             .filter(|field_id| !metrics_modes.mode(*field_id).has_counts())
+            .chain(field_ids_in_list_or_map(&self.schema)?)
             .collect();
         let nan_value_count_visitor = NanValueCountVisitor::new_with_match_mode(self.match_mode)
             .with_excluded_field_ids(excluded_field_ids);
@@ -623,6 +649,12 @@ impl ParquetWriter {
         key_metadata: Option<StandardKeyMetadata>,
         metrics_modes: &MetricsModes,
     ) -> Result<DataFileBuilder> {
+        let in_list_or_map = field_ids_in_list_or_map(&schema)?;
+
+        debug_assert!(nan_value_counts.keys().all(|field_id| {
+            metrics_modes.mode(*field_id).has_counts() && !in_list_or_map.contains(field_id)
+        }));
+
         let index_by_parquet_path = {
             let mut visitor = IndexByParquetPathName::new();
             visit_schema(&schema, &mut visitor)?;
@@ -649,12 +681,17 @@ impl ParquetWriter {
 
                     *per_col_size.entry(field_id).or_insert(0) +=
                         column_chunk_metadata.compressed_size() as u64;
-                    *per_col_val_num.entry(field_id).or_insert(0) +=
-                        column_chunk_metadata.num_values() as u64;
 
                     if mode.has_bounds() {
                         min_max_agg.update(field_id, column_chunk_metadata)?;
                     }
+
+                    if in_list_or_map.contains(&field_id) {
+                        continue;
+                    }
+
+                    *per_col_val_num.entry(field_id).or_insert(0) +=
+                        column_chunk_metadata.num_values() as u64;
 
                     if let Some(null_count) = column_chunk_metadata
                         .statistics()
@@ -676,12 +713,6 @@ impl ParquetWriter {
             Some(m) => Some(m.encode()?.into_vec()),
             None => None,
         };
-
-        debug_assert!(
-            nan_value_counts
-                .keys()
-                .all(|field_id| metrics_modes.mode(*field_id).has_counts())
-        );
 
         let mut builder = DataFileBuilder::default();
         builder
@@ -935,12 +966,13 @@ mod tests {
     use std::sync::Arc;
 
     use anyhow::Result;
-    use arrow_array::builder::{Float32Builder, Int32Builder, MapBuilder};
+    use arrow_array::builder::{Float32Builder, Int32Builder, ListBuilder, MapBuilder};
     use arrow_array::types::{Float32Type, Int64Type};
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int32Array,
         Int64Array, ListArray, MapArray, RecordBatch, StructArray,
     };
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_schema::{DataType, Field, Fields, SchemaRef as ArrowSchemaRef};
     use arrow_select::concat::concat_batches;
     use futures::TryStreamExt;
@@ -1545,9 +1577,7 @@ mod tests {
             let mut map_array_builder = MapBuilder::new(
                 None,
                 arrow_array::builder::StringBuilder::new(),
-                arrow_array::builder::ListBuilder::new(arrow_array::builder::PrimitiveBuilder::<
-                    Int64Type,
-                >::new()),
+                ListBuilder::new(arrow_array::builder::PrimitiveBuilder::<Int64Type>::new()),
             );
             for i in 0..1024 {
                 map_array_builder.keys().append_value(i.to_string());
@@ -1646,16 +1676,8 @@ mod tests {
         assert_eq!(data_file.record_count(), 1024);
         assert_eq!(
             *data_file.value_counts(),
-            HashMap::from([
-                (0, 1024),
-                (5, 1024),
-                (6, 1024),
-                (2, 1024),
-                (7, 1024),
-                (9, 1024),
-                (11, 1024),
-                (13, (1..1025).sum()),
-            ])
+            // leaves inside lists and maps (7, 11 and 13) carry no counts, as in Java.
+            HashMap::from([(0, 1024), (5, 1024), (6, 1024), (2, 1024), (9, 1024)])
         );
         assert_eq!(
             *data_file.lower_bounds(),
@@ -2406,8 +2428,8 @@ mod tests {
         ])
         .unwrap();
         let schema = Arc::new(to_write.schema().as_ref().try_into().unwrap());
-        let mut filtered_visitor = NanValueCountVisitor::new()
-            .with_excluded_field_ids(std::collections::HashSet::from([7]));
+        let mut filtered_visitor =
+            NanValueCountVisitor::new().with_excluded_field_ids(HashSet::from([7]));
         filtered_visitor.compute(schema, to_write.clone())?;
         assert_eq!(filtered_visitor.nan_value_counts, HashMap::from([(4, 1)]));
 
@@ -2603,7 +2625,8 @@ mod tests {
 
         // check data file
         assert_eq!(data_file.record_count(), 1);
-        assert_eq!(*data_file.value_counts(), HashMap::from([(1, 4), (4, 4)]));
+        // every leaf is inside a list, so none carries counts, as in Java.
+        assert_eq!(*data_file.value_counts(), HashMap::new());
         assert_eq!(
             *data_file.lower_bounds(),
             HashMap::from([(1, Datum::float(1.0_f32)), (4, Datum::float(1.0_f32))])
@@ -2612,14 +2635,10 @@ mod tests {
             *data_file.upper_bounds(),
             HashMap::from([(1, Datum::float(2.0_f32)), (4, Datum::float(2.0_f32))])
         );
-        assert_eq!(
-            *data_file.null_value_counts(),
-            HashMap::from([(1, 0), (4, 0)])
-        );
-        assert_eq!(
-            *data_file.nan_value_counts(),
-            HashMap::from([(1, 1), (4, 1)])
-        );
+        assert_eq!(*data_file.null_value_counts(), HashMap::new());
+        assert_eq!(*data_file.nan_value_counts(), HashMap::new());
+        assert!(data_file.column_sizes().contains_key(&1));
+        assert!(data_file.column_sizes().contains_key(&4));
 
         // check the written file
         let expect_batch = concat_batches(&arrow_schema, vec![&to_write]).unwrap();
@@ -2784,10 +2803,8 @@ mod tests {
 
         // check data file
         assert_eq!(data_file.record_count(), 4);
-        assert_eq!(
-            *data_file.value_counts(),
-            HashMap::from([(1, 4), (2, 4), (6, 4), (7, 4)])
-        );
+        // every leaf is inside a map, so none carries counts, as in Java.
+        assert_eq!(*data_file.value_counts(), HashMap::new());
         assert_eq!(
             *data_file.lower_bounds(),
             HashMap::from([
@@ -2806,14 +2823,14 @@ mod tests {
                 (7, Datum::float(2.0_f32))
             ])
         );
-        assert_eq!(
-            *data_file.null_value_counts(),
-            HashMap::from([(1, 0), (2, 0), (6, 0), (7, 0)])
-        );
-        assert_eq!(
-            *data_file.nan_value_counts(),
-            HashMap::from([(2, 1), (7, 1)])
-        );
+        assert_eq!(*data_file.null_value_counts(), HashMap::new());
+        assert_eq!(*data_file.nan_value_counts(), HashMap::new());
+        for field_id in [1, 2, 6, 7] {
+            assert!(
+                data_file.column_sizes().contains_key(&field_id),
+                "field {field_id}"
+            );
+        }
 
         // check the written file
         let expect_batch = concat_batches(&arrow_schema, vec![&to_write]).unwrap();
@@ -3752,5 +3769,197 @@ mod tests {
         let err = parquet_compression(CompressionCodec::Zstd(99)).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.to_string().contains("zstd"));
+    }
+
+    #[tokio::test]
+    async fn test_nan_val_cnts_struct_in_list() -> Result<()> {
+        let temp_dir = TempDir::new().unwrap();
+        let file_io = FileIO::new_with_fs();
+        let location_gen = DefaultLocationGenerator::with_data_location(
+            temp_dir.path().to_str().unwrap().to_string(),
+        );
+        let file_name_gen =
+            DefaultFileNameGenerator::new("test".to_string(), None, DataFileFormat::Parquet);
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        0,
+                        "col0",
+                        Type::List(ListType::new(
+                            NestedField::optional(
+                                1,
+                                "element",
+                                Type::Struct(StructType::new(vec![
+                                    NestedField::optional(
+                                        2,
+                                        "f",
+                                        Type::Primitive(PrimitiveType::Float),
+                                    )
+                                    .into(),
+                                ])),
+                            )
+                            .into(),
+                        )),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema: ArrowSchemaRef = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        let DataType::List(element_field) = arrow_schema.field(0).data_type() else {
+            unreachable!()
+        };
+        let DataType::Struct(struct_fields) = element_field.data_type() else {
+            unreachable!()
+        };
+        let structs = StructArray::new(
+            struct_fields.clone(),
+            vec![Arc::new(Float32Array::from(vec![1.0, f32::NAN])) as ArrayRef],
+            None,
+        );
+        let list = ListArray::new(
+            element_field.clone(),
+            OffsetBuffer::from_lengths([2]),
+            Arc::new(structs),
+            None,
+        );
+        let to_write =
+            RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(list) as ArrayRef]).unwrap();
+
+        let mut pw = ParquetWriterBuilder::new(WriterProperties::builder().build(), schema)
+            .build(file_io.new_output(
+                location_gen.generate_location(None, &file_name_gen.generate_file_name()),
+            )?)
+            .await?;
+        pw.write(&to_write).await?;
+        assert_eq!(pw.nan_value_count_visitor.nan_value_counts, HashMap::new());
+        let data_file = pw
+            .close()
+            .await?
+            .into_iter()
+            .next()
+            .unwrap()
+            .content(DataContentType::Data)
+            .partition(Struct::empty())
+            .partition_spec_id(0)
+            .build()
+            .unwrap();
+
+        assert_eq!(*data_file.nan_value_counts(), HashMap::new());
+        Ok(())
+    }
+
+    fn string_list_test_schema() -> (SchemaRef, ArrowSchemaRef) {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        0,
+                        "col0",
+                        Type::List(ListType::new(
+                            NestedField::optional(
+                                1,
+                                "element",
+                                Type::Primitive(PrimitiveType::String),
+                            )
+                            .into(),
+                        )),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        (schema, arrow_schema)
+    }
+
+    async fn write_string_list_file(
+        schema: SchemaRef,
+        arrow_schema: ArrowSchemaRef,
+        list: ListArray,
+    ) -> Result<DataFile> {
+        let temp_dir = TempDir::new().unwrap();
+        let file_io = FileIO::new_with_fs();
+        let output_file = file_io.new_output(
+            temp_dir
+                .path()
+                .join("string-list.parquet")
+                .to_str()
+                .unwrap(),
+        )?;
+        let batch = RecordBatch::try_new(arrow_schema, vec![Arc::new(list) as ArrayRef])?;
+        let mut writer = ParquetWriterBuilder::new(WriterProperties::builder().build(), schema)
+            .build(output_file)
+            .await?;
+        writer.write(&batch).await?;
+        Ok(writer
+            .close()
+            .await?
+            .into_iter()
+            .next()
+            .unwrap()
+            .content(DataContentType::Data)
+            .partition(Struct::empty())
+            .partition_spec_id(0)
+            .build()?)
+    }
+
+    fn assert_list_leaf_has_no_counts(data_file: &DataFile) {
+        assert_eq!(*data_file.value_counts(), HashMap::new());
+        assert_eq!(*data_file.null_value_counts(), HashMap::new());
+        assert_eq!(*data_file.nan_value_counts(), HashMap::new());
+        assert!(data_file.column_sizes().contains_key(&1));
+    }
+
+    #[tokio::test]
+    async fn test_list_metrics_ignore_values_without_rows() -> Result<()> {
+        let (schema, arrow_schema) = string_list_test_schema();
+        let DataType::List(element_field) = arrow_schema.field(0).data_type() else {
+            unreachable!()
+        };
+
+        // The null row owns "00" and "zz" in the child array. The writer must not report them.
+        let null_slot_list = ListArray::new(
+            element_field.clone(),
+            OffsetBuffer::from_lengths([2, 0, 2, 2]),
+            Arc::new(arrow_array::StringArray::from(vec![
+                Some("a"),
+                Some("b"),
+                Some("00"),
+                Some("zz"),
+                Some("c"),
+                None,
+            ])),
+            Some(NullBuffer::from(vec![true, true, false, true])),
+        );
+        let data_file =
+            write_string_list_file(schema.clone(), arrow_schema.clone(), null_slot_list).await?;
+        assert_list_leaf_has_no_counts(&data_file);
+        assert_eq!(data_file.lower_bounds().get(&1), Some(&Datum::string("a")));
+        assert_eq!(data_file.upper_bounds().get(&1), Some(&Datum::string("c")));
+
+        // The child array also holds "00" and "zz" outside the sliced rows.
+        let sliced_list = ListArray::new(
+            element_field.clone(),
+            OffsetBuffer::from_lengths([2, 3]),
+            Arc::new(arrow_array::StringArray::from(vec![
+                Some("00"),
+                Some("zz"),
+                Some("a"),
+                Some("b"),
+                Some("c"),
+            ])),
+            None,
+        )
+        .slice(1, 1);
+        let data_file = write_string_list_file(schema, arrow_schema, sliced_list).await?;
+        assert_list_leaf_has_no_counts(&data_file);
+        assert_eq!(data_file.lower_bounds().get(&1), Some(&Datum::string("a")));
+        assert_eq!(data_file.upper_bounds().get(&1), Some(&Datum::string("c")));
+        Ok(())
     }
 }
