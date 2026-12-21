@@ -2806,7 +2806,7 @@ mod tests {
 
         let mf = || Reference::new("missing_float");
         let ms = || Reference::new("missing_string");
-        let nd = || Reference::new("missing_struct.nested_default_float");
+        let nested = || Reference::new("missing_struct.nested_default_float");
         let large_in: Vec<_> = (0..=super::IN_PREDICATE_LIMIT)
             .map(|i| Datum::float(i as f32))
             .collect();
@@ -2843,13 +2843,13 @@ mod tests {
                 mf().is_not_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
                 &select_all,
             ),
-            (nd().less_than(Datum::float(5.0_f32)), &select_all),
-            (nd().equal_to(Datum::float(1.0_f32)), &select_all),
-            (nd().is_not_null(), &select_all),
-            (nd().is_nan(), &select_all),
-            (nd().is_in([Datum::float(1.0_f32)]), &select_all),
-            (nd().is_in(large_in), &select_all),
-            (nd().is_null(), &select_all),
+            (nested().less_than(Datum::float(5.0_f32)), &select_all),
+            (nested().equal_to(Datum::float(1.0_f32)), &select_all),
+            (nested().is_not_null(), &select_all),
+            (nested().is_nan(), &select_all),
+            (nested().is_in([Datum::float(1.0_f32)]), &select_all),
+            (nested().is_in(large_in), &select_all),
+            (nested().is_null(), &select_all),
         ];
 
         for (predicate, expected) in cases {

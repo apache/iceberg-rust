@@ -2190,7 +2190,7 @@ mod tests {
 
         let mf = || Reference::new("missing_float");
         let ms = || Reference::new("missing_string");
-        let nd = || Reference::new("missing_struct.nested_default_float");
+        let nested = || Reference::new("missing_struct.nested_default_float");
         let large_in: Vec<_> = (0..=super::IN_PREDICATE_LIMIT)
             .map(|i| Datum::float(i as f32))
             .collect();
@@ -2227,12 +2227,12 @@ mod tests {
                     .or(Reference::new("col_float").greater_than(Datum::float(0.0_f32))),
                 true,
             ),
-            (nd().less_than(Datum::float(5.0_f32)), true),
-            (nd().equal_to(Datum::float(1.0_f32)), true),
-            (nd().is_not_null(), true),
-            (nd().is_nan(), true),
-            (nd().is_in([Datum::float(1.0_f32)]), true),
-            (nd().is_null(), true),
+            (nested().less_than(Datum::float(5.0_f32)), true),
+            (nested().equal_to(Datum::float(1.0_f32)), true),
+            (nested().is_not_null(), true),
+            (nested().is_nan(), true),
+            (nested().is_in([Datum::float(1.0_f32)]), true),
+            (nested().is_null(), true),
         ];
 
         for (predicate, expected) in cases {
