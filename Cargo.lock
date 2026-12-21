@@ -2855,6 +2855,7 @@ dependencies = [
  "iceberg-property-macro",
  "iceberg-storage-opendal",
  "iceberg_test_utils",
+ "mockito",
  "serde_json",
  "tokio",
 ]
@@ -2903,11 +2904,13 @@ name = "iceberg-catalog-rest"
 version = "0.10.1"
 dependencies = [
  "async-trait",
+ "aws-config",
  "aws-credential-types",
  "aws-sigv4",
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "flate2",
  "futures",
  "http 1.5.0",
  "iceberg",
@@ -2943,7 +2946,9 @@ dependencies = [
  "iceberg-storage-opendal",
  "iceberg_test_utils",
  "itertools 0.13.0",
+ "mockito",
  "parquet",
+ "serde_json",
  "tokio",
  "uuid",
 ]

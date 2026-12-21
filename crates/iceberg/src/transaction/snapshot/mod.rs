@@ -31,7 +31,8 @@ pub(crate) mod manifest_filter;
 pub(crate) mod merging;
 pub(crate) mod simple;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use futures::TryStreamExt;
 use futures::stream::FuturesUnordered;
@@ -173,11 +174,12 @@ pub(crate) async fn current_manifests(table: &Table) -> Result<Vec<ManifestFile>
     let manifest_list = table.manifest_list_reader(snapshot).load().await?;
 
     Ok(manifest_list
-        .consume_entries()
-        .into_iter()
+        .entries()
+        .iter()
         .filter(|entry| {
             entry.has_added_files() || entry.has_existing_files() || entry.has_deleted_files()
         })
+        .cloned()
         .collect())
 }
 
@@ -225,8 +227,7 @@ impl AttemptContext<'_> {
 /// long as the table still has it; see [`Self::check_partition_specs`].
 #[derive(TypedBuilder)]
 pub(crate) struct AddedManifests {
-    /// One per content type today. Several once added files are grouped by
-    /// partition spec (#3500) or rolled over at a target size (#3499).
+    /// Manifests grouped by content type and partition spec.
     manifests: Vec<ManifestFile>,
     format_version: FormatVersion,
 }
@@ -259,6 +260,52 @@ impl AddedManifests {
         }
         Ok(())
     }
+}
+
+struct DataFileGroup<'a> {
+    partition_spec: PartitionSpecRef,
+    data_files: Vec<&'a DataFile>,
+}
+
+fn validated_added_files<'a>(
+    table: &Table,
+    data_files: &'a [DataFile],
+) -> Result<Vec<DataFileGroup<'a>>> {
+    let metadata = table.metadata();
+    // BTreeMap keeps added manifests in deterministic partition spec order.
+    let mut data_files_by_spec: BTreeMap<i32, Vec<&DataFile>> = BTreeMap::new();
+    for data_file in data_files {
+        data_files_by_spec
+            .entry(data_file.partition_spec_id)
+            .or_default()
+            .push(data_file);
+    }
+
+    data_files_by_spec
+        .into_iter()
+        .map(|(spec_id, data_files)| {
+            let partition_spec = metadata.partition_spec_by_id(spec_id).ok_or_else(|| {
+                invalid_data!(
+                    "Cannot find partition spec {} for data file {}",
+                    spec_id,
+                    data_files[0].file_path()
+                )
+            })?;
+            let partition_type = partition_spec.partition_type(metadata.current_schema())?;
+            for data_file in &data_files {
+                validate_partition_value(data_file.partition(), &partition_type).map_err(
+                    |err| {
+                        err.with_context("file_path", data_file.file_path())
+                            .with_context("partition_spec_id", spec_id.to_string())
+                    },
+                )?;
+            }
+            Ok(DataFileGroup {
+                partition_spec: partition_spec.clone(),
+                data_files,
+            })
+        })
+        .collect()
 }
 
 /// Writes one manifest at `path` holding `files` as `Added` entries, all of
@@ -318,17 +365,18 @@ pub(crate) async fn validate_files_not_live(table: &Table, data_files: &[DataFil
 
     let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
     let runtime = table.runtime();
-    let object_cache = table.object_cache();
+    let manifest_reader = Arc::new(table.manifest_reader());
 
     let new_files_ref = &new_files;
     let referenced_files: Vec<String> = manifest_list
-        .consume_entries()
-        .into_iter()
+        .entries()
+        .iter()
+        .cloned()
         .map(|entry| {
-            let object_cache = object_cache.clone();
+            let manifest_reader = manifest_reader.clone();
             runtime
                 .io()
-                .spawn(async move { object_cache.get_manifest(&entry).await })
+                .spawn(async move { manifest_reader.read(&entry).await })
         })
         .collect::<FuturesUnordered<_>>()
         .try_fold(Vec::new(), |mut acc, manifest| async move {
@@ -655,7 +703,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = table.with_metadata(Arc::new(metadata)).unwrap();
+        let table = table.into_builder().metadata(metadata).build().unwrap();
 
         let table = append_to(&table, vec![data_file(&table, "test/2.parquet", 1)]).await;
 
@@ -754,7 +802,7 @@ mod tests {
         .build()
         .unwrap()
         .metadata;
-        let table = table.with_metadata(Arc::new(metadata)).unwrap();
+        let table = table.into_builder().metadata(metadata).build().unwrap();
         let deleted = DataFileBuilder::default()
             .content(DataContentType::Data)
             .file_path("test/deleted.parquet".to_string())
@@ -826,7 +874,7 @@ mod tests {
         .build()
         .unwrap()
         .metadata;
-        let table = table.with_metadata(Arc::new(metadata)).unwrap();
+        let table = table.into_builder().metadata(metadata).build().unwrap();
         let deleted = DataFileBuilder::default()
             .content(DataContentType::Data)
             .file_path("test/deleted.parquet".to_string())

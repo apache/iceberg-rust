@@ -26,7 +26,7 @@ use serde::Deserialize;
 /// [SchemaV1] and [SchemaV2] are internal struct that are only used for serialization and deserialization.
 use serde::Serialize;
 
-use super::{DEFAULT_SCHEMA_ID, Schema};
+use super::{DEFAULT_SCHEMA_ID, Schema, SchemaId};
 use crate::spec::StructType;
 use crate::{Error, Result};
 
@@ -42,7 +42,7 @@ pub(super) enum SchemaEnum {
 #[serde(rename_all = "kebab-case")]
 /// Defines the structure of a v2 schema for serialization/deserialization
 pub(crate) struct SchemaV2 {
-    pub schema_id: i32,
+    pub schema_id: SchemaId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identifier_field_ids: Option<Vec<i32>>,
     #[serde(flatten)]
@@ -54,7 +54,7 @@ pub(crate) struct SchemaV2 {
 /// Defines the structure of a v1 schema for serialization/deserialization
 pub(crate) struct SchemaV1 {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub schema_id: Option<i32>,
+    pub schema_id: Option<SchemaId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identifier_field_ids: Option<Vec<i32>>,
     #[serde(flatten)]
@@ -107,7 +107,7 @@ impl From<Schema> for SchemaV2 {
             identifier_field_ids: if value.identifier_field_ids.is_empty() {
                 None
             } else {
-                Some(value.identifier_field_ids.into_iter().collect())
+                Some(sorted_ids(value.identifier_field_ids))
             },
             fields: value.r#struct,
         }
@@ -121,11 +121,21 @@ impl From<Schema> for SchemaV1 {
             identifier_field_ids: if value.identifier_field_ids.is_empty() {
                 None
             } else {
-                Some(value.identifier_field_ids.into_iter().collect())
+                Some(sorted_ids(value.identifier_field_ids))
             },
             fields: value.r#struct,
         }
     }
+}
+
+/// Identifier field ids in ascending order.
+///
+/// A schema keeps them in a hash set, whose iteration order would differ between two writes
+/// of the same schema.
+fn sorted_ids(identifier_field_ids: impl IntoIterator<Item = i32>) -> Vec<i32> {
+    let mut ids: Vec<i32> = identifier_field_ids.into_iter().collect();
+    ids.sort_unstable();
+    ids
 }
 
 #[cfg(test)]

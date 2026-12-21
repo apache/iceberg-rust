@@ -267,7 +267,11 @@ impl TableTestFixture {
 
         Self {
             table_location,
-            table: table.with_metadata(new_table_metadata).unwrap(),
+            table: table
+                .into_builder()
+                .metadata(new_table_metadata)
+                .build()
+                .unwrap(),
         }
     }
 
@@ -294,7 +298,9 @@ impl TableTestFixture {
         Self {
             table: fixture
                 .table
-                .with_metadata(Arc::new(new_table_metadata))
+                .into_builder()
+                .metadata(new_table_metadata)
+                .build()
                 .unwrap(),
             ..fixture
         }
@@ -409,6 +415,61 @@ impl TableTestFixture {
             current_snapshot.snapshot_id(),
             current_snapshot.parent_snapshot_id(),
             current_snapshot.sequence_number(),
+        );
+        manifest_list_write
+            .add_manifests(vec![data_file_manifest].into_iter())
+            .unwrap();
+        manifest_list_write.close().await.unwrap();
+    }
+
+    /// Writes a v1 data manifest and a v1 manifest list for the current
+    /// snapshot without changing the table's v2 metadata, modeling files written
+    /// before an in-place upgrade.
+    pub(crate) async fn setup_v1_manifest_files(&mut self) {
+        let current_snapshot = self.table.metadata().current_snapshot().unwrap();
+        let current_schema = current_snapshot.schema(self.table.metadata()).unwrap();
+        let current_partition_spec = self.table.metadata().default_partition_spec();
+
+        let mut writer = ManifestWriterBuilder::new(
+            self.next_manifest_file(),
+            Some(current_snapshot.snapshot_id()),
+            current_schema.clone(),
+            current_partition_spec.as_ref().clone(),
+        )
+        .build_v1();
+        writer
+            .add_entry(
+                ManifestEntry::builder()
+                    .status(ManifestStatus::Added)
+                    .data_file(
+                        DataFileBuilder::default()
+                            .partition_spec_id(0)
+                            .content(DataContentType::Data)
+                            .file_path(format!("{}/1.parquet", &self.table_location))
+                            .file_format(DataFileFormat::Parquet)
+                            .file_size_in_bytes(100)
+                            .record_count(1)
+                            .partition(Struct::from_iter([Some(Literal::long(100))]))
+                            .build()
+                            .unwrap(),
+                    )
+                    .build(),
+            )
+            .unwrap();
+        let data_file_manifest = writer.write_manifest_file().await.unwrap();
+
+        let manifest_list_writer = self
+            .table
+            .file_io()
+            .new_output(current_snapshot.manifest_list())
+            .unwrap()
+            .writer()
+            .await
+            .unwrap();
+        let mut manifest_list_write = ManifestListWriter::v1(
+            manifest_list_writer,
+            current_snapshot.snapshot_id(),
+            current_snapshot.parent_snapshot_id(),
         );
         manifest_list_write
             .add_manifests(vec![data_file_manifest].into_iter())
@@ -875,7 +936,9 @@ impl TableTestFixture {
         self.table = self
             .table
             .clone()
-            .with_metadata(Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
 
         let current_snapshot = self.table.metadata().current_snapshot().unwrap();
@@ -976,7 +1039,9 @@ impl TableTestFixture {
         self.table = self
             .table
             .clone()
-            .with_metadata(Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
     }
 
@@ -1311,6 +1376,17 @@ impl TableTestFixture {
     /// Used to exercise the `_pos` metadata column through the real `TableScan`
     /// planning path across row-group boundaries and (optionally) positional deletes.
     pub(crate) async fn setup_multi_row_group_manifest(&mut self, delete_positions: &[i64]) {
+        self.setup_multi_row_group_manifest_with_delete_size_offset(delete_positions, 0)
+            .await;
+    }
+
+    /// Like [`Self::setup_multi_row_group_manifest`], but records the positional delete
+    /// file's size in the manifest as its actual size plus `delete_size_offset`.
+    pub(crate) async fn setup_multi_row_group_manifest_with_delete_size_offset(
+        &mut self,
+        delete_positions: &[i64],
+        delete_size_offset: i64,
+    ) {
         let current_snapshot = self.table.metadata().current_snapshot().unwrap();
         let current_schema = current_snapshot.schema(self.table.metadata()).unwrap();
         let current_partition_spec = self.table.metadata().default_partition_spec();
@@ -1375,7 +1451,9 @@ impl TableTestFixture {
                                 .content(DataContentType::PositionDeletes)
                                 .file_path(del_path)
                                 .file_format(DataFileFormat::Parquet)
-                                .file_size_in_bytes(del_size)
+                                .file_size_in_bytes(
+                                    del_size.saturating_add_signed(delete_size_offset),
+                                )
                                 .record_count(delete_positions.len() as u64)
                                 .partition(partition.clone())
                                 .build()
@@ -1443,6 +1521,77 @@ impl TableTestFixture {
             if let Some(id) = sort_order_id {
                 data_file_builder.sort_order_id(id);
             }
+            let data_file = data_file_builder.build().unwrap();
+
+            writer
+                .add_entry(
+                    ManifestEntry::builder()
+                        .status(ManifestStatus::Added)
+                        .data_file(data_file)
+                        .build(),
+                )
+                .unwrap();
+        }
+
+        let data_file_manifest = writer.write_manifest_file().await.unwrap();
+
+        let manifest_list_writer = self
+            .table
+            .file_io()
+            .new_output(current_snapshot.manifest_list())
+            .unwrap()
+            .writer()
+            .await
+            .unwrap();
+        let mut manifest_list_write = ManifestListWriter::v2(
+            manifest_list_writer,
+            current_snapshot.snapshot_id(),
+            current_snapshot.parent_snapshot_id(),
+            current_snapshot.sequence_number(),
+        );
+        manifest_list_write
+            .add_manifests(std::iter::once(data_file_manifest))
+            .unwrap();
+        manifest_list_write.close().await.unwrap();
+    }
+
+    /// Writes a manifest with one live "Added" data-file entry per element returned by
+    /// `split_offsets` (partitioned on `x` = 100, 200, ...), each with that element
+    /// recorded as its `DataFile`'s `split_offsets` (`None` leaves the field unset). The
+    /// closure receives the `file_size_in_bytes` every entry records, so a test can place
+    /// offsets on either side of it. Used to test which offsets flow from the manifest entry
+    /// onto each `FileScanTask`.
+    pub(crate) async fn setup_manifest_files_with_split_offsets(
+        &mut self,
+        split_offsets: impl FnOnce(u64) -> Vec<Option<Vec<i64>>>,
+    ) {
+        let current_snapshot = self.table.metadata().current_snapshot().unwrap();
+        let current_schema = current_snapshot.schema(self.table.metadata()).unwrap();
+        let current_partition_spec = self.table.metadata().default_partition_spec();
+        let parquet_file_size = self.write_parquet_data_files();
+        let split_offsets = split_offsets(parquet_file_size);
+
+        let mut writer = ManifestWriterBuilder::new(
+            self.next_manifest_file(),
+            Some(current_snapshot.snapshot_id()),
+            current_schema.clone(),
+            current_partition_spec.as_ref().clone(),
+        )
+        .build_v2_data();
+
+        for (i, offsets) in split_offsets.into_iter().enumerate() {
+            let mut data_file_builder = DataFileBuilder::default();
+            data_file_builder
+                .partition_spec_id(0)
+                .content(DataContentType::Data)
+                .file_path(format!("{}/{:02}.parquet", &self.table_location, i + 1))
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(parquet_file_size)
+                .record_count(1)
+                .partition(Struct::from_iter([Some(Literal::long(
+                    100 * (i as i64 + 1),
+                ))]));
+            data_file_builder.split_offsets(offsets);
             let data_file = data_file_builder.build().unwrap();
 
             writer

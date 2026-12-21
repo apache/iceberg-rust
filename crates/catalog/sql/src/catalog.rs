@@ -26,8 +26,8 @@ use iceberg::io::{FileIO, FileIOBuilder, StorageFactory};
 use iceberg::spec::{TableMetadata, TableMetadataBuilder};
 use iceberg::table::Table;
 use iceberg::{
-    Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, Result,
-    Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
+    Catalog, CatalogBuilder, CommitErrorKind, Error, ErrorKind, MetadataLocation, Namespace,
+    NamespaceIdent, Result, Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
     delete_removed_metadata_files,
 };
 use iceberg_property_macro::Properties;
@@ -601,7 +601,7 @@ impl SqlCatalog {
 
         if result.rows_affected() == 0 {
             return Err(Error::new(
-                ErrorKind::CatalogCommitConflicts,
+                ErrorKind::Commit(CommitErrorKind::Conflict),
                 format!(
                     "Cannot unregister table {table_ident}: metadata location changed or table was dropped"
                 ),
@@ -641,13 +641,18 @@ impl Catalog for SqlCatalog {
 
         if let Some(parent) = parent {
             if self.namespace_exists(parent).await? {
-                let parent_str = parent.join(".");
+                let parent_levels = parent.as_ref();
 
                 for row in namespace_rows.iter() {
                     let nsp = row.try_get::<String, _>(0).map_err(from_sqlx_error)?;
-                    // if parent = a, then we only want to see a.b, a.c returned.
-                    if nsp != parent_str && nsp.starts_with(&parent_str) {
-                        namespaces.insert(NamespaceIdent::from_strs(nsp.split("."))?);
+                    let levels = nsp.split('.').collect::<Vec<&str>>();
+                    // if parent = a, then we only want to see the direct children a.b, a.c
+                    // returned, not a.b.d (reported as a.b) nor the sibling ab.x.
+                    if levels.len() > parent_levels.len()
+                        && levels.iter().zip(parent_levels).all(|(l, p)| l == p)
+                    {
+                        namespaces
+                            .insert(NamespaceIdent::from_strs(&levels[..=parent_levels.len()])?);
                     }
                 }
 
@@ -1307,7 +1312,7 @@ impl Catalog for SqlCatalog {
 
         if update_result.rows_affected() == 0 {
             return Err(Error::new(
-                ErrorKind::CatalogCommitConflicts,
+                ErrorKind::Commit(CommitErrorKind::Conflict),
                 format!("Commit conflicted for table: {table_ident}"),
             )
             .with_retryable(true));
@@ -1337,7 +1342,8 @@ mod tests {
     use iceberg::spec::{NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder, Type};
     use iceberg::table::Table;
     use iceberg::{
-        Catalog, CatalogBuilder, ErrorKind, Namespace, NamespaceIdent, TableCreation, TableIdent,
+        Catalog, CatalogBuilder, CommitErrorKind, ErrorKind, Namespace, NamespaceIdent,
+        TableCreation, TableIdent,
     };
     use itertools::Itertools;
     use regex::Regex;
@@ -1644,7 +1650,7 @@ mod tests {
             .remove_table_at_location(&table_ident, &stale_location)
             .await
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
         assert!(err.retryable());
         assert!(catalog.table_exists(&table_ident).await.unwrap());
     }
@@ -3228,5 +3234,21 @@ mod tests {
             .expect("legacy sql_bind_style key should still be accepted");
 
         assert_eq!(catalog.properties.sql_bind_style, SqlBindStyle::QMark);
+    }
+
+    #[tokio::test]
+    async fn test_list_namespaces_under_parent_returns_only_direct_children() {
+        let catalog = new_sql_catalog(temp_path(), Some("iceberg")).await;
+        let a = NamespaceIdent::new("a".into());
+        let a_b = NamespaceIdent::from_strs(vec!["a", "b"]).unwrap();
+        let a_b_c = NamespaceIdent::from_strs(vec!["a", "b", "c"]).unwrap();
+        let ab = NamespaceIdent::new("ab".into());
+        let ab_x = NamespaceIdent::from_strs(vec!["ab", "x"]).unwrap();
+        create_namespaces(&catalog, &vec![&a, &a_b, &a_b_c, &ab, &ab_x]).await;
+
+        assert_eq!(
+            to_set(catalog.list_namespaces(Some(&a)).await.unwrap()),
+            to_set(vec![a_b])
+        );
     }
 }
