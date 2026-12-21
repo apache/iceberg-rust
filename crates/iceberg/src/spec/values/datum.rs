@@ -1066,6 +1066,41 @@ impl Datum {
         Self::decimal_from_mantissa(mantissa, precision, scale)
     }
 
+    /// Try to create a decimal literal from its unscaled value, `mantissa`, and
+    /// a precision and scale, the form Arrow and Parquet store decimals in.
+    ///
+    /// Returns an error if `mantissa` has more digits than `precision`, or if
+    /// `precision` is not between 1 and 38.
+    ///
+    /// Example:
+    ///
+    /// ```rust
+    /// use iceberg::spec::Datum;
+    ///
+    /// let t = Datum::decimal_from_mantissa(-12345, 10, 2).unwrap();
+    ///
+    /// assert_eq!(&format!("{t}"), "-123.45");
+    /// assert!(Datum::decimal_from_mantissa(12345, 4, 2).is_err());
+    /// ```
+    pub fn decimal_from_mantissa(mantissa: i128, precision: u32, scale: u32) -> Result<Self> {
+        let r#type = Type::decimal(precision, scale)?;
+        if decimal_precision(mantissa) > precision {
+            let value = decimal_from_i128_with_scale(mantissa, scale);
+            return Err(invalid_data!(
+                "Decimal value {value} is too large for precision {precision}"
+            ));
+        }
+
+        if let Type::Primitive(p) = r#type {
+            Ok(Self {
+                r#type: p,
+                literal: PrimitiveLiteral::Int128(mantissa),
+            })
+        } else {
+            unreachable!("Decimal type must be primitive.")
+        }
+    }
+
     fn i64_to_i32<T: Into<i64> + PartialOrd<i64>>(val: T) -> Datum {
         if val > INT_MAX as i64 {
             Datum::new(PrimitiveType::Int, PrimitiveLiteral::AboveMax)
@@ -1112,25 +1147,6 @@ impl Datum {
             .map_err(|e| invalid_data!("Can't parse string to i128.").with_source(e))
     }
 
-    fn decimal_from_mantissa(mantissa: i128, precision: u32, scale: u32) -> Result<Self> {
-        let r#type = Type::decimal(precision, scale)?;
-        if decimal_precision(mantissa) > precision {
-            let value = decimal_from_i128_with_scale(mantissa, scale);
-            return Err(invalid_data!(
-                "Decimal value {value} is too large for precision {precision}"
-            ));
-        }
-
-        if let Type::Primitive(p) = r#type {
-            Ok(Self {
-                r#type: p,
-                literal: PrimitiveLiteral::Int128(mantissa),
-            })
-        } else {
-            unreachable!("Decimal type must be primitive.")
-        }
-    }
-
     /// Replaces a decimal's unscaled value while preserving its precision and scale.
     ///
     /// The value is not checked against precision because transform projections
@@ -1152,10 +1168,10 @@ impl Datum {
         match target_type {
             Type::Primitive(target_primitive_type) => {
                 match (&self.literal, &self.r#type, target_primitive_type) {
-                    (PrimitiveLiteral::Int(val), _, PrimitiveType::Int) => Ok(Datum::int(*val)),
-                    (PrimitiveLiteral::Int(val), _, PrimitiveType::Date) => Ok(Datum::date(*val)),
-                    (PrimitiveLiteral::Int(val), _, PrimitiveType::Long) => Ok(Datum::long(*val)),
-                    (PrimitiveLiteral::Long(val), _, PrimitiveType::Int) => {
+                    (PrimitiveLiteral::Int(val), PrimitiveType::Int, PrimitiveType::Long) => {
+                        Ok(Datum::long(*val))
+                    }
+                    (PrimitiveLiteral::Long(val), PrimitiveType::Long, PrimitiveType::Int) => {
                         Ok(Datum::i64_to_i32(*val))
                     }
                     (PrimitiveLiteral::Double(val), _, PrimitiveType::Float) => {
@@ -1171,9 +1187,6 @@ impl Datum {
                         Ok(Datum::timestamptz_micros(*val))
                     }
                     // Let's wait with nano's until this clears up: https://github.com/apache/iceberg/pull/11775
-                    (PrimitiveLiteral::Int128(val), _, PrimitiveType::Long) => {
-                        Ok(Datum::i128_to_i64(*val))
-                    }
                     (
                         PrimitiveLiteral::Int128(val),
                         PrimitiveType::Decimal {

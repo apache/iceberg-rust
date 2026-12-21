@@ -34,8 +34,8 @@ use arrow_string::like::starts_with;
 use fnv::FnvHashSet;
 use parquet::schema::types::SchemaDescriptor;
 
+use super::row_filter::missing_field_values;
 use crate::arrow::get_arrow_datum;
-use crate::arrow::record_batch_transformer::constants_map;
 use crate::error::{Result, invalid_data};
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::visitors::expression_evaluator::ExpressionEvaluatorVisitor;
@@ -214,41 +214,27 @@ pub(super) fn residual_for_missing_fields(
     partition_spec: Option<&PartitionSpec>,
     partition: Option<&Struct>,
 ) -> Result<BoundPredicate> {
-    if predicate_field_ids
+    let missing_field_ids: HashSet<i32> = predicate_field_ids
         .iter()
-        .all(|id| field_id_map.contains_key(id))
-    {
+        .filter(|id| !field_id_map.contains_key(id))
+        .copied()
+        .collect();
+    let values = missing_field_values(&missing_field_ids, schema, partition_spec, partition)?;
+    if values.is_empty() {
         return Ok(predicate);
     }
 
-    let partition_constants = match (partition_spec, partition) {
-        (Some(spec), Some(data)) => constants_map(spec, data, schema)?,
-        _ => HashMap::new(),
-    };
-
-    let mut constant_field_ids = HashSet::new();
+    let constant_field_ids: HashSet<i32> = values.keys().copied().collect();
     let row: Struct = schema
         .as_struct()
         .fields()
         .iter()
         .map(|field| {
-            if !predicate_field_ids.contains(&field.id) || field_id_map.contains_key(&field.id) {
-                return None;
-            }
-            let value = match partition_constants.get(&field.id) {
-                Some(datum) => Some(Literal::Primitive(datum.literal().clone())),
-                None => field.initial_default.clone(),
-            };
-            if value.is_some() {
-                constant_field_ids.insert(field.id);
-            }
-            value
+            values
+                .get(&field.id)
+                .map(|datum| Literal::Primitive(datum.literal().clone()))
         })
         .collect();
-
-    if constant_field_ids.is_empty() {
-        return Ok(predicate);
-    }
     visit(
         &mut MissingFieldResidualVisitor {
             row: &row,

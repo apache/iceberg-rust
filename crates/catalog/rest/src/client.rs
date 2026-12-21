@@ -23,8 +23,8 @@ use reqwest::header::HeaderMap;
 use reqwest::{Client, IntoUrl, Method, RequestBuilder};
 use serde::de::DeserializeOwned;
 
-use crate::RestCatalogConfig;
 use crate::auth::AuthSession;
+use crate::properties::RestCatalogProperties;
 use crate::request::HttpRequest;
 use crate::response::HttpResponse;
 
@@ -40,6 +40,8 @@ pub struct HttpClient {
     extra_headers: HeaderMap,
     /// Whether to disable header redaction in error logs (defaults to false for security).
     disable_header_redaction: bool,
+    /// Whether sessions sign requests.
+    signs_requests: bool,
 }
 
 impl Debug for HttpClient {
@@ -84,35 +86,36 @@ impl HttpClient {
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
+        accept_gzip(request.headers_mut());
 
         let response = self.client.execute(request.into_inner()).await?;
         HttpResponse::read(response).await
     }
 
-    /// Create a new http client.
-    pub(crate) fn new(cfg: &RestCatalogConfig) -> Result<Self> {
-        Ok(HttpClient {
-            client: cfg.client(),
-            extra_headers: cfg.extra_headers()?,
+    /// Creates an HTTP client with typed catalog settings.
+    pub(crate) fn new(client: Client, cfg: &RestCatalogProperties) -> Self {
+        HttpClient {
+            client,
+            extra_headers: cfg.extra_headers().clone(),
             disable_header_redaction: cfg.disable_header_redaction(),
-        })
+            signs_requests: false,
+        }
     }
 
-    /// Update the http client with new configuration.
-    ///
-    /// If cfg carries new value, we will use cfg instead.
-    /// Otherwise, we will keep the old value.
-    pub(crate) fn update_with(self, cfg: &RestCatalogConfig) -> Result<Self> {
-        let extra_headers = (!cfg.extra_headers()?.is_empty())
-            .then(|| cfg.extra_headers())
-            .transpose()?
-            .unwrap_or(self.extra_headers);
-        Ok(HttpClient {
-            // `cfg.client()` returns the same shared client.
-            client: cfg.client(),
-            extra_headers,
+    /// Sets whether sessions sign requests.
+    pub(crate) fn with_signed_requests(mut self, signs_requests: bool) -> Self {
+        self.signs_requests = signs_requests;
+        self
+    }
+
+    /// Applies resolved catalog settings to the shared HTTP transport.
+    pub(crate) fn update_with(self, cfg: &RestCatalogProperties) -> Self {
+        HttpClient {
+            client: self.client,
+            extra_headers: cfg.extra_headers().clone(),
             disable_header_redaction: cfg.disable_header_redaction(),
-        })
+            signs_requests: self.signs_requests,
+        }
     }
 
     /// Testing only: the bearer token `session` would attach.
@@ -151,12 +154,13 @@ impl HttpClient {
         auth_session: &dyn AuthSession,
         mut request: HttpRequest,
     ) -> Result<HttpResponse> {
-        // Authenticate first, then apply extra headers, so a configured
-        // `header.authorization` keeps overriding a token (unchanged behavior).
+        // Configured headers are set in `request()`, before authentication.
         auth_session.authenticate(&mut request).await?;
-
         let mut request = request.into_inner();
-        request.headers_mut().extend(self.extra_headers.clone());
+        if !self.signs_requests {
+            request.headers_mut().extend(self.extra_headers.clone());
+        }
+        accept_gzip(request.headers_mut());
         HttpResponse::read(self.client.execute(request).await?).await
     }
 
@@ -166,22 +170,34 @@ impl HttpClient {
     }
 }
 
+/// Asks for a gzip-compressed response unless the caller already chose an encoding.
+fn accept_gzip(headers: &mut HeaderMap) {
+    headers
+        .entry(reqwest::header::ACCEPT_ENCODING)
+        .or_insert(reqwest::header::HeaderValue::from_static("gzip"));
+}
+
 /// Deserializes a catalog response into the given [`DeserializeOwned`] type.
 ///
 /// Returns an error if unable to parse the response bytes.
 pub(crate) fn deserialize_catalog_response<R: DeserializeOwned>(
     response: HttpResponse,
 ) -> Result<R> {
-    let bytes = response.body();
+    serde_json::from_slice::<R>(response.body()).map_err(response_parse_error)
+}
 
-    serde_json::from_slice::<R>(bytes).map_err(|e| {
-        Error::new(
-            ErrorKind::Unexpected,
-            "Failed to parse response from rest catalog server",
-        )
-        .with_context("json", String::from_utf8_lossy(bytes))
-        .with_source(e)
-    })
+/// Returns the error for a successful response whose body failed to parse.
+///
+/// The body is left out of the error because it may carry credentials, such
+/// as the storage credentials a `loadTable` response vends or the token a
+/// token endpoint issues, and redacting them by key name can't be made
+/// complete.
+pub(crate) fn response_parse_error(source: serde_json::Error) -> Error {
+    Error::new(
+        ErrorKind::Unexpected,
+        "Failed to parse response from rest catalog server; the body is omitted because it may contain credentials",
+    )
+    .with_source(source)
 }
 
 /// Returns true if the header may carry a secret (matched by substring, so
@@ -254,6 +270,7 @@ pub(crate) fn deserialize_unexpected_catalog_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::RestCatalogTestFixture;
 
     #[tokio::test]
     async fn test_a_truncated_body_error_names_the_url() {
@@ -274,7 +291,10 @@ mod tests {
         });
 
         let url = format!("http://{addr}/token");
-        let err = HttpClient::new(&RestCatalogConfig::builder().uri(url.clone()).build())
+        let err = RestCatalogTestFixture::builder()
+            .uri(url.clone())
+            .build()
+            .http_client()
             .unwrap()
             .post_form(&url, &HeaderMap::new(), &HashMap::new())
             .await
@@ -294,7 +314,10 @@ mod tests {
             .create_async()
             .await;
 
-        let response = HttpClient::new(&RestCatalogConfig::builder().uri(server.url()).build())
+        let response = RestCatalogTestFixture::builder()
+            .uri(server.url())
+            .build()
+            .http_client()
             .unwrap()
             .post_form(
                 &format!("{}/token", server.url()),
@@ -347,23 +370,22 @@ mod tests {
             .create_async()
             .await;
 
-        HttpClient::new(
-            &RestCatalogConfig::builder()
-                .uri(server.url())
-                .props(HashMap::from([(
-                    "header.authorization".to_string(),
-                    "Basic xyz".to_string(),
-                )]))
-                .build(),
-        )
-        .unwrap()
-        .post_form(
-            &format!("{}/token", server.url()),
-            &HeaderMap::new(),
-            &HashMap::new(),
-        )
-        .await
-        .unwrap();
+        RestCatalogTestFixture::builder()
+            .uri(server.url())
+            .props(HashMap::from([(
+                "header.authorization".to_string(),
+                "Basic xyz".to_string(),
+            )]))
+            .build()
+            .http_client()
+            .unwrap()
+            .post_form(
+                &format!("{}/token", server.url()),
+                &HeaderMap::new(),
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
 
         mock.assert_async().await;
     }
@@ -391,7 +413,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_http_client_debug_redacts_headers() {
-        let config = RestCatalogConfig::builder()
+        let config = RestCatalogTestFixture::builder()
             .uri("http://localhost".to_string())
             .props(HashMap::from([
                 ("header.authorization".to_string(), "Basic xyz".to_string()),
@@ -405,7 +427,7 @@ mod tests {
                 ),
             ]))
             .build();
-        let client = HttpClient::new(&config).unwrap();
+        let client = config.http_client().unwrap();
 
         let out = format!("{client:?}");
         assert!(!out.contains("Basic xyz"));

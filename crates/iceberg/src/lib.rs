@@ -69,7 +69,7 @@ extern crate core;
 extern crate self as iceberg;
 
 mod error;
-pub use error::{Error, ErrorKind, Result};
+pub use error::{CommitErrorKind, Error, ErrorKind, Result};
 
 pub mod sensitive;
 

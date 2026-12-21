@@ -21,22 +21,54 @@ name: "Issue and Pull Request Labeler"
 on:
   issues:
     types: [opened, edited]
-  pull_request_target: # zizmor: ignore[dangerous-triggers]
-    types: [opened, edited]
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: ["Pull request signal"]
+    types: [requested]
 
-permissions:
-  contents: read
-  issues: write
-  pull-requests: write
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_repository.full_name || github.run_id }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
 
 jobs:
   triage:
-    if: github.repository_owner == 'apache'
+    if: github.repository_owner == 'apache' && (github.event_name == 'issues' || github.event.workflow_run.event == 'pull_request')
     runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
     steps:
+    # Checks out the default branch, never the pull request
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        sparse-checkout: .github/labeler.yml
+        persist-credentials: false
+    # workflow_run.pull_requests is empty for forks
+    - name: Find the pull request
+      id: pr
+      if: github.event_name == 'workflow_run'
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const run = context.payload.workflow_run;
+          if (!run.head_repository) {
+            return;
+          }
+          const { data } = await github.rest.pulls.list({
+            ...context.repo,
+            state: 'open',
+            head: `${run.head_repository.owner.login}:${run.head_branch}`,
+          });
+          if (data.length) {
+            core.setOutput('number', data[0].number);
+          }
     - uses: github/issue-labeler@ccca1e16fcb66762200e616fc29b57b940c1cb67 # v3.5
+      if: github.event_name == 'issues' || steps.pr.outputs.number != ''
       with:
         configuration-path: .github/labeler.yml  # label -> regex rules
         enable-versioned-regex: 0  # required; 0 = no versioned configs
         include-title: 1  # match title
         include-body: 1  # match body (default)
+        issue-number: ${{ steps.pr.outputs.number || github.event.issue.number }}
