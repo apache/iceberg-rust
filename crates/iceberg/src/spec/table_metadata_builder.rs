@@ -28,8 +28,8 @@ use super::{
     SortOrder, SortOrderRef, StatisticsFile, StructType, TableMetadata, TableProperties, Transform,
     UNPARTITIONED_LAST_ASSIGNED_ID, UnboundPartitionField, UnboundPartitionSpec,
 };
-use crate::error::{Error, ErrorKind, Result, invalid_data};
-use crate::spec::{EncryptedKey, INITIAL_ROW_ID, MIN_FORMAT_VERSION_ROW_LINEAGE};
+use crate::error::{CommitErrorKind, Error, ErrorKind, Result, invalid_data};
+use crate::spec::{EncryptedKey, INITIAL_ROW_ID, MAX_NEXT_ROW_ID, MIN_FORMAT_VERSION_ROW_LINEAGE};
 use crate::{TableCreation, TableUpdate};
 
 pub(crate) const FIRST_FIELD_ID: i32 = 1;
@@ -406,10 +406,10 @@ impl TableMetadataBuilder {
     /// - For format version > 1: the snapshot has a parent and its sequence number is not above the last sequence number.
     /// - For format version >= 3: the first-row-id of the snapshot is lower than the next-row-id of the table.
     /// - For format version >= 3: added-rows is null or first-row-id is null.
-    /// - For format version >= 3: next-row-id would overflow when adding added-rows.
+    /// - For format version >= 3: next-row-id plus added-rows is above `i64::MAX`.
     ///
     /// A sequence number or first-row-id behind the table means the snapshot was built on outdated
-    /// table metadata. These two errors are a retryable [`ErrorKind::CatalogCommitConflicts`].
+    /// table metadata. These two errors are a retryable [`CommitErrorKind::Conflict`].
     pub fn add_snapshot(mut self, snapshot: Snapshot) -> Result<Self> {
         if self
             .metadata
@@ -480,10 +480,13 @@ impl TableMetadataBuilder {
                 .metadata
                 .next_row_id
                 .checked_add(added_rows)
+                .filter(|next_row_id| *next_row_id <= MAX_NEXT_ROW_ID)
                 .ok_or_else(|| {
                     invalid_data!(
-                        "Cannot add snapshot: next-row-id overflowed when adding added-rows"
+                        "Cannot add snapshot: the new next-row-id would exceed the maximum of the spec's long type"
                     )
+                    .with_context("next_row_id", self.metadata.next_row_id.to_string())
+                    .with_context("added_rows", added_rows.to_string())
                 })?;
         }
 
@@ -1583,7 +1586,7 @@ impl From<TableMetadataBuildResult> for TableMetadata {
 
 /// A snapshot built on outdated table metadata: the client can reload the table and retry.
 fn stale_snapshot(message: String) -> Error {
-    Error::new(ErrorKind::CatalogCommitConflicts, message).with_retryable(true)
+    Error::new(ErrorKind::Commit(CommitErrorKind::Conflict), message).with_retryable(true)
 }
 
 #[cfg(test)]
@@ -3254,7 +3257,7 @@ mod tests {
             .clone()
             .set_branch_snapshot(snapshot(3, Some(1), 2), MAIN_BRANCH)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
         assert!(err.retryable());
         assert_eq!(
             err.message(),
@@ -3911,6 +3914,45 @@ mod tests {
     }
 
     #[test]
+    fn test_build_keeps_a_default_void_field_whose_source_is_dropped() {
+        // Written by Iceberg Java 1.12.0: a v1 table partitioned by identity(cat), then
+        // `updateSpec().removeField("cat")`, which leaves a void field on v1, then
+        // `updateSchema().deleteColumn("cat")`. Java keeps committing to this table.
+        let metadata: TableMetadata = serde_json::from_str(
+            &std::fs::read_to_string(
+                "testdata/table_metadata/TableMetadataV1VoidFieldDroppedSource.json",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let spec = metadata.default_partition_spec().clone();
+        assert_eq!(spec.fields()[0].transform, Transform::Void);
+        assert!(
+            metadata
+                .current_schema()
+                .field_by_id(spec.fields()[0].source_id)
+                .is_none()
+        );
+
+        let rebuilt = metadata
+            .into_builder(Some("/ns/t/metadata/00003.metadata.json".to_string()))
+            .set_properties(HashMap::from([("a".to_string(), "b".to_string())]))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_eq!(rebuilt.default_partition_spec(), &spec);
+        // Java reports `struct<1000: cat: optional unknown>` for this spec.
+        assert_eq!(
+            rebuilt.default_partition_type(),
+            &StructType::new(vec![
+                NestedField::optional(1000, "cat", PrimitiveType::Unknown).into()
+            ])
+        );
+    }
+
+    #[test]
     fn test_schema_evolution_rejects_a_partition_field_name_while_its_source_remains() {
         // `data` is still here, so `bucket_data` would be ambiguous. Iceberg Java rejects this
         // whether or not spec 0 is still the default, because it rebuilds every spec.
@@ -4281,8 +4323,43 @@ mod tests {
                 "Cannot add a snapshot, first-row-id is behind table next-row-id: 29 < 30"
             )
         );
-        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
         assert!(err.retryable());
+    }
+
+    #[test]
+    fn test_row_lineage_next_row_id_stays_in_long_range() {
+        let mut base = builder_without_changes(FormatVersion::V3)
+            .build()
+            .unwrap()
+            .metadata;
+        base.next_row_id = i64::MAX as u64 - 10;
+        let add_snapshot = |added_rows| {
+            let snapshot = Snapshot::builder()
+                .with_snapshot_id(0)
+                .with_timestamp_ms(base.last_updated_ms + 1)
+                .with_sequence_number(0)
+                .with_schema_id(0)
+                .with_manifest_list("foo")
+                .with_parent_snapshot_id(None)
+                .with_summary(Summary {
+                    operation: Operation::Append,
+                    additional_properties: HashMap::new(),
+                })
+                .with_row_range(base.next_row_id(), added_rows)
+                .build();
+            base.clone().into_builder(None).add_snapshot(snapshot)
+        };
+
+        let at_max = add_snapshot(10).unwrap().build().unwrap().metadata;
+        assert_eq!(at_max.next_row_id(), i64::MAX as u64);
+
+        let err = add_snapshot(11).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot add snapshot: the new next-row-id would exceed the maximum of the spec's long type"
+        );
     }
 
     #[test]

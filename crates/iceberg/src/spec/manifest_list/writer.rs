@@ -28,6 +28,7 @@ use super::{FormatVersion, ManifestContentType, ManifestFile, UNASSIGNED_SEQUENC
 use crate::avro::new_writer;
 use crate::error::{Result, invalid_data};
 use crate::io::{FileMetadata, FileWrite};
+use crate::spec::MAX_NEXT_ROW_ID;
 use crate::{Error, ErrorKind};
 
 /// A manifest list writer.
@@ -260,11 +261,15 @@ impl ManifestListWriter {
                         self.next_row_id = writer_next_row_id
                         .checked_add(existing_rows_count)
                         .and_then(|sum| sum.checked_add(added_rows_count))
+                        .filter(|next_row_id| *next_row_id <= MAX_NEXT_ROW_ID)
                         .ok_or_else(|| {
                             invalid_data!(
-                                    "Row ID overflow when computing next row ID for Manifest {}. Next Row ID: {writer_next_row_id}, Existing Rows Count: {existing_rows_count}, Added Rows Count: {added_rows_count}",
-                                    manifest.manifest_path
-                                )
+                                "Row ID overflow when computing the next row ID: it would exceed the maximum of the spec's long type"
+                            )
+                            .with_context("manifest", &manifest.manifest_path)
+                            .with_context("next_row_id", writer_next_row_id.to_string())
+                            .with_context("existing_rows_count", existing_rows_count.to_string())
+                            .with_context("added_rows_count", added_rows_count.to_string())
                         }).map(Some)?;
                     }
                     (None, None) => {
@@ -307,6 +312,7 @@ mod test {
     use tempfile::TempDir;
 
     use super::ManifestListWriter;
+    use crate::ErrorKind;
     use crate::avro::assert_deflate_codec;
     use crate::encryption::kms::{KeyManagementClient, MemoryKeyManagementClient};
     use crate::encryption::{EncryptedInputFile, EncryptionManager};
@@ -458,6 +464,51 @@ mod test {
         expected_manifest_list.entries[0].min_sequence_number = seq_num;
         expected_manifest_list.entries[0].first_row_id = Some(10);
         assert_eq!(manifest_list, expected_manifest_list);
+
+        temp_dir.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_manifest_list_writer_v3_next_row_id_stays_in_long_range() {
+        let data_manifest = |added_rows_count| ManifestFile {
+            manifest_path: "m0.avro".to_string(),
+            manifest_length: 6926,
+            partition_spec_id: 1,
+            content: ManifestContentType::Data,
+            sequence_number: UNASSIGNED_SEQUENCE_NUMBER,
+            min_sequence_number: UNASSIGNED_SEQUENCE_NUMBER,
+            added_snapshot_id: 1,
+            added_files_count: Some(1),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(added_rows_count),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            partitions: None,
+            key_metadata: None,
+            first_row_id: None,
+        };
+        let first_row_id = i64::MAX as u64 - 10;
+        let temp_dir = TempDir::new().unwrap();
+        let io = FileIO::new_with_fs();
+
+        let at_max_writer = file_writer(&temp_dir.path().join("at_max.avro"), io.clone()).await;
+        let mut at_max = ManifestListWriter::v3(at_max_writer, 1, None, 1, Some(first_row_id));
+        at_max
+            .add_manifests(std::iter::once(data_manifest(10)))
+            .unwrap();
+        assert_eq!(at_max.next_row_id(), Some(i64::MAX as u64));
+
+        let over_writer = file_writer(&temp_dir.path().join("over.avro"), io).await;
+        let mut over = ManifestListWriter::v3(over_writer, 1, None, 1, Some(first_row_id));
+        let err = over
+            .add_manifests(std::iter::once(data_manifest(11)))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Row ID overflow when computing the next row ID: it would exceed the maximum of the spec's long type"
+        );
 
         temp_dir.close().unwrap();
     }
