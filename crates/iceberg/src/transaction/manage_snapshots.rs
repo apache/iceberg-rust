@@ -31,7 +31,11 @@ use crate::{Result, TableRequirement, TableUpdate};
 pub enum SnapshotTarget {
     /// The snapshot with this id.
     Snapshot(i64),
-    /// The snapshot that this branch or tag points to when the action commits.
+    /// The snapshot that is resolved from this branch or tag in the table loaded at commit,
+    /// with the transaction's earlier actions applied.
+    ///
+    /// [`ManageSnapshotsAction`] adds no requirement on this ref, so on its own it does not
+    /// detect a concurrent move of it.
     Ref(String),
 }
 
@@ -40,6 +44,9 @@ pub enum SnapshotTarget {
 /// Operations are validated and applied in order when the transaction commits, after the
 /// actions added to the transaction before this one. [`SnapshotTarget::Ref`] therefore sees
 /// their snapshots: tagging `main` after a fast append tags the appended snapshot.
+///
+/// The commit requires each ref it changes to be unchanged in the catalog. It does not add any
+/// requirements on any [`SnapshotTarget::Ref`], so a concurrent move of that ref is not detected.
 #[derive(Debug, Clone)]
 pub struct ManageSnapshotsAction {
     ops: Vec<RefOp>,
@@ -238,7 +245,7 @@ impl StatelessAction for ManageSnapshotsAction {
                     ref_name: name.clone(),
                 },
             });
-            // A concurrent change to this ref, including its creation, fails the commit.
+            // A concurrent change to this ref, including its creation, fails the commit attempt.
             requirements.push(TableRequirement::RefSnapshotIdMatch {
                 r#ref: name.clone(),
                 snapshot_id: base.get(name).map(|reference| reference.snapshot_id),
@@ -250,8 +257,8 @@ impl StatelessAction for ManageSnapshotsAction {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use crate::catalog::{MockCatalog, UpdateTableResult};
     use crate::spec::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
@@ -704,6 +711,51 @@ mod tests {
 
         assert_ne!(table.metadata().current_snapshot_id(), Some(previous));
         assert_eq!(table.metadata().refs.get("v1"), Some(&tag(previous, None)));
+    }
+
+    #[tokio::test]
+    async fn test_two_actions_on_one_tag_send_both_updates_and_the_first_requirement() {
+        let base = committable(make_v2_table());
+        let sent = Arc::new(Mutex::new(None));
+        let mut catalog = MockCatalog::new();
+        let loaded = base.clone();
+        catalog.expect_load_table().returning_st(move |_| {
+            let table = loaded.clone();
+            Box::pin(async move { Ok(table) })
+        });
+        let (captured, result) = (sent.clone(), base.clone());
+        catalog
+            .expect_update_table()
+            .returning_st(move |mut commit| {
+                *captured.lock().unwrap() =
+                    Some((commit.take_updates(), commit.take_requirements()));
+                let result = result.clone();
+                Box::pin(async move { UpdateTableResult::from_table(&result) })
+            });
+
+        let tx = Transaction::new(&base);
+        let tx = tx
+            .manage_snapshots()
+            .create_tag("v1", SnapshotTarget::Snapshot(OLD_SNAPSHOT))
+            .apply(tx)
+            .unwrap();
+        let tx = tx
+            .manage_snapshots()
+            .replace_tag("v1", main_ref())
+            .apply(tx)
+            .unwrap();
+        tx.commit(&catalog).await.unwrap();
+
+        assert_eq!(
+            sent.lock().unwrap().take(),
+            Some((
+                vec![
+                    set("v1", tag(OLD_SNAPSHOT, None)),
+                    set("v1", tag(CURRENT_SNAPSHOT, None)),
+                ],
+                requirements(&base, &[("v1", None)]),
+            ))
+        );
     }
 
     /// A concurrent writer commits between the first attempt's load and its commit, so the
