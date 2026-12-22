@@ -27,7 +27,11 @@ use crate::error::{Result, invalid_data};
 use crate::spec::Schema as IcebergSchema;
 use crate::{Error, ErrorKind};
 
-/// Help to project specific field from `RecordBatch`` according to the fields id.
+/// Projects fields with the field IDs provided at construction from a batch's columns,
+/// including fields nested in structs.
+///
+/// Columns are found by position rather than by field id or name,
+/// so a batch must have the columns of the schema provided at construction in the same order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordBatchProjector {
     // A vector of vectors, where each inner vector represents the index path to access a specific field in a nested structure.
@@ -158,7 +162,15 @@ impl RecordBatchProjector {
         .map_err(|err| invalid_data!("{err}"))
     }
 
-    /// Do projection with columns
+    /// Projects the fields this projector was built for from `batch`.
+    ///
+    /// `batch` holds a record batch's columns without its schema, in the order of the schema
+    /// provided at construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::DataInvalid`] if a projected column is missing from `batch`, or a
+    /// column on the way to it is not a struct.
     pub fn project_column(&self, batch: &[ArrayRef]) -> Result<Vec<ArrayRef>> {
         let mut columns = Vec::with_capacity(self.field_indices.len());
         for (index_vec, field) in self
@@ -166,7 +178,7 @@ impl RecordBatchProjector {
             .iter()
             .zip(self.projected_schema.fields())
         {
-            let column = Self::get_column_by_field_index(batch, index_vec)?;
+            let column = Self::get_column_by_field_index(batch, index_vec, field.name())?;
             let column = match (column.data_type(), field.data_type()) {
                 (DataType::LargeBinary, DataType::Binary) => cast(&column, &DataType::Binary)
                     .map_err(|err| {
@@ -180,19 +192,29 @@ impl RecordBatchProjector {
         Ok(columns)
     }
 
-    fn get_column_by_field_index(batch: &[ArrayRef], field_index: &[usize]) -> Result<ArrayRef> {
+    fn get_column_by_field_index(
+        batch: &[ArrayRef],
+        field_index: &[usize],
+        leaf_name: &str,
+    ) -> Result<ArrayRef> {
         let mut rev_iterator = field_index.iter().rev();
-        let mut array = &batch[*rev_iterator.next().unwrap()];
+        let column_idx = *rev_iterator
+            .next()
+            .expect("field index path is never empty");
+        let mut array = Self::column_at(batch, column_idx, leaf_name)?;
         let mut ancestor_nulls = None;
-        for idx in rev_iterator {
+        for child_idx in rev_iterator {
             let struct_array = array
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .ok_or_else(|| {
-                    Error::new(ErrorKind::Unexpected, "Cannot convert Array to StructArray")
+                    invalid_data!(
+                        "Cannot project field {leaf_name}: expected a struct column, got {}",
+                        array.data_type()
+                    )
                 })?;
             ancestor_nulls = NullBuffer::union(ancestor_nulls.as_ref(), struct_array.nulls());
-            array = struct_array.column(*idx);
+            array = Self::column_at(struct_array.columns(), *child_idx, leaf_name)?;
         }
         let Some(ancestor_nulls) = ancestor_nulls else {
             // Iceberg leaf types handled here have logical_nulls() == nulls(), so no null
@@ -203,6 +225,19 @@ impl RecordBatchProjector {
         Ok(make_array(
             array.to_data().into_builder().nulls(null_buffer).build()?,
         ))
+    }
+
+    fn column_at<'a>(
+        columns: &'a [ArrayRef],
+        column_idx: usize,
+        leaf_name: &str,
+    ) -> Result<&'a ArrayRef> {
+        columns.get(column_idx).ok_or_else(|| {
+            invalid_data!(
+                "Cannot project field {leaf_name}: column index {column_idx} is out of bounds for length {}",
+                columns.len()
+            )
+        })
     }
 }
 
@@ -215,7 +250,7 @@ mod test {
     use arrow_schema::{DataType, Field, Fields, Schema};
 
     use crate::arrow::record_batch_projector::RecordBatchProjector;
-    use crate::spec::{NestedField, PrimitiveType, Schema as IcebergSchema, Type};
+    use crate::spec::{NestedField, PrimitiveType, Schema as IcebergSchema, StructType, Type};
     use crate::{Error, ErrorKind};
 
     fn nested_projector() -> (RecordBatchProjector, Field, Field) {
@@ -485,5 +520,71 @@ mod test {
         assert_eq!(projector.projected_schema_ref().fields().len(), 2);
         assert_eq!(projector.projected_schema_ref().field(0).name(), "id");
         assert_eq!(projector.projected_schema_ref().field(1).name(), "age");
+    }
+
+    /// Projects `s.b` and `c` from `id: int, s: struct<a: int, b: int>, c: int`.
+    fn struct_and_column_projector() -> RecordBatchProjector {
+        let iceberg_schema = IcebergSchema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", PrimitiveType::Int).into(),
+                NestedField::required(
+                    2,
+                    "s",
+                    StructType::new(vec![
+                        NestedField::required(3, "a", PrimitiveType::Int).into(),
+                        NestedField::required(4, "b", PrimitiveType::Int).into(),
+                    ]),
+                )
+                .into(),
+                NestedField::required(5, "c", PrimitiveType::Int).into(),
+            ])
+            .build()
+            .unwrap();
+        RecordBatchProjector::from_iceberg_schema(Arc::new(iceberg_schema), &[4, 5]).unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::short_batch(
+        vec![
+            Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+            Arc::new(StructArray::from(vec![
+                (
+                    Arc::new(Field::new("a", DataType::Int32, false)),
+                    Arc::new(Int32Array::from(vec![3])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("b", DataType::Int32, false)),
+                    Arc::new(Int32Array::from(vec![4])) as ArrayRef,
+                ),
+            ])) as ArrayRef,
+        ],
+        "Cannot project field c: column index 2 is out of bounds for length 2"
+    )]
+    #[case::short_struct(
+        vec![
+            Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+            Arc::new(StructArray::from(vec![(
+                Arc::new(Field::new("a", DataType::Int32, false)),
+                Arc::new(Int32Array::from(vec![3])) as ArrayRef,
+            )])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![5])) as ArrayRef,
+        ],
+        "Cannot project field b: column index 1 is out of bounds for length 1"
+    )]
+    #[case::not_a_struct(
+        vec![
+            Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![2])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![5])) as ArrayRef,
+        ],
+        "Cannot project field b: expected a struct column, got Int32"
+    )]
+    fn test_project_column_errors(#[case] columns: Vec<ArrayRef>, #[case] expected: &str) {
+        let projector = struct_and_column_projector();
+
+        let err = projector.project_column(&columns).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(err.message(), expected);
     }
 }
