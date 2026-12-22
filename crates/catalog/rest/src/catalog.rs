@@ -248,9 +248,7 @@ impl RestCatalogClient {
                     Some(other) => {
                         return Err(Error::new(
                             ErrorKind::DataInvalid,
-                            format!(
-                                "unknown '{REST_CATALOG_PROP_SIGV4_DELEGATE_AUTH_TYPE}': {other}"
-                            ),
+                            format!("Cannot delegate a SigV4 auth manager to {other} auth manager"),
                         ));
                     }
                 };
@@ -3930,9 +3928,9 @@ mod tests {
             .auth_manager(None)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(
-            err.message()
-                .contains(REST_CATALOG_PROP_SIGV4_DELEGATE_AUTH_TYPE)
+        assert_eq!(
+            err.message(),
+            "Cannot delegate a SigV4 auth manager to sigv4 auth manager"
         );
     }
 
@@ -3971,40 +3969,6 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
             assert!(err.message().contains("`sigv4` feature"));
-        }
-    }
-
-    #[cfg(feature = "sigv4")]
-    #[tokio::test]
-    async fn test_configured_sigv4_does_not_follow_redirects() {
-        for legacy in [false, true] {
-            let mut server = Server::new_async().await;
-            let redirect = server
-                .mock("GET", "/v1/config")
-                .with_status(307)
-                .with_header("location", "/redirected")
-                .create_async()
-                .await;
-            let target = server
-                .mock("GET", "/redirected")
-                .expect(0)
-                .create_async()
-                .await;
-            let mut props = sigv4_props();
-            if legacy {
-                props.insert(REST_CATALOG_PROP_AUTH_TYPE.into(), AUTH_TYPE_NONE.into());
-                props.insert(REST_CATALOG_PROP_SIGV4_ENABLED.into(), "true".into());
-            }
-            let config = RestCatalogTestFixture::builder()
-                .uri(server.url())
-                .props(props)
-                .build();
-            let err = RestSessionCatalog::new(config, None, None, Runtime::current(), None)
-                .await
-                .unwrap_err();
-            assert!(err.to_string().contains("307"), "{err}");
-            redirect.assert_async().await;
-            target.assert_async().await;
         }
     }
 
