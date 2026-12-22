@@ -1923,15 +1923,17 @@ mod tests {
             let schema = Arc::new(
                 Schema::builder()
                     .with_fields(vec![
-                        NestedField::optional(1, "f", Type::Primitive(iceberg_type.clone()))
-                            .into(),
+                        NestedField::optional(1, "f", Type::Primitive(iceberg_type.clone())).into(),
                     ])
                     .build()
                     .unwrap(),
             );
             let column: ArrayRef = match iceberg_type {
                 PrimitiveType::Float => Arc::new(Float32Array::from(
-                    values.iter().map(|v| v.map(|v| v as f32)).collect::<Vec<_>>(),
+                    values
+                        .iter()
+                        .map(|v| v.map(|v| v as f32))
+                        .collect::<Vec<_>>(),
                 )),
                 _ => Arc::new(Float64Array::from(values.to_vec())),
             };
