@@ -39,6 +39,7 @@ use crate::expr::BoundPredicate;
 use crate::expr::visitors::bound_predicate_visitor::visit;
 use crate::expr::visitors::page_index_evaluator::PageIndexEvaluator;
 use crate::expr::visitors::row_group_metrics_evaluator::RowGroupMetricsEvaluator;
+use crate::expr::visitors::row_group_strict_metrics_evaluator::RowGroupStrictMetricsEvaluator;
 use crate::spec::{
     Datum, Literal, NestedFieldRef, PartitionSpec, PrimitiveType, Schema, Struct, Type,
     prune_columns,
@@ -306,6 +307,40 @@ impl ArrowReader {
         Ok(results)
     }
 
+    /// Returns `Ok(true)` when Parquet row-group statistics prove that every row in every
+    /// selected row group satisfies `predicate`, so per-row evaluation of `predicate` can be
+    /// skipped.
+    pub(super) fn all_selected_row_groups_match(
+        predicate: &BoundPredicate,
+        parquet_metadata: &ParquetMetaData,
+        field_id_map: &HashMap<i32, usize>,
+        snapshot_schema: &Schema,
+        selected_row_groups: &[usize],
+    ) -> Result<bool> {
+        let row_groups_metadata = parquet_metadata.row_groups();
+        let column_orders = parquet_metadata
+            .file_metadata()
+            .column_orders()
+            .map(Vec::as_slice);
+
+        for &idx in selected_row_groups {
+            let Some(row_group_metadata) = row_groups_metadata.get(idx) else {
+                return Ok(false);
+            };
+            if !RowGroupStrictMetricsEvaluator::eval(
+                predicate,
+                row_group_metadata,
+                column_orders,
+                field_id_map,
+                snapshot_schema,
+            )? {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
     /// Computes a [`RowSelection`] by evaluating the filter predicate against
     /// the Parquet page index (column index + offset index).
     ///
@@ -515,6 +550,7 @@ mod tests {
     use parquet::file::metadata::page_index::PageIndexProvider;
     use parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataBuilder};
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use parquet::file::reader::{FileReader, SerializedFileReader};
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
     use tempfile::TempDir;
@@ -3842,5 +3878,392 @@ mod tests {
             (b().is_null(), 0),
         ])
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_strict_skip_preserves_deletes_and_filters_multi_rg() {
+        let tmp_dir = TempDir::new().unwrap();
+        let data_path = format!("{}/data.parquet", tmp_dir.path().to_str().unwrap());
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )])),
+        ]));
+
+        let rg0 = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(Int64Array::from(
+            (0..10).collect::<Vec<i64>>(),
+        ))])
+        .unwrap();
+        let rg1 = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(Int64Array::from(
+            (10..20).collect::<Vec<i64>>(),
+        ))])
+        .unwrap();
+        write_row_groups(&data_path, arrow_schema.clone(), vec![rg0, rg1], false);
+
+        // Verify metadata directly: RG1 is proven to match `id >= 10`.
+        let file = File::open(&data_path).unwrap();
+        let pq_meta = SerializedFileReader::new(file).unwrap().metadata().clone();
+        let pred = Reference::new("id").greater_than_or_equal_to(Datum::long(10));
+        let bound = pred.clone().bind(schema.clone(), true).unwrap();
+        let field_id_map = HashMap::from([(1, 0)]);
+        assert!(
+            !ArrowReader::all_selected_row_groups_match(
+                &bound,
+                &pq_meta,
+                &field_id_map,
+                schema.as_ref(),
+                &[0, 1],
+            )
+            .unwrap()
+        );
+        assert!(
+            ArrowReader::all_selected_row_groups_match(
+                &bound,
+                &pq_meta,
+                &field_id_map,
+                schema.as_ref(),
+                &[1],
+            )
+            .unwrap()
+        );
+
+        // Create an equality delete for id = 12 and a positional delete for file row 15 (id = 15).
+        let eq_del_path = format!("{}/eq_del.parquet", tmp_dir.path().to_str().unwrap());
+        let eq_batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(
+            Int64Array::from(vec![12]),
+        )])
+        .unwrap();
+        write_row_groups(&eq_del_path, arrow_schema, vec![eq_batch], false);
+        let eq_delete = FileScanTaskDeleteFile::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&eq_del_path).unwrap().len())
+            .with_file_path(eq_del_path)
+            .with_file_type(DataContentType::EqualityDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .with_equality_ids(Some(vec![1]))
+            .build()
+            .unwrap();
+
+        let pos_del_path = format!("{}/pos_del.parquet", tmp_dir.path().to_str().unwrap());
+        let pos_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("file_path", DataType::Utf8, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "2147483546".to_string(),
+            )])),
+            Field::new("pos", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "2147483545".to_string(),
+            )])),
+        ]));
+        let pos_batch = RecordBatch::try_new(pos_schema.clone(), vec![
+            Arc::new(StringArray::from(vec![data_path.as_str()])),
+            Arc::new(Int64Array::from(vec![15])),
+        ])
+        .unwrap();
+        write_row_groups(&pos_del_path, pos_schema, vec![pos_batch], false);
+        let pos_delete = FileScanTaskDeleteFile::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&pos_del_path).unwrap().len())
+            .with_file_path(pos_del_path)
+            .with_file_type(DataContentType::PositionDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .build()
+            .unwrap();
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let (batches, _) = read_once(
+            reader,
+            &data_path,
+            schema.clone(),
+            vec![1],
+            pred.clone(),
+            None,
+            vec![],
+        )
+        .await;
+        let ids: Vec<i64> = collapse(&batches)
+            .unwrap()
+            .column(0)
+            .as_primitive::<Int64Type>()
+            .values()
+            .to_vec();
+        assert_eq!(ids, (10..20).collect::<Vec<i64>>());
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let (batches, _) = read_once(reader, &data_path, schema, vec![1], pred, None, vec![
+            eq_delete, pos_delete,
+        ])
+        .await;
+        let ids: Vec<i64> = collapse(&batches)
+            .unwrap()
+            .column(0)
+            .as_primitive::<Int64Type>()
+            .values()
+            .to_vec();
+        assert_eq!(ids, vec![10, 11, 13, 14, 16, 17, 18, 19]);
+    }
+
+    #[tokio::test]
+    async fn test_strict_skip_does_not_bypass_nulls_nan_or_truncated_stats() {
+        let tmp_dir = TempDir::new().unwrap();
+        let data_path = format!("{}/edge.parquet", tmp_dir.path().to_str().unwrap());
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(1, "name", Type::Primitive(PrimitiveType::String)).into(),
+                    NestedField::optional(2, "score", Type::Primitive(PrimitiveType::Double))
+                        .into(),
+                    NestedField::required(3, "tag", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("name", DataType::Utf8, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )])),
+            Field::new("score", DataType::Float64, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "2".to_string(),
+            )])),
+            Field::new("tag", DataType::Utf8, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "3".to_string(),
+            )])),
+        ]));
+
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
+            Arc::new(StringArray::from(vec![Some("b"), None, Some("c")])),
+            Arc::new(Float64Array::from(vec![
+                Some(1.0),
+                Some(f64::NAN),
+                Some(5.0),
+            ])),
+            Arc::new(StringArray::from(vec!["aaaa_1", "aaaa_2", "aaaa_9"])),
+        ])
+        .unwrap();
+
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_statistics_truncate_length(Some(4))
+            .build();
+        let file = File::create(&data_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, arrow_schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        // Verify that strict evaluation conservatively returns false for every edge case:
+        // NULLs with `!=`/`NOT IN`, NaN with `<` (Parquet max=5.0 < 10.0, but Arrow drops NaN),
+        // and truncated string bounds.
+        let pq_meta = SerializedFileReader::new(File::open(&data_path).unwrap())
+            .unwrap()
+            .metadata()
+            .clone();
+        let field_id_map = HashMap::from([(1, 0), (2, 1), (3, 2)]);
+
+        let cases = [
+            (Reference::new("name").not_equal_to(Datum::string("a")), 2),
+            (
+                Reference::new("name").is_not_in([Datum::string("a"), Datum::string("z")]),
+                2,
+            ),
+            (Reference::new("score").less_than(Datum::double(10.0)), 2),
+            (Reference::new("tag").less_than(Datum::string("aaaa_5")), 2),
+        ];
+
+        for (predicate, expected_rows) in cases {
+            let bound = predicate.clone().bind(schema.clone(), true).unwrap();
+            assert!(
+                !ArrowReader::all_selected_row_groups_match(
+                    &bound,
+                    &pq_meta,
+                    &field_id_map,
+                    schema.as_ref(),
+                    &[0],
+                )
+                .unwrap(),
+                "strict evaluator must not skip RowFilter for {predicate}"
+            );
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+            let (batches, _) = read_once(
+                reader,
+                &data_path,
+                schema.clone(),
+                vec![1, 2, 3],
+                predicate.clone(),
+                None,
+                vec![],
+            )
+            .await;
+            let actual_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(actual_rows, expected_rows, "predicate: {predicate}");
+        }
+
+        // Verify Kleene OR (`TRUE OR NULL`) through the skip path using an untruncated file:
+        // `id >= 10` is proven on every row, while `name` contains NULL, yet all 3 rows match.
+        let or_path = format!("{}/kleene_or.parquet", tmp_dir.path().to_str().unwrap());
+        let or_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let or_arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )])),
+            Field::new("name", DataType::Utf8, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "2".to_string(),
+            )])),
+        ]));
+        let or_batch = RecordBatch::try_new(or_arrow_schema.clone(), vec![
+            Arc::new(Int64Array::from(vec![10, 11, 12])),
+            Arc::new(StringArray::from(vec![Some("b"), None, Some("c")])),
+        ])
+        .unwrap();
+        write_row_groups(&or_path, or_arrow_schema, vec![or_batch], false);
+
+        let kleene_or = Reference::new("id")
+            .greater_than_or_equal_to(Datum::long(10))
+            .or(Reference::new("name").equal_to(Datum::string("z")));
+        let or_meta = SerializedFileReader::new(File::open(&or_path).unwrap())
+            .unwrap()
+            .metadata()
+            .clone();
+        let or_bound = kleene_or.clone().bind(or_schema.clone(), true).unwrap();
+        assert!(
+            ArrowReader::all_selected_row_groups_match(
+                &or_bound,
+                &or_meta,
+                &HashMap::from([(1, 0), (2, 1)]),
+                or_schema.as_ref(),
+                &[0],
+            )
+            .unwrap()
+        );
+        for rg_filter_enabled in [true, false] {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_row_group_filtering_enabled(rg_filter_enabled)
+                        .build(),
+                )
+                .build();
+            let (batches, _) = read_once(
+                reader,
+                &or_path,
+                or_schema.clone(),
+                vec![1, 2],
+                kleene_or.clone(),
+                None,
+                vec![],
+            )
+            .await;
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        }
+    }
+
+    /// Proves end-to-end that the pipeline actually skips `RowFilter` (and avoids reading the
+    /// filter-only column's data pages) when statistics prove every row matches.
+    #[tokio::test]
+    async fn test_strict_skip_avoids_reading_unprojected_filter_column() {
+        let tmp_dir = TempDir::new().unwrap();
+        let data_path = format!("{}/skip_io.parquet", tmp_dir.path().to_str().unwrap());
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(2, "payload", Type::Primitive(PrimitiveType::Long))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )])),
+            Field::new("payload", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "2".to_string(),
+            )])),
+        ]));
+
+        let n = 4096_i64;
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
+            Arc::new(Int64Array::from((100..100 + n).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from((0..n).collect::<Vec<_>>())),
+        ])
+        .unwrap();
+        write_row_groups(&data_path, arrow_schema, vec![batch], false);
+
+        // Project ONLY `payload` (field 2) with predicate `id >= 100` (field 1).
+        let pred = Reference::new("id").greater_than_or_equal_to(Datum::long(100));
+
+        let reader_skip = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(true)
+                    .build(),
+            )
+            .build();
+        let (batches_skip, bytes_skip) = read_once(
+            reader_skip,
+            &data_path,
+            schema.clone(),
+            vec![2],
+            pred.clone(),
+            None,
+            vec![],
+        )
+        .await;
+
+        let reader_noskip = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(false)
+                    .build(),
+            )
+            .build();
+        let (batches_noskip, bytes_noskip) = read_once(
+            reader_noskip,
+            &data_path,
+            schema,
+            vec![2],
+            pred,
+            None,
+            vec![],
+        )
+        .await;
+
+        assert_eq!(collapse(&batches_skip), collapse(&batches_noskip));
+        assert!(
+            bytes_skip < bytes_noskip,
+            "skipping RowFilter should avoid reading unprojected filter column \
+             (bytes_skip={bytes_skip}, bytes_noskip={bytes_noskip})"
+        );
     }
 }
