@@ -21,7 +21,7 @@ use std::cmp::Ordering;
 use std::fmt::{Display, Formatter, LowerExp};
 use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
 use ordered_float::{Float, OrderedFloat};
 use serde::de::{self, MapAccess};
 use serde::ser::SerializeStruct;
@@ -38,8 +38,8 @@ use super::serde::_serde::RawLiteral;
 use super::temporal::{date, time, timestamp, timestamptz};
 use crate::ensure_data_valid;
 use crate::error::{Error, ErrorKind, Result, invalid_data};
-use crate::spec::MAX_DECIMAL_PRECISION;
 use crate::spec::datatypes::{PrimitiveType, Type};
+use crate::spec::{MAX_DECIMAL_PRECISION, Transform};
 
 /// Maximum value for [`PrimitiveType::Time`] type in microseconds, e.g. 23 hours 59 minutes 59 seconds 999999 microseconds.
 pub(crate) const MAX_TIME_VALUE: i64 = 24 * 60 * 60 * 1_000_000i64 - 1;
@@ -1306,14 +1306,34 @@ impl Datum {
     /// For string literals, this returns the raw string value without quotes.
     /// Float and double literals are formatted like Java's `Float.toString` /
     /// `Double.toString` (JDK 19+).
+    /// Dates and times are formatted like Java's `TransformUtil.humanDay` and
+    /// `TransformUtil.humanTime`.
     /// For all other literals, it falls back to [`to_string()`](ToString::to_string).
     pub fn to_human_string(&self) -> String {
         match self.literal() {
             PrimitiveLiteral::String(s) => s.to_string(),
             PrimitiveLiteral::Float(val) => human_float(val.0),
             PrimitiveLiteral::Double(val) => human_float(val.0),
+            PrimitiveLiteral::Int(days) if self.r#type == PrimitiveType::Date => {
+                Transform::human_day(*days)
+            }
+            PrimitiveLiteral::Long(micros) if self.r#type == PrimitiveType::Time => {
+                human_time(*micros)
+            }
             _ => self.to_string(),
         }
+    }
+}
+
+/// Formats a time like Java's `LocalTime.toString`, which `TransformUtil.humanTime` uses:
+/// the seconds are left out when the seconds and the fraction are both zero, so
+/// `22:31:00` is written as `22:31`. Otherwise this is the same as `Display`.
+fn human_time(micros: i64) -> String {
+    let time = time::microseconds_to_time(micros);
+    if time.second() == 0 && time.nanosecond() == 0 {
+        time.format("%H:%M").to_string()
+    } else {
+        time.to_string()
     }
 }
 

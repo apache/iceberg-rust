@@ -254,7 +254,7 @@ impl Transform {
     /// transform, whose signature is `toHumanString(Type alwaysDate, Integer
     /// value)`, this ignores the declared field type rather than relying on it being
     /// `date`.
-    fn human_day(day_ordinal: i32) -> String {
+    pub(crate) fn human_day(day_ordinal: i32) -> String {
         let date = date::days_to_date(day_ordinal);
         format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
     }
