@@ -60,14 +60,21 @@ the proposed API with Iceberg Java and PyIceberg.
 
 ### 1.3 Non-Goals
 
-- Implementing ORC, Vortex, or Lance. Additional crates can implement the same
-  traits for the file formats represented by `DataFileFormat`.
+- Implementing ORC or adding formats to the Iceberg specification. ORC
+  already has a [`file_format` value in manifests][file-formats]. A prototype
+  can extend `DataFileFormat` locally to benchmark Vortex or Lance. To use
+  a new identifier in interoperable tables, start a proposal on the
+  [Iceberg dev list][dev-list] and agree on a specification change.
 - Changing the encoding of manifests, Puffin statistics, or V3 deletion
-  vectors. The scan still applies deletion vectors to the rows it reads.
+  vectors. The scan loads deletion vectors and passes the resulting row
+  positions to the data reader.
 - Loading shared libraries at runtime, inferring variant shredding, or
   automatically choosing a write format from table properties.
 - Generalizing `TableScan::to_arrow` to arbitrary engine types. Engines with
   their own representations can use the file API directly.
+
+[file-formats]: https://github.com/apache/iceberg/blob/1206dce6e7ce2deedeb511b5db12a4e9561ca2a9/format/spec.md?plain=1#L935
+[dev-list]: https://iceberg.apache.org/community/
 
 ---
 
@@ -193,8 +200,8 @@ async fn write_and_open(
 ```
 
 Closing this single-file appender returns a `DataFile`. The caller
-decides when to add the file to a snapshot. A direct read of the file bypasses
-table-level filtering and delete application.
+decides when to add the file to a snapshot. A direct file read only applies
+deletes the caller supplies. It does not look up the table's delete files.
 
 ---
 
@@ -340,6 +347,8 @@ pub struct ReaderBuilderContext<S> {
     pub engine_projection: Option<S>,
     pub case_sensitive: bool,
     pub filter: Option<BoundPredicate>,
+    pub position_deletes: Option<Arc<DeleteVector>>,
+    pub equality_deletes: Vec<Arc<EqualityDeleteSet>>,
     pub properties: HashMap<String, String>,
     pub batch_size: Option<usize>,
     pub id_to_constant: HashMap<i32, Literal>,
@@ -372,6 +381,13 @@ with `split`, `case_sensitive`, and `batch_size`.
   supplies a mapping for files without embedded IDs.
 - `filter` is a pushdown hint. A caller that requires exact results must
   apply the residual predicate. `TableScan::to_arrow` handles this for scans.
+- A reader **must** exclude rows covered by `position_deletes` or any of
+  the `equality_deletes` before returning them. Both default to no deletes.
+  Positions are relative to the original file, even after pruning and split
+  selection. Each equality set exposes its ordered field IDs, types and keys.
+  A key matches when all its fields match, including nulls matching nulls.
+  The caller includes the equality fields in the Iceberg projection. A model
+  that cannot apply the supplied deletes must return `FeatureUnsupported`.
 - `with_key_metadata` stores encoded key metadata in `SensitiveBytes`.
 
 #### V4 column files
@@ -430,6 +446,12 @@ A format implementation handles one physical file at a time.
 `FileAppenderBuilder::build` opens the file, and the appender returns a
 `DataFileBuilder` with file metadata and statistics on close.
 
+`current_written_size()` reports the encoded bytes buffered or flushed for
+the current file. A format may estimate the encoded size of data still in
+progress, such as an open Parquet row group. Input batch memory is excluded.
+The final `DataFile` records the actual stored size, including any footer
+and encryption overhead added at close.
+
 Rolling is optional and independent of the file format. `FileAppender` and
 `FileAppenderBuilder` expose no rolling methods. Callers can wrap a builder
 in `RollingFileAppender` (section 5.4), which decides when to close each file
@@ -438,6 +460,14 @@ and generates the next path. On close, the wrapper returns a
 complete the Iceberg metadata for each file.
 
 ```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FileCreationMode {
+    #[default]
+    FailIfExists,
+    Overwrite,
+}
+
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct AppenderBuilderContext<S> {
@@ -448,7 +478,7 @@ pub struct AppenderBuilderContext<S> {
     pub content: DataContentType,
     pub properties: HashMap<String, String>,
     pub metadata: HashMap<String, String>,
-    pub overwrite: bool,
+    pub creation_mode: FileCreationMode,
     pub key_metadata: Option<StandardKeyMetadata>,
     pub encryption_key: Option<SecureKey>,
     pub aad_prefix: Option<Box<[u8]>>,
@@ -459,15 +489,20 @@ The Parquet and Avro appenders create their own `OutputFile` with
 `file_io.new_output(output_path)`. The context is cloneable when `S: Clone`.
 Opening a single file places no `Clone` requirement on the engine schema.
 
-The default content is `DataContentType::Data`. Overwrite is disabled and all
-maps are empty. `schema` describes the file and `engine_schema` describes
-incoming values. The Arrow models require an Iceberg schema for data and
-equality deletes. Position deletes use a fixed schema.
+The default content is `DataContentType::Data` and all maps start empty.
+`schema` describes the file and `engine_schema` describes incoming values.
+The Arrow models require an Iceberg schema for data and equality deletes.
+Position deletes use a fixed schema.
 
 `context.properties` and `set` configure the writer. The `meta` and `meta_all`
-methods add entries to the file's metadata. Both integrations check the
-target before writing and return `PreconditionFailed` if it already exists
-unless the caller selected `overwrite()`.
+methods add entries to the file's metadata.
+
+Single-file and content writers default to `FileCreationMode::FailIfExists`.
+Parquet and Avro call `exists()` before writing and return `PreconditionFailed`
+if the target exists. The check and file creation are separate operations,
+so concurrent writers still need unique paths. `FileCreationMode::Overwrite`
+skips the check and allows replacing the file. The single-file builders
+offer `overwrite()` as a shortcut for this mode.
 
 ### 3.6 Single Files and Content Writers
 
@@ -549,6 +584,13 @@ same `Arc<FilePaths<L, N>>`, so each file gets a name from one sequence.
 The location generator combines that name with the partition key. The
 generator types default to `DefaultLocationGenerator` and
 `DefaultFileNameGenerator`.
+
+Use `ContentWriterConfig::engine_schema` to supply the engine's incoming
+schema of type `S`. It is independent of the Iceberg schema that describes
+the data or delete file. Use `ContentWriterConfig::creation_mode` to select
+the file creation policy. The built-in data, equality delete, and position
+delete writers pass both settings to every appender they open, including
+after a roll or when starting a new partition.
 
 Each built-in content writer owns a
 `RollingFileAppender<DynFormatModelRef<D, S>, L, N>`. On close, the writer
@@ -671,11 +713,21 @@ precedence over the corresponding data-file properties.
 `iceberg_format_parquet::ParquetFormatModel` supplies `ParquetReadBuilder`
 and `ParquetAppenderBuilder` for `DataFileFormat::Parquet`.
 
+The builders translate supported properties into `ParquetReadOptions` and
+`WriterProperties` for each file. For example, an engine can populate
+`context.properties` with table properties and then call
+`set("write.parquet.compression-codec", "snappy")` on a data file builder.
+The Parquet integration ignores unknown keys and can support additional
+settings without changing the model or the core traits.
+
 - The reader uses embedded field IDs, a name mapping, or positional fallback.
   It selects row groups by byte range, projects physical columns, and requests
   the virtual row number when needed for `_pos`. With a projection and a
-  predicate it can use row-group statistics, page-index selection, and an
-  Arrow `RowFilter`.
+  predicate it can use row-group statistics, Bloom filters and page indexes.
+  It intersects the predicate's `RowSelection` with the live rows for the
+  selected row groups. The Parquet `RowFilter` probes equality key sets
+  during decoding. The initial implementation requires top-level equality
+  keys and returns `FeatureUnsupported` for nested Parquet key columns.
 - `ParquetFileAppender` delegates to `ParquetWriter`. It uses
   `write.parquet.*` settings and the supported `write.delete.parquet.*`
   overrides, and stores custom entries in the footer. For position deletes
@@ -694,15 +746,19 @@ Object Container Files (OCF).
 - The reader restores nested Iceberg field IDs and logical types from
   `avro.schema`, converts array-backed maps with non-string keys to Arrow
   maps, and applies a name mapping or positional fallback when IDs are
-  absent. The scan evaluates residual predicates.
+  absent. It filters positions using the original block offsets in rows,
+  then applies equality deletes after schema evolution and before conversion
+  to the engine schema. The scan evaluates residual predicates.
 - The writer records the Avro and Iceberg schemas, codec, and custom entries
   in the header. It preserves timestamp semantics with `adjust-to-utc` and
   converts maps with non-string keys to arrays of key-value records.
   `write.delete.avro.compression-codec` overrides
   `write.avro.compression-codec` for deletes. The default is deflate.
-- `AvroFileAppender` buffers the OCF bytes until close. It tracks bounds for
-  position-delete paths and omits per-column sizes. The current read and
-  write paths therefore require memory proportional to the file size.
+- `AvroFileAppender` buffers the OCF bytes until close. It counts the header,
+  encoded blocks after compression, and sync markers as the writer emits
+  them. It tracks bounds for position-delete paths and omits per-column
+  sizes. Both reading and writing require memory proportional to the file
+  size.
 
 #### Avro follow-up work
 
@@ -790,22 +846,28 @@ Iceberg projection, then evolves the columns identified by `equality_ids`
 against the table schema. This avoids requiring unrelated table columns in
 the delete file.
 
-For a registered data model, `FileScanTaskReader` expands the requested
-projection to include fields needed by scan and equality-delete predicates.
-It requests `_pos` when needed for position deletes, deletion vectors, or
-row ID inheritance. A model must preserve file-global positions even after
-split selection or predicate pushdown.
+For each data file, the scan resolves applicable deletes and supplies the
+file's deleted positions and equality key sets through `ReaderBuilderContext`.
+The positions include V3 deletion vectors. Each distinct combination of
+equality field IDs has its own set. The scan expands the projection to
+include fields needed for filtering and equality deletes and requests
+`_pos` when needed for row ID inheritance.
 
-The scan applies the position mask and evaluates residual predicates over
-the returned batches. It handles stored and inherited V3 `_row_id` and
-`_last_updated_sequence_number` values, then returns only the columns the
-caller requested. These responsibilities stay with the scan even for a
-custom Parquet model.
+The reader applies the deletes once (section 3.4). The scan evaluates
+residual predicates on the surviving rows, handles stored and inherited
+V3 `_row_id` and `_last_updated_sequence_number` values, and returns only
+the requested columns. Custom models have the same obligations.
 
-The initial scan path for registered readers counts the full file size
-for each read, which can overcount bytes for split or projected reads.
-Measuring bytes at the I/O layer and pushing position deletes down before
-decoding are follow-up work.
+The scan opens registered data readers on the I/O runtime so file opens
+can progress while the consumer is processing other batches. The scan's
+`InputFile` counts bytes returned by whole-file and range reads, including
+delete file reads. A split contributes the bytes fetched for that split.
+
+For Parquet, the scan forwards row-group filtering, page selection, Bloom
+filter pruning, the metadata size hint, range coalescing, range fetch
+concurrency and column and offset index preloading through
+`context.properties`. Page-index loading also depends on the file's
+predicate and position deletes.
 
 #### Scans executed by a query engine
 
@@ -831,7 +893,8 @@ support for predicates that arrive later in an iceberg-rust scan.
 `RollingFileAppender<B, L, N>` owns a `B: FileAppenderBuilder` and opens a
 file on the first write. It clones the template context, generates a path
 for the partition, and calls `builder.build(context)`. After each complete
-record or batch it closes the current file if its size reaches the target.
+record or batch it closes the current file if `current_written_size()`
+reaches the target (section 3.5).
 The next write opens a fresh file. The row and byte counters return zero
 while no file is open.
 
@@ -943,7 +1006,9 @@ For example, use a unique prefix for each write attempt.
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef as ArrowSchemaRef;
 use iceberg::Result;
-use iceberg::formats::{ContentWriterConfig, DataWriterBuilder, FanoutWriter, PartitionedWriter};
+use iceberg::formats::{
+    ContentWriterConfig, DataWriterBuilder, FanoutWriter, FileCreationMode, PartitionedWriter,
+};
 use iceberg::spec::{DataFile, DataFileFormat, PartitionKey};
 use iceberg::table::Table;
 use iceberg::writer::file_writer::location_generator::{
@@ -955,6 +1020,8 @@ async fn write_partitions(
     format: DataFileFormat,
     prefix: String,
     target_bytes: usize,
+    engine_schema: ArrowSchemaRef,
+    creation_mode: FileCreationMode,
     batches: &[(PartitionKey, RecordBatch)],
 ) -> Result<Vec<DataFile>> {
     let config = ContentWriterConfig::new(
@@ -963,6 +1030,8 @@ async fn write_partitions(
         DefaultLocationGenerator::new(table.metadata())?,
         DefaultFileNameGenerator::new(prefix, None, format),
     )
+    .engine_schema(engine_schema)
+    .creation_mode(creation_mode)
     .target_file_size(target_bytes);
     let builder = DataWriterBuilder::new(config, table.current_schema_ref());
     let mut writer = FanoutWriter::new(builder);
@@ -1038,15 +1107,20 @@ the following behavior.
 - Output schema availability before the first batch, including empty files,
   engine projections, type promotion, defaults, reordered fields, and
   constants.
-- Split reads with file-global row positions, name mapping, and positional
-  fallback for files without IDs.
+- Split reads with file-relative position deletes and row numbers, name
+  mapping, and positional fallback for files without IDs.
+- Matching byte counts for built-in and registered Parquet readers in a
+  scan with column projection and Bloom filtering enabled.
 - Partition validation, equality ID checks, position-delete bounds,
   overwrite policy, compression overrides, and custom metadata.
 - Reusing a physical builder with different storage backends, generating
   fresh keys and AAD prefixes for each roll, and preserving completed
   files when the next path already exists.
-- Interleaved fanout writes, per-partition file rolls, and clustered
-  equality and position deletes in both formats.
+- Interleaved fanout writes, per-partition file rolls, clustered equality
+  and position deletes, and propagation of engine schemas and creation modes
+  across partitions and rolls in both formats.
+- Avro rolls at the encoded size of compressed and uncompressed batches,
+  including slices that share a larger Arrow buffer.
 - PME and AGS1 round trips, attempts to read encrypted files without keys,
   and rejection of AAD prefixes supplied without a key.
 - Stored and inherited Parquet row lineage.
@@ -1071,6 +1145,11 @@ Existing users of `iceberg::writer` can keep their current write paths.
 their implementations. This RFC introduces no deprecations. We plan to
 deprecate the existing writer framework in a future release once downstream
 integrations have a migration path.
+
+Before deprecation, the Parquet integration should support the settings
+[Comet][comet-writer] uses to set the footer's `created_by` field, disable
+statistics truncation, and limit row groups by bytes alone. These settings
+are follow-up work for the Parquet property mapping.
 
 To migrate a partitioned write, select a model and create a
 `ContentWriterConfig` with the existing location and file name generators.
@@ -1116,6 +1195,7 @@ The initial Rust API leaves container reuse to the engine and accepts
 format properties through `context.properties` and `set`. A dedicated metrics
 configuration is deferred.
 
+[comet-writer]: https://github.com/apache/datafusion-comet/blob/3f670ac1e6827b24e51c2b0cf9bd12b82d05243a/native/core/src/execution/operators/iceberg_write.rs#L2312-L2335
 [java-formats]: https://github.com/apache/iceberg/tree/cf57121ac3ee362ed7631660cda793b22c9b2244/core/src/main/java/org/apache/iceberg/formats
 [java-registry]: https://github.com/apache/iceberg/blob/cf57121ac3ee362ed7631660cda793b22c9b2244/core/src/main/java/org/apache/iceberg/formats/FormatModelRegistry.java
 [java-read]: https://github.com/apache/iceberg/blob/cf57121ac3ee362ed7631660cda793b22c9b2244/core/src/main/java/org/apache/iceberg/formats/ReadBuilder.java#L50-L126
