@@ -173,12 +173,12 @@ impl ParquetReadOptions {
         self
     }
 
-    /// Returns whether to preload the column index when reading Parquet metadata.
+    /// Returns whether to preload the column index when page-index preloading is enabled.
     pub fn preload_column_index(&self) -> bool {
         self.preload_column_index
     }
 
-    /// Returns whether to preload the offset index when reading Parquet metadata.
+    /// Returns whether to preload the offset index when page-index preloading is enabled.
     pub fn preload_offset_index(&self) -> bool {
         self.preload_offset_index
     }
