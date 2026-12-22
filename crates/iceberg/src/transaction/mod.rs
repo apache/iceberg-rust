@@ -253,9 +253,12 @@ impl Transaction {
             Err(_) => (CommitStatus::Unknown, tx.table),
         };
         if status != CommitStatus::Unknown {
-            for entry in tx.actions {
-                entry.cleanup(&table, status).await;
-            }
+            futures::future::join_all(
+                tx.actions
+                    .into_iter()
+                    .map(|entry| entry.cleanup(&table, status)),
+            )
+            .await;
         }
 
         result
