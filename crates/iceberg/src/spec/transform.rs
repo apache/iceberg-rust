@@ -21,7 +21,6 @@ use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
-use chrono::Datelike;
 use fnv::FnvHashSet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -254,9 +253,8 @@ impl Transform {
     /// transform, whose signature is `toHumanString(Type alwaysDate, Integer
     /// value)`, this ignores the declared field type rather than relying on it being
     /// `date`.
-    pub(crate) fn human_day(day_ordinal: i32) -> String {
-        let date = date::days_to_date(day_ordinal);
-        format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
+    fn human_day(day_ordinal: i32) -> String {
+        date::human_day(day_ordinal)
     }
 
     /// Formats an hour ordinal, the number of hours since 1970-01-01T00:00:00Z,

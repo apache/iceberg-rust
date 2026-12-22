@@ -38,8 +38,8 @@ use super::serde::_serde::RawLiteral;
 use super::temporal::{date, time, timestamp, timestamptz};
 use crate::ensure_data_valid;
 use crate::error::{Error, ErrorKind, Result, invalid_data};
+use crate::spec::MAX_DECIMAL_PRECISION;
 use crate::spec::datatypes::{PrimitiveType, Type};
-use crate::spec::{MAX_DECIMAL_PRECISION, Transform};
 
 /// Maximum value for [`PrimitiveType::Time`] type in microseconds, e.g. 23 hours 59 minutes 59 seconds 999999 microseconds.
 pub(crate) const MAX_TIME_VALUE: i64 = 24 * 60 * 60 * 1_000_000i64 - 1;
@@ -1315,7 +1315,7 @@ impl Datum {
             PrimitiveLiteral::Float(val) => human_float(val.0),
             PrimitiveLiteral::Double(val) => human_float(val.0),
             PrimitiveLiteral::Int(days) if self.r#type == PrimitiveType::Date => {
-                Transform::human_day(*days)
+                date::human_day(*days)
             }
             PrimitiveLiteral::Long(micros) if self.r#type == PrimitiveType::Time => {
                 human_time(*micros)
