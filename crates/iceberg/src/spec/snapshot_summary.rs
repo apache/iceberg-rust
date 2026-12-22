@@ -20,7 +20,6 @@ use std::collections::HashMap;
 use itertools::Itertools;
 
 use super::{DataContentType, DataFile, PartitionSpecRef};
-use crate::error::invalid_data;
 use crate::spec::{ManifestContentType, ManifestFile, Operation, SchemaRef, Summary};
 use crate::{Error, ErrorKind, Result};
 
@@ -49,6 +48,10 @@ const TOTAL_FILE_SIZE: &str = "total-files-size";
 const CHANGED_PARTITION_COUNT_PROP: &str = "changed-partition-count";
 const CHANGED_PARTITION_PREFIX: &str = "partitions.";
 const ICEBERG_VERSION_PROP: &str = "iceberg-version";
+pub(crate) const CREATED_MANIFESTS_COUNT: &str = "manifests-created";
+pub(crate) const KEPT_MANIFESTS_COUNT: &str = "manifests-kept";
+pub(crate) const REPLACED_MANIFESTS_COUNT: &str = "manifests-replaced";
+pub(crate) const PROCESSED_MANIFEST_ENTRY_COUNT: &str = "entries-processed";
 
 /// `SnapshotSummaryCollector` collects and aggregates snapshot update metrics.
 /// It gathers metrics about added or removed data files and manifests, and tracks
@@ -345,14 +348,6 @@ pub(crate) fn update_snapshot_summaries(
     previous_summary: Option<&Summary>,
     truncate_full_table: bool,
 ) -> Result<Summary> {
-    // Validate that the operation is supported
-    if summary.operation != Operation::Append
-        && summary.operation != Operation::Overwrite
-        && summary.operation != Operation::Delete
-    {
-        return Err(invalid_data!("Operation is not supported."));
-    }
-
     let mut summary = match previous_summary {
         Some(prev_summary) if truncate_full_table && summary.operation == Operation::Overwrite => {
             truncate_table_summary(summary, prev_summary).map_err(|err| {
