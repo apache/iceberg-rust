@@ -253,11 +253,12 @@ impl Transaction {
             Err(_) => (CommitStatus::Unknown, tx.table),
         };
         if status != CommitStatus::Unknown {
-            futures::future::join_all(
-                tx.actions
-                    .into_iter()
-                    .map(|entry| entry.cleanup(&table, status)),
-            )
+            let io = table.runtime().io().clone();
+            futures::future::join_all(tx.actions.into_iter().map(|entry| {
+                let table = table.clone();
+                io.spawn(async move { entry.cleanup(&table, status).await })
+                    .abort_on_drop()
+            }))
             .await;
         }
 
