@@ -77,10 +77,10 @@ pub(crate) fn finite_bound(bound: Option<&Datum>) -> Option<&Datum> {
 
 /// Returns true if a column absent from a Parquet file reads as `null` in every row.
 ///
-/// `residual_for_missing_fields` folds top-level partition constants and `initial-default`s before
-/// pruning, while nested fields still reach the evaluators. A missing field with an
-/// `initial-default` reads as that default whenever its parent struct is present, so it must not
-/// be treated as all-null.
+/// `residual_for_missing_fields` only folds top-level partition constants and `initial-default`s,
+/// so a missing top-level field without an `initial-default` reads as `null` everywhere. Missing
+/// nested fields are left unfolded and can still receive an identity partition value or their own
+/// `initial-default`, so they must remain might-match.
 pub(crate) fn missing_field_reads_as_null(
     field_id: i32,
     field_id_map: &HashMap<i32, usize>,
@@ -88,6 +88,7 @@ pub(crate) fn missing_field_reads_as_null(
 ) -> bool {
     !field_id_map.contains_key(&field_id)
         && snapshot_schema
+            .as_struct()
             .field_by_id(field_id)
             .is_some_and(|field| field.initial_default.is_none())
 }

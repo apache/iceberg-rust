@@ -85,10 +85,6 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
 
     fn null_count(&self, field_id: i32) -> Option<u64> {
         let Some(column) = self.column_metadata(field_id) else {
-            // `residual_for_missing_fields` folds top-level partition constants and
-            // `initial-default`s before pruning, so an absent column without a default
-            // reads as null in every row. A nested absent field with a default reads as
-            // its default when its parent struct is present, so its null count is unknown.
             return missing_field_reads_as_null(
                 field_id,
                 self.iceberg_field_id_to_parquet_column_index,
@@ -2190,12 +2186,11 @@ mod tests {
 
         let mf = || Reference::new("missing_float");
         let ms = || Reference::new("missing_string");
-        let nested = || Reference::new("missing_struct.nested_default_float");
         let large_in: Vec<_> = (0..=super::IN_PREDICATE_LIMIT)
             .map(|i| Datum::float(i as f32))
             .collect();
 
-        let cases = [
+        let mut cases = vec![
             (mf().less_than(Datum::float(5.0_f32)), false),
             (mf().less_than_or_equal_to(Datum::float(5.0_f32)), false),
             (mf().equal_to(Datum::float(5.0_f32)), false),
@@ -2208,7 +2203,7 @@ mod tests {
                 mf().is_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
                 false,
             ),
-            (mf().is_in(large_in), false),
+            (mf().is_in(large_in.clone()), false),
             (
                 mf().less_than(Datum::float(5.0_f32))
                     .and(Reference::new("col_float").greater_than(Datum::float(0.0_f32))),
@@ -2227,13 +2222,25 @@ mod tests {
                     .or(Reference::new("col_float").greater_than(Datum::float(0.0_f32))),
                 true,
             ),
-            (nested().less_than(Datum::float(5.0_f32)), true),
-            (nested().equal_to(Datum::float(1.0_f32)), true),
-            (nested().is_not_null(), true),
-            (nested().is_nan(), true),
-            (nested().is_in([Datum::float(1.0_f32)]), true),
-            (nested().is_null(), true),
         ];
+
+        for path in [
+            "missing_struct.nested_default_float",
+            "missing_struct.nested_no_default_float",
+        ] {
+            let nested = || Reference::new(path);
+            for predicate in [
+                nested().less_than(Datum::float(5.0_f32)),
+                nested().equal_to(Datum::float(1.0_f32)),
+                nested().is_not_null(),
+                nested().is_nan(),
+                nested().is_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
+                nested().is_in(large_in.clone()),
+                nested().is_null(),
+            ] {
+                cases.push((predicate, true));
+            }
+        }
 
         for (predicate, expected) in cases {
             let filter = predicate.bind(iceberg_schema_ref.clone(), false)?;
@@ -2269,8 +2276,8 @@ mod tests {
             cf().is_not_nan(),
             cs().starts_with(Datum::string("a")),
             cs().not_starts_with(Datum::string("a")),
-            cf().is_in([Datum::float(1.0_f32)]),
-            cf().is_not_in([Datum::float(1.0_f32)]),
+            cf().is_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
+            cf().is_not_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
         ];
 
         for predicate in filters {
@@ -2306,14 +2313,21 @@ mod tests {
             Arc::new(NestedField::optional(
                 5,
                 "missing_struct",
-                Type::Struct(StructType::new(vec![Arc::new(
-                    NestedField::optional(
-                        6,
-                        "nested_default_float",
+                Type::Struct(StructType::new(vec![
+                    Arc::new(
+                        NestedField::optional(
+                            6,
+                            "nested_default_float",
+                            Type::Primitive(PrimitiveType::Float),
+                        )
+                        .with_initial_default(Literal::float(1.0_f32)),
+                    ),
+                    Arc::new(NestedField::optional(
+                        7,
+                        "nested_no_default_float",
                         Type::Primitive(PrimitiveType::Float),
-                    )
-                    .with_initial_default(Literal::float(1.0_f32)),
-                )])),
+                    )),
+                ])),
             )),
         ]);
         let schema = Schema::builder().with_fields(fields).build()?;

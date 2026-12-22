@@ -517,6 +517,7 @@ mod tests {
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
+    use rstest::rstest;
     use tempfile::TempDir;
 
     use super::filter_schema;
@@ -3844,11 +3845,36 @@ mod tests {
         .await;
     }
 
+    enum UnprunedCheck {
+        Match,
+        // `b < 5` keeps all rows when pruning is off until #3508 lands.
+        SkipUntil3508,
+    }
+
     /// A file written before optional column `b` was added (no default, not partitioned) skips
     /// row groups and page indexes when filtered by predicates that cannot match null, while
     /// keeping rows for `b IS NULL`.
+    #[rstest]
+    #[case::eq(Reference::new("b").equal_to(Datum::long(5)), 0, UnprunedCheck::Match)]
+    #[case::is_null(Reference::new("b").is_null(), 8192, UnprunedCheck::Match)]
+    #[case::or_eq(
+        Reference::new("a")
+            .less_than(Datum::long(10))
+            .or(Reference::new("b").equal_to(Datum::long(5))),
+        10,
+        UnprunedCheck::Match,
+    )]
+    #[case::lt(
+        Reference::new("b").less_than(Datum::long(5)),
+        0,
+        UnprunedCheck::SkipUntil3508,
+    )]
     #[tokio::test]
-    async fn test_absent_column_without_default_prunes_row_groups_and_pages() {
+    async fn test_absent_column_without_default_prunes_row_groups_and_pages(
+        #[case] predicate: Predicate,
+        #[case] expected_rows: usize,
+        #[case] unpruned_check: UnprunedCheck,
+    ) {
         let tmp_dir = TempDir::new().unwrap();
         let file_path = format!("{}/absent_b.parquet", tmp_dir.path().to_str().unwrap());
         let arrow_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
@@ -3881,10 +3907,8 @@ mod tests {
             "b",
             Type::Primitive(PrimitiveType::Long),
         ));
-        let a = || Reference::new("a");
-        let b = || Reference::new("b");
 
-        let read_with_pruning = |rg_filter_enabled, row_selection_enabled, predicate| {
+        let read_with_pruning = |rg_filter_enabled, row_selection_enabled, pred| {
             let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
                 .with_options(
                     ReaderOptions::builder()
@@ -3903,50 +3927,38 @@ mod tests {
                 &file_path,
                 schema.clone(),
                 vec![1, 2],
-                predicate,
+                pred,
                 None,
                 vec![],
             )
         };
-        let (full_batches, bytes_full_scan) = read_with_pruning(false, false, b().is_null()).await;
-        assert_eq!(rows(&collapse(&full_batches)), 8192);
 
-        for (pred, expected_rows, compare_unpruned, expect_full_skip) in [
-            (b().equal_to(Datum::long(5)), 0, true, true),
-            (b().is_null(), 8192, true, false),
-            (
-                a().less_than(Datum::long(10))
-                    .or(b().equal_to(Datum::long(5))),
-                10,
-                true,
-                false,
-            ),
-            // `b < 5` keeps all rows when pruning is off until #3355 (#3508) lands, so skip
-            // comparing against unpruned until that fix is merged (with `a < 10 OR b < 5`).
-            (b().less_than(Datum::long(5)), 0, false, true),
-        ] {
-            let (rg_batches, bytes_rg) = read_with_pruning(true, false, pred.clone()).await;
-            let (page_batches, bytes_page) = read_with_pruning(false, true, pred.clone()).await;
-            let rg = collapse(&rg_batches);
-            let page = collapse(&page_batches);
-            assert_eq!(rows(&rg), expected_rows, "{pred}: row group pruning");
-            assert_eq!(rows(&page), expected_rows, "{pred}: page pruning");
-            assert_eq!(rg, page, "{pred}: row group vs page pruning mismatch");
-            if compare_unpruned {
-                let (off_batches, _) = read_with_pruning(false, false, pred.clone()).await;
-                let off = collapse(&off_batches);
-                assert_eq!(rg, off, "{pred}: pruning changed the rows returned");
-            }
-            if expect_full_skip {
-                assert!(
-                    bytes_rg < bytes_full_scan / 2,
-                    "{pred}: row group pruning should skip data pages: {bytes_rg} vs {bytes_full_scan}"
-                );
-                assert!(
-                    bytes_page < bytes_full_scan / 2,
-                    "{pred}: page pruning should skip data pages: {bytes_page} vs {bytes_full_scan}"
-                );
-            }
+        let (rg_batches, bytes_rg) = read_with_pruning(true, false, predicate.clone()).await;
+        let (page_batches, bytes_page) = read_with_pruning(false, true, predicate.clone()).await;
+        let rg = collapse(&rg_batches);
+        let page = collapse(&page_batches);
+        assert_eq!(rows(&rg), expected_rows, "{predicate}: row group pruning");
+        assert_eq!(rows(&page), expected_rows, "{predicate}: page pruning");
+        assert_eq!(rg, page, "{predicate}: row group vs page pruning mismatch");
+        if matches!(unpruned_check, UnprunedCheck::Match) {
+            let (off_batches, _) = read_with_pruning(false, false, predicate.clone()).await;
+            assert_eq!(
+                rg,
+                collapse(&off_batches),
+                "{predicate}: pruning changed the rows returned",
+            );
+        }
+        if expected_rows == 0 {
+            let (_, bytes_full_scan) =
+                read_with_pruning(false, false, Reference::new("b").is_null()).await;
+            assert!(
+                bytes_rg < bytes_full_scan / 2,
+                "{predicate}: row group pruning should skip data pages: {bytes_rg} vs {bytes_full_scan}",
+            );
+            assert!(
+                bytes_page < bytes_full_scan / 2,
+                "{predicate}: page pruning should skip data pages: {bytes_page} vs {bytes_full_scan}",
+            );
         }
     }
 }

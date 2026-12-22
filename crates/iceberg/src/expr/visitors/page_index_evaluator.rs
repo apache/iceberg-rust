@@ -2806,14 +2806,13 @@ mod tests {
 
         let mf = || Reference::new("missing_float");
         let ms = || Reference::new("missing_string");
-        let nested = || Reference::new("missing_struct.nested_default_float");
         let large_in: Vec<_> = (0..=super::IN_PREDICATE_LIMIT)
             .map(|i| Datum::float(i as f32))
             .collect();
 
         let skip_all = vec![RowSelector::skip(4096)];
         let select_all = vec![RowSelector::select(4096)];
-        let cases = [
+        let mut cases = vec![
             (mf().less_than(Datum::float(5.0_f32)), &skip_all),
             (mf().less_than_or_equal_to(Datum::float(5.0_f32)), &skip_all),
             (mf().equal_to(Datum::float(5.0_f32)), &skip_all),
@@ -2843,14 +2842,25 @@ mod tests {
                 mf().is_not_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
                 &select_all,
             ),
-            (nested().less_than(Datum::float(5.0_f32)), &select_all),
-            (nested().equal_to(Datum::float(1.0_f32)), &select_all),
-            (nested().is_not_null(), &select_all),
-            (nested().is_nan(), &select_all),
-            (nested().is_in([Datum::float(1.0_f32)]), &select_all),
-            (nested().is_in(large_in), &select_all),
-            (nested().is_null(), &select_all),
         ];
+
+        for path in [
+            "missing_struct.nested_default_float",
+            "missing_struct.nested_no_default_float",
+        ] {
+            let nested = || Reference::new(path);
+            for predicate in [
+                nested().less_than(Datum::float(5.0_f32)),
+                nested().equal_to(Datum::float(1.0_f32)),
+                nested().is_not_null(),
+                nested().is_nan(),
+                nested().is_in([Datum::float(1.0_f32), Datum::float(2.0_f32)]),
+                nested().is_in(large_in.clone()),
+                nested().is_null(),
+            ] {
+                cases.push((predicate, &select_all));
+            }
+        }
 
         for (predicate, expected) in cases {
             let filter = predicate.bind(iceberg_schema_ref.clone(), false)?;
@@ -2915,7 +2925,7 @@ mod tests {
             cf().is_null(),
             cf().is_nan(),
             cs().starts_with(Datum::string("z")),
-            cf().is_in([Datum::float(99.0_f32)]),
+            cf().is_in([Datum::float(99.0_f32), Datum::float(100.0_f32)]),
         ];
 
         for predicate in filters {
@@ -2952,14 +2962,21 @@ mod tests {
             Arc::new(NestedField::optional(
                 5,
                 "missing_struct",
-                Type::Struct(StructType::new(vec![Arc::new(
-                    NestedField::optional(
-                        6,
-                        "nested_default_float",
+                Type::Struct(StructType::new(vec![
+                    Arc::new(
+                        NestedField::optional(
+                            6,
+                            "nested_default_float",
+                            Type::Primitive(PrimitiveType::Float),
+                        )
+                        .with_initial_default(Literal::float(1.0_f32)),
+                    ),
+                    Arc::new(NestedField::optional(
+                        7,
+                        "nested_no_default_float",
                         Type::Primitive(PrimitiveType::Float),
-                    )
-                    .with_initial_default(Literal::float(1.0_f32)),
-                )])),
+                    )),
+                ])),
             )),
         ]);
         let schema = Schema::builder().with_fields(fields).build()?;
