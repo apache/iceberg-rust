@@ -343,6 +343,8 @@ fn validate_delete_file_format(file: &DataFile, format_version: FormatVersion) -
 mod tests {
     use std::collections::HashMap;
 
+    use rstest::rstest;
+
     use super::{MergingIntent, MergingSnapshotProducer};
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
@@ -810,83 +812,86 @@ mod tests {
     /// `a`'s manifest and the added manifest. After a commit only the second
     /// attempt's files stay; after a failure none of the producer's files do.
     /// `a`'s source manifest is not the producer's and always stays.
+    #[rstest]
+    #[case::committed(crate::transaction::action::CommitStatus::Committed)]
+    #[case::failed(crate::transaction::action::CommitStatus::Failed)]
     #[tokio::test]
-    async fn test_cleanup_after_a_rewrite_across_attempts() {
+    async fn test_cleanup_after_a_rewrite_across_attempts(
+        #[case] status: crate::transaction::action::CommitStatus,
+    ) {
         use crate::spec::FormatVersion;
         use crate::test_utils::with_snapshot;
         use crate::transaction::action::CommitStatus;
 
-        for status in [CommitStatus::Committed, CommitStatus::Failed] {
-            let base = make_v1_table();
-            let table = append_to(&base, vec![
-                data_file(&base, "test/a.parquet", 1),
-                data_file(&base, "test/b.parquet", 1),
-            ])
-            .await;
-            let source = table
-                .manifest_list_reader(table.metadata().current_snapshot().unwrap())
-                .load()
-                .await
-                .unwrap()
-                .entries()[0]
-                .manifest_path
-                .clone();
-            let mut i = intent(Operation::Overwrite);
-            i.removed_data_files = vec![data_file(&base, "test/a.parquet", 1)];
-            i.added_data_files = vec![data_file(&base, "test/x.parquet", 1)];
-            let mut producer = MergingSnapshotProducer::new(i);
-            let first = added_snapshot(&mut producer.apply(&table).await.unwrap());
-            let metadata = table
-                .metadata()
-                .clone()
-                .into_builder(None)
-                .upgrade_format_version(FormatVersion::V2)
-                .unwrap()
-                .build()
-                .unwrap()
-                .metadata;
-            let upgraded = table
-                .clone()
-                .into_builder()
-                .metadata(metadata)
-                .build()
-                .unwrap();
-            let second = added_snapshot(&mut producer.apply(&upgraded).await.unwrap());
+        let base = make_v1_table();
+        let table = append_to(&base, vec![
+            data_file(&base, "test/a.parquet", 1),
+            data_file(&base, "test/b.parquet", 1),
+        ])
+        .await;
+        let source = table
+            .manifest_list_reader(table.metadata().current_snapshot().unwrap())
+            .load()
+            .await
+            .unwrap()
+            .entries()[0]
+            .manifest_path
+            .clone();
+        let mut i = intent(Operation::Overwrite);
+        i.removed_data_files = vec![data_file(&base, "test/a.parquet", 1)];
+        i.added_data_files = vec![data_file(&base, "test/x.parquet", 1)];
+        let mut producer = MergingSnapshotProducer::new(i);
+        let first = added_snapshot(&mut producer.apply(&table).await.unwrap());
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .upgrade_format_version(FormatVersion::V2)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let upgraded = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
+        let second = added_snapshot(&mut producer.apply(&upgraded).await.unwrap());
 
-            // The manifest list and the manifests each attempt wrote.
-            let mut written = vec![];
-            for snapshot in [&first, &second] {
-                let list = table.manifest_list_reader(snapshot).load().await.unwrap();
-                let mut files: Vec<String> = list
-                    .entries()
-                    .iter()
-                    .filter(|m| m.added_snapshot_id == snapshot.snapshot_id())
-                    .map(|m| m.manifest_path.clone())
-                    .collect();
-                files.push(snapshot.manifest_list().to_string());
-                written.push(files);
-            }
-            let [first_files, second_files] = written.try_into().unwrap();
-            assert_eq!((first_files.len(), second_files.len()), (3, 3));
-
-            let (terminal, expected) = match status {
-                CommitStatus::Committed => (with_snapshot(&upgraded, second.clone()), {
-                    let mut kept = second_files.clone();
-                    kept.push(source.clone());
-                    kept
-                }),
-                _ => (upgraded.clone(), vec![source.clone()]),
-            };
-            producer.cleanup(&terminal, status).await;
-
-            let mut remaining = vec![];
-            for path in first_files.iter().chain(&second_files).chain([&source]) {
-                if table.file_io().exists(path).await.unwrap() {
-                    remaining.push(path.clone());
-                }
-            }
-            assert_eq!(remaining, expected, "{status:?}");
+        // The manifest list and the manifests each attempt wrote.
+        let mut written = vec![];
+        for snapshot in [&first, &second] {
+            let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+            let mut files: Vec<String> = list
+                .entries()
+                .iter()
+                .filter(|m| m.added_snapshot_id == snapshot.snapshot_id())
+                .map(|m| m.manifest_path.clone())
+                .collect();
+            files.push(snapshot.manifest_list().to_string());
+            written.push(files);
         }
+        let [first_files, second_files] = written.try_into().unwrap();
+        assert_eq!((first_files.len(), second_files.len()), (3, 3));
+
+        let (terminal, expected) = match status {
+            CommitStatus::Committed => (with_snapshot(&upgraded, second.clone()), {
+                let mut kept = second_files.clone();
+                kept.push(source.clone());
+                kept
+            }),
+            _ => (upgraded.clone(), vec![source.clone()]),
+        };
+        producer.cleanup(&terminal, status).await;
+
+        let mut remaining = vec![];
+        for path in first_files.iter().chain(&second_files).chain([&source]) {
+            if table.file_io().exists(path).await.unwrap() {
+                remaining.push(path.clone());
+            }
+        }
+        assert_eq!(remaining, expected);
     }
 
     /// Removing a file that is not live anywhere fails and names the file.

@@ -291,7 +291,7 @@ impl OwnedArtifacts {
             .delete_stream(futures::stream::iter(paths.clone()))
             .await
         {
-            tracing::warn!(
+            tracing::debug!(
                 ?paths,
                 %error,
                 "Failed to delete metadata files that were not committed"
