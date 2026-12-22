@@ -761,15 +761,7 @@ pub(super) fn apply_name_mapping_to_arrow_schema(
         "Schema already has field IDs - name mapping should not be applied"
     );
 
-    let mut mapped_fields_by_name = HashMap::with_capacity(name_mapping.fields().len());
-    for mapped_field in name_mapping.fields() {
-        for name in mapped_field.names() {
-            // Preserve the existing first-match behavior for duplicate aliases.
-            mapped_fields_by_name
-                .entry(name.as_str())
-                .or_insert(mapped_field);
-        }
-    }
+    let mapped_fields_by_name = index_mapped_fields(name_mapping.fields());
 
     let fields_with_mapped_ids = try_map_fields(arrow_schema.fields(), |field| {
         let mapped_field = mapped_fields_by_name.get(field.name().as_str()).copied();
@@ -800,9 +792,13 @@ fn apply_name_mapping_to_field(
     };
 
     let data_type = match field.data_type() {
-        DataType::Struct(fields) => DataType::Struct(try_map_fields(fields, |nested| {
-            map_nested(nested, nested.name())
-        })?),
+        DataType::Struct(fields) => {
+            let nested_by_name = index_mapped_fields(mapped_field.fields().iter().map(Arc::as_ref));
+            DataType::Struct(try_map_fields(fields, |nested| {
+                let mapped_nested = nested_by_name.get(nested.name().as_str()).copied();
+                apply_name_mapping_to_field(nested, mapped_nested)
+            })?)
+        }
         DataType::List(element) => DataType::List(map_nested(element, LIST_FIELD_NAME)?),
         DataType::LargeList(element) => DataType::LargeList(map_nested(element, LIST_FIELD_NAME)?),
         DataType::FixedSizeList(element, size) => {
@@ -848,6 +844,21 @@ fn apply_name_mapping_to_field(
         .metadata_mut()
         .insert(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string());
     Ok(Arc::new(field))
+}
+
+/// Indexes `mapped_fields` by each of their names, preserving first-match behavior for
+/// duplicate aliases.
+fn index_mapped_fields<'a>(
+    mapped_fields: impl IntoIterator<Item = &'a MappedField>,
+) -> HashMap<&'a str, &'a MappedField> {
+    let iter = mapped_fields.into_iter();
+    let mut by_name = HashMap::with_capacity(iter.size_hint().0);
+    for mapped_field in iter {
+        for name in mapped_field.names() {
+            by_name.entry(name.as_str()).or_insert(mapped_field);
+        }
+    }
+    by_name
 }
 
 /// Returns the first entry in `mapped_fields` that lists `name`.
@@ -2365,6 +2376,48 @@ message schema {
         assert_eq!(
             build_field_id_map_from_arrow_schema(&mapped),
             HashMap::from([(2, 0)])
+        );
+    }
+
+    /// Duplicate aliases inside a nested struct preserve first-match behavior, matching the
+    /// top-level lookup.
+    #[test]
+    fn test_apply_name_mapping_duplicate_aliases_in_nested_struct() {
+        use arrow_schema::Fields;
+
+        use super::{apply_name_mapping_to_arrow_schema, build_field_id_map_from_arrow_schema};
+
+        let int = |name: &str| Field::new(name, DataType::Int32, true);
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "s",
+            DataType::Struct(Fields::from(vec![int("dup"), int("other"), int("alias_b")])),
+            true,
+        )]));
+        let name_mapping = NameMapping::new(vec![MappedField::new(
+            Some(1),
+            vec!["s".to_string()],
+            vec![
+                MappedField::new(
+                    Some(10),
+                    vec!["dup".to_string(), "first".to_string()],
+                    vec![],
+                ),
+                MappedField::new(
+                    Some(20),
+                    vec!["dup".to_string(), "alias_b".to_string()],
+                    vec![],
+                ),
+                MappedField::new(Some(30), vec!["other".to_string()], vec![]),
+            ],
+        )]);
+
+        let mapped = apply_name_mapping_to_arrow_schema(arrow_schema, &name_mapping).unwrap();
+
+        // `s.dup` matches the first entry (10), `s.other` matches (30),
+        // and `s.alias_b` matches (20).
+        assert_eq!(
+            build_field_id_map_from_arrow_schema(&mapped),
+            HashMap::from([(10, 0), (30, 1), (20, 2)])
         );
     }
 
