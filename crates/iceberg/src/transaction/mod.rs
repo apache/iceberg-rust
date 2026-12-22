@@ -211,9 +211,11 @@ impl Transaction {
     /// returned error is [`CommitErrorKind::Conflict`]; after any other error
     /// the commit may have been applied, and nothing is deleted.
     ///
-    /// The deletes run in the background on the table's IO runtime. When
-    /// `commit` returns they may not have finished, and they may never run
-    /// if the runtime shuts down.
+    /// Cleanup is best effort and awaited before `commit` returns. Deletes
+    /// that fail are logged and left for orphan file cleanup. A caller that
+    /// drops the `commit` future, for example with `tokio::time::timeout`,
+    /// after the catalog applied the commit loses the `Ok` and may leave
+    /// files behind.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -250,23 +252,13 @@ impl Transaction {
             }
             Err(_) => (CommitStatus::Unknown, tx.table),
         };
-        Self::spawn_cleanup(tx.actions, table, status);
-
-        result
-    }
-
-    /// Spawns every action's cleanup on `table`'s IO runtime, unless `status`
-    /// is [`CommitStatus::Unknown`].
-    fn spawn_cleanup(actions: Vec<TransactionActionEntry>, table: Table, status: CommitStatus) {
-        if status == CommitStatus::Unknown {
-            return;
-        }
-        // Dropping the handle leaves the task running.
-        drop(table.runtime().io().clone().spawn(async move {
-            for entry in actions {
+        if status != CommitStatus::Unknown {
+            for entry in tx.actions {
                 entry.cleanup(&table, status).await;
             }
-        }));
+        }
+
+        result
     }
 
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
