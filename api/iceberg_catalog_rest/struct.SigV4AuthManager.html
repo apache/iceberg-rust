@@ -10,7 +10,8 @@ region, a session fails with <a href="../iceberg/error/enum.ErrorKind.html#varia
 override the catalog session’s; context credentials replace its credentials
 as a set, and so does a role that a context without them names in
 <code>client.assume-role.arn</code>, with its other <code>client.assume-role.*</code> values over
-the catalog’s.</p>
+the catalog’s. Without <code>client.assume-role.region</code>, such a role is skipped
+with a warning, keeping the catalog session’s credentials.</p>
 <p>As in Java, <a href="trait.AuthManager.html#method.contextual_session" title="method iceberg_catalog_rest::AuthManager::contextual_session"><code>AuthManager::contextual_session</code></a> accepts only a catalog
 session this manager created.</p>
 <p>Set signing-relevant headers as <code>header.*</code> properties: an injected client’s
