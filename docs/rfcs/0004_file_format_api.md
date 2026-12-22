@@ -81,8 +81,9 @@ dispatch. Format authors implement only the typed traits.
 
 ### 3.1 Module Layout
 
-The integration crates depend on `iceberg`. Each exports its model and
-concrete builders. The core crate defines the shared contracts.
+The initial release keeps the Parquet and Avro models in the `iceberg`
+crate alongside the shared traits. Each format module exposes its model
+and concrete builders.
 
 ```text
 crates/
@@ -92,6 +93,8 @@ crates/
 │   │   ├── model.rs               FormatModel, DynFormatModel
 │   │   ├── registry.rs            FormatModelRegistry
 │   │   ├── read.rs                reader traits and context
+│   │   ├── parquet/               mod.rs, read.rs, write.rs
+│   │   ├── avro/                  mod.rs, ocf.rs, read/, write/
 │   │   └── write/
 │   │       ├── mod.rs             appender traits and context
 │   │       ├── rolling.rs         RollingFileAppender, FilePaths
@@ -101,11 +104,13 @@ crates/
 │   │       ├── position_delete.rs position delete writers
 │   │       └── partitioned.rs     PartitionedWriter, FanoutWriter, ClusteredWriter
 │   └── arrow/format.rs            ArrowBatchReader and conversions
-├── integrations/format/
-│   ├── parquet/src/               lib.rs, read.rs, write.rs
-│   └── avro/src/                  lib.rs, ocf.rs, read/, write/
+├── integrations/format/vortex/    example crate for VortexFormatModel
 └── integration_tests/tests/file_formats.rs
 ```
+
+A separate crate can depend on `iceberg` and implement `FormatModel`.
+The Vortex example assumes the local `DataFileFormat` extension described
+in [section 1.3](#13-non-goals).
 
 ### 3.2 `FormatModel`
 
@@ -232,7 +237,7 @@ partition and rolled file. The default `FailIfExists` checks the path
 before creation. `Overwrite` skips that check. Concurrent writers still
 need unique paths.
 
-## 4. Format Integration Crates
+## 4. Parquet and Avro Models
 
 Both models use Arrow `RecordBatch` and `SchemaRef`. Their reader builders
 return an `ArrowBatchReader`.
@@ -318,8 +323,9 @@ encoding. Encrypted rolling writes use fresh key material for every file.
 ### 7.1 Catalogs
 
 Custom catalogs must expose a registry and share it with their tables.
-Default model registrations depend on a separate proposal to split the
-core crate and avoid a dependency cycle.
+Applications explicitly register models, including those shipped with
+`iceberg`. Default registrations and any future crate split are deferred
+to a separate RFC.
 
 ### 7.2 Writers
 
