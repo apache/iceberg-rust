@@ -75,25 +75,37 @@ impl SnapshotSummaryCollector {
     }
 
     /// Adds a data file to the summary collector
+    ///
+    /// Returns an error if the file's partition tuple doesn't have one value for each field of
+    /// `partition_spec`, or if `partition_spec` doesn't bind to `schema`. The collector is left
+    /// unchanged in that case.
     pub fn add_file(
         &mut self,
         data_file: &DataFile,
         schema: SchemaRef,
         partition_spec: PartitionSpecRef,
-    ) {
+    ) -> Result<()> {
+        partition_spec.check_partition(&data_file.partition, &schema)?;
         self.metrics.add_file(data_file);
         self.update_partition_metrics(schema, partition_spec, data_file, true);
+        Ok(())
     }
 
     /// Removes a data file from the summary collector
+    ///
+    /// Returns an error if the file's partition tuple doesn't have one value for each field of
+    /// `partition_spec`, or if `partition_spec` doesn't bind to `schema`. The collector is left
+    /// unchanged in that case.
     pub fn remove_file(
         &mut self,
         data_file: &DataFile,
         schema: SchemaRef,
         partition_spec: PartitionSpecRef,
-    ) {
+    ) -> Result<()> {
+        partition_spec.check_partition(&data_file.partition, &schema)?;
         self.metrics.remove_file(data_file);
         self.update_partition_metrics(schema, partition_spec, data_file, false);
+        Ok(())
     }
 
     /// Adds a manifest to the summary collector
@@ -103,8 +115,9 @@ impl SnapshotSummaryCollector {
         self.metrics.add_manifest(manifest);
     }
 
-    /// Updates partition-specific metrics for a data file.
-    pub fn update_partition_metrics(
+    /// Updates partition-specific metrics for a data file whose partition tuple the caller
+    /// checked with [`PartitionSpec::check_partition`](crate::spec::PartitionSpec).
+    fn update_partition_metrics(
         &mut self,
         schema: SchemaRef,
         partition_spec: PartitionSpecRef,
@@ -920,10 +933,16 @@ mod tests {
             content_size_in_bytes: None,
         };
 
-        collector.add_file(&file1, schema.clone(), partition_spec.clone());
-        collector.add_file(&file2, schema.clone(), partition_spec.clone());
+        collector
+            .add_file(&file1, schema.clone(), partition_spec.clone())
+            .unwrap();
+        collector
+            .add_file(&file2, schema.clone(), partition_spec.clone())
+            .unwrap();
 
-        collector.remove_file(&file1, schema.clone(), partition_spec.clone());
+        collector
+            .remove_file(&file1, schema.clone(), partition_spec.clone())
+            .unwrap();
 
         let props = collector.build();
 
@@ -940,6 +959,87 @@ mod tests {
         assert!(partition_summary.contains(&format!("{ADDED_FILE_SIZE}=200")));
         assert!(partition_summary.contains(&format!("{ADDED_DATA_FILES}=1")));
         assert!(partition_summary.contains(&format!("{ADDED_RECORDS}=20")));
+    }
+
+    #[test]
+    fn test_snapshot_summary_collector_rejects_partition_tuple_that_does_not_match_spec() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::required(2, "year", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = Arc::new(
+            PartitionSpec::builder(schema.clone())
+                .add_unbound_fields(vec![
+                    UnboundPartitionField::builder()
+                        .source_ids(vec![2])
+                        .name("year".to_string())
+                        .transform(Transform::Identity)
+                        .build()
+                        .unwrap(),
+                ])
+                .unwrap()
+                .with_spec_id(1)
+                .build()
+                .unwrap(),
+        );
+        let file = |partition: Struct| DataFile {
+            content: DataContentType::Data,
+            file_path: "file.parquet".to_string(),
+            file_format: DataFileFormat::Parquet,
+            partition,
+            record_count: 1,
+            file_size_in_bytes: 100,
+            column_sizes: HashMap::new(),
+            value_counts: HashMap::new(),
+            null_value_counts: HashMap::new(),
+            nan_value_counts: HashMap::new(),
+            lower_bounds: HashMap::new(),
+            upper_bounds: HashMap::new(),
+            key_metadata: None,
+            split_offsets: None,
+            equality_ids: None,
+            sort_order_id: None,
+            partition_spec_id: 1,
+            first_row_id: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        };
+
+        let mut collector = SnapshotSummaryCollector::default();
+        collector.set_partition_summary_limit(10);
+        for partition in [
+            Struct::empty(),
+            Struct::from_iter([Some(Literal::string("2025")), Some(Literal::string("2026"))]),
+        ] {
+            let data_file = file(partition);
+            let err = collector
+                .add_file(&data_file, schema.clone(), partition_spec.clone())
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+            let err = collector
+                .remove_file(&data_file, schema.clone(), partition_spec.clone())
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        }
+        // Neither call counted the file.
+        assert!(collector.build().is_empty());
+
+        collector
+            .add_file(
+                &file(Struct::from_iter([Some(Literal::string("2025"))])),
+                schema,
+                partition_spec,
+            )
+            .unwrap();
+        let props = collector.build();
+        assert_eq!(props.get(ADDED_DATA_FILES).unwrap(), "1");
+        assert!(props.contains_key(&format!("{CHANGED_PARTITION_PREFIX}year=2025")));
     }
 
     #[test]
@@ -983,16 +1083,20 @@ mod tests {
         // The empty path gets no `partitions.` entry, even within the summary limit.
         let mut collector = SnapshotSummaryCollector::default();
         collector.set_partition_summary_limit(10);
-        collector.add_file(
-            &file("file1.parquet", 10),
-            schema.clone(),
-            partition_spec.clone(),
-        );
-        collector.add_file(
-            &file("file2.parquet", 20),
-            schema.clone(),
-            partition_spec.clone(),
-        );
+        collector
+            .add_file(
+                &file("file1.parquet", 10),
+                schema.clone(),
+                partition_spec.clone(),
+            )
+            .unwrap();
+        collector
+            .add_file(
+                &file("file2.parquet", 20),
+                schema.clone(),
+                partition_spec.clone(),
+            )
+            .unwrap();
         let props = collector.build();
         assert_eq!(props.get(ADDED_DATA_FILES).unwrap(), "2");
         assert_eq!(props.get(CHANGED_PARTITION_COUNT_PROP).unwrap(), "1");
@@ -1003,7 +1107,9 @@ mod tests {
         );
 
         let mut collector = SnapshotSummaryCollector::default();
-        collector.remove_file(&file("file1.parquet", 10), schema, partition_spec);
+        collector
+            .remove_file(&file("file1.parquet", 10), schema, partition_spec)
+            .unwrap();
         let props = collector.build();
         assert_eq!(props.get(DELETED_DATA_FILES).unwrap(), "1");
         assert_eq!(props.get(CHANGED_PARTITION_COUNT_PROP).unwrap(), "1");
@@ -1076,61 +1182,65 @@ mod tests {
         let mut summary_one = SnapshotSummaryCollector::default();
         let mut summary_two = SnapshotSummaryCollector::default();
 
-        summary_one.add_file(
-            &DataFile {
-                content: DataContentType::Data,
-                file_path: "test.parquet".into(),
-                file_format: DataFileFormat::Parquet,
-                partition: Struct::from_iter(vec![Some(Literal::string("2024"))]),
-                record_count: 10,
-                file_size_in_bytes: 100,
-                column_sizes: HashMap::new(),
-                value_counts: HashMap::new(),
-                null_value_counts: HashMap::new(),
-                nan_value_counts: HashMap::new(),
-                lower_bounds: HashMap::new(),
-                upper_bounds: HashMap::new(),
-                key_metadata: None,
-                split_offsets: None,
-                equality_ids: None,
-                sort_order_id: None,
-                partition_spec_id: 0,
-                first_row_id: None,
-                referenced_data_file: None,
-                content_offset: None,
-                content_size_in_bytes: None,
-            },
-            schema.clone(),
-            partition_spec.clone(),
-        );
+        summary_one
+            .add_file(
+                &DataFile {
+                    content: DataContentType::Data,
+                    file_path: "test.parquet".into(),
+                    file_format: DataFileFormat::Parquet,
+                    partition: Struct::from_iter(vec![Some(Literal::string("2024"))]),
+                    record_count: 10,
+                    file_size_in_bytes: 100,
+                    column_sizes: HashMap::new(),
+                    value_counts: HashMap::new(),
+                    null_value_counts: HashMap::new(),
+                    nan_value_counts: HashMap::new(),
+                    lower_bounds: HashMap::new(),
+                    upper_bounds: HashMap::new(),
+                    key_metadata: None,
+                    split_offsets: None,
+                    equality_ids: None,
+                    sort_order_id: None,
+                    partition_spec_id: 0,
+                    first_row_id: None,
+                    referenced_data_file: None,
+                    content_offset: None,
+                    content_size_in_bytes: None,
+                },
+                schema.clone(),
+                partition_spec.clone(),
+            )
+            .unwrap();
 
-        summary_two.add_file(
-            &DataFile {
-                content: DataContentType::Data,
-                file_path: "test.parquet".into(),
-                file_format: DataFileFormat::Parquet,
-                partition: Struct::from_iter(vec![Some(Literal::string("2024"))]),
-                record_count: 20,
-                file_size_in_bytes: 200,
-                column_sizes: HashMap::new(),
-                value_counts: HashMap::new(),
-                null_value_counts: HashMap::new(),
-                nan_value_counts: HashMap::new(),
-                lower_bounds: HashMap::new(),
-                upper_bounds: HashMap::new(),
-                key_metadata: None,
-                split_offsets: None,
-                equality_ids: None,
-                sort_order_id: None,
-                partition_spec_id: 0,
-                first_row_id: None,
-                referenced_data_file: None,
-                content_offset: None,
-                content_size_in_bytes: None,
-            },
-            schema.clone(),
-            partition_spec.clone(),
-        );
+        summary_two
+            .add_file(
+                &DataFile {
+                    content: DataContentType::Data,
+                    file_path: "test.parquet".into(),
+                    file_format: DataFileFormat::Parquet,
+                    partition: Struct::from_iter(vec![Some(Literal::string("2024"))]),
+                    record_count: 20,
+                    file_size_in_bytes: 200,
+                    column_sizes: HashMap::new(),
+                    value_counts: HashMap::new(),
+                    null_value_counts: HashMap::new(),
+                    nan_value_counts: HashMap::new(),
+                    lower_bounds: HashMap::new(),
+                    upper_bounds: HashMap::new(),
+                    key_metadata: None,
+                    split_offsets: None,
+                    equality_ids: None,
+                    sort_order_id: None,
+                    partition_spec_id: 0,
+                    first_row_id: None,
+                    referenced_data_file: None,
+                    content_offset: None,
+                    content_size_in_bytes: None,
+                },
+                schema.clone(),
+                partition_spec.clone(),
+            )
+            .unwrap();
 
         summary_one.merge(summary_two);
         let props = summary_one.build();
@@ -1159,33 +1269,35 @@ mod tests {
             first_row_id: None,
         });
 
-        summary_four.add_file(
-            &DataFile {
-                content: DataContentType::Data,
-                file_path: "test.parquet".into(),
-                file_format: DataFileFormat::Parquet,
-                partition: Struct::from_iter(vec![Some(Literal::string("2024"))]),
-                record_count: 1,
-                file_size_in_bytes: 10,
-                column_sizes: HashMap::new(),
-                value_counts: HashMap::new(),
-                null_value_counts: HashMap::new(),
-                nan_value_counts: HashMap::new(),
-                lower_bounds: HashMap::new(),
-                upper_bounds: HashMap::new(),
-                key_metadata: None,
-                split_offsets: None,
-                equality_ids: None,
-                sort_order_id: None,
-                partition_spec_id: 0,
-                first_row_id: None,
-                referenced_data_file: None,
-                content_offset: None,
-                content_size_in_bytes: None,
-            },
-            schema.clone(),
-            partition_spec.clone(),
-        );
+        summary_four
+            .add_file(
+                &DataFile {
+                    content: DataContentType::Data,
+                    file_path: "test.parquet".into(),
+                    file_format: DataFileFormat::Parquet,
+                    partition: Struct::from_iter(vec![Some(Literal::string("2024"))]),
+                    record_count: 1,
+                    file_size_in_bytes: 10,
+                    column_sizes: HashMap::new(),
+                    value_counts: HashMap::new(),
+                    null_value_counts: HashMap::new(),
+                    nan_value_counts: HashMap::new(),
+                    lower_bounds: HashMap::new(),
+                    upper_bounds: HashMap::new(),
+                    key_metadata: None,
+                    split_offsets: None,
+                    equality_ids: None,
+                    sort_order_id: None,
+                    partition_spec_id: 0,
+                    first_row_id: None,
+                    referenced_data_file: None,
+                    content_offset: None,
+                    content_size_in_bytes: None,
+                },
+                schema.clone(),
+                partition_spec.clone(),
+            )
+            .unwrap();
 
         summary_three.merge(summary_four);
         let props = summary_three.build();

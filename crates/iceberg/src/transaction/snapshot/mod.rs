@@ -438,7 +438,7 @@ fn build_summary(
             data_file,
             metadata.current_schema().clone(),
             partition_spec.clone(),
-        );
+        )?;
     }
 
     let mut schemas_by_spec = HashMap::new();
@@ -467,11 +467,11 @@ fn build_summary(
         // summary key renders it under the type the schema declares now.
         let partition = partition_spec.resolve(schema, data_file.partition().clone())?;
         if &partition == data_file.partition() {
-            collector.remove_file(data_file, schema.clone(), partition_spec.clone());
+            collector.remove_file(data_file, schema.clone(), partition_spec.clone())?;
         } else {
             let mut resolved = data_file.clone();
             resolved.partition = partition;
-            collector.remove_file(&resolved, schema.clone(), partition_spec.clone());
+            collector.remove_file(&resolved, schema.clone(), partition_spec.clone())?;
         }
     }
 

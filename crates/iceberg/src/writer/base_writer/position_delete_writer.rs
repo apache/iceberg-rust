@@ -562,7 +562,8 @@ mod test {
             .add_partition_field("id", "id", Transform::Identity)?
             .build()?;
         let partition_value = Struct::from_iter([Some(Literal::int(42))]);
-        let partition_key = PartitionKey::new(spec, table_schema.clone(), partition_value.clone());
+        let partition_key =
+            PartitionKey::new(spec, table_schema.clone(), partition_value.clone()).unwrap();
 
         let mut writer = builder.build(Some(partition_key)).await?;
         writer

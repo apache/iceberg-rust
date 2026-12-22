@@ -389,26 +389,20 @@ fn source_partition_key(
         })?
         .as_ref()
         .clone();
-    // `PartitionKey::new` does not bind the spec to the schema, so validate the
-    // binding here: a spec that is incompatible with the planned snapshot
-    // schema should fail with a clear error instead of producing a bad
-    // partition path when the writer later calls `PartitionKey::to_path`.
-    spec.partition_type(schema).map_err(|err| {
+    // `PartitionKey::new` binds the spec to the schema, so a spec that is
+    // incompatible with the planned snapshot schema fails here with a clear
+    // error instead of producing a bad partition path when the writer later
+    // calls `PartitionKey::to_path`.
+    PartitionKey::new(spec, schema.clone(), data_file.partition().clone()).map_err(|err| {
         Error::new(
             ErrorKind::DataInvalid,
             format!(
-                "Cannot bind partition spec {} to the planned snapshot schema for COW rewrite",
+                "Cannot build the partition key of partition spec {} under the planned snapshot schema for COW rewrite",
                 data_file.partition_spec_id
             ),
         )
         .with_source(err)
-    })?;
-
-    Ok(PartitionKey::new(
-        spec,
-        schema.clone(),
-        data_file.partition().clone(),
-    ))
+    })
 }
 
 /// Debug-only tripwire for the rewriter contract that output batches preserve
@@ -1463,7 +1457,8 @@ mod tests {
             default_spec.clone(),
             current_schema.clone(),
             Struct::from_iter([Some(Literal::int(1))]),
-        );
+        )
+        .unwrap();
         let files_one = super::writer::write_replacement_batches(
             &table,
             current_schema.clone(),
@@ -1480,7 +1475,8 @@ mod tests {
             default_spec.clone(),
             current_schema.clone(),
             Struct::from_iter([None::<Literal>]),
-        );
+        )
+        .unwrap();
         let files_null = super::writer::write_replacement_batches(
             &table,
             current_schema.clone(),
@@ -1641,7 +1637,8 @@ mod tests {
             table.metadata().default_partition_spec().as_ref().clone(),
             table.metadata().current_schema().clone(),
             Struct::from_iter([Some(Literal::int(1))]),
-        );
+        )
+        .unwrap();
         let data_files = super::writer::write_replacement_batches(
             &table,
             table.metadata().current_schema().clone(),
