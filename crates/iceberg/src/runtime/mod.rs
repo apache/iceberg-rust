@@ -55,6 +55,14 @@ impl<T: Send + 'static> Future for JoinHandle<T> {
     }
 }
 
+/// Whether a [`JoinHandle`] failed only because its task was cancelled, not because
+/// it panicked.
+pub(crate) fn is_cancelled(error: &Error) -> bool {
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<tokio::task::JoinError>())
+        .is_some_and(|error| error.is_cancelled())
+}
+
 /// A [`JoinHandle`] that aborts its task when dropped.
 ///
 /// Dropping a plain `JoinHandle` leaves the task running with nobody waiting for
@@ -336,5 +344,20 @@ mod tests {
         let handle = rt.io().spawn(async { 1 });
         let result = driver.block_on(handle);
         assert!(result.is_err(), "expected error after runtime shutdown");
+    }
+
+    #[tokio::test]
+    async fn test_is_cancelled_only_for_cancelled_tasks() {
+        let rt = Runtime::current();
+
+        let cancelled = rt.io().spawn(std::future::pending::<()>());
+        cancelled.0.abort();
+        assert!(is_cancelled(&cancelled.await.unwrap_err()));
+
+        let panicked = rt.io().spawn(async { panic!("task panicked") });
+        assert!(!is_cancelled(&panicked.await.unwrap_err()));
+
+        let other = Error::new(ErrorKind::Unexpected, "not a task failure");
+        assert!(!is_cancelled(&other));
     }
 }

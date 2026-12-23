@@ -45,7 +45,7 @@ use crate::io::FileIO;
 use crate::metadata_columns::{
     RESERVED_FIELD_ID_PARTITION, get_metadata_field_id, is_metadata_column_name,
 };
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, is_cancelled};
 use crate::spec::{
     DataContentType, MAIN_BRANCH, Schema, SchemaRef, SnapshotRef, SortOrderRef, StructType,
 };
@@ -490,13 +490,6 @@ impl<'a> TableScanBuilder<'a> {
             runtime: self.table.runtime().clone(),
         })
     }
-}
-
-/// Whether the error only says that a spawned task was cancelled.
-fn is_cancelled(error: &Error) -> bool {
-    std::error::Error::source(error)
-        .and_then(|source| source.downcast_ref::<tokio::task::JoinError>())
-        .is_some_and(|error| error.is_cancelled())
 }
 
 /// Table scan.
