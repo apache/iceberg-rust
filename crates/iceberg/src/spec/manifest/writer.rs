@@ -1222,4 +1222,114 @@ mod tests {
             .unwrap();
         manifest.entries()[0].data_file().clone()
     }
+
+    #[tokio::test]
+    async fn test_write_manifest_metric_maps_in_key_order() {
+        use apache_avro::types::Value as AvroValue;
+
+        const METRIC_MAPS: [&str; 6] = [
+            "column_sizes",
+            "value_counts",
+            "null_value_counts",
+            "nan_value_counts",
+            "lower_bounds",
+            "upper_bounds",
+        ];
+        // Enough columns that each `HashMap` iterates its keys out of order.
+        let ids = 1..=32;
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(
+                    ids.clone()
+                        .map(|id| {
+                            NestedField::optional(
+                                id,
+                                format!("c{id}"),
+                                Type::Primitive(PrimitiveType::Double),
+                            )
+                            .into()
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .build()
+            .unwrap();
+        let counts: HashMap<i32, u64> = ids.clone().map(|id| (id, id as u64)).collect();
+        let bounds: HashMap<i32, Datum> = ids
+            .clone()
+            .map(|id| (id, Datum::double(id as f64)))
+            .collect();
+        let tmp_dir = TempDir::new().unwrap();
+        let path = tmp_dir.path().join("manifest.avro");
+        let output_file = FileIO::new_with_fs()
+            .new_output(path.to_str().unwrap())
+            .unwrap();
+        let mut writer = ManifestWriterBuilder::new(output_file, Some(1), schema, partition_spec)
+            .build_v2_data();
+        writer
+            .add_file(
+                DataFileBuilder::default()
+                    .content(DataContentType::Data)
+                    .file_path("s3://bucket/table/data/a.parquet".to_string())
+                    .file_format(DataFileFormat::Parquet)
+                    .partition(Struct::empty())
+                    .record_count(1)
+                    .file_size_in_bytes(1)
+                    .column_sizes(counts.clone())
+                    .value_counts(counts.clone())
+                    .null_value_counts(counts.clone())
+                    .nan_value_counts(counts)
+                    .lower_bounds(bounds.clone())
+                    .upper_bounds(bounds)
+                    .partition_spec_id(0)
+                    .build()
+                    .unwrap(),
+                1,
+            )
+            .unwrap();
+        writer.write_manifest_file().await.unwrap();
+        let bs = fs::read(&path).unwrap();
+
+        let field = |record: &AvroValue, name: &str| {
+            let AvroValue::Record(fields) = record else {
+                panic!("not a record: {record:?}");
+            };
+            fields.iter().find(|(n, _)| n == name).unwrap().1.clone()
+        };
+        let keys = |map: AvroValue| {
+            let AvroValue::Union(_, map) = map else {
+                panic!("not an optional map: {map:?}");
+            };
+            let AvroValue::Array(entries) = *map else {
+                panic!("not a map: {map:?}");
+            };
+            entries
+                .iter()
+                .map(|entry| match field(entry, "key") {
+                    AvroValue::Int(key) => key,
+                    key => panic!("not an int key: {key:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let entries = AvroReader::new(&bs[..])
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let data_file = field(&entries[0], "data_file");
+        let written: Vec<_> = METRIC_MAPS
+            .iter()
+            .map(|name| (*name, keys(field(&data_file, name))))
+            .collect();
+
+        let expected: Vec<_> = METRIC_MAPS
+            .iter()
+            .map(|name| (*name, ids.clone().collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(written, expected);
+    }
 }
