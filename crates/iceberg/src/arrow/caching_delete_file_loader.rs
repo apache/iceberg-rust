@@ -16,8 +16,9 @@
 // under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow_array::{Array, ArrayRef, Int64Array, StringArray, StructArray};
 use bytes::Bytes;
@@ -31,6 +32,7 @@ use crate::arrow::delete_file_loader::{
     BasicDeleteFileLoader, equality_delete_schema, evolve_equality_delete_stream,
     validate_equality_ids,
 };
+use crate::arrow::reader::{EqDeleteProbe, EqDeleteProbeCacheKey};
 use crate::arrow::scan_metrics::ScanMetrics;
 use crate::delete_vector::DeleteVector;
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
@@ -65,23 +67,78 @@ impl Hash for EqDeleteKey {
 /// path of a scan with equality deletes.
 pub(crate) type EqDeleteKeySet = FnvHashSet<EqDeleteKey>;
 
+/// Maximum number of compiled probe variants cached per [`EqDeleteSet`].
+/// Bounds memory when a table has many distinct missing-column partition values.
+const MAX_PROBE_CACHE_ENTRIES: usize = 64;
+
 /// The parsed contents of equality-delete files sharing one column layout.
-#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EqDeleteSet {
     pub(crate) keys: EqDeleteKeySet,
     pub(crate) fields: Vec<(String, i32, Type)>,
+    probe_cache: Mutex<HashMap<EqDeleteProbeCacheKey, Option<Arc<EqDeleteProbe>>>>,
+}
+
+impl fmt::Debug for EqDeleteSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EqDeleteSet")
+            .field("keys", &self.keys)
+            .field("fields", &self.fields)
+            .finish()
+    }
+}
+
+impl Clone for EqDeleteSet {
+    fn clone(&self) -> Self {
+        Self {
+            keys: self.keys.clone(),
+            fields: self.fields.clone(),
+            probe_cache: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl PartialEq for EqDeleteSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys == other.keys && self.fields == other.fields
+    }
 }
 
 impl EqDeleteSet {
     fn new(fields: Vec<(String, i32, Type)>) -> Self {
+        Self::from_parts(EqDeleteKeySet::default(), fields)
+    }
+
+    pub(crate) fn from_parts(keys: EqDeleteKeySet, fields: Vec<(String, i32, Type)>) -> Self {
         Self {
-            keys: EqDeleteKeySet::default(),
+            keys,
             fields,
+            probe_cache: Mutex::new(HashMap::new()),
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.keys.is_empty()
+    }
+
+    /// Returns a cached compiled probe for `cache_key`, or builds and caches it outside the
+    /// mutex so concurrent scan tasks sharing this [`EqDeleteSet`] reuse one `Arc<EqDeleteProbe>`.
+    pub(crate) fn get_or_build_probe(
+        &self,
+        cache_key: EqDeleteProbeCacheKey,
+        build: impl FnOnce() -> Result<Option<Arc<EqDeleteProbe>>>,
+    ) -> Result<Option<Arc<EqDeleteProbe>>> {
+        if let Some(cached) = self.probe_cache.lock().unwrap().get(&cache_key) {
+            return Ok(cached.clone());
+        }
+        let built = build()?;
+        let mut cache = self.probe_cache.lock().unwrap();
+        if let Some(cached) = cache.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+        if cache.len() < MAX_PROBE_CACHE_ENTRIES {
+            cache.insert(cache_key, built.clone());
+        }
+        Ok(built)
     }
 
     /// Returns the set with its key columns typed as in `schema`. A reader keeps a loaded set
@@ -114,7 +171,7 @@ impl EqDeleteSet {
                 Ok(EqDeleteKey(values))
             })
             .collect::<Result<_>>()?;
-        Ok(Arc::new(Self { keys, fields }))
+        Ok(Arc::new(Self::from_parts(keys, fields)))
     }
 
     /// Check if the layout of `other` matches `self`'s layout by Id and Type.
@@ -141,6 +198,7 @@ impl EqDeleteSet {
             ));
         }
         self.keys.extend(other.keys.iter().cloned());
+        self.probe_cache.lock().unwrap().clear();
         Ok(())
     }
 }
@@ -2776,16 +2834,15 @@ mod tests {
         fields: &[(&str, i32)],
         keys: &[&[Option<i64>]],
     ) -> Vec<Arc<EqDeleteSet>> {
-        vec![Arc::new(EqDeleteSet {
-            keys: keys
-                .iter()
+        vec![Arc::new(EqDeleteSet::from_parts(
+            keys.iter()
                 .map(|key| EqDeleteKey(key.iter().map(|value| value.map(Datum::long)).collect()))
                 .collect(),
-            fields: fields
+            fields
                 .iter()
                 .map(|(name, id)| (name.to_string(), *id, Type::Primitive(PrimitiveType::Long)))
                 .collect(),
-        })]
+        ))]
     }
 
     /// An equality delete task for the file at `path` on `equality_ids`.

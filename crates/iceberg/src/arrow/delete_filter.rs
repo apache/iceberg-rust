@@ -514,10 +514,10 @@ pub(crate) mod tests {
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         filter.insert_equality_delete(path, notify, rx);
-        let set = Arc::new(EqDeleteSet {
-            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
-            fields: vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))],
-        });
+        let set = Arc::new(EqDeleteSet::from_parts(
+            EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
+            vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))],
+        ));
         tx.send(set.clone()).unwrap();
 
         let loaded = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
@@ -773,14 +773,22 @@ pub(crate) mod tests {
         let task = task_with_eq_deletes(&["eq-a.parquet", "eq-b.parquet"]);
         let filter = DeleteFilter::new(Runtime::current());
 
-        insert_set(&filter, "eq-a.parquet", EqDeleteSet {
-            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
-            fields: vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))],
-        });
-        insert_set(&filter, "eq-b.parquet", EqDeleteSet {
-            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(2))])]),
-            fields: vec![("id2".to_string(), 2, Type::Primitive(PrimitiveType::Long))],
-        });
+        insert_set(
+            &filter,
+            "eq-a.parquet",
+            EqDeleteSet::from_parts(
+                EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
+                vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))],
+            ),
+        );
+        insert_set(
+            &filter,
+            "eq-b.parquet",
+            EqDeleteSet::from_parts(
+                EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(2))])]),
+                vec![("id2".to_string(), 2, Type::Primitive(PrimitiveType::Long))],
+            ),
+        );
 
         let sets = filter.build_equality_delete_sets(&task).await.unwrap();
         assert_eq!(sets.len(), 2);
@@ -789,14 +797,14 @@ pub(crate) mod tests {
     // `union` must refuse a mismatch itself rather than trusting the caller to have grouped.
     #[test]
     fn test_union_rejects_mismatched_layout() {
-        let mut a = EqDeleteSet {
-            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
-            fields: vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))],
-        };
-        let b = EqDeleteSet {
-            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::int(2))])]),
-            fields: vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Int))],
-        };
+        let mut a = EqDeleteSet::from_parts(
+            EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
+            vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))],
+        );
+        let b = EqDeleteSet::from_parts(
+            EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::int(2))])]),
+            vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Int))],
+        );
         assert!(!a.layout_matches(&b));
         let err = a.union(&b).expect_err("differing types must be rejected");
         assert!(err.to_string().contains("different layouts"), "{err}");
@@ -814,14 +822,22 @@ pub(crate) mod tests {
         let filter = DeleteFilter::new(Runtime::current());
 
         let fields = vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))];
-        insert_set(&filter, "eq-a.parquet", EqDeleteSet {
-            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
-            fields: fields.clone(),
-        });
-        insert_set(&filter, "eq-b.parquet", EqDeleteSet {
-            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(2))])]),
-            fields,
-        });
+        insert_set(
+            &filter,
+            "eq-a.parquet",
+            EqDeleteSet::from_parts(
+                EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
+                fields.clone(),
+            ),
+        );
+        insert_set(
+            &filter,
+            "eq-b.parquet",
+            EqDeleteSet::from_parts(
+                EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(2))])]),
+                fields,
+            ),
+        );
 
         let sets = filter.build_equality_delete_sets(&task).await.unwrap();
         assert_eq!(sets.len(), 1);
