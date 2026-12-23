@@ -94,6 +94,7 @@ zeroize = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 expect-test = { workspace = true }
 iceberg_test_utils = { path = "../test_utils", features = ["tests"] }
 minijinja = { workspace = true }
@@ -105,6 +106,10 @@ rstest = { workspace = true }
 serde_arrow = { version = "0.15", features = ["arrow-60"] }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[[bench]]
+harness = false
+name = "manifest_decode"
 
 [package.metadata.cargo-machete]
 # These dependencies are added to ensure minimal dependency version
