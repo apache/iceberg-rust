@@ -137,7 +137,7 @@ impl<'a> PageIndexEvaluator<'a> {
             self.iceberg_field_id_to_parquet_column_index.get(&field_id)
         else {
             // Skip all rows only when the missing column reads as null in every row;
-            // nested fields with an initial-default still reach here and may match.
+            // missing nested fields still reach here and may match.
             return match missing_col_behavior {
                 MissingColBehavior::CantMatch
                     if missing_field_reads_as_null(
@@ -740,8 +740,8 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
         let field_id = reference.field().id;
 
         // NaN counts not present in ColumnChunkMetadata Statistics.
-        // Only stored float columns (or nested missing fields with defaults) can be NaN;
-        // a missing column without a default reads as null.
+        // Only stored float columns or missing nested fields may contain NaN;
+        // a missing top-level column without an initial-default reads as null.
         if missing_field_reads_as_null(
             field_id,
             self.iceberg_field_id_to_parquet_column_index,
