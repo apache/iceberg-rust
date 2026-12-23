@@ -151,9 +151,20 @@ impl CompressionCodec {
         match self {
             CompressionCodec::None => Ok(bytes),
             CompressionCodec::Lz4 => {
-                let mut decoder = FrameDecoder::new(&bytes[..]);
+                let content_size = lz4_frame_content_size(&bytes)?;
                 let mut decompressed = Vec::new();
-                decoder.read_to_end(&mut decompressed)?;
+                FrameDecoder::new(&bytes[..]).read_to_end(&mut decompressed)?;
+                // lz4_flex checks the content size only when it reaches the end mark, and it
+                // treats input that stops between blocks as a complete frame.
+                if decompressed.len() as u64 != content_size {
+                    return Err(Error::new(
+                        ErrorKind::DataInvalid,
+                        format!(
+                            "LZ4 frame declares {content_size} bytes but decodes to {}",
+                            decompressed.len()
+                        ),
+                    ));
+                }
                 Ok(decompressed)
             }
             CompressionCodec::Zstd(_) => Ok(zstd::stream::decode_all(&bytes[..])?),
@@ -255,9 +266,38 @@ impl CompressionCodec {
     }
 }
 
+/// The magic number that starts an LZ4 frame.
+const LZ4_FRAME_MAGIC: [u8; 4] = [0x04, 0x22, 0x4D, 0x18];
+/// The bit in an LZ4 frame's FLG byte that marks a content size field.
+const LZ4_FRAME_CONTENT_SIZE_FLAG: u8 = 0x08;
+
+/// Reads the content size from an LZ4 frame header, which Puffin requires to be present.
+fn lz4_frame_content_size(frame: &[u8]) -> Result<u64> {
+    // The header starts with the magic number, FLG, and BD, followed by the 8-byte content
+    // size when FLG has the content size flag.
+    match frame.get(..14) {
+        Some(header)
+            if header[..4] == LZ4_FRAME_MAGIC && header[4] & LZ4_FRAME_CONTENT_SIZE_FLAG != 0 =>
+        {
+            let mut size = [0u8; 8];
+            size.copy_from_slice(&header[6..14]);
+            Ok(u64::from_le_bytes(size))
+        }
+        _ => Err(Error::new(
+            ErrorKind::DataInvalid,
+            "LZ4 frame header is missing or has no content size",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use lz4_flex::frame::FrameEncoder;
+
     use super::CompressionCodec;
+    use crate::ErrorKind;
 
     #[tokio::test]
     async fn test_compression_codec_none() {
@@ -295,9 +335,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_lz4_frame_magic_number() {
-        let compressed = CompressionCodec::Lz4.compress(vec![0u8; 10_000]).unwrap();
+    async fn test_lz4_frame_header_has_content_size() {
+        let input = vec![0u8; 10_000];
+        let compressed = CompressionCodec::Lz4.compress(input.clone()).unwrap();
         assert_eq!(&compressed[..4], &[0x04, 0x22, 0x4D, 0x18]);
+        // FLG bit 3 marks the content size, which follows FLG and BD as 8 bytes.
+        assert_eq!(compressed[4] & 0x08, 0x08);
+        assert_eq!(compressed[6..14], (input.len() as u64).to_le_bytes());
+    }
+
+    #[tokio::test]
+    async fn test_lz4_frame_cut_after_header_is_rejected() {
+        let compressed = CompressionCodec::Lz4.compress(vec![1u8; 1_000]).unwrap();
+        // Magic number, FLG, BD, content size, and header checksum, with no data blocks.
+        let header_only = compressed[..15].to_vec();
+        assert_eq!(
+            CompressionCodec::Lz4
+                .decompress(header_only)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DataInvalid
+        );
+    }
+
+    #[test]
+    fn test_lz4_frame_without_content_size_is_rejected() {
+        let mut encoder = FrameEncoder::new(Vec::new());
+        encoder.write_all(&[1u8; 1_000]).unwrap();
+        let frame = encoder.finish().unwrap();
+        assert_eq!(
+            CompressionCodec::Lz4.decompress(frame).unwrap_err().kind(),
+            ErrorKind::DataInvalid
+        );
     }
 
     #[tokio::test]
