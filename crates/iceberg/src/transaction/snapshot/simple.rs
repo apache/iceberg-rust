@@ -91,8 +91,11 @@ impl SimpleSnapshotProducer {
     pub(crate) async fn apply(&mut self, table: &Table) -> Result<ActionCommit> {
         let snapshot_id = self.snapshot_id(table);
 
-        let mut manifests = current_manifests(table).await?;
-        if !self.intent.data_files.is_empty() {
+        let existing_manifests = current_manifests(table).await?;
+        // The added manifests come first, as in Java's `FastAppend`.
+        let mut manifests = if self.intent.data_files.is_empty() {
+            Vec::new()
+        } else {
             let mut ctx = AttemptContext {
                 table,
                 snapshot_id,
@@ -100,11 +103,10 @@ impl SimpleSnapshotProducer {
                 manifest_counter: &mut self.manifest_counter,
                 owned_artifacts: &mut self.owned_artifacts,
             };
-            manifests.extend(
-                Self::added_manifests(&self.intent.data_files, &mut self.added_manifests, &mut ctx)
-                    .await?,
-            );
-        }
+            Self::added_manifests(&self.intent.data_files, &mut self.added_manifests, &mut ctx)
+                .await?
+        };
+        manifests.extend(existing_manifests);
 
         let manifest_list_path = self.next_manifest_list_path(table, snapshot_id)?;
 
@@ -193,6 +195,7 @@ mod tests {
         NestedField, PrimitiveType, SnapshotRef, Struct, Type, UnboundPartitionSpec,
     };
     use crate::table::Table;
+    use crate::test_utils::append_to;
     use crate::transaction::tests::{
         make_v1_table, make_v2_minimal_table, with_bucket_partition_spec,
     };
@@ -522,5 +525,61 @@ mod tests {
         ];
         assert_eq!(actual_files, expected_files);
         assert_ne!(second_snapshot.sequence_number(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_added_manifests_come_before_existing_manifests() {
+        let base = make_v2_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/1.parquet")]).await;
+        let parent_id = table.metadata().current_snapshot_id().unwrap();
+        let mut producer = producer(vec![data_file(&table, "test/2.parquet")]);
+
+        let snapshot = added_snapshot(&mut producer.apply(&table).await.unwrap());
+
+        let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+        let added_by = list
+            .entries()
+            .iter()
+            .map(|manifest| manifest.added_snapshot_id)
+            .collect::<Vec<_>>();
+        assert_eq!(added_by, vec![snapshot.snapshot_id(), parent_id]);
+    }
+
+    /// The first commit after an upgrade to v3 gives row ids to the existing
+    /// manifests too, in the order of the manifest list.
+    #[tokio::test]
+    async fn test_first_append_after_upgrade_to_v3_gives_added_rows_the_first_row_ids() {
+        let base = make_v2_minimal_table();
+        let mut old_file = data_file(&base, "test/old.parquet");
+        old_file.record_count = 3;
+        let table = append_to(&base, vec![old_file]).await;
+        let old_snapshot_id = table.metadata().current_snapshot_id().unwrap();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .upgrade_format_version(FormatVersion::V3)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = table.into_builder().metadata(metadata).build().unwrap();
+        let mut new_file = data_file(&table, "test/new.parquet");
+        new_file.record_count = 2;
+        let mut producer = producer(vec![new_file]);
+
+        let snapshot = added_snapshot(&mut producer.apply(&table).await.unwrap());
+
+        let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+        let first_row_ids = list
+            .entries()
+            .iter()
+            .map(|manifest| (manifest.added_snapshot_id, manifest.first_row_id))
+            .collect::<Vec<_>>();
+        assert_eq!(first_row_ids, vec![
+            (snapshot.snapshot_id(), Some(0)),
+            (old_snapshot_id, Some(2)),
+        ]);
+        assert_eq!(snapshot.row_range(), Some((0, 5)));
     }
 }
