@@ -24,7 +24,7 @@ use context::*;
 mod task;
 
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{Future, ready};
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
@@ -548,7 +548,7 @@ impl TableScan {
         // used to stream the planned data file results back to the caller
         let (planned_file_tx, planned_file_rx) = channel(concurrency_limit_manifest_entries);
 
-        let (delete_file_idx, delete_file_tx) =
+        let (delete_file_idx, delete_file_tx, publish_delete_file_idx) =
             DeleteFileIndex::new(self.runtime.clone(), plan_context.ignore_delete_file_sizes);
 
         let manifest_list = plan_context.get_manifest_list().await?;
@@ -563,31 +563,19 @@ impl TableScan {
             manifest_entry_delete_ctx_tx,
         )?;
 
-        let mut channel_for_manifest_error = planned_file_tx.clone();
-        let mut channel_for_data_manifest_entry_error = planned_file_tx.clone();
-        let mut channel_for_delete_manifest_entry_error = planned_file_tx.clone();
-
         let rt = self.runtime.clone();
 
         // Concurrently load all [`Manifest`]s and stream their [`ManifestEntry`]s
-        rt.io().spawn(async move {
-            let result = futures::stream::iter(manifest_file_contexts)
-                .try_for_each_concurrent(concurrency_limit_manifest_files, |ctx| async move {
-                    ctx.fetch_manifest_and_stream_manifest_entries().await
-                })
-                .await;
-
-            if let Err(error) = result {
-                let _ = channel_for_manifest_error.send(Err(error)).await;
-            }
-        });
+        let load_manifests = futures::stream::iter(manifest_file_contexts)
+            .try_for_each_concurrent(concurrency_limit_manifest_files, |ctx| async move {
+                ctx.fetch_manifest_and_stream_manifest_entries().await
+            });
 
         // Process the delete file [`ManifestEntry`] stream in parallel
-        {
-            let rt = rt.clone();
+        let process_delete_entries = {
             let rt_inner = rt.clone();
             rt.cpu().spawn(async move {
-                let result = manifest_entry_delete_ctx_rx
+                manifest_entry_delete_ctx_rx
                     .map(|me_ctx| Ok((me_ctx, delete_file_tx.clone())))
                     .try_for_each_concurrent(
                         concurrency_limit_manifest_entries,
@@ -607,21 +595,16 @@ impl TableScan {
                             }
                         },
                     )
-                    .await;
-
-                if let Err(error) = result {
-                    let _ = channel_for_delete_manifest_entry_error
-                        .send(Err(error))
-                        .await;
-                }
-            });
+                    .await
+            })
         }
+        .abort_on_drop();
 
         // Process the data file [`ManifestEntry`] stream in parallel
-        {
+        let process_data_entries = {
             let rt_inner = rt.clone();
             rt.cpu().spawn(async move {
-                let result = manifest_entry_data_ctx_rx
+                manifest_entry_data_ctx_rx
                     .map(|me_ctx| Ok((me_ctx, planned_file_tx.clone())))
                     .try_for_each_concurrent(
                         concurrency_limit_manifest_entries,
@@ -638,19 +621,34 @@ impl TableScan {
                                         )
                                         .await
                                     })
+                                    // It waits for an index that a failed plan never publishes.
+                                    .abort_on_drop()
                                     .await?
                             }
                         },
                     )
-                    .await;
-
-                if let Err(error) = result {
-                    let _ = channel_for_data_manifest_entry_error.send(Err(error)).await;
-                }
-            });
+                    .await
+            })
         }
+        .abort_on_drop();
 
-        Ok(planned_file_rx.boxed())
+        // The first failure ends this task, and with it the others.
+        let planning = rt
+            .io()
+            .spawn(async move {
+                let index_delete_files = async {
+                    process_delete_entries.await??;
+                    publish_delete_file_idx.await
+                };
+                let process_data_entries = async { process_data_entries.await? };
+                futures::try_join!(load_manifests, index_delete_files, process_data_entries)
+            })
+            .abort_on_drop();
+
+        // The files also end early if planning fails, so its result comes last.
+        let failure = futures::stream::once(planning)
+            .filter_map(|result| ready(result.flatten().err().map(Err)));
+        Ok(planned_file_rx.chain(failure).boxed())
     }
 
     /// Returns an [`ArrowRecordBatchStream`] using the supplied reader settings.
@@ -813,6 +811,7 @@ mod tests {
     //! shared tests for the table scan API
 
     use std::collections::HashMap;
+    use std::fmt::Debug;
     use std::fs;
     use std::fs::File;
     use std::sync::Arc;
@@ -823,6 +822,9 @@ mod tests {
         Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, RunArray,
         StringArray,
     };
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use futures::stream::BoxStream;
     use futures::{StreamExt, TryStreamExt, stream};
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
@@ -833,7 +835,10 @@ mod tests {
         ArrowReaderBuilder, ArrowReaderOptions, ParquetReadOptions, schema_to_arrow_schema,
     };
     use crate::expr::{BoundPredicate, Reference};
-    use crate::io::FileIO;
+    use crate::io::{
+        FileIO, FileIOBuilder, FileMetadata, FileRead, FileWrite, InputFile, LocalFsStorage,
+        OutputFile, Storage, StorageConfig, StorageFactory,
+    };
     use crate::memory::tests::new_memory_catalog;
     use crate::metadata_columns::{
         RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
@@ -3925,8 +3930,8 @@ mod tests {
         .expect("plan_files hung instead of reporting the manifest error")
     }
 
-    /// Returns the path of the first manifest in the current snapshot.
-    async fn first_manifest_path(fixture: &TableTestFixture) -> String {
+    /// Returns the paths of the manifests in the current snapshot.
+    async fn manifest_paths(fixture: &TableTestFixture) -> Vec<String> {
         let snapshot = fixture.table.metadata().current_snapshot().unwrap();
         let manifest_list = fixture
             .table
@@ -3934,7 +3939,13 @@ mod tests {
             .load()
             .await
             .unwrap();
-        manifest_list.entries()[0].manifest_path.clone()
+        let entries = manifest_list.entries().iter();
+        entries.map(|entry| entry.manifest_path.clone()).collect()
+    }
+
+    /// Returns the path of the first manifest in the current snapshot.
+    async fn first_manifest_path(fixture: &TableTestFixture) -> String {
+        manifest_paths(fixture).await.remove(0)
     }
 
     #[tokio::test]
@@ -3993,6 +4004,184 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Unexpected);
         assert!(err.to_string().contains(&path), "{err}");
         io_rt.shutdown_background();
+    }
+
+    /// Returns the only item of a plan, which must be an error.
+    async fn only_error<T: Debug>(plan: Result<BoxStream<'static, Result<T>>>) -> crate::Error {
+        let items = plan.unwrap().collect::<Vec<_>>();
+        let mut items = tokio::time::timeout(std::time::Duration::from_secs(5), items)
+            .await
+            .expect("planning hung");
+        assert_eq!(items.len(), 1, "{items:?}");
+        items.remove(0).unwrap_err()
+    }
+
+    /// Local files, except that reading `broken_path` fails or panics.
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    struct BrokenStorage {
+        broken_path: String,
+        panics: bool,
+    }
+
+    #[async_trait]
+    #[typetag::serde]
+    impl Storage for BrokenStorage {
+        async fn read(&self, path: &str) -> Result<Bytes> {
+            if path == self.broken_path {
+                // Leaves time to plan the other manifest first.
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                if self.panics {
+                    panic!("broken manifest");
+                }
+                return Err(crate::Error::new(ErrorKind::DataInvalid, "broken manifest"));
+            }
+            LocalFsStorage::new().read(path).await
+        }
+
+        fn new_input(&self, path: &str) -> Result<InputFile> {
+            Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
+        }
+
+        async fn exists(&self, _: &str) -> Result<bool> {
+            unimplemented!()
+        }
+
+        async fn metadata(&self, _: &str) -> Result<FileMetadata> {
+            unimplemented!()
+        }
+
+        async fn reader(&self, _: &str) -> Result<Box<dyn FileRead>> {
+            unimplemented!()
+        }
+
+        async fn write(&self, _: &str, _: Bytes) -> Result<()> {
+            unimplemented!()
+        }
+
+        async fn writer(&self, _: &str) -> Result<Box<dyn FileWrite>> {
+            unimplemented!()
+        }
+
+        async fn delete(&self, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+
+        async fn delete_prefix(&self, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+
+        async fn delete_stream(&self, _: BoxStream<'static, String>) -> Result<()> {
+            unimplemented!()
+        }
+
+        fn new_output(&self, _: &str) -> Result<OutputFile> {
+            unimplemented!()
+        }
+    }
+
+    #[typetag::serde]
+    impl StorageFactory for BrokenStorage {
+        fn build(&self, _: &StorageConfig) -> Result<Arc<dyn Storage>> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::panic_on_data(0, true)]
+    #[case::panic_on_deletes(1, true)]
+    #[case::error_on_deletes(1, false)]
+    #[tokio::test]
+    async fn test_plan_files_returns_only_the_failure_to_read_a_manifest(
+        #[case] manifest: usize,
+        #[case] panics: bool,
+    ) {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_deadlock_manifests().await;
+        let broken_path = manifest_paths(&fixture).await.remove(manifest);
+        let storage = Arc::new(BrokenStorage {
+            broken_path,
+            panics,
+        });
+        let table = fixture
+            .table
+            .clone()
+            .into_builder()
+            .file_io(FileIOBuilder::new(storage).build())
+            .disable_cache()
+            .build()
+            .unwrap();
+
+        let err = only_error(table.scan().build().unwrap().plan_files().await).await;
+        assert!(err.to_string().contains("broken manifest"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_plan_files_reports_shut_down_runtime() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let table = fixture.table.clone().with_runtime(Runtime::new(&rt));
+        rt.shutdown_background();
+
+        let err = only_error(table.scan().build().unwrap().plan_files().await).await;
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+    }
+
+    #[tokio::test]
+    async fn test_plan_files_returns_no_file_if_a_delete_entry_fails() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_deadlock_manifests().await;
+        // The delete manifest now lists data files.
+        let manifests = manifest_paths(&fixture).await;
+        fs::copy(&manifests[0], &manifests[1]).unwrap();
+
+        let scan = fixture.table.scan().build().unwrap();
+        let err = only_error(scan.plan_files().await).await;
+        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
+    }
+
+    #[tokio::test]
+    async fn test_plan_reports_only_the_error_of_a_data_entry() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_deadlock_manifests().await;
+
+        // With a limit of 1, the manifest still has entries to send when the first one fails.
+        let scan = fixture
+            .table
+            .scan()
+            .with_concurrency_limit(1)
+            .build()
+            .unwrap();
+        let plan = scan.plan_data_files(|_| async {
+            Err::<(), _>(crate::Error::new(ErrorKind::DataInvalid, "broken entry"))
+        });
+        let err = only_error(plan.await).await;
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[tokio::test]
+    async fn test_dropping_the_plan_stops_its_tasks() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_deadlock_manifests().await;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let table = fixture.table.clone().with_runtime(Runtime::new(&rt));
+
+        let scan = table.scan().build().unwrap();
+        let plan = scan.plan_data_files(|_| std::future::pending::<Result<()>>());
+        let mut plan = plan.await.unwrap();
+        // Lets the tasks start.
+        let first = tokio::time::timeout(std::time::Duration::from_millis(20), plan.next());
+        assert!(first.await.is_err());
+        drop(plan);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while rt.metrics().num_alive_tasks() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("tasks still run after the plan was dropped");
+        rt.shutdown_background();
     }
 
     #[tokio::test]
