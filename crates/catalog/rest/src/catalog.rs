@@ -5537,7 +5537,8 @@ mod tests {
             .create_async()
             .await;
 
-        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
 
         let table_creation = TableCreation::builder()
             .name("test1".to_string())
