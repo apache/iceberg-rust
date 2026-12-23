@@ -60,6 +60,19 @@ fn check_raw_literal_json_serde(expected_literal: Literal, expected_type: &Type)
     );
 }
 
+/// Round-trips through serde in a format that keeps bytes as bytes, as MessagePack
+/// and bincode do, unlike JSON. An Avro value built without a schema is one.
+fn check_raw_literal_bytes_round_trip(expected_literal: Literal, expected_type: &Type) {
+    let raw_literal = RawLiteral::try_from(expected_literal.clone(), expected_type).unwrap();
+    let value = to_value(raw_literal).unwrap();
+    let deserialized: RawLiteral = apache_avro::from_value(&value).unwrap();
+
+    assert_eq!(
+        deserialized.try_into(expected_type).unwrap(),
+        Some(expected_literal)
+    );
+}
+
 fn check_avro_bytes_serde(input: Vec<u8>, expected_datum: Datum, expected_type: &PrimitiveType) {
     let raw_schema = r#""bytes""#;
     let schema = apache_avro::Schema::parse_str(raw_schema).unwrap();
@@ -1020,6 +1033,20 @@ fn test_raw_literal_bytes_decimal_precision_1_negative() {
             scale: 0,
         }),
     );
+}
+
+#[test]
+fn test_raw_literal_bytes_decimal_round_trip() {
+    for precision in [1, 4, 9, 10, 18, 19, 35, 36, 38] {
+        let ty = Primitive(PrimitiveType::Decimal {
+            precision,
+            scale: 0,
+        });
+        let max = 10i128.pow(precision) - 1;
+        for unscaled in [max, -max] {
+            check_raw_literal_bytes_round_trip(Literal::decimal(unscaled), &ty);
+        }
+    }
 }
 
 #[test]
