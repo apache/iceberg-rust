@@ -217,7 +217,8 @@ impl ArrowReader {
             let missing_constants: Vec<(usize, Option<Datum>)> = leaf_indices
                 .iter()
                 .enumerate()
-                .filter_map(|(i, leaf)| leaf.is_none().then(|| (i, constant_key.0[i].clone())))
+                .filter(|(_, leaf)| leaf.is_none())
+                .map(|(i, _)| (i, constant_key.0[i].clone()))
                 .collect();
             let cache_key = EqDeleteProbeCacheKey {
                 stored_key_indices: stored_key_indices.clone(),
