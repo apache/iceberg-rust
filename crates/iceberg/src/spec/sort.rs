@@ -551,6 +551,34 @@ mod tests {
     }
 
     #[test]
+    fn test_build_should_reject_zero_transform_parameter() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "foo", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+
+        let actual = [Transform::Bucket(0), Transform::Truncate(0)].map(|transform| {
+            SortOrder::builder()
+                .with_sort_field(
+                    SortField::builder()
+                        .source_id(1)
+                        .direction(SortDirection::Ascending)
+                        .null_order(NullOrder::First)
+                        .transform(transform)
+                        .build(),
+                )
+                .build(&schema)
+                .map_err(|err| err.kind())
+        });
+        assert_eq!(actual, [
+            Err(ErrorKind::DataInvalid),
+            Err(ErrorKind::DataInvalid)
+        ]);
+    }
+
+    #[test]
     fn test_build_should_return_valid_sort_order() {
         let schema = Schema::builder()
             .with_schema_id(1)

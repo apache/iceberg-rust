@@ -55,6 +55,8 @@ pub type BoxedTransformFunction = Box<dyn TransformFunction>;
 
 /// create_transform_function creates a boxed trait object of TransformFunction from a Transform.
 pub fn create_transform_function(transform: &Transform) -> Result<BoxedTransformFunction> {
+    transform.check_parameter()?;
+
     match transform {
         Transform::Identity => Ok(Box::new(identity::Identity {})),
         Transform::Void => Ok(Box::new(void::Void {})),
@@ -76,12 +78,13 @@ mod test {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    use crate::Result;
+    use super::create_transform_function;
     use crate::expr::accessor::StructAccessor;
     use crate::expr::{
         BinaryExpression, BoundPredicate, BoundReference, PredicateOperator, SetExpression,
     };
     use crate::spec::{Datum, NestedField, NestedFieldRef, PrimitiveType, Transform, Type};
+    use crate::{ErrorKind, Result};
 
     /// A utitily struct, test fixture
     /// used for testing the projection on `Transform`
@@ -183,5 +186,38 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_create_transform_function_rejects_zero_parameter() {
+        let actual = [Transform::Bucket(0), Transform::Truncate(0)].map(|transform| {
+            create_transform_function(&transform)
+                .map(|_| ())
+                .map_err(|err| err.kind())
+        });
+        assert_eq!(actual, [
+            Err(ErrorKind::DataInvalid),
+            Err(ErrorKind::DataInvalid)
+        ]);
+    }
+
+    #[test]
+    fn test_projection_rejects_zero_truncate_width() {
+        let fixture = TestProjectionFixture::new(
+            Transform::Truncate(0),
+            "name",
+            NestedField::required(1, "value", Type::Primitive(PrimitiveType::Int)),
+        );
+        let predicate = fixture.binary_predicate(PredicateOperator::LessThan, Datum::int(100));
+
+        let actual = [
+            fixture.transform.project("name", &predicate),
+            fixture.transform.strict_project("name", &predicate),
+        ]
+        .map(|result| result.map_err(|err| err.kind()));
+        assert_eq!(actual, [
+            Err(ErrorKind::DataInvalid),
+            Err(ErrorKind::DataInvalid)
+        ]);
     }
 }

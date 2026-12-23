@@ -273,9 +273,22 @@ impl Transform {
         )
     }
 
+    /// Returns a `DataInvalid` error if the bucket count or truncate width is zero.
+    pub(crate) fn check_parameter(&self) -> Result<()> {
+        if matches!(self, Transform::Bucket(0) | Transform::Truncate(0)) {
+            return Err(invalid_data!(
+                "transform {self} is invalid: parameter must be greater than 0"
+            ));
+        }
+
+        Ok(())
+    }
+
     /// Get the return type of transform given the input type.
     /// Returns `None` if it can't be transformed.
     pub fn result_type(&self, input_type: &Type) -> Result<Type> {
+        self.check_parameter()?;
+
         match self {
             Transform::Identity => {
                 if matches!(
@@ -1165,6 +1178,8 @@ impl FromStr for Transform {
             }
         };
 
+        t.check_parameter()?;
+
         Ok(t)
     }
 }
@@ -1339,5 +1354,22 @@ mod tests {
                 "null"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_rejects_zero_parameter() {
+        let actual =
+            ["bucket[0]", "truncate[0]"].map(|s| s.parse::<Transform>().map_err(|err| err.kind()));
+        assert_eq!(actual, [
+            Err(ErrorKind::DataInvalid),
+            Err(ErrorKind::DataInvalid)
+        ]);
+    }
+
+    #[test]
+    fn test_deserialize_rejects_zero_parameter() {
+        let actual = [r#""bucket[0]""#, r#""truncate[0]""#]
+            .map(|json| serde_json::from_str::<Transform>(json).ok());
+        assert_eq!(actual, [None, None]);
     }
 }

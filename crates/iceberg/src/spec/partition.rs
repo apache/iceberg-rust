@@ -800,6 +800,8 @@ impl PartitionSpecBuilder {
             ));
         }
 
+        field.transform.check_parameter()?;
+
         if field
             .transform
             .result_type(&schema_field.field_type)
@@ -1843,6 +1845,20 @@ mod tests {
                 transform: Transform::Year,
             })
             .unwrap_err();
+    }
+
+    #[test]
+    fn test_builder_rejects_zero_transform_parameter() {
+        let actual = [Transform::Bucket(0), Transform::Truncate(0)].map(|transform| {
+            PartitionSpec::builder(ts_schema())
+                .add_partition_field("id", "id_part", transform)
+                .and_then(PartitionSpecBuilder::build)
+                .map_err(|err| err.kind())
+        });
+        assert_eq!(actual, [
+            Err(ErrorKind::DataInvalid),
+            Err(ErrorKind::DataInvalid)
+        ]);
     }
 
     #[test]
