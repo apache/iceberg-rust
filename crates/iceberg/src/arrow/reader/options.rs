@@ -21,6 +21,8 @@ use typed_builder::TypedBuilder;
 use super::{
     DEFAULT_METADATA_SIZE_HINT, DEFAULT_RANGE_COALESCE_BYTES, DEFAULT_RANGE_FETCH_CONCURRENCY,
 };
+use crate::scan::FileScanTaskDeleteFile;
+use crate::spec::DataContentType;
 
 /// Configures Arrow reads independently of file planning and local I/O resources.
 ///
@@ -156,7 +158,7 @@ pub struct ParquetReadOptions {
     #[builder(default = true)]
     preload_offset_index: bool,
     /// Stored page-index flag; the reader derives preloading per data file from
-    /// the predicate and delete files, overriding this value.
+    /// the predicate, delete files, and row selection setting.
     #[builder(default = false)]
     preload_page_index: bool,
 }
@@ -168,8 +170,18 @@ impl Default for ParquetReadOptions {
 }
 
 impl ParquetReadOptions {
-    pub(super) fn with_preload_page_index(mut self, enabled: bool) -> Self {
-        self.preload_page_index = enabled;
+    pub(super) fn for_scan_task(
+        mut self,
+        has_predicate: bool,
+        deletes: &[FileScanTaskDeleteFile],
+        row_selection_enabled: bool,
+    ) -> Self {
+        self.preload_column_index &= row_selection_enabled
+            && (has_predicate
+                || deletes
+                    .iter()
+                    .any(|file| file.file_type() == DataContentType::EqualityDeletes));
+        self.preload_offset_index &= has_predicate || !deletes.is_empty();
         self
     }
 
@@ -186,7 +198,7 @@ impl ParquetReadOptions {
     /// Returns the stored page-index flag.
     ///
     /// The reader ignores this value: page-index preloading is derived per data
-    /// file from the predicate and delete files.
+    /// file from the predicate, delete files, and row selection setting.
     pub fn preload_page_index(&self) -> bool {
         self.preload_page_index
     }
@@ -212,6 +224,48 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::spec::DataContentType::{EqualityDeletes, PositionDeletes};
+    use crate::spec::DataFileFormat;
+
+    #[rstest]
+    #[case::positional_only(false, &[PositionDeletes], true, (false, true))]
+    #[case::predicate_and_position(true, &[PositionDeletes], true, (true, true))]
+    #[case::equality_only(false, &[EqualityDeletes], true, (true, true))]
+    #[case::mixed(false, &[PositionDeletes, EqualityDeletes], true, (true, true))]
+    #[case::no_row_selection(false, &[EqualityDeletes], false, (false, true))]
+    fn page_index_preloads_for_delete_tasks(
+        #[case] has_predicate: bool,
+        #[case] delete_types: &[DataContentType],
+        #[case] row_selection_enabled: bool,
+        #[case] expected: (bool, bool),
+    ) {
+        let deletes: Vec<_> = delete_types
+            .iter()
+            .map(|&file_type| {
+                FileScanTaskDeleteFile::builder()
+                    .with_file_path("delete.parquet".to_string())
+                    .with_file_size_in_bytes(100)
+                    .with_file_type(file_type)
+                    .with_file_format(DataFileFormat::Parquet)
+                    .with_partition_spec_id(0)
+                    .with_equality_ids((file_type == EqualityDeletes).then(|| vec![1]))
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let options = ParquetReadOptions::default().for_scan_task(
+            has_predicate,
+            &deletes,
+            row_selection_enabled,
+        );
+        assert_eq!(
+            (
+                options.preload_column_index(),
+                options.preload_offset_index()
+            ),
+            expected
+        );
+    }
 
     #[rstest]
     #[case::unset(None, 7)]
