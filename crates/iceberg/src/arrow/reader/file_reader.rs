@@ -117,14 +117,13 @@ impl AsyncFileReader for ArrowFileReader {
         let metadata_options = options.map(|opts| opts.metadata_options().clone());
 
         async move {
-            let preload_page_index = self.parquet_read_options.preload_page_index();
             let reader = ParquetMetaDataReader::new()
                 .with_prefetch_hint(Some(self.parquet_read_options.metadata_size_hint()))
                 .with_column_index_policy(PageIndexPolicy::from(
-                    preload_page_index && self.parquet_read_options.preload_column_index(),
+                    self.parquet_read_options.preload_column_index(),
                 ))
                 .with_offset_index_policy(PageIndexPolicy::from(
-                    preload_page_index && self.parquet_read_options.preload_offset_index(),
+                    self.parquet_read_options.preload_offset_index(),
                 ))
                 .with_metadata_options(metadata_options)
                 .with_decryption_properties(decryption_properties);
@@ -434,43 +433,44 @@ mod tests {
             m.page_index().is_some_and(|p| p.has_offset_indexes())
         };
 
-        // 1. Default (`preload_page_index = false`): neither index is loaded, and no extra
-        // range read is issued for page indexes (trailer + footer = 2 reads with hint 0).
+        // 1. Default (`ArrowFileReader::new` / default `ParquetReadOptions`): both column and
+        // offset indexes are loaded, preserving public `ArrowFileReader::new` behavior.
         let base_opts = ParquetReadOptions::builder()
             .with_metadata_size_hint(0)
             .build();
-        let (meta_off, reads_off) = load(base_opts.clone()).await;
+        let (meta_default, reads_default) = load(base_opts.clone()).await;
+        assert!(has_col_idx(&meta_default));
+        assert!(has_off_idx(&meta_default));
+
+        // 2. Both indexes disabled (scan tasks without predicates or deletes): neither index is
+        // loaded, and no extra range read is issued beyond trailer + footer (2 reads with hint 0).
+        let none_opts = base_opts
+            .clone()
+            .with_preload_column_index(false)
+            .with_preload_offset_index(false);
+        let (meta_off, reads_off) = load(none_opts).await;
         assert!(!has_col_idx(&meta_off));
         assert!(!has_off_idx(&meta_off));
         assert_eq!(reads_off.len(), 2);
+        assert!(reads_default.len() > reads_off.len());
 
-        // 2. `preload_page_index = true`: both column and offset indexes are loaded.
-        let (meta_on, reads_on) = load(base_opts.with_preload_page_index(true)).await;
-        assert!(has_col_idx(&meta_on));
-        assert!(has_off_idx(&meta_on));
-        assert!(reads_on.len() > reads_off.len());
+        // 3. Offset index only (filtered scans with default `row_selection_enabled = false`, or
+        // scans with deletes only): offset index is loaded for page skipping, column index is not.
+        let off_only = base_opts
+            .clone()
+            .with_preload_column_index(false)
+            .with_preload_offset_index(true);
+        let (meta_off_only, reads_off_only) = load(off_only).await;
+        assert!(!has_col_idx(&meta_off_only));
+        assert!(has_off_idx(&meta_off_only));
+        assert!(reads_off_only.len() > reads_off.len());
 
-        // 3. Per-index flags are still respected when `preload_page_index = true`.
-        let col_only: ParquetReadOptions = serde_json::from_value(serde_json::json!({
-            "metadata_size_hint": 0,
-            "preload_page_index": true,
-            "preload_column_index": true,
-            "preload_offset_index": false,
-        }))
-        .unwrap();
+        // 4. Column index only.
+        let col_only = base_opts
+            .with_preload_column_index(true)
+            .with_preload_offset_index(false);
         let (meta_col_only, _) = load(col_only).await;
         assert!(has_col_idx(&meta_col_only));
         assert!(!has_off_idx(&meta_col_only));
-
-        let off_only: ParquetReadOptions = serde_json::from_value(serde_json::json!({
-            "metadata_size_hint": 0,
-            "preload_page_index": true,
-            "preload_column_index": false,
-            "preload_offset_index": true,
-        }))
-        .unwrap();
-        let (meta_off_only, _) = load(off_only).await;
-        assert!(!has_col_idx(&meta_off_only));
-        assert!(has_off_idx(&meta_off_only));
     }
 }
