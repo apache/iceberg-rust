@@ -29,9 +29,11 @@ use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::async_writer::AsyncFileWriter as ArrowAsyncFileWriter;
 use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use parquet::encryption::encrypt::FileEncryptionProperties;
-use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::properties::{CdcOptions, WriterProperties};
 use parquet::file::statistics::Statistics;
+use parquet::geospatial::bounding_box::BoundingBox;
+use parquet_geospatial::interval::{Interval, IntervalTrait, WraparoundInterval};
 
 use super::{FileWriter, FileWriterBuilder};
 use crate::arrow::{
@@ -42,22 +44,28 @@ use crate::compression::CompressionCodec;
 use crate::encryption::{EncryptionManager, StandardKeyMetadata};
 use crate::error::invalid_data;
 use crate::io::{FileIO, FileWrite, OutputFile};
+use crate::metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH;
 use crate::spec::{
     DataContentType, DataFileBuilder, DataFileFormat, Datum, ListType, Literal, MapType,
-    NestedFieldRef, PartitionSpec, PrimitiveType, Schema, SchemaRef, SchemaVisitor, Struct,
-    StructType, TableMetadata, TableProperties, Type, VariantType, visit_schema,
+    MetricsModes, NestedFieldRef, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema,
+    SchemaRef, SchemaVisitor, Struct, StructType, TableMetadata, TableProperties, Type,
+    VariantType, visit_schema,
 };
 use crate::transform::create_transform_function;
 use crate::writer::{CurrentFileStatus, DataFile};
 use crate::{Error, ErrorKind, Result};
 
 /// ParquetWriterBuilder is used to builder a [`ParquetWriter`]
+///
+/// If the schema has the position delete `file_path` field, statistics truncation is
+/// turned off regardless of `WriterProperties`, so the file keeps exact `file_path` bounds.
 #[derive(Clone, Debug)]
 pub struct ParquetWriterBuilder {
     props: WriterProperties,
     schema: SchemaRef,
     match_mode: FieldMatchMode,
     encryption_manager: Option<Arc<EncryptionManager>>,
+    metrics_modes: MetricsModes,
 }
 
 impl ParquetWriterBuilder {
@@ -82,12 +90,19 @@ impl ParquetWriterBuilder {
             schema,
             match_mode,
             encryption_manager: None,
+            metrics_modes: MetricsModes::default(),
         }
     }
 
     /// Build a `ParquetWriterBuilder` from Iceberg table properties and a
     /// schema, translating `write.parquet.*` settings into `WriterProperties`
     /// instead of using parquet-rs defaults.
+    ///
+    /// The `write.metadata.metrics.default` and `write.metadata.metrics.column.<name>`
+    /// properties choose which column metrics each data file records: `none` records
+    /// nothing for the column, `counts` records no bounds, and `full` or `truncate(N)`
+    /// record counts and bounds. The writer does not truncate bounds, so `truncate(N)` is
+    /// the same as `full`.
     pub fn from_table_properties(
         table_props: &TableProperties<'_>,
         schema: SchemaRef,
@@ -110,7 +125,10 @@ impl ParquetWriterBuilder {
             .set_data_page_row_count_limit(table_props.parquet_page_row_limit()?)
             .set_dictionary_page_size_limit(table_props.parquet_dict_size_bytes()?)
             .build();
-        Ok(Self::new_with_match_mode(props, schema, FieldMatchMode::Id))
+        let metrics_modes = MetricsModes::new(table_props, &schema)?;
+        let mut builder = Self::new_with_match_mode(props, schema, FieldMatchMode::Id);
+        builder.metrics_modes = metrics_modes;
+        Ok(builder)
     }
 
     /// Set the field match mode used to map Arrow fields to Iceberg fields.
@@ -167,16 +185,42 @@ impl FileWriterBuilder for ParquetWriterBuilder {
             .encryption_manager
             .as_ref()
             .map(|em| em.generate_key_metadata());
-        let writer_properties =
-            resolve_writer_properties(self.props.clone(), key_metadata.as_ref())?;
+        let mut props = self.props.clone();
+        let mut metrics_modes = self.metrics_modes.clone();
+        // Like Java's `MetricsConfig.forPositionDelete`, keep full statistics for the `file_path`
+        // and `pos` columns of a position delete file and none for the others. A truncated
+        // `file_path` has no exact bounds, so the file can no
+        // longer be matched to the one data file it references.
+        if self
+            .schema
+            .field_by_id(RESERVED_FIELD_ID_DELETE_FILE_PATH)
+            .is_some()
+        {
+            props = props
+                .into_builder()
+                .set_statistics_truncate_length(None)
+                .build();
+            metrics_modes = MetricsModes::for_position_delete();
+        }
+        let writer_properties = resolve_writer_properties(props, key_metadata.as_ref())?;
+        let excluded_field_ids = self
+            .schema
+            .field_id_to_fields()
+            .keys()
+            .copied()
+            .filter(|field_id| !metrics_modes.mode(*field_id).has_counts())
+            .collect();
+        let nan_value_count_visitor = NanValueCountVisitor::new_with_match_mode(self.match_mode)
+            .with_excluded_field_ids(excluded_field_ids);
         Ok(ParquetWriter {
             schema: self.schema.clone(),
             inner_writer: None,
             writer_properties,
             current_row_num: 0,
             output_file,
-            nan_value_count_visitor: NanValueCountVisitor::new_with_match_mode(self.match_mode),
+            nan_value_count_visitor,
             key_metadata,
+            metrics_modes,
         })
     }
 }
@@ -312,13 +356,89 @@ pub struct ParquetWriter {
     current_row_num: usize,
     nan_value_count_visitor: NanValueCountVisitor,
     key_metadata: Option<StandardKeyMetadata>,
+    metrics_modes: MetricsModes,
 }
 
 /// Used to aggregate min and max value of each column.
 struct MinMaxColAggregator {
     lower_bounds: HashMap<i32, Datum>,
     upper_bounds: HashMap<i32, Datum>,
+    // None means at least one non-null row group has no bounding box: file bounds are unknown.
+    geo_bounds: HashMap<i32, (PrimitiveType, Option<GeospatialBounds>)>,
     schema: SchemaRef,
+}
+
+struct GeospatialBounds {
+    x: WraparoundInterval,
+    y: Interval,
+    z: Interval,
+    m: Interval,
+}
+
+impl From<&BoundingBox> for GeospatialBounds {
+    fn from(bbox: &BoundingBox) -> Self {
+        Self {
+            x: WraparoundInterval::new(bbox.get_xmin(), bbox.get_xmax()),
+            y: Interval::new(bbox.get_ymin(), bbox.get_ymax()),
+            z: bbox
+                .get_zmin()
+                .zip(bbox.get_zmax())
+                .map(|(lo, hi)| Interval::new(lo, hi))
+                .unwrap_or_else(Interval::empty),
+            m: bbox
+                .get_mmin()
+                .zip(bbox.get_mmax())
+                .map(|(lo, hi)| Interval::new(lo, hi))
+                .unwrap_or_else(Interval::empty),
+        }
+    }
+}
+
+impl GeospatialBounds {
+    fn merge(&mut self, bbox: &BoundingBox) {
+        let other = Self::from(bbox);
+        self.x = self.x.merge_interval(&other.x);
+        self.y.update_interval(&other.y);
+        self.z.update_interval(&other.z);
+        self.m.update_interval(&other.m);
+    }
+
+    fn into_datums(self, ty: PrimitiveType) -> (Datum, Datum) {
+        let (xmin, xmax) = if matches!(ty, PrimitiveType::Geography(_)) {
+            // A full interval union uses infinities; Geography requires canonical longitudes.
+            (self.x.lo().max(-180.0), self.x.hi().min(180.0))
+        } else if self.x.is_wraparound() {
+            // Parquet permits wrapping geometry boxes; Iceberg only permits wrapping geography.
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            (self.x.lo(), self.x.hi())
+        };
+        let dimensions = if !self.m.is_empty() {
+            4
+        } else if !self.z.is_empty() {
+            3
+        } else {
+            2
+        };
+        let (zmin, zmax) = if self.z.is_empty() {
+            (f64::NAN, f64::NAN)
+        } else {
+            (self.z.lo(), self.z.hi())
+        };
+        // Iceberg bound serialization is XY[Z[M]] doubles, not WKB (spec Appendix D).
+        let encode = |point: [f64; 4]| {
+            PrimitiveLiteral::Binary(
+                point[..dimensions]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+            )
+        };
+        (
+            Datum::new(ty.clone(), encode([xmin, self.y.lo(), zmin, self.m.lo()])),
+            Datum::new(ty, encode([xmax, self.y.hi(), zmax, self.m.hi()])),
+        )
+    }
 }
 
 impl MinMaxColAggregator {
@@ -327,6 +447,7 @@ impl MinMaxColAggregator {
         Self {
             lower_bounds: HashMap::new(),
             upper_bounds: HashMap::new(),
+            geo_bounds: HashMap::new(),
             schema,
         }
     }
@@ -353,8 +474,8 @@ impl MinMaxColAggregator {
             .or_insert(datum);
     }
 
-    /// Update statistics
-    fn update(&mut self, field_id: i32, value: &Statistics) -> Result<()> {
+    /// Update bounds from a column chunk.
+    fn update(&mut self, field_id: i32, column: &ColumnChunkMetaData) -> Result<()> {
         let Some(ty) = self
             .schema
             .field_by_id(field_id)
@@ -364,12 +485,46 @@ impl MinMaxColAggregator {
             // Ignore the field if it is not in schema.
             return Ok(());
         };
-        let Type::Primitive(ty) = ty.clone() else {
+        let Type::Primitive(ty) = ty else {
             return Err(Error::new(
                 ErrorKind::Unexpected,
                 format!("Composed type {ty} is not supported for min max aggregation."),
             ));
         };
+
+        match ty {
+            PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) => {
+                // Null-only row groups do not contribute coordinates.
+                if column.num_values() == 0
+                    || column
+                        .statistics()
+                        .and_then(Statistics::null_count_opt)
+                        .is_some_and(|nulls| nulls == column.num_values() as u64)
+                {
+                    return Ok(());
+                }
+                // Parquet bounds already account for the logical type's edge interpolation.
+                let bbox = column
+                    .geo_statistics()
+                    .and_then(|stats| stats.bounding_box());
+                self.geo_bounds
+                    .entry(field_id)
+                    .and_modify(|(_, state)| {
+                        if let (Some(bounds), Some(bbox)) = (state.as_mut(), bbox) {
+                            bounds.merge(bbox);
+                        } else {
+                            *state = None;
+                        }
+                    })
+                    .or_insert_with(|| (ty.clone(), bbox.map(GeospatialBounds::from)));
+                return Ok(());
+            }
+            _ => {}
+        }
+        let Some(value) = column.statistics() else {
+            return Ok(());
+        };
+        let ty = ty.clone();
 
         if value.min_is_exact() {
             let Some(min_datum) = get_parquet_stat_min_as_datum(&ty, value)? else {
@@ -379,7 +534,10 @@ impl MinMaxColAggregator {
                 ));
             };
 
-            self.update_state_min(field_id, min_datum);
+            // Iceberg bounds must not be NaN.
+            if !min_datum.is_nan() {
+                self.update_state_min(field_id, min_datum);
+            }
         }
 
         if value.max_is_exact() {
@@ -390,14 +548,23 @@ impl MinMaxColAggregator {
                 ));
             };
 
-            self.update_state_max(field_id, max_datum);
+            if !max_datum.is_nan() {
+                self.update_state_max(field_id, max_datum);
+            }
         }
 
         Ok(())
     }
 
     /// Returns lower and upper bounds
-    fn produce(self) -> (HashMap<i32, Datum>, HashMap<i32, Datum>) {
+    fn produce(mut self) -> (HashMap<i32, Datum>, HashMap<i32, Datum>) {
+        for (field_id, (ty, bounds)) in self.geo_bounds {
+            if let Some(bounds) = bounds {
+                let (lower, upper) = bounds.into_datums(ty);
+                self.lower_bounds.insert(field_id, lower);
+                self.upper_bounds.insert(field_id, upper);
+            }
+        }
         (self.lower_bounds, self.upper_bounds)
     }
 }
@@ -412,6 +579,10 @@ impl ParquetWriter {
     ) -> Result<Vec<DataFile>> {
         // TODO: support adding to partitioned table
         let mut data_files: Vec<DataFile> = Vec::new();
+        let metrics_modes = MetricsModes::new(
+            &TableProperties::new(table_metadata.properties()),
+            table_metadata.current_schema(),
+        )?;
 
         for file_path in file_paths {
             let input_file = file_io.new_input(&file_path)?;
@@ -432,6 +603,7 @@ impl ParquetWriter {
                 // TODO: Implement nan_value_counts here
                 HashMap::new(),
                 None,
+                &metrics_modes,
             )?;
             builder.partition_spec_id(table_metadata.default_partition_spec_id());
             let data_file = builder.build().unwrap();
@@ -449,6 +621,7 @@ impl ParquetWriter {
         file_path: String,
         nan_value_counts: HashMap<i32, u64>,
         key_metadata: Option<StandardKeyMetadata>,
+        metrics_modes: &MetricsModes,
     ) -> Result<DataFileBuilder> {
         let index_by_parquet_path = {
             let mut visitor = IndexByParquetPathName::new();
@@ -469,18 +642,25 @@ impl ParquetWriter {
                     let Some(&field_id) = index_by_parquet_path.get(&parquet_path) else {
                         continue;
                     };
+                    let mode = metrics_modes.mode(field_id);
+                    if !mode.has_counts() {
+                        continue;
+                    }
 
                     *per_col_size.entry(field_id).or_insert(0) +=
                         column_chunk_metadata.compressed_size() as u64;
                     *per_col_val_num.entry(field_id).or_insert(0) +=
                         column_chunk_metadata.num_values() as u64;
 
-                    if let Some(statistics) = column_chunk_metadata.statistics() {
-                        if let Some(null_count) = statistics.null_count_opt() {
-                            *per_col_null_val_num.entry(field_id).or_insert(0) += null_count;
-                        }
+                    if mode.has_bounds() {
+                        min_max_agg.update(field_id, column_chunk_metadata)?;
+                    }
 
-                        min_max_agg.update(field_id, statistics)?;
+                    if let Some(null_count) = column_chunk_metadata
+                        .statistics()
+                        .and_then(Statistics::null_count_opt)
+                    {
+                        *per_col_null_val_num.entry(field_id).or_insert(0) += null_count;
                     }
                 }
             }
@@ -496,6 +676,12 @@ impl ParquetWriter {
             Some(m) => Some(m.encode()?.into_vec()),
             None => None,
         };
+
+        debug_assert!(
+            nan_value_counts
+                .keys()
+                .all(|field_id| metrics_modes.mode(*field_id).has_counts())
+        );
 
         let mut builder = DataFileBuilder::default();
         builder
@@ -680,6 +866,7 @@ impl FileWriter for ParquetWriter {
                 self.output_file.location().to_string(),
                 self.nan_value_count_visitor.nan_value_counts,
                 self.key_metadata,
+                &self.metrics_modes,
             )?])
         }
     }
@@ -759,9 +946,12 @@ mod tests {
     use futures::TryStreamExt;
     use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
+    use parquet::basic::{
+        BrotliLevel, Compression, EdgeInterpolationAlgorithm, GzipLevel, LogicalType, ZstdLevel,
+    };
     use parquet::file::statistics::ValueStatistics;
     use parquet::schema::types::ColumnPath;
+    use parquet_geospatial::testing::wkb_point_xy;
     use tempfile::TempDir;
     use uuid::Uuid;
 
@@ -771,8 +961,10 @@ mod tests {
     use crate::io::FileIO;
     use crate::scan::{FileScanTask, FileScanTaskStream};
     use crate::spec::decimal_utils::{decimal_mantissa, decimal_new, decimal_scale};
+    use crate::spec::geospatial::EdgeInterpolationAlgorithm as IcebergEdgeInterpolationAlgorithm;
     use crate::spec::{PrimitiveLiteral, Struct, *};
     use crate::test_utils::make_encryption_manager;
+    use crate::writer::base_writer::position_delete_writer::position_delete_schema;
     use crate::writer::file_writer::location_generator::{
         DefaultFileNameGenerator, DefaultLocationGenerator, FileNameGenerator, LocationGenerator,
     };
@@ -1015,6 +1207,172 @@ mod tests {
         // check the written file
         let expect_batch = concat_batches(&schema, vec![&to_write, &to_write_null]).unwrap();
         check_parquet_data_file(&file_io, &data_file, &expect_batch).await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_parquet_writer_honors_metrics_modes() -> Result<()> {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "data", Type::Primitive(PrimitiveType::Float)).into(),
+                    NestedField::optional(3, "name", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema: ArrowSchemaRef = Arc::new(schema.as_ref().try_into().unwrap());
+        let to_write = RecordBatch::try_new(arrow_schema, vec![
+            Arc::new(Int64Array::from_iter_values(0..4)) as ArrayRef,
+            Arc::new(Float32Array::from(vec![
+                Some(1.0),
+                Some(f32::NAN),
+                None,
+                Some(2.0),
+            ])) as ArrayRef,
+            Arc::new(arrow_array::StringArray::from(vec!["a", "b", "c", "d"])) as ArrayRef,
+        ])
+        .unwrap();
+
+        // Each case is the table properties and the field ids that keep counts and bounds.
+        type Case = (Vec<(&'static str, &'static str)>, Vec<i32>, Vec<i32>);
+        let cases: Vec<Case> = vec![
+            (vec![], vec![1, 2, 3], vec![1, 2, 3]),
+            (
+                vec![("write.metadata.metrics.default", "none")],
+                vec![],
+                vec![],
+            ),
+            (
+                vec![("write.metadata.metrics.default", "counts")],
+                vec![1, 2, 3],
+                vec![],
+            ),
+            (
+                vec![
+                    ("write.metadata.metrics.default", "none"),
+                    ("write.metadata.metrics.column.id", "full"),
+                    ("write.metadata.metrics.column.data", "counts"),
+                ],
+                vec![1, 2],
+                vec![1],
+            ),
+            (
+                vec![
+                    ("write.metadata.metrics.default", "counts"),
+                    ("write.metadata.metrics.column.data", "none"),
+                ],
+                vec![1, 3],
+                vec![],
+            ),
+            (
+                vec![
+                    ("write.metadata.metrics.default", "truncate(16)"),
+                    ("write.metadata.metrics.column.name", "none"),
+                ],
+                vec![1, 2],
+                vec![1, 2],
+            ),
+            // Invalid modes are ignored like in Java's `MetricsConfig`: an invalid default
+            // stays `full` and a column with an invalid mode keeps the default mode.
+            (
+                vec![("write.metadata.metrics.default", "everything")],
+                vec![1, 2, 3],
+                vec![1, 2, 3],
+            ),
+            (
+                vec![
+                    ("write.metadata.metrics.default", "counts"),
+                    ("write.metadata.metrics.column.id", "everything"),
+                ],
+                vec![1, 2, 3],
+                vec![],
+            ),
+        ];
+
+        for (properties, counted, bounded) in cases {
+            let raw_properties: HashMap<String, String> = properties
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let temp_dir = TempDir::new().unwrap();
+            let file_io = FileIO::new_with_fs();
+            let location_gen = DefaultLocationGenerator::with_data_location(
+                temp_dir.path().to_str().unwrap().to_string(),
+            );
+            let file_name_gen =
+                DefaultFileNameGenerator::new("test".to_string(), None, DataFileFormat::Parquet);
+            let output_file = file_io.new_output(
+                location_gen.generate_location(None, &file_name_gen.generate_file_name()),
+            )?;
+
+            let mut pw = ParquetWriterBuilder::from_table_properties(
+                &TableProperties::new(&raw_properties),
+                schema.clone(),
+            )?
+            .build(output_file)
+            .await?;
+            pw.write(&to_write).await?;
+            let expected_nan_counts = if counted.contains(&2) {
+                HashMap::from([(2, 1)])
+            } else {
+                HashMap::new()
+            };
+            assert_eq!(
+                pw.nan_value_count_visitor.nan_value_counts, expected_nan_counts,
+                "{properties:?}"
+            );
+            let data_file = pw
+                .close()
+                .await?
+                .into_iter()
+                .next()
+                .unwrap()
+                .content(DataContentType::Data)
+                .partition(Struct::empty())
+                .partition_spec_id(0)
+                .build()
+                .unwrap();
+
+            let keys = |ids: Vec<&i32>| {
+                let mut ids: Vec<i32> = ids.into_iter().copied().collect();
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(data_file.record_count(), 4, "{properties:?}");
+            assert_eq!(
+                keys(data_file.column_sizes().keys().collect()),
+                counted,
+                "{properties:?}"
+            );
+            assert_eq!(
+                keys(data_file.value_counts().keys().collect()),
+                counted,
+                "{properties:?}"
+            );
+            assert_eq!(
+                keys(data_file.null_value_counts().keys().collect()),
+                counted,
+                "{properties:?}"
+            );
+            assert_eq!(
+                keys(data_file.lower_bounds().keys().collect()),
+                bounded,
+                "{properties:?}"
+            );
+            assert_eq!(
+                keys(data_file.upper_bounds().keys().collect()),
+                bounded,
+                "{properties:?}"
+            );
+            assert_eq!(
+                data_file.nan_value_counts(),
+                &expected_nan_counts,
+                "{properties:?}"
+            );
+        }
 
         Ok(())
     }
@@ -1372,7 +1730,7 @@ mod tests {
             None,
             Some("d"),
         ])) as ArrayRef;
-        let col6 = Arc::new(arrow_array::LargeBinaryArray::from_opt_vec(vec![
+        let col6 = Arc::new(arrow_array::BinaryArray::from_opt_vec(vec![
             Some(b"one"),
             None,
             Some(b""),
@@ -2047,6 +2405,12 @@ mod tests {
             struct_nested_float_field_col,
         ])
         .unwrap();
+        let schema = Arc::new(to_write.schema().as_ref().try_into().unwrap());
+        let mut filtered_visitor = NanValueCountVisitor::new()
+            .with_excluded_field_ids(std::collections::HashSet::from([7]));
+        filtered_visitor.compute(schema, to_write.clone())?;
+        assert_eq!(filtered_visitor.nan_value_counts, HashMap::from([(4, 1)]));
+
         let output_file = file_io.new_output(
             location_gen.generate_location(None, &file_name_gen.generate_file_name()),
         )?;
@@ -2565,9 +2929,378 @@ mod tests {
             (
                 parquet::basic::Type::FIXED_LEN_BYTE_ARRAY,
                 16,
-                Some(&parquet::basic::LogicalType::Uuid)
+                Some(&LogicalType::Uuid)
             )
         );
+    }
+
+    struct GeospatialTestFile {
+        temp_dir: TempDir,
+        file_io: FileIO,
+        schema: SchemaRef,
+        batch: RecordBatch,
+        data_file: DataFile,
+    }
+
+    async fn write_geospatial_test_file() -> Result<GeospatialTestFile> {
+        let temp_dir = TempDir::new().unwrap();
+        let file_io = FileIO::new_with_fs();
+        let geom_type = PrimitiveType::Geometry(GeometryType::new(Some("srid:0".to_string()))?);
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "geom", Type::Primitive(geom_type)).into(),
+                    NestedField::optional(
+                        2,
+                        "geog",
+                        Type::Primitive(PrimitiveType::Geography(GeographyType::new(
+                            None,
+                            IcebergEdgeInterpolationAlgorithm::Karney,
+                        )?)),
+                    )
+                    .into(),
+                ])
+                .build()?,
+        );
+        let geometry = [
+            parquet_geospatial::testing::wkb_point_xyzm(1.0, 20.0, f64::NAN, 40.0),
+            parquet_geospatial::testing::wkb_point_xyzm(-3.0, 4.0, f64::NAN, 70.0),
+        ];
+        let geography = wkb_point_xy(3.0, 4.0);
+        let batch = RecordBatch::try_new(Arc::new(schema_to_arrow_schema(&schema)?), vec![
+            Arc::new(arrow_array::LargeBinaryArray::from_iter_values(&geometry)),
+            Arc::new(arrow_array::LargeBinaryArray::from(vec![
+                Some(geography.as_slice()),
+                None,
+            ])),
+        ])?;
+        let output = file_io.new_output(temp_dir.path().join("geo.parquet").to_str().unwrap())?;
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let mut writer = ParquetWriterBuilder::new(props, schema.clone())
+            .build(output)
+            .await?;
+        writer.write(&batch).await?;
+        let data_file = writer
+            .close()
+            .await?
+            .into_iter()
+            .next()
+            .unwrap()
+            .content(DataContentType::Data)
+            .partition(Struct::empty())
+            .partition_spec_id(0)
+            .build()
+            .unwrap();
+
+        Ok(GeospatialTestFile {
+            temp_dir,
+            file_io,
+            schema,
+            batch,
+            data_file,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_geospatial_parquet_roundtrip() -> Result<()> {
+        let file = write_geospatial_test_file().await?;
+        let input = file.file_io.new_input(file.data_file.file_path())?;
+        let mut parquet_reader =
+            ArrowFileReader::new(input.metadata().await?, input.reader().await?);
+        let metadata = parquet_reader.get_metadata(None).await?;
+        let schema_descr = metadata.file_metadata().schema_descr();
+        assert_eq!(metadata.num_row_groups(), 2);
+        let logical_types: Vec<_> = schema_descr
+            .columns()
+            .iter()
+            .map(|column| column.logical_type_ref())
+            .collect();
+        let expected = [
+            LogicalType::geometry(Some("srid:0".to_string())),
+            LogicalType::geography(None, Some(EdgeInterpolationAlgorithm::KARNEY)),
+        ];
+        assert_eq!(logical_types, expected.iter().map(Some).collect::<Vec<_>>());
+
+        let arrow_schema = parquet::arrow::parquet_to_arrow_schema(
+            schema_descr,
+            metadata.file_metadata().key_value_metadata(),
+        )?;
+        let unset_metadata: serde_json::Value =
+            serde_json::from_str(arrow_schema.field(0).extension_type_metadata().unwrap())?;
+        assert!(unset_metadata.get("crs").is_none());
+
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(file.data_file.file_size_in_bytes())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(file.data_file.file_path.clone())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(file.schema)
+            .with_project_field_ids(vec![1, 2])
+            .with_case_sensitive(false)
+            .build()?;
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        let reader = ArrowReaderBuilder::new(file.file_io, Runtime::current()).build();
+        let batches: Vec<RecordBatch> = reader.read(tasks)?.stream().try_collect().await?;
+        let read_back = concat_batches(batches[0].schema_ref(), &batches)?;
+        assert_eq!(read_back.columns(), file.batch.columns());
+        Ok(())
+    }
+
+    fn coordinate_bytes(coordinates: &[f64]) -> Vec<u8> {
+        coordinates
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_geometry_bounds_manifest_roundtrip() -> Result<()> {
+        let file = write_geospatial_test_file().await?;
+        let path = file.temp_dir.path().join("manifest.avro");
+        let output = file.file_io.new_output(path.to_str().unwrap())?;
+        let mut writer = ManifestWriterBuilder::new(
+            output,
+            Some(1),
+            file.schema.clone(),
+            PartitionSpec::builder(file.schema).build()?,
+        )
+        .build_v3_data();
+        writer.add_file(file.data_file, 1)?;
+        writer.write_manifest_file().await?;
+        let manifest = Manifest::parse_avro(&std::fs::read(path).unwrap())?;
+        let data_file = manifest.entries()[0].data_file();
+        let ty = PrimitiveType::Geometry(GeometryType::new(Some("srid:0".to_string()))?);
+        let expected_lower = HashMap::from([(
+            1,
+            Datum::new(
+                ty.clone(),
+                PrimitiveLiteral::Binary(coordinate_bytes(&[-3.0, 4.0, f64::NAN, 40.0])),
+            ),
+        )]);
+        let expected_upper = HashMap::from([(
+            1,
+            Datum::new(
+                ty,
+                PrimitiveLiteral::Binary(coordinate_bytes(&[1.0, 20.0, f64::NAN, 70.0])),
+            ),
+        )]);
+        assert_eq!(
+            (data_file.lower_bounds(), data_file.upper_bounds()),
+            (&expected_lower, &expected_upper),
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_geometry_bounds_do_not_drive_scalar_metrics() -> Result<()> {
+        use crate::expr::visitors::inclusive_metrics_evaluator::InclusiveMetricsEvaluator;
+        use crate::expr::visitors::strict_metrics_evaluator::StrictMetricsEvaluator;
+        use crate::expr::{Bind, Reference};
+
+        let file = write_geospatial_test_file().await?;
+        let values = file
+            .batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::LargeBinaryArray>()
+            .unwrap();
+        let literal = Datum::try_from_bytes(
+            values.value(0),
+            file.schema
+                .field_by_id(1)
+                .unwrap()
+                .field_type
+                .as_primitive_type()
+                .unwrap()
+                .clone(),
+        )?;
+        let inequality = Reference::new("geom")
+            .less_than(literal.clone())
+            .bind(file.schema.clone(), true)?;
+        let exclusion = Reference::new("geom")
+            .not_equal_to(literal)
+            .bind(file.schema, true)?;
+        assert_eq!(
+            (
+                InclusiveMetricsEvaluator::eval(&inequality, &file.data_file, true)?,
+                StrictMetricsEvaluator::eval(&exclusion, &file.data_file)?,
+            ),
+            (true, false),
+        );
+        Ok(())
+    }
+
+    fn geometry_bound_bytes(bbox: BoundingBox) -> (Vec<u8>, Vec<u8>) {
+        let ty = PrimitiveType::Geometry(GeometryType::default());
+        let (lower, upper) = GeospatialBounds::from(&bbox).into_datums(ty);
+        (
+            lower.to_bytes().unwrap().into_vec(),
+            upper.to_bytes().unwrap().into_vec(),
+        )
+    }
+
+    #[test]
+    fn test_geometry_xy_bounds() {
+        assert_eq!(
+            geometry_bound_bytes(BoundingBox::new(-3.0, 1.0, 4.0, 20.0)),
+            (
+                coordinate_bytes(&[-3.0, 4.0]),
+                coordinate_bytes(&[1.0, 20.0])
+            ),
+        );
+    }
+
+    #[test]
+    fn test_geometry_xyz_bounds() {
+        assert_eq!(
+            geometry_bound_bytes(BoundingBox::new(-3.0, 1.0, 4.0, 20.0).with_zrange(2.0, 9.0)),
+            (
+                coordinate_bytes(&[-3.0, 4.0, 2.0]),
+                coordinate_bytes(&[1.0, 20.0, 9.0])
+            ),
+        );
+    }
+
+    #[test]
+    fn test_wrapping_geometry_bounds_cover_all_x() {
+        assert_eq!(
+            geometry_bound_bytes(BoundingBox::new(170.0, -170.0, -10.0, 10.0)),
+            (
+                coordinate_bytes(&[f64::NEG_INFINITY, -10.0]),
+                coordinate_bytes(&[f64::INFINITY, 10.0]),
+            ),
+        );
+    }
+
+    fn geospatial_stats_fixture(ty: PrimitiveType) -> (SchemaRef, ColumnChunkMetaData) {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "geo", Type::Primitive(ty)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&schema_to_arrow_schema(&schema).unwrap())
+            .unwrap();
+        let column = ColumnChunkMetaData::builder(parquet_schema.column(0))
+            .set_num_values(1)
+            .build()
+            .unwrap();
+        (schema, column)
+    }
+
+    fn with_geo_box(column: &ColumnChunkMetaData, bbox: BoundingBox) -> ColumnChunkMetaData {
+        use parquet::geospatial::statistics::GeospatialStatistics;
+        column
+            .clone()
+            .into_builder()
+            .set_geo_statistics(Box::new(GeospatialStatistics::new(Some(bbox), None)))
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_geometry_bounds_merge_across_null_row_group() -> Result<()> {
+        let (schema, column) =
+            geospatial_stats_fixture(PrimitiveType::Geometry(GeometryType::default()));
+        let first = with_geo_box(
+            &column,
+            BoundingBox::new(-3.0, 1.0, 4.0, 20.0).with_zrange(4.0, 9.0),
+        );
+        let second = with_geo_box(
+            &column,
+            BoundingBox::new(0.0, 5.0, -20.0, 5.0).with_mrange(1.0, 3.0),
+        );
+        let nulls = column
+            .into_builder()
+            .set_statistics(Statistics::ByteArray(ValueStatistics::new(
+                None,
+                None,
+                None,
+                Some(1),
+                false,
+            )))
+            .build()?;
+        let mut bounds = MinMaxColAggregator::new(schema);
+        for column in [&first, &nulls, &second] {
+            bounds.update(1, column)?;
+        }
+        let (lower, upper) = bounds.produce();
+        assert_eq!(
+            (
+                lower[&1].to_bytes()?.into_vec(),
+                upper[&1].to_bytes()?.into_vec()
+            ),
+            (
+                coordinate_bytes(&[-3.0, -20.0, 4.0, 1.0]),
+                coordinate_bytes(&[5.0, 20.0, 9.0, 3.0])
+            ),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_geometry_bounds_require_all_non_null_row_groups() -> Result<()> {
+        let (schema, unknown) =
+            geospatial_stats_fixture(PrimitiveType::Geometry(GeometryType::default()));
+        let known = with_geo_box(&unknown, BoundingBox::new(1.0, 2.0, 3.0, 4.0));
+        let mut bounds = MinMaxColAggregator::new(schema);
+        for column in [&known, &unknown, &known] {
+            bounds.update(1, column)?;
+        }
+        assert_eq!(bounds.produce(), (HashMap::new(), HashMap::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_geography_bounds_merge_from_parquet_statistics() -> Result<()> {
+        let (schema, column) =
+            geospatial_stats_fixture(PrimitiveType::Geography(GeographyType::default()));
+        let first = with_geo_box(&column, BoundingBox::new(170.0, -170.0, -20.0, 20.0));
+        let second = with_geo_box(&column, BoundingBox::new(175.0, 178.0, -10.0, 30.0));
+        let mut bounds = MinMaxColAggregator::new(schema);
+        bounds.update(1, &first)?;
+        bounds.update(1, &second)?;
+        let (lower, upper) = bounds.produce();
+        assert_eq!(
+            (
+                lower[&1].to_bytes()?.into_vec(),
+                upper[&1].to_bytes()?.into_vec()
+            ),
+            (
+                coordinate_bytes(&[170.0, -20.0]),
+                coordinate_bytes(&[-170.0, 30.0])
+            ),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_geography_bounds_full_longitude_range() -> Result<()> {
+        let (schema, column) =
+            geospatial_stats_fixture(PrimitiveType::Geography(GeographyType::default()));
+        let first = with_geo_box(&column, BoundingBox::new(170.0, -170.0, -20.0, 20.0));
+        let second = with_geo_box(&column, BoundingBox::new(-175.0, 175.0, -10.0, 30.0));
+        let mut bounds = MinMaxColAggregator::new(schema);
+        bounds.update(1, &first)?;
+        bounds.update(1, &second)?;
+        let (lower, upper) = bounds.produce();
+        assert_eq!(
+            (
+                lower[&1].to_bytes()?.into_vec(),
+                upper[&1].to_bytes()?.into_vec()
+            ),
+            (
+                coordinate_bytes(&[-180.0, -20.0]),
+                coordinate_bytes(&[180.0, 30.0])
+            ),
+        );
+        Ok(())
     }
 
     #[test]
@@ -2583,9 +3316,18 @@ mod tests {
                 .build()
                 .expect("Failed to create schema"),
         );
+        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&schema_to_arrow_schema(&schema).unwrap())
+            .unwrap();
         let mut min_max_agg = MinMaxColAggregator::new(schema);
-        let create_statistics =
-            |min, max| Statistics::Int32(ValueStatistics::new(min, max, None, None, false));
+        let create_statistics = |min, max| {
+            ColumnChunkMetaData::builder(parquet_schema.column(0))
+                .set_statistics(Statistics::Int32(ValueStatistics::new(
+                    min, max, None, None, false,
+                )))
+                .build()
+                .unwrap()
+        };
         min_max_agg
             .update(0, &create_statistics(None, Some(42)))
             .unwrap();
@@ -2603,6 +3345,55 @@ mod tests {
 
         assert_eq!(lower_bounds, HashMap::from([(0, Datum::int(i32::MIN))]));
         assert_eq!(upper_bounds, HashMap::from([(0, Datum::int(i32::MAX))]));
+    }
+
+    #[test]
+    fn test_min_max_aggregator_skips_nan_bounds() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(0, "f", Type::Primitive(PrimitiveType::Float)).into(),
+                    NestedField::required(1, "d", Type::Primitive(PrimitiveType::Double)).into(),
+                ])
+                .build()
+                .expect("Failed to create schema"),
+        );
+        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&schema_to_arrow_schema(&schema).unwrap())
+            .unwrap();
+        let mut min_max_agg = MinMaxColAggregator::new(schema);
+        let float_stats = |min, max| {
+            ColumnChunkMetaData::builder(parquet_schema.column(0))
+                .set_statistics(Statistics::Float(ValueStatistics::new(
+                    min, max, None, None, false,
+                )))
+                .build()
+                .unwrap()
+        };
+        let double_stats = |min, max| {
+            ColumnChunkMetaData::builder(parquet_schema.column(1))
+                .set_statistics(Statistics::Double(ValueStatistics::new(
+                    min, max, None, None, false,
+                )))
+                .build()
+                .unwrap()
+        };
+
+        min_max_agg
+            .update(0, &float_stats(Some(-f32::NAN), Some(f32::NAN)))
+            .unwrap();
+        min_max_agg
+            .update(0, &float_stats(Some(1.5), Some(2.5)))
+            .unwrap();
+        min_max_agg
+            .update(1, &double_stats(Some(f64::NAN), Some(f64::NAN)))
+            .unwrap();
+
+        let (lower_bounds, upper_bounds) = min_max_agg.produce();
+
+        assert_eq!(lower_bounds, HashMap::from([(0, Datum::float(1.5_f32))]));
+        assert_eq!(upper_bounds, HashMap::from([(0, Datum::float(2.5_f32))]));
     }
 
     fn cdc_test_schema() -> SchemaRef {
@@ -2698,6 +3489,125 @@ mod tests {
         assert_eq!(cdc.min_chunk_size, 4096);
         assert_eq!(cdc.max_chunk_size, 8192);
         assert_eq!(cdc.norm_level, 2);
+    }
+
+    #[tokio::test]
+    async fn test_statistics_truncation_kept_off_for_position_deletes() {
+        let tmp = TempDir::new().unwrap();
+        let file_io = FileIO::new_with_fs();
+        let props = WriterProperties::builder()
+            .set_statistics_truncate_length(Some(16))
+            .build();
+        for (schema, expected) in [
+            (cdc_test_schema(), Some(16)),
+            (position_delete_schema(), None),
+        ] {
+            let output = file_io
+                .new_output(format!("{}/t.parquet", tmp.path().to_str().unwrap()))
+                .unwrap();
+            let writer = ParquetWriterBuilder::new(props.clone(), schema)
+                .build(output)
+                .await
+                .unwrap();
+            assert_eq!(
+                writer.writer_properties.statistics_truncate_length(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_position_delete_metrics_full_for_path_and_pos_none_for_row() -> Result<()> {
+        use crate::metadata_columns::{
+            RESERVED_FIELD_ID_DELETE_FILE_PATH, RESERVED_FIELD_ID_DELETE_FILE_POS,
+            delete_file_path_field, delete_file_pos_field,
+        };
+
+        // A position delete schema with the optional `row` struct, written with a table
+        // default of `counts` that must not apply to a position delete file.
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    delete_file_path_field().clone(),
+                    delete_file_pos_field().clone(),
+                    NestedField::optional(
+                        2147483544,
+                        "row",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::required(7, "v", Type::Primitive(PrimitiveType::Long))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema: ArrowSchemaRef = Arc::new(schema.as_ref().try_into().unwrap());
+        let row = StructArray::try_new(
+            arrow_schema
+                .field_with_name("row")
+                .map(|f| match f.data_type() {
+                    DataType::Struct(fields) => fields.clone(),
+                    _ => unreachable!(),
+                })
+                .unwrap(),
+            vec![Arc::new(Int64Array::from_iter_values(0..2)) as ArrayRef],
+            None,
+        )
+        .unwrap();
+        let to_write = RecordBatch::try_new(arrow_schema, vec![
+            Arc::new(arrow_array::StringArray::from(vec!["a", "b"])) as ArrayRef,
+            Arc::new(Int64Array::from_iter_values(0..2)) as ArrayRef,
+            Arc::new(row) as ArrayRef,
+        ])
+        .unwrap();
+
+        let temp_dir = TempDir::new().unwrap();
+        let file_io = FileIO::new_with_fs();
+        let location_gen = DefaultLocationGenerator::with_data_location(
+            temp_dir.path().to_str().unwrap().to_string(),
+        );
+        let file_name_gen =
+            DefaultFileNameGenerator::new("test".to_string(), None, DataFileFormat::Parquet);
+        let output_file = file_io.new_output(
+            location_gen.generate_location(None, &file_name_gen.generate_file_name()),
+        )?;
+        let raw_properties = HashMap::from([(
+            "write.metadata.metrics.default".to_string(),
+            "counts".to_string(),
+        )]);
+        let mut pw = ParquetWriterBuilder::from_table_properties(
+            &TableProperties::new(&raw_properties),
+            schema,
+        )?
+        .build(output_file)
+        .await?;
+        pw.write(&to_write).await?;
+        let data_file = pw
+            .close()
+            .await?
+            .into_iter()
+            .next()
+            .unwrap()
+            .content(DataContentType::PositionDeletes)
+            .partition(Struct::empty())
+            .partition_spec_id(0)
+            .build()
+            .unwrap();
+
+        let mut counted: Vec<i32> = data_file.value_counts().keys().copied().collect();
+        counted.sort_unstable();
+        let mut bounded: Vec<i32> = data_file.lower_bounds().keys().copied().collect();
+        bounded.sort_unstable();
+        let mut expected = vec![
+            RESERVED_FIELD_ID_DELETE_FILE_PATH,
+            RESERVED_FIELD_ID_DELETE_FILE_POS,
+        ];
+        expected.sort_unstable();
+        assert_eq!(counted, expected);
+        assert_eq!(bounded, expected);
+        Ok(())
     }
 
     #[test]

@@ -23,34 +23,49 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use arrow_array::{BooleanArray, RecordBatch};
+use arrow_schema::{ArrowError, SchemaRef as ArrowSchemaRef};
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter, RowSelection};
+use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelection};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
 use super::{ArrowReader, PredicateConverter};
-use crate::error::Result;
+use crate::arrow::arrow_primitive_to_literal;
+use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
+use crate::arrow::record_batch_transformer::{RecordBatchTransformerBuilder, constants_map};
+use crate::error::{Result, invalid_data};
 use crate::expr::BoundPredicate;
 use crate::expr::visitors::bound_predicate_visitor::visit;
 use crate::expr::visitors::page_index_evaluator::PageIndexEvaluator;
 use crate::expr::visitors::row_group_metrics_evaluator::RowGroupMetricsEvaluator;
-use crate::spec::Schema;
+use crate::spec::{
+    Datum, Literal, NestedFieldRef, PartitionSpec, PrimitiveType, Schema, Struct, Type,
+    prune_columns,
+};
 use crate::{Error, ErrorKind};
 
 impl ArrowReader {
-    pub(super) fn get_row_filter(
+    /// Builds the Arrow row-filter predicate for a bound scan predicate.
+    pub(super) fn build_scan_predicate(
         predicates: &BoundPredicate,
         parquet_schema: &SchemaDescriptor,
         iceberg_field_ids: &HashSet<i32>,
         field_id_map: &HashMap<i32, usize>,
-    ) -> Result<RowFilter> {
-        // Collect Parquet column indices from field ids.
+        snapshot_schema: &Schema,
+    ) -> Result<Box<dyn ArrowPredicate>> {
+        // Collect Parquet column indices from field ids, keeping each column's field id.
         // If the field id is not found in Parquet schema, it will be ignored due to schema evolution.
-        let mut column_indices = iceberg_field_ids
-            .iter()
-            .filter_map(|field_id| field_id_map.get(field_id).cloned())
-            .collect::<Vec<_>>();
-        column_indices.sort();
+        let mut columns = Vec::with_capacity(iceberg_field_ids.len());
+        columns.extend(
+            iceberg_field_ids
+                .iter()
+                .filter_map(|field_id| field_id_map.get(field_id).map(|&idx| (idx, *field_id))),
+        );
+        // Leaf order is the filter batch's column order, so the transformer below passes the
+        // batch through unchanged when no column needs converting.
+        columns.sort_unstable();
+        let (column_indices, field_ids): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
 
         // The converter that converts `BoundPredicates` to `ArrowPredicates`
         let mut converter = PredicateConverter {
@@ -62,9 +77,200 @@ impl ArrowReader {
         // After collecting required leaf column indices used in the predicate,
         // creates the projection mask for the Arrow predicates.
         let projection_mask = ProjectionMask::leaves(parquet_schema, column_indices.clone());
-        let predicate_func = visit(&mut converter, predicates)?;
-        let arrow_predicate = ArrowPredicateFn::new(projection_mask, predicate_func);
-        Ok(RowFilter::new(vec![Box::new(arrow_predicate)]))
+        let mut predicate_func = visit(&mut converter, predicates)?;
+        // Predicates are bound to the table schema, so convert the filter columns to it, as the
+        // reader does for its output (e.g. `int` read as `long`).
+        let filter_schema = filter_schema(snapshot_schema, &field_ids)?;
+        let root_ids: Vec<i32> = filter_schema
+            .as_struct()
+            .fields()
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        let mut transformer =
+            RecordBatchTransformerBuilder::new(Arc::new(filter_schema), &root_ids).build();
+        let arrow_predicate = ArrowPredicateFn::new(projection_mask, move |batch| {
+            let batch = transformer
+                .process_record_batch(batch)
+                .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
+            predicate_func(batch)
+        });
+        Ok(Box::new(arrow_predicate))
+    }
+
+    /// Builds one Arrow row-filter predicate per equality-delete set. The predicate is based
+    /// on a hash-set lookup (see `EqDeleteSet`). It keeps a row unless its key tuple is present
+    /// in that set. A row is deleted when it matches any set (the predicates are AND-ed by the `RowFilter`).
+    ///
+    /// A key column the data file does not store reads as the value projection gives it (see
+    /// [`missing_field_values`]), the same for every row of the file.
+    pub(super) fn build_equality_delete_predicates(
+        sets: &[Arc<EqDeleteSet>],
+        parquet_schema: &SchemaDescriptor,
+        arrow_schema: &ArrowSchemaRef,
+        use_position_fallback: bool,
+        schema: &Schema,
+        partition_spec: Option<&PartitionSpec>,
+        partition: Option<&Struct>,
+    ) -> Result<Vec<Box<dyn ArrowPredicate>>> {
+        let field_id_map =
+            Self::resolve_field_id_map(parquet_schema, arrow_schema, use_position_fallback)?;
+
+        let missing_field_ids: HashSet<i32> = sets
+            .iter()
+            .flat_map(|set| set.fields.iter().map(|(_, id, _)| *id))
+            .filter(|id| !field_id_map.contains_key(id))
+            .collect();
+        let missing_values =
+            missing_field_values(&missing_field_ids, schema, partition_spec, partition)?;
+
+        let mut predicates: Vec<Box<dyn ArrowPredicate>> = Vec::new();
+        for set in sets {
+            if set.is_empty() {
+                continue;
+            }
+
+            // Parquet leaf index for each key column, in `fields` order; a column dropped
+            // from this file by schema evolution has no entry.
+            let leaf_indices: Vec<Option<usize>> = set
+                .fields
+                .iter()
+                .map(|(_, id, _)| field_id_map.get(id).copied())
+                .collect();
+
+            // The probe reads each key column as a root column of the filter batch.
+            for ((name, _, _), leaf) in set.fields.iter().zip(&leaf_indices) {
+                if leaf.is_some_and(|idx| parquet_schema.get_column_root(idx).is_group()) {
+                    return Err(invalid_data!(
+                        "Equality delete key column `{name}` isn't a root column in Parquet schema."
+                    ));
+                }
+            }
+
+            // The probe key with the value of every column this file does not store filled in.
+            // Columns the file stores stay `None` here and are set per row.
+            let constant_key = EqDeleteKey(
+                set.fields
+                    .iter()
+                    .zip(&leaf_indices)
+                    .map(|((_, id, _), leaf)| match leaf {
+                        Some(_) => None,
+                        None => missing_values.get(id).cloned(),
+                    })
+                    .collect(),
+            );
+
+            // The key columns this file stores, in leaf order (the filter batch's column order).
+            let mut stored: Vec<(usize, i32)> = set
+                .fields
+                .iter()
+                .zip(&leaf_indices)
+                .filter_map(|((_, id, _), leaf)| leaf.map(|leaf| (leaf, *id)))
+                .collect();
+            stored.sort_unstable();
+            let (column_indices, stored_ids): (Vec<usize>, Vec<i32>) = stored.into_iter().unzip();
+            let projection_mask = ProjectionMask::leaves(parquet_schema, column_indices.clone());
+
+            // Every key column is missing, so every row has the same key and one lookup
+            // decides the whole file: drop all rows on a match, otherwise skip the predicate.
+            // `ProjectionMask::leaves(schema, [])` still yields a zero-column batch with the
+            // correct row count.
+            if column_indices.is_empty() {
+                if set.keys.contains(&constant_key) {
+                    predicates.push(Box::new(ArrowPredicateFn::new(
+                        projection_mask,
+                        |batch: RecordBatch| Ok(BooleanArray::from(vec![false; batch.num_rows()])),
+                    )));
+                }
+                continue;
+            }
+
+            // Position of each key column within the projected batch (parquet-rs presents the
+            // masked leaves in ascending leaf-index order).
+            let batch_positions: Vec<Option<usize>> = leaf_indices
+                .iter()
+                .map(|leaf| leaf.and_then(|idx| column_indices.binary_search(&idx).ok()))
+                .collect();
+
+            let key_types: Vec<PrimitiveType> = set
+                .fields
+                .iter()
+                .map(|(name, _, ty)| {
+                    ty.as_primitive_type().cloned().ok_or_else(|| {
+                        invalid_data!(
+                            "Equality delete key column `{name}` is not a primitive type."
+                        )
+                    })
+                })
+                .collect::<Result<_>>()?;
+            let set = set.clone();
+
+            // The delete keys were read in the table schema's types, so the probe converts the
+            // key columns to it the same way.
+            let mut transformer = RecordBatchTransformerBuilder::new(
+                Arc::new(filter_schema(schema, &stored_ids)?),
+                &stored_ids,
+            )
+            .build();
+
+            let predicate_func =
+                move |batch: RecordBatch| -> std::result::Result<BooleanArray, ArrowError> {
+                    let batch = transformer
+                        .process_record_batch(batch)
+                        .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
+                    let num_rows = batch.num_rows();
+
+                    let mut columns: Vec<Option<Vec<Option<Literal>>>> =
+                        Vec::with_capacity(key_types.len());
+                    for (i, key_type) in key_types.iter().enumerate() {
+                        // A column missing from this file; its value is in `constant_key`.
+                        let Some(pos) = batch_positions[i] else {
+                            columns.push(None);
+                            continue;
+                        };
+                        columns.push(Some(
+                            arrow_primitive_to_literal(
+                                batch.column(pos),
+                                &Type::Primitive(key_type.clone()),
+                            )
+                            .map_err(|e| ArrowError::ComputeError(e.to_string()))?,
+                        ));
+                    }
+
+                    // One hash lookup per row.
+                    let mut keep = Vec::with_capacity(num_rows);
+                    let mut probe = constant_key.clone();
+                    for row in 0..num_rows {
+                        for (i, column) in columns.iter_mut().enumerate() {
+                            let Some(column) = column else {
+                                continue;
+                            };
+                            // we can `take` because each cell is probed once.
+                            probe.0[i] = match column[row].take() {
+                                Some(Literal::Primitive(primitive)) => {
+                                    Some(Datum::new(key_types[i].clone(), primitive))
+                                }
+                                Some(other) => {
+                                    return Err(ArrowError::ComputeError(format!(
+                                        "equality delete key column {i} is not a primitive \
+                                         literal: {other:?}"
+                                    )));
+                                }
+                                None => None,
+                            };
+                        }
+                        keep.push(!set.keys.contains(&probe));
+                    }
+                    Ok(BooleanArray::from(keep))
+                };
+
+            predicates.push(Box::new(ArrowPredicateFn::new(
+                projection_mask,
+                predicate_func,
+            )));
+        }
+
+        Ok(predicates)
     }
 
     pub(super) fn get_selected_row_group_indices(
@@ -116,15 +322,20 @@ impl ArrowReader {
         field_id_map: &HashMap<i32, usize>,
         snapshot_schema: &Schema,
     ) -> Result<Option<RowSelection>> {
-        let Some(column_index) = parquet_metadata.column_index() else {
-            tracing::debug!("ColumnIndex was absent while reading this file");
+        let Some(page_index) = parquet_metadata.page_index() else {
+            tracing::debug!("PageIndex was absent while reading this file");
             return Ok(None);
         };
 
-        let Some(offset_index) = parquet_metadata.offset_index() else {
+        if !page_index.has_column_indexes() {
+            tracing::debug!("ColumnIndex was absent while reading this file");
+            return Ok(None);
+        }
+
+        if !page_index.has_offset_indexes() {
             tracing::debug!("OffsetIndex was absent while reading this file");
             return Ok(None);
-        };
+        }
 
         // If all row groups were filtered out, return an empty RowSelection (select no rows)
         //
@@ -136,14 +347,8 @@ impl ArrowReader {
 
         let mut selected_row_groups_idx = 0;
 
-        let page_index = column_index
-            .iter()
-            .enumerate()
-            .zip(offset_index)
-            .zip(parquet_metadata.row_groups());
-
         let mut results = Vec::new();
-        for (((idx, column_index), offset_index), row_group_metadata) in page_index {
+        for (idx, row_group_metadata) in parquet_metadata.row_groups().iter().enumerate() {
             if let Some(selected_row_groups) = selected_row_groups {
                 // skip row groups that aren't present in selected_row_groups
                 if idx == selected_row_groups[selected_row_groups_idx] {
@@ -155,8 +360,7 @@ impl ArrowReader {
 
             let selections_for_page = PageIndexEvaluator::eval(
                 predicate,
-                column_index,
-                offset_index,
+                &parquet_metadata.page_index_for_row_group(idx),
                 row_group_metadata,
                 field_id_map,
                 snapshot_schema,
@@ -220,6 +424,76 @@ impl ArrowReader {
     }
 }
 
+/// Returns the value each top-level field in `field_ids` reads as in a data file that does not
+/// store it, per the spec's column projection rules: the identity partition value, otherwise the
+/// field's `initial-default`. Fields with neither read as null and are left out. Nested fields are
+/// left out too, because a nested field also reads as null in any row where an ancestor struct is
+/// null.
+pub(super) fn missing_field_values(
+    field_ids: &HashSet<i32>,
+    schema: &Schema,
+    partition_spec: Option<&PartitionSpec>,
+    partition: Option<&Struct>,
+) -> Result<HashMap<i32, Datum>> {
+    if field_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let partition_constants = match (partition_spec, partition) {
+        (Some(spec), Some(data)) => constants_map(spec, data, schema)?,
+        _ => HashMap::new(),
+    };
+
+    let mut values = HashMap::new();
+    for field in schema.as_struct().fields() {
+        if !field_ids.contains(&field.id) {
+            continue;
+        }
+        if let Some(datum) = partition_constants.get(&field.id) {
+            values.insert(field.id, datum.clone());
+            continue;
+        }
+        let Some(default) = &field.initial_default else {
+            continue;
+        };
+        let (Type::Primitive(ty), Literal::Primitive(value)) = (&*field.field_type, default) else {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "Field {} has a non-primitive initial-default: {default:?}",
+                    field.id
+                ),
+            ));
+        };
+        values.insert(field.id, Datum::new(ty.clone(), value.clone()));
+    }
+    Ok(values)
+}
+
+/// The top-level fields holding `leaf_ids`, pruned to those leaves, in leaf order (the filter
+/// batch's column order). Only these fields are converted, so the transformer's per-file setup
+/// does not grow with the table's width. Fails for a leaf that is not in `snapshot_schema`,
+/// because skipping it would shift the columns the predicate reads.
+fn filter_schema(snapshot_schema: &Schema, leaf_ids: &[i32]) -> Result<Schema> {
+    let mut roots: Vec<NestedFieldRef> = Vec::with_capacity(leaf_ids.len());
+    for &id in leaf_ids {
+        let accessor = snapshot_schema
+            .accessor_by_field_id(id)
+            .ok_or_else(|| invalid_data!("Predicate field id {id} is not in the scan schema"))?;
+        let root = &snapshot_schema.as_struct().fields()[accessor.position()];
+        if !roots.iter().any(|r| r.id == root.id) {
+            roots.push(Arc::clone(root));
+        }
+    }
+    let roots = Schema::builder().with_fields(roots).build()?;
+    let Type::Struct(pruned) = prune_columns(&roots, leaf_ids.iter().copied(), false)? else {
+        unreachable!("prune_columns returns a struct");
+    };
+    Schema::builder()
+        .with_fields(pruned.fields().to_vec())
+        .build()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -227,27 +501,36 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
     use arrow_array::{
-        ArrayRef, Decimal128Array, Float32Array, Int32Array, Int64Array, LargeStringArray,
-        RecordBatch, StringArray,
+        ArrayRef, Date32Array, Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array,
+        Int16Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        TimestampMicrosecondArray,
     };
+    use arrow_schema::extension::Uuid as UuidExtensionType;
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use parquet::basic::Compression;
+    use parquet::file::metadata::page_index::PageIndexProvider;
     use parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataBuilder};
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
     use tempfile::TempDir;
 
+    use super::filter_schema;
     use crate::Runtime;
-    use crate::arrow::{ArrowReader, ArrowReaderBuilder};
+    use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteKeySet, EqDeleteSet};
+    use crate::arrow::{
+        ArrowReader, ArrowReaderBuilder, ArrowReaderOptions as ReaderOptions, ParquetReadOptions,
+    };
     use crate::expr::{Bind, BoundPredicate, Predicate, Reference};
     use crate::io::FileIO;
     use crate::scan::{FileScanTask, FileScanTaskDeleteFile, FileScanTaskStream};
     use crate::spec::{
-        DataContentType, DataFileFormat, Datum, NestedField, PrimitiveType, Schema, SchemaRef, Type,
+        DataContentType, DataFileFormat, Datum, Literal, NestedField, NestedFieldRef,
+        PartitionSpec, PrimitiveType, Schema, SchemaRef, Struct, StructType, Transform, Type,
     };
 
     async fn test_perform_read(
@@ -458,6 +741,110 @@ mod tests {
 
             assert_eq!(result_data, expected, "predicate={predicate}");
         }
+    }
+
+    /// Writes `column` as field 1, with and without a field id, reads it back as `iceberg_type`
+    /// under `predicate`, and checks the values that survive (`None` when no row does).
+    async fn assert_promoted_reads(
+        column: ArrayRef,
+        iceberg_type: PrimitiveType,
+        predicate: Predicate,
+        expected: Option<ArrayRef>,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let schema = value_schema(Type::Primitive(iceberg_type));
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        for with_field_id in [true, false] {
+            // Without a field id, the reader assigns one by position.
+            let path = format!("{}/{with_field_id}.parquet", tmp.path().to_str().unwrap());
+            let field = if with_field_id {
+                field_with_id("v", column.data_type().clone(), 1)
+            } else {
+                Field::new("v", column.data_type().clone(), false)
+            };
+            let arrow_schema = Arc::new(ArrowSchema::new(vec![field]));
+            let batch = RecordBatch::try_new(arrow_schema.clone(), vec![column.clone()]).unwrap();
+            write_row_groups(&path, arrow_schema, vec![batch], false);
+
+            let (batches, _) = read_once(
+                reader.clone(),
+                &path,
+                schema.clone(),
+                vec![1],
+                predicate.clone(),
+                None,
+                vec![],
+            )
+            .await;
+            let actual = collapse(&batches).map(|batch| Arc::clone(batch.column(0)));
+            assert_eq!(
+                actual, expected,
+                "{predicate}, with_field_id = {with_field_id}"
+            );
+        }
+    }
+
+    /// The filter schema holds each filter leaf's top-level field, pruned to the filter leaves,
+    /// in leaf order. A leaf missing from the schema fails.
+    #[test]
+    fn test_filter_schema_prunes_nested_roots() {
+        let person = |fields: Vec<NestedFieldRef>| {
+            NestedField::required(2, "person", Type::Struct(StructType::new(fields))).into()
+        };
+        let n = || NestedField::required(3, "n", Type::Primitive(PrimitiveType::Long)).into();
+        let m = || NestedField::optional(4, "m", Type::Primitive(PrimitiveType::Int)).into();
+        let id = || NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into();
+        let schema = Schema::builder()
+            .with_fields(vec![id(), person(vec![n(), m()])])
+            .build()
+            .unwrap();
+
+        for (leaf_ids, expected_fields) in [
+            (vec![3], vec![person(vec![n()])]),
+            (vec![4, 1, 3], vec![person(vec![n(), m()]), id()]),
+            (vec![], vec![]),
+        ] {
+            let filter_schema = filter_schema(&schema, &leaf_ids).unwrap();
+            assert_eq!(
+                filter_schema.as_struct().fields(),
+                expected_fields,
+                "{leaf_ids:?}"
+            );
+        }
+        assert!(filter_schema(&schema, &[3, 9]).is_err());
+    }
+
+    /// A file written before a type promotion keeps the old physical type, so the row
+    /// filter must compare its values promoted to the table type.
+    #[tokio::test]
+    async fn test_predicate_on_promoted_column() {
+        let v = || Reference::new("v");
+        // The literal is out of `int` range.
+        assert_promoted_reads(
+            Arc::new(Int32Array::from(vec![1, 2])),
+            PrimitiveType::Long,
+            v().less_than(Datum::long(i64::from(i32::MAX) + 1)),
+            Some(Arc::new(Int64Array::from(vec![1, 2]))),
+        )
+        .await;
+        // 0.1f32 promotes to a double slightly above 0.1, so it no longer equals 0.1.
+        assert_promoted_reads(
+            Arc::new(Float32Array::from(vec![0.1])),
+            PrimitiveType::Double,
+            v().equal_to(Datum::double(0.1)),
+            None,
+        )
+        .await;
+        // 2024-01-01 promotes to midnight, which is before noon on that day.
+        assert_promoted_reads(
+            Arc::new(Date32Array::from(vec![19723])),
+            PrimitiveType::Timestamp,
+            v().less_than(Datum::timestamp_from_str("2024-01-01T12:00:00").unwrap()),
+            Some(Arc::new(TimestampMicrosecondArray::from(vec![
+                1_704_067_200_000_000,
+            ]))),
+        )
+        .await;
     }
 
     /// Verifies that file splits respect byte ranges and only read specific row groups.
@@ -686,7 +1073,11 @@ mod tests {
             .unwrap();
 
         let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
-            .with_row_group_filtering_enabled(true)
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(true)
+                    .build(),
+            )
             .build();
         let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
         let result = reader
@@ -952,13 +1343,52 @@ mod tests {
         Arc::new(ParquetMetaDataBuilder::new(file_meta).build())
     }
 
+    #[derive(Debug)]
+    struct TestPageIndexProvider {
+        has_column_indexes: bool,
+        has_offset_indexes: bool,
+    }
+
+    impl PageIndexProvider for TestPageIndexProvider {
+        fn has_offset_indexes(&self) -> bool {
+            self.has_offset_indexes
+        }
+
+        fn has_column_indexes(&self) -> bool {
+            self.has_column_indexes
+        }
+
+        fn column_index(
+            &self,
+            _: usize,
+            _: usize,
+        ) -> Option<&parquet::file::page_index::column_index::ColumnIndexMetaData> {
+            None
+        }
+
+        fn offset_index(
+            &self,
+            _: usize,
+            _: usize,
+        ) -> Option<&parquet::file::page_index::offset_index::OffsetIndexMetaData> {
+            None
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
     fn metadata_column_index_only() -> Arc<ParquetMetaData> {
         let msg_type = parse_message_type("message schema { REQUIRED INT32 x; }").unwrap();
         let schema_desc = Arc::new(SchemaDescriptor::new(Arc::new(msg_type)));
         let file_meta = FileMetaData::new(2, 0, None, None, schema_desc, None);
         Arc::new(
             ParquetMetaDataBuilder::new(file_meta)
-                .set_column_index(Some(vec![]))
+                .set_page_index(Some(Arc::new(TestPageIndexProvider {
+                    has_column_indexes: true,
+                    has_offset_indexes: false,
+                })))
                 .build(),
         )
     }
@@ -969,8 +1399,10 @@ mod tests {
         let file_meta = FileMetaData::new(2, 0, None, None, schema_desc, None);
         Arc::new(
             ParquetMetaDataBuilder::new(file_meta)
-                .set_column_index(Some(vec![]))
-                .set_offset_index(Some(vec![]))
+                .set_page_index(Some(Arc::new(TestPageIndexProvider {
+                    has_column_indexes: true,
+                    has_offset_indexes: true,
+                })))
                 .build(),
         )
     }
@@ -1013,7 +1445,11 @@ mod tests {
         );
 
         let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
-            .with_row_group_filtering_enabled(true)
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(true)
+                    .build(),
+            )
             .build();
 
         let task = FileScanTask::builder()
@@ -1081,7 +1517,9 @@ mod tests {
             let opts = ReadOptionsBuilder::new().with_page_index().build();
             let rdr = SerializedFileReader::new_with_options(f, opts).unwrap();
             assert!(
-                rdr.metadata().column_index().is_some(),
+                rdr.metadata()
+                    .page_index()
+                    .is_some_and(|page_index| page_index.has_column_indexes()),
                 "fixture must carry a column index so the page-index path runs"
             );
         }
@@ -1093,8 +1531,12 @@ mod tests {
         assert!(matches!(predicate, BoundPredicate::Not(_)));
 
         let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
-            .with_row_group_filtering_enabled(false)
-            .with_row_selection_enabled(true)
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(false)
+                    .with_row_selection_enabled(true)
+                    .build(),
+            )
             .build();
 
         let task = FileScanTask::builder()
@@ -1362,13 +1804,9 @@ mod tests {
             let f = File::open(&file_path).unwrap();
             let rdr = SerializedFileReader::new(f).unwrap();
             assert!(
-                rdr.metadata().column_index().is_none(),
+                rdr.metadata().page_index().is_none(),
                 "test fixture must produce a file without a column index"
             );
-            assert!(
-                rdr.metadata().offset_index().is_none(),
-                "test fixture must a product a file without offset index"
-            )
         }
 
         // Predicate: id > 2
@@ -1380,7 +1818,11 @@ mod tests {
         let file_io = FileIO::new_with_fs();
         let reader = ArrowReaderBuilder::new(file_io.clone(), Runtime::current())
             // Enabling row selection ()
-            .with_row_selection_enabled(true)
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_selection_enabled(true)
+                    .build(),
+            )
             .build();
 
         let file_size = std::fs::metadata(&file_path).unwrap().len();
@@ -1468,7 +1910,11 @@ mod tests {
             .unwrap();
 
         let reader_sub2 = ArrowReaderBuilder::new(file_io.clone(), Runtime::current())
-            .with_row_selection_enabled(true)
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_selection_enabled(true)
+                    .build(),
+            )
             .build();
 
         let task_sub2 = FileScanTask::builder()
@@ -1524,6 +1970,1224 @@ mod tests {
         );
     }
 
+    fn eqd_field(name: &str, dt: DataType, id: i32, nullable: bool) -> Field {
+        Field::new(name, dt, nullable).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            id.to_string(),
+        )]))
+    }
+
+    fn eqd_write(path: &str, schema: Arc<ArrowSchema>, columns: Vec<ArrayRef>) {
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        let file = File::create(path).unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    fn eqd_delete_file(path: &str, equality_ids: Vec<i32>) -> FileScanTaskDeleteFile {
+        FileScanTaskDeleteFile::builder()
+            .with_file_path(path.to_string())
+            .with_file_size_in_bytes(std::fs::metadata(path).unwrap().len())
+            .with_file_type(DataContentType::EqualityDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_equality_ids(Some(equality_ids))
+            .with_partition_spec_id(0)
+            .build()
+            .unwrap()
+    }
+
+    async fn eqd_read(
+        data_path: &str,
+        table_schema: SchemaRef,
+        project_field_ids: Vec<i32>,
+        deletes: Vec<FileScanTaskDeleteFile>,
+    ) -> Vec<RecordBatch> {
+        eqd_read_with(
+            data_path,
+            table_schema,
+            project_field_ids,
+            deletes,
+            None,
+            false,
+            None,
+        )
+        .await
+    }
+
+    /// `eqd_read` plus the things that interact with equality-delete predicates: a scan
+    /// predicate (pushed as a second `ArrowPredicate`), the row-selection path, and the
+    /// task's partition, which supplies identity partition values for missing columns.
+    async fn eqd_read_with(
+        data_path: &str,
+        table_schema: SchemaRef,
+        project_field_ids: Vec<i32>,
+        deletes: Vec<FileScanTaskDeleteFile>,
+        predicate: Option<BoundPredicate>,
+        row_selection_enabled: bool,
+        partition: Option<(Arc<PartitionSpec>, Struct)>,
+    ) -> Vec<RecordBatch> {
+        let file_io = FileIO::new_with_fs();
+        let reader = ArrowReaderBuilder::new(file_io, Runtime::current())
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_selection_enabled(row_selection_enabled)
+                    .build(),
+            )
+            .build();
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(data_path).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(data_path.to_string())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(table_schema)
+            .with_project_field_ids(project_field_ids)
+            .with_deletes(deletes)
+            .with_case_sensitive(false)
+            .with_predicate(predicate)
+            .with_partition_spec(partition.as_ref().map(|(spec, _)| spec.clone()))
+            .with_partition(partition.map(|(_, data)| data))
+            .build()
+            .unwrap();
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        reader
+            .read(tasks)
+            .unwrap()
+            .stream()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap()
+    }
+
+    fn eqd_collect_i64(batches: &[RecordBatch], col: usize) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                b.column(col)
+                    .as_primitive::<Int64Type>()
+                    .iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    // A single-column equality delete removes exactly the matching rows.
+    #[tokio::test]
+    async fn test_eq_delete_single_column_filters_matching_rows() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "val", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("id", DataType::Int64, 1, false),
+                eqd_field("val", DataType::Utf8, 2, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e"])) as ArrayRef,
+            ],
+        );
+
+        let del_path = format!("{loc}/eq-del.parquet");
+        eqd_write(
+            &del_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![3])) as ArrayRef],
+        );
+
+        let result = eqd_read(&data_path, table_schema, vec![1, 2], vec![eqd_delete_file(
+            &del_path,
+            vec![1],
+        )])
+        .await;
+
+        assert_eq!(eqd_collect_i64(&result, 0), vec![1, 2, 4, 5]);
+    }
+
+    // A multi-column key deletes only exact tuple matches and a row with a null in a key column
+    // (and a row differing in any column) is kept.
+    #[tokio::test]
+    async fn test_eq_delete_multi_column_keeps_null_and_partial_matches() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "status", Type::Primitive(PrimitiveType::String))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("id", DataType::Int64, 1, false),
+                eqd_field("status", DataType::Utf8, 2, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 2, 2, 3])) as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    Some("X"),
+                    Some("Y"),
+                    None,
+                    Some("X"),
+                ])) as ArrayRef,
+            ],
+        );
+
+        let del_path = format!("{loc}/eq-del.parquet");
+        eqd_write(
+            &del_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("id", DataType::Int64, 1, false),
+                eqd_field("status", DataType::Utf8, 2, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![2])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("X")])) as ArrayRef,
+            ],
+        );
+
+        let result = eqd_read(&data_path, table_schema, vec![1, 2], vec![eqd_delete_file(
+            &del_path,
+            vec![1, 2],
+        )])
+        .await;
+
+        let mut pairs = Vec::new();
+        for b in &result {
+            let ids: Vec<i64> = b
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .iter()
+                .flatten()
+                .collect();
+            let statuses: Vec<Option<String>> = b
+                .column(1)
+                .as_string::<i32>()
+                .iter()
+                .map(|o| o.map(|s| s.to_string()))
+                .collect();
+            for (id, status) in ids.into_iter().zip(statuses) {
+                pairs.push((id, status));
+            }
+        }
+
+        assert_eq!(pairs, vec![
+            (2, Some("Y".to_string())),
+            (2, None),
+            (3, Some("X".to_string())),
+        ]);
+    }
+
+    // After a column move, the table schema lists the key columns in another order than the
+    // data file stores them.
+    #[tokio::test]
+    async fn test_eq_delete_multi_column_key_in_other_order_than_data_file() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(3, "b", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(2, "a", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("id", DataType::Int64, 1, false),
+                eqd_field("a", DataType::Int64, 2, false),
+                eqd_field("b", DataType::Int64, 3, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![100, 200, 300])) as ArrayRef,
+            ],
+        );
+
+        // (20, 200) is row 2; (10, 300) matches row 1 on `a` and row 3 on `b` only.
+        let del_path = format!("{loc}/eq-del.parquet");
+        eqd_write(
+            &del_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("a", DataType::Int64, 2, false),
+                eqd_field("b", DataType::Int64, 3, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![20, 10])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![200, 300])) as ArrayRef,
+            ],
+        );
+
+        let result = eqd_read(&data_path, table_schema, vec![1], vec![eqd_delete_file(
+            &del_path,
+            vec![2, 3],
+        )])
+        .await;
+
+        assert_eq!(eqd_collect_i64(&result, 0), vec![1, 3]);
+    }
+
+    // The data file stored `id` as int32 but the table type is long, so it must be promoted
+    // to the table type.
+    #[tokio::test]
+    async fn test_eq_delete_promotes_data_type_before_probe() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int32,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef],
+        );
+
+        let del_path = format!("{loc}/eq-del.parquet");
+        eqd_write(
+            &del_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![3])) as ArrayRef],
+        );
+
+        let result = eqd_read(&data_path, table_schema, vec![1], vec![eqd_delete_file(
+            &del_path,
+            vec![1],
+        )])
+        .await;
+
+        assert_eq!(eqd_collect_i64(&result, 0), vec![1, 2]);
+    }
+
+    // A reader keeps the equality deletes it loaded across tasks, so a set loaded while the key
+    // columns were `int` must still apply once a later task's schema promoted them to `long`.
+    #[tokio::test]
+    async fn test_eq_delete_set_follows_key_promotion_across_tasks() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        // `k` is stored in the data file; `added` is not and reads as its `initial-default`.
+        let table_schema = |schema_id: i32, key_type: PrimitiveType, default: Literal| {
+            Arc::new(
+                Schema::builder()
+                    .with_schema_id(schema_id)
+                    .with_fields(vec![
+                        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                        NestedField::required(2, "k", Type::Primitive(key_type.clone())).into(),
+                        NestedField::required(3, "added", Type::Primitive(key_type))
+                            .with_initial_default(default)
+                            .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let int_keys = table_schema(1, PrimitiveType::Int, Literal::int(7));
+        let long_keys = table_schema(2, PrimitiveType::Long, Literal::long(7));
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("id", DataType::Int64, 1, false),
+                eqd_field("k", DataType::Int32, 2, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![10, 20, 30])) as ArrayRef,
+            ],
+        );
+        let int_delete = |name: &str, field_id: i32, value: i32| {
+            let path = format!("{loc}/{name}.parquet");
+            eqd_write(
+                &path,
+                Arc::new(ArrowSchema::new(vec![eqd_field(
+                    name,
+                    DataType::Int32,
+                    field_id,
+                    false,
+                )])),
+                vec![Arc::new(Int32Array::from(vec![value])) as ArrayRef],
+            );
+            eqd_delete_file(&path, vec![field_id])
+        };
+        let delete_k_20 = int_delete("k", 2, 20);
+        let delete_added_7 = int_delete("added", 3, 7);
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let read_ids = |schema: &SchemaRef, delete: &FileScanTaskDeleteFile| {
+            let task = FileScanTask::builder()
+                .with_file_size_in_bytes(std::fs::metadata(&data_path).unwrap().len())
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(data_path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(schema.clone())
+                .with_project_field_ids(vec![1])
+                .with_deletes(vec![delete.clone()])
+                .with_case_sensitive(false)
+                .build()
+                .unwrap();
+            let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+            let batches = reader.clone().read(tasks).unwrap().stream();
+            async move { eqd_collect_i64(&batches.try_collect::<Vec<_>>().await.unwrap(), 0) }
+        };
+
+        for schema in [&int_keys, &long_keys] {
+            assert_eq!(read_ids(schema, &delete_k_20).await, vec![1, 3]);
+        }
+        for schema in [&int_keys, &long_keys] {
+            assert_eq!(read_ids(schema, &delete_added_7).await, Vec::<i64>::new());
+        }
+    }
+
+    // Arrow reads a `uuid` column as `FixedSizeBinary(16)`, with the `arrow.uuid` extension only
+    // when the Parquet column carries the `UUID` annotation.
+    #[tokio::test]
+    async fn test_eq_delete_uuid_key_with_and_without_uuid_annotation() {
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(2, "u", Type::Primitive(PrimitiveType::Uuid)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let uuid_field = |annotated: bool| {
+            let field = eqd_field("u", DataType::FixedSizeBinary(16), 2, false);
+            if annotated {
+                field.with_extension_type(UuidExtensionType)
+            } else {
+                field
+            }
+        };
+        let uuids = |values: &[u128]| -> ArrayRef {
+            Arc::new(
+                FixedSizeBinaryArray::try_from_iter(values.iter().map(|v| v.to_be_bytes()))
+                    .unwrap(),
+            )
+        };
+
+        // Delete file `i` deletes uuid `2 + i`. Two delete files, one per writer, share a set.
+        for (data_annotated, delete_annotations, expected) in [
+            (true, vec![true], vec![1, 3]),
+            (true, vec![false], vec![1, 3]),
+            (false, vec![true], vec![1, 3]),
+            (false, vec![false], vec![1, 3]),
+            (true, vec![true, false], vec![1]),
+            (false, vec![true, false], vec![1]),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let loc = tmp.path().to_str().unwrap();
+
+            let data_path = format!("{loc}/data.parquet");
+            eqd_write(
+                &data_path,
+                Arc::new(ArrowSchema::new(vec![
+                    eqd_field("id", DataType::Int64, 1, false),
+                    uuid_field(data_annotated),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                    uuids(&[1, 2, 3]),
+                ],
+            );
+
+            let mut deletes = Vec::new();
+            for (i, annotated) in delete_annotations.iter().enumerate() {
+                let del_path = format!("{loc}/eq-del-{i}.parquet");
+                eqd_write(
+                    &del_path,
+                    Arc::new(ArrowSchema::new(vec![uuid_field(*annotated)])),
+                    vec![uuids(&[2 + i as u128])],
+                );
+                deletes.push(eqd_delete_file(&del_path, vec![2]));
+            }
+
+            let result = eqd_read(&data_path, table_schema.clone(), vec![1], deletes).await;
+
+            assert_eq!(
+                eqd_collect_i64(&result, 0),
+                expected,
+                "data file annotated: {data_annotated}, delete files annotated: \
+                 {delete_annotations:?}"
+            );
+        }
+    }
+
+    // Spark writes `ShortType` as `INT32` with the `INT(16)` annotation, which Arrow reads as
+    // `Int16`. A migrated file often has no field ids; the reader then assigns them by position,
+    // and the probe needs them to convert the `Int16` column.
+    #[tokio::test]
+    async fn test_eq_delete_int16_data_column_with_int_key() {
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(2, "s", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        for with_field_ids in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let loc = tmp.path().to_str().unwrap();
+            let data_field = |name: &str, data_type: DataType, id: i32| {
+                if with_field_ids {
+                    eqd_field(name, data_type, id, false)
+                } else {
+                    Field::new(name, data_type, false)
+                }
+            };
+
+            let data_path = format!("{loc}/data.parquet");
+            eqd_write(
+                &data_path,
+                Arc::new(ArrowSchema::new(vec![
+                    data_field("id", DataType::Int64, 1),
+                    data_field("s", DataType::Int16, 2),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                    Arc::new(Int16Array::from(vec![10, 20, 30])) as ArrayRef,
+                ],
+            );
+
+            let del_path = format!("{loc}/eq-del.parquet");
+            eqd_write(
+                &del_path,
+                Arc::new(ArrowSchema::new(vec![eqd_field(
+                    "s",
+                    DataType::Int32,
+                    2,
+                    false,
+                )])),
+                vec![Arc::new(Int32Array::from(vec![20])) as ArrayRef],
+            );
+
+            let result = eqd_read(&data_path, table_schema.clone(), vec![1], vec![
+                eqd_delete_file(&del_path, vec![2]),
+            ])
+            .await;
+
+            assert_eq!(
+                eqd_collect_i64(&result, 0),
+                vec![1, 3],
+                "data file with field ids: {with_field_ids}"
+            );
+        }
+    }
+
+    // Two delete files that key on different columns each apply independently: a row is deleted
+    // if it matches either.
+    #[tokio::test]
+    async fn test_eq_delete_distinct_layouts_apply_independently() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(2, "id2", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(3, "val", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("id", DataType::Int64, 1, false),
+                eqd_field("id2", DataType::Int64, 2, false),
+                eqd_field("val", DataType::Utf8, 3, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef,
+            ],
+        );
+
+        let del_a = format!("{loc}/eq-del-a.parquet");
+        eqd_write(
+            &del_a,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![1])) as ArrayRef],
+        );
+        let del_b = format!("{loc}/eq-del-b.parquet");
+        eqd_write(
+            &del_b,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id2",
+                DataType::Int64,
+                2,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![20])) as ArrayRef],
+        );
+
+        let result = eqd_read(&data_path, table_schema, vec![1, 2, 3], vec![
+            eqd_delete_file(&del_a, vec![1]),
+            eqd_delete_file(&del_b, vec![2]),
+        ])
+        .await;
+
+        assert_eq!(eqd_collect_i64(&result, 0), vec![3]);
+    }
+
+    // A scan predicate and an equality delete are pushed as two separate `ArrowPredicate`s
+    // (they used to be "AND-ed" into one bound `Predicate`), so the result must be the
+    // intersection of both.
+    #[tokio::test]
+    async fn test_eq_delete_with_scan_predicate_intersects() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])) as ArrayRef],
+        );
+
+        let del_path = format!("{loc}/eq-del.parquet");
+        eqd_write(
+            &del_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![2, 5])) as ArrayRef],
+        );
+
+        for row_selection_enabled in [false, true] {
+            let predicate = Reference::new("id")
+                .greater_than_or_equal_to(Datum::long(3))
+                .bind(table_schema.clone(), false)
+                .unwrap();
+
+            let result = eqd_read_with(
+                &data_path,
+                table_schema.clone(),
+                vec![1],
+                vec![eqd_delete_file(&del_path, vec![1])],
+                Some(predicate),
+                row_selection_enabled,
+                None,
+            )
+            .await;
+
+            assert_eq!(
+                eqd_collect_i64(&result, 0),
+                vec![3, 4, 6],
+                "row_selection_enabled={row_selection_enabled}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pos_and_eq_delete_with_scan_predicate() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])) as ArrayRef],
+        );
+
+        // Positional delete removes row 2 (id 3), equality delete removes id 5, and the
+        // predicate keeps id >= 2. Each removes something the others do not.
+        let pos_del_path = format!("{loc}/pos-del.parquet");
+        {
+            let pos_schema = crate::arrow::delete_filter::tests::create_pos_del_schema();
+            let batch = RecordBatch::try_new(pos_schema.clone(), vec![
+                Arc::new(StringArray::from(vec![data_path.as_str()])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![2i64])) as ArrayRef,
+            ])
+            .unwrap();
+            let file = File::create(&pos_del_path).unwrap();
+            let props = WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .build();
+            let mut writer = ArrowWriter::try_new(file, pos_schema, Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        let eq_del_path = format!("{loc}/eq-del.parquet");
+        eqd_write(
+            &eq_del_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![5])) as ArrayRef],
+        );
+
+        let pos_del = FileScanTaskDeleteFile::builder()
+            .with_file_path(pos_del_path.clone())
+            .with_file_size_in_bytes(std::fs::metadata(&pos_del_path).unwrap().len())
+            .with_file_type(DataContentType::PositionDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .build()
+            .unwrap();
+
+        for row_selection_enabled in [false, true] {
+            let predicate = Reference::new("id")
+                .greater_than_or_equal_to(Datum::long(2))
+                .bind(table_schema.clone(), false)
+                .unwrap();
+
+            let result = eqd_read_with(
+                &data_path,
+                table_schema.clone(),
+                vec![1],
+                vec![pos_del.clone(), eqd_delete_file(&eq_del_path, vec![1])],
+                Some(predicate),
+                row_selection_enabled,
+                None,
+            )
+            .await;
+
+            assert_eq!(
+                eqd_collect_i64(&result, 0),
+                vec![2, 4, 6],
+                "row_selection_enabled={row_selection_enabled}"
+            );
+        }
+    }
+
+    // An equality-delete key column absent from the data file (added by later schema
+    // evolution) reads as its projected value for every row: the identity partition value,
+    // otherwise `initial_default`, otherwise null.
+    #[tokio::test]
+    async fn test_eq_delete_on_column_absent_from_data_file() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        // `added` exists in the table schema but not in the data file below.
+        let schema_with = |added: NestedField| {
+            Arc::new(
+                Schema::builder()
+                    .with_schema_id(1)
+                    .with_fields(vec![
+                        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                        added.into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let required_default_7 = schema_with(
+            NestedField::required(2, "added", Type::Primitive(PrimitiveType::Long))
+                .with_initial_default(Literal::long(7)),
+        );
+        let optional_no_default = schema_with(NestedField::optional(
+            2,
+            "added",
+            Type::Primitive(PrimitiveType::Long),
+        ));
+        let identity_on_added = |schema: &SchemaRef, value: i64| {
+            let spec = PartitionSpec::builder(schema.clone())
+                .with_spec_id(1)
+                .add_partition_field("added", "added", Transform::Identity)
+                .unwrap()
+                .build()
+                .unwrap();
+            Some((
+                Arc::new(spec),
+                Struct::from_iter([Some(Literal::long(value))]),
+            ))
+        };
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef],
+        );
+
+        // Keyed on `added` alone, so one lookup decides the whole file.
+        let added_7 = format!("{loc}/eq-del-added-7.parquet");
+        eqd_write(
+            &added_7,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "added",
+                DataType::Int64,
+                2,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![7])) as ArrayRef],
+        );
+        let added_null = format!("{loc}/eq-del-added-null.parquet");
+        eqd_write(
+            &added_null,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "added",
+                DataType::Int64,
+                2,
+                true,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![None::<i64>])) as ArrayRef],
+        );
+        // Keyed on (`id`, `added`): `id` is read per row, `added` is the file's constant.
+        let id_and_added = format!("{loc}/eq-del-id-added.parquet");
+        eqd_write(
+            &id_and_added,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("id", DataType::Int64, 1, false),
+                eqd_field("added", DataType::Int64, 2, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 3])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![7, 8])) as ArrayRef,
+            ],
+        );
+
+        let cases = [
+            (
+                "initial_default matches",
+                required_default_7.clone(),
+                None,
+                &added_7,
+                vec![2],
+                vec![],
+            ),
+            (
+                "no default reads as null",
+                optional_no_default.clone(),
+                None,
+                &added_7,
+                vec![2],
+                vec![1, 2, 3],
+            ),
+            (
+                "null key matches null",
+                optional_no_default.clone(),
+                None,
+                &added_null,
+                vec![2],
+                vec![],
+            ),
+            (
+                "identity partition value matches",
+                optional_no_default.clone(),
+                identity_on_added(&optional_no_default, 7),
+                &added_7,
+                vec![2],
+                vec![],
+            ),
+            (
+                "identity partition value wins over initial_default",
+                required_default_7.clone(),
+                identity_on_added(&required_default_7, 8),
+                &added_7,
+                vec![2],
+                vec![1, 2, 3],
+            ),
+            (
+                "constant column combined with a stored column",
+                required_default_7.clone(),
+                None,
+                &id_and_added,
+                vec![1, 2],
+                vec![1, 3],
+            ),
+        ];
+
+        for (label, schema, partition, del_path, equality_ids, expected) in cases {
+            for row_selection_enabled in [false, true] {
+                let result = eqd_read_with(
+                    &data_path,
+                    schema.clone(),
+                    vec![1],
+                    vec![eqd_delete_file(del_path, equality_ids.clone())],
+                    None,
+                    row_selection_enabled,
+                    partition.clone(),
+                )
+                .await;
+
+                assert_eq!(
+                    eqd_collect_i64(&result, 0),
+                    expected,
+                    "{label}, row_selection_enabled={row_selection_enabled}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_eq_delete_files_with_different_physical_types_merge() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef],
+        );
+
+        let del_i64 = format!("{loc}/eq-del-i64.parquet");
+        eqd_write(
+            &del_i64,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![2])) as ArrayRef],
+        );
+
+        // Written as int32: an older file from before the column was widened to long.
+        let del_i32 = format!("{loc}/eq-del-i32.parquet");
+        eqd_write(
+            &del_i32,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int32,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int32Array::from(vec![3])) as ArrayRef],
+        );
+
+        let result = eqd_read(&data_path, table_schema, vec![1], vec![
+            eqd_delete_file(&del_i64, vec![1]),
+            eqd_delete_file(&del_i32, vec![1]),
+        ])
+        .await;
+
+        // Both keys apply, so the two files really did end up in one group.
+        assert_eq!(eqd_collect_i64(&result, 0), vec![1, 4]);
+    }
+
+    // A decimal equality-delete key whose precision differs from the table's. Precision
+    // widening is legal Iceberg schema evolution and goes through a different `Datum::to`
+    // arm than the integer promotion already covered.
+    #[tokio::test]
+    async fn test_eq_delete_decimal_precision_widening() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(
+                        2,
+                        "amount",
+                        Type::Primitive(PrimitiveType::Decimal {
+                            precision: 18,
+                            scale: 2,
+                        }),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        // Data file written at the narrower precision it had when it was created.
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("id", DataType::Int64, 1, false),
+                eqd_field("amount", DataType::Decimal128(9, 2), 2, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(
+                    Decimal128Array::from(vec![100i128, 250, 375])
+                        .with_precision_and_scale(9, 2)
+                        .unwrap(),
+                ) as ArrayRef,
+            ],
+        );
+
+        let del_path = format!("{loc}/eq-del.parquet");
+        eqd_write(
+            &del_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "amount",
+                DataType::Decimal128(18, 2),
+                2,
+                false,
+            )])),
+            vec![Arc::new(
+                Decimal128Array::from(vec![250i128])
+                    .with_precision_and_scale(18, 2)
+                    .unwrap(),
+            ) as ArrayRef],
+        );
+
+        let result = eqd_read(&data_path, table_schema, vec![1, 2], vec![eqd_delete_file(
+            &del_path,
+            vec![2],
+        )])
+        .await;
+
+        assert_eq!(eqd_collect_i64(&result, 0), vec![1, 3]);
+    }
+
+    // Double delete columns are out of spec. Nothing rejects them today, so this
+    // pins what actually happens: `PrimitiveLiteral` compares doubles like Java's
+    // `Double.compare`, so every NaN is equal and -0.0 differs from 0.0.
+    // A NaN key therefore matches NaN data, and a -0.0 key removes only -0.0.
+    #[tokio::test]
+    async fn test_eq_delete_double_column_matches_nan_and_keeps_signed_zero_distinct() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(2, "d", Type::Primitive(PrimitiveType::Double)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("id", DataType::Int64, 1, false),
+                eqd_field("d", DataType::Float64, 2, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![1.5, f64::NAN, 0.0, -0.0, 2.5])) as ArrayRef,
+            ],
+        );
+
+        // A NaN key matches the NaN row (IEEE-754 says NaN != NaN; `Double.compare`
+        // says otherwise), and a -0.0 key leaves the 0.0 row in place.
+        let del_path = format!("{loc}/eq-del.parquet");
+        eqd_write(
+            &del_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "d",
+                DataType::Float64,
+                2,
+                false,
+            )])),
+            vec![Arc::new(Float64Array::from(vec![f64::NAN, -0.0])) as ArrayRef],
+        );
+
+        let result = eqd_read(&data_path, table_schema, vec![1, 2], vec![eqd_delete_file(
+            &del_path,
+            vec![2],
+        )])
+        .await;
+
+        assert_eq!(eqd_collect_i64(&result, 0), vec![1, 3, 5]);
+    }
+
+    #[tokio::test]
+    async fn test_empty_eq_delete_file_deletes_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef],
+        );
+
+        let del_path = format!("{loc}/eq-del-empty.parquet");
+        eqd_write(
+            &del_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(Vec::<i64>::new())) as ArrayRef],
+        );
+
+        let result = eqd_read(&data_path, table_schema, vec![1], vec![eqd_delete_file(
+            &del_path,
+            vec![1],
+        )])
+        .await;
+
+        assert_eq!(eqd_collect_i64(&result, 0), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_eq_delete_on_nested_key_column_is_rejected() {
+        let message = "message schema { OPTIONAL group s = 2 { OPTIONAL INT64 f = 3; } }";
+        let parquet_schema = SchemaDescriptor::new(Arc::new(parse_message_type(message).unwrap()));
+        let set = Arc::new(EqDeleteSet {
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(7))])]),
+            fields: vec![("s.f".to_string(), 3, Type::Primitive(PrimitiveType::Long))],
+        });
+
+        let result = ArrowReader::build_equality_delete_predicates(
+            &[set],
+            &parquet_schema,
+            &Arc::new(ArrowSchema::empty()),
+            false,
+            &Schema::builder().build().unwrap(),
+            None,
+            None,
+        );
+
+        let err = result.err().expect("a nested key column is rejected");
+        assert_eq!(err.kind(), crate::ErrorKind::DataInvalid);
+        assert!(err.to_string().contains("`s.f`"), "{err}");
+    }
+
     // Bloom filter pushdown: on-vs-off equivalence
     // Pushdown must never change results. An encoding bug in the probe shows up as
     // rows the bloom filter drops and the row filter keeps, so every case below
@@ -1574,20 +3238,15 @@ mod tests {
     }
 
     async fn read_once(
+        reader: ArrowReader,
         file_path: &str,
         schema: Arc<Schema>,
         project_field_ids: Vec<i32>,
         predicate: Predicate,
-        bloom_enabled: bool,
+        partition: Option<(Arc<PartitionSpec>, Struct)>,
+        deletes: Vec<FileScanTaskDeleteFile>,
     ) -> (Vec<RecordBatch>, u64) {
-        let file_io = FileIO::new_with_fs();
-        let reader = ArrowReaderBuilder::new(file_io, Runtime::current())
-            .with_bloom_filter_enabled(bloom_enabled)
-            // Keep the fixed footer prefetch small so the byte measurement reflects
-            // row group I/O rather than a constant metadata read.
-            .with_metadata_size_hint(8 * 1024)
-            .build();
-
+        let (partition_spec, partition) = partition.unzip();
         let task = FileScanTask::builder()
             .with_file_size_in_bytes(std::fs::metadata(file_path).unwrap().len())
             .with_start(0)
@@ -1597,6 +3256,9 @@ mod tests {
             .with_schema(schema.clone())
             .with_project_field_ids(project_field_ids)
             .with_predicate(Some(predicate.bind(schema, true).unwrap()))
+            .with_deletes(deletes)
+            .with_partition(partition)
+            .with_partition_spec(partition_spec)
             .with_case_sensitive(false)
             .build()
             .unwrap();
@@ -1625,15 +3287,33 @@ mod tests {
         project_field_ids: Vec<i32>,
         predicate: Predicate,
     ) -> (Option<RecordBatch>, u64, u64) {
-        let (off, bytes_off) = read_once(
-            file_path,
-            schema.clone(),
-            project_field_ids.clone(),
-            predicate.clone(),
-            false,
-        )
-        .await;
-        let (on, bytes_on) = read_once(file_path, schema, project_field_ids, predicate, true).await;
+        let read = |bloom_enabled| {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_bloom_filter_enabled(bloom_enabled)
+                        .build(),
+                )
+                // Keep the fixed footer prefetch small so the byte measurement reflects
+                // row group I/O rather than a constant metadata read.
+                .with_parquet_options(
+                    ParquetReadOptions::builder()
+                        .with_metadata_size_hint(8 * 1024)
+                        .build(),
+                )
+                .build();
+            read_once(
+                reader,
+                file_path,
+                schema.clone(),
+                project_field_ids.clone(),
+                predicate.clone(),
+                None,
+                vec![],
+            )
+        };
+        let (off, bytes_off) = read(false).await;
+        let (on, bytes_on) = read(true).await;
 
         let off = collapse(&off);
         let on = collapse(&on);
@@ -1998,5 +3678,169 @@ mod tests {
         )
         .await;
         assert_eq!(rows(&on), 1);
+    }
+
+    /// Writes a file that stores only field 1 (`a`), with values 1, 2, 3.
+    fn write_file_without_b() -> (String, TempDir) {
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = format!("{}/1.parquet", tmp_dir.path().to_str().unwrap());
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
+            "a",
+            DataType::Int64,
+            1,
+        )]));
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(Int64Array::from(
+            vec![1, 2, 3],
+        ))])
+        .unwrap();
+        write_row_groups(&file_path, arrow_schema, vec![batch], false);
+        (file_path, tmp_dir)
+    }
+
+    fn schema_with_b(b: NestedField) -> SchemaRef {
+        Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "a", Type::Primitive(PrimitiveType::Long)).into(),
+                    b.into(),
+                ])
+                .build()
+                .unwrap(),
+        )
+    }
+
+    /// Reads the file from [`write_file_without_b`], in which `b` reads as 7 on every row through
+    /// `schema` or `partition`, and asserts the rows each predicate keeps. Each predicate, and each
+    /// equality delete on `b`, must keep or drop all three rows as if `b` were stored as 7.
+    async fn assert_absent_b_reads_as_7(
+        schema: SchemaRef,
+        partition: Option<(Arc<PartitionSpec>, Struct)>,
+        cases: Vec<(Predicate, usize)>,
+    ) {
+        let (file_path, tmp_dir) = write_file_without_b();
+        let read = async |row_selection_enabled, predicate, deletes| {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_row_selection_enabled(row_selection_enabled)
+                        .build(),
+                )
+                .build();
+            let (batches, _) = read_once(
+                reader,
+                &file_path,
+                schema.clone(),
+                vec![1, 2],
+                predicate,
+                partition.clone(),
+                deletes,
+            )
+            .await;
+            batches
+        };
+
+        let batches = read(false, Predicate::AlwaysTrue, vec![]).await;
+        assert_eq!(
+            batches[0].column(1).as_primitive::<Int64Type>().values(),
+            &[7, 7, 7]
+        );
+
+        // The keep predicate for a deleted value `v` is `b IS NULL OR b != v`, and `b IS NOT NULL`
+        // for a deleted null.
+        let delete_field = Field::new("b", DataType::Int64, true).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            "2".to_string(),
+        )]));
+        let delete_schema = Arc::new(ArrowSchema::new(vec![delete_field]));
+        let deletes: Vec<_> = [(Some(7), 0), (Some(5), 3), (None, 3)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (deleted_b, rows))| {
+                let delete_path =
+                    format!("{}/eq-del-{i}.parquet", tmp_dir.path().to_str().unwrap());
+                let batch = RecordBatch::try_new(delete_schema.clone(), vec![Arc::new(
+                    Int64Array::from(vec![deleted_b]),
+                )])
+                .unwrap();
+                write_row_groups(&delete_path, delete_schema.clone(), vec![batch], false);
+                let delete = FileScanTaskDeleteFile::builder()
+                    .with_file_size_in_bytes(std::fs::metadata(&delete_path).unwrap().len())
+                    .with_file_path(delete_path)
+                    .with_file_type(DataContentType::EqualityDeletes)
+                    .with_file_format(DataFileFormat::Parquet)
+                    .with_partition_spec_id(0)
+                    .with_equality_ids(Some(vec![2]))
+                    .build()
+                    .unwrap();
+                (deleted_b, delete, rows)
+            })
+            .collect();
+
+        for row_selection_enabled in [false, true] {
+            for (predicate, expected) in &cases {
+                let batches = read(row_selection_enabled, predicate.clone(), vec![]).await;
+                let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+                assert_eq!(
+                    rows, *expected,
+                    "{predicate}, row_selection_enabled = {row_selection_enabled}"
+                );
+            }
+            for (deleted_b, delete, expected) in &deletes {
+                let batches = read(row_selection_enabled, Predicate::AlwaysTrue, vec![
+                    delete.clone(),
+                ])
+                .await;
+                let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+                assert_eq!(
+                    rows, *expected,
+                    "equality delete on b = {deleted_b:?}, row_selection_enabled = {row_selection_enabled}"
+                );
+            }
+        }
+    }
+
+    /// A file written before column `b` was added with `initial-default` 7.
+    #[tokio::test]
+    async fn test_predicate_on_absent_column_uses_initial_default() {
+        let schema = schema_with_b(
+            NestedField::optional(2, "b", Type::Primitive(PrimitiveType::Long))
+                .with_initial_default(Literal::long(7)),
+        );
+        let b = || Reference::new("b");
+        assert_absent_b_reads_as_7(schema, None, vec![
+            (b().equal_to(Datum::long(7)), 3),
+            (b().is_not_null(), 3),
+            (b().is_in([Datum::long(7), Datum::long(8)]), 3),
+            (b().greater_than(Datum::long(5)), 3),
+            (b().equal_to(Datum::long(8)), 0),
+            (b().is_null(), 0),
+        ])
+        .await;
+    }
+
+    /// A file that doesn't store its identity partition column `b`, as after a Hive migration or
+    /// `add_files`, with partition value 7.
+    #[tokio::test]
+    async fn test_predicate_on_absent_identity_partition_column_uses_partition_value() {
+        let schema = schema_with_b(NestedField::optional(
+            2,
+            "b",
+            Type::Primitive(PrimitiveType::Long),
+        ));
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .add_partition_field("b", "b", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let partition = Struct::from_iter([Some(Literal::long(7))]);
+        let b = || Reference::new("b");
+        assert_absent_b_reads_as_7(schema, Some((Arc::new(partition_spec), partition)), vec![
+            (b().equal_to(Datum::long(7)), 3),
+            (b().is_not_null(), 3),
+            (b().equal_to(Datum::long(8)), 0),
+            (b().is_null(), 0),
+        ])
+        .await;
     }
 }

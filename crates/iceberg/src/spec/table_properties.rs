@@ -23,6 +23,7 @@ use crate::compression::CompressionCodec;
 use crate::encryption::AesKeySize;
 use crate::error::{Result, invalid_data};
 use crate::spec::NameMapping;
+use crate::spec::metrics_mode::{MetricsModeConfig, parse_metrics_mode_config};
 use crate::util::location::strip_trailing_slash;
 
 fn parse_location_property(path: &str) -> Result<String> {
@@ -331,6 +332,22 @@ pub struct TableProperties {
         getter
     )]
     write_object_storage_partitioned_paths: bool,
+    /// Whether to delete the oldest tracked metadata files after each commit.
+    #[property(
+        key = Self::PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED,
+        default = Self::PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED_DEFAULT,
+        getter
+    )]
+    metadata_delete_after_commit_enabled: bool,
+    /// The default and per-column metrics modes.
+    #[property(
+        key = Self::PROPERTY_METRICS_DEFAULT,
+        additional_keys = [Self::PROPERTY_METRICS_COLUMN_PREFIX],
+        default = MetricsModeConfig::default(),
+        parse_properties_with = parse_metrics_mode_config,
+        getter
+    )]
+    metrics_modes: MetricsModeConfig,
     /// The table's default name mapping, used to assign field ids when reading data files
     /// that carry no field id metadata. `None` if `schema.name-mapping.default` is not set.
     #[property(
@@ -343,6 +360,12 @@ pub struct TableProperties {
 }
 
 impl TableProperties<'_> {
+    /// Property key for the default metrics mode of the columns of a data file.
+    pub(crate) const PROPERTY_METRICS_DEFAULT: &'static str = "write.metadata.metrics.default";
+    /// Prefix of the property keys that set the metrics mode of one column.
+    pub(crate) const PROPERTY_METRICS_COLUMN_PREFIX: &'static str =
+        "write.metadata.metrics.column.";
+
     /// Reserved table property for table format version.
     ///
     /// Iceberg will default a new table's format version to the latest stable and recommended
@@ -375,6 +398,13 @@ impl TableProperties<'_> {
         "write.metadata.previous-versions-max";
     /// Default value for max number of previous versions to keep.
     pub const PROPERTY_METADATA_PREVIOUS_VERSIONS_MAX_DEFAULT: usize = 100;
+
+    /// Property key for deleting the previous metadata files that fall out of the metadata log
+    /// (bounded by [`TableProperties::PROPERTY_METADATA_PREVIOUS_VERSIONS_MAX`]) after a commit.
+    pub const PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED: &'static str =
+        "write.metadata.delete-after-commit.enabled";
+    /// Default value for [`TableProperties::PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED`].
+    pub const PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED_DEFAULT: bool = false;
 
     /// Property key for max number of partitions to keep summary stats for.
     pub const PROPERTY_WRITE_PARTITION_SUMMARY_LIMIT: &'static str =

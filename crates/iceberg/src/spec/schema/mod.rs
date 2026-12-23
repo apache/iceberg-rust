@@ -25,9 +25,7 @@ mod utils;
 mod visitor;
 pub use self::visitor::*;
 pub(super) mod _serde;
-// TODO: Use for table replacement in https://github.com/apache/iceberg-rust/issues/3056.
-#[allow(dead_code)]
-pub(crate) mod assign_fresh_ids;
+mod assign_fresh_ids;
 mod id_reassigner;
 mod index;
 mod prune_columns;
@@ -36,6 +34,7 @@ use itertools::{Itertools, zip_eq};
 use serde::{Deserialize, Serialize};
 
 use self::_serde::SchemaEnum;
+pub(crate) use self::assign_fresh_ids::assign_fresh_ids;
 use self::id_reassigner::ReassignFieldIds;
 use self::index::{IndexByName, index_by_id, index_parents};
 pub use self::prune_columns::prune_columns;
@@ -94,7 +93,7 @@ impl Eq for Schema {}
 /// Schema builder.
 #[derive(Debug)]
 pub struct SchemaBuilder {
-    schema_id: i32,
+    schema_id: SchemaId,
     fields: Vec<NestedFieldRef>,
     alias_to_id: BiHashMap<String, i32>,
     identifier_field_ids: HashSet<i32>,
@@ -118,7 +117,7 @@ impl SchemaBuilder {
     }
 
     /// Set schema id.
-    pub fn with_schema_id(mut self, schema_id: i32) -> Self {
+    pub fn with_schema_id(mut self, schema_id: SchemaId) -> Self {
         self.schema_id = schema_id;
         self
     }

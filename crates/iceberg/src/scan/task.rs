@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::stream::BoxStream;
@@ -24,8 +25,8 @@ use typed_builder::TypedBuilder;
 use crate::error::invalid_data;
 use crate::expr::BoundPredicate;
 use crate::spec::{
-    DataContentType, DataFileFormat, ManifestEntryRef, NameMapping, PartitionSpec, Schema,
-    SchemaRef, SortOrderRef, Struct, StructType,
+    DataContentType, DataFile, DataFileFormat, Datum, ManifestEntryRef, NameMapping, PartitionSpec,
+    PartitionSpecRef, PrimitiveType, Schema, SchemaRef, SortOrderRef, Struct, StructType,
 };
 use crate::{Error, Result};
 
@@ -136,6 +137,17 @@ pub struct FileScanTask {
     /// to tell those cases apart.
     #[builder(default)]
     sort_order: Option<SortOrderRef>,
+
+    #[builder(default, setter(transform = |stats: Option<FileScanTaskColumnStats>| stats.map(Box::new)))]
+    column_stats: Option<Box<FileScanTaskColumnStats>>,
+    /// Split offsets recorded on the data file (spec field 132): the byte offsets at which
+    /// the file can be split for parallel reading, in Parquet the start of each row group.
+    /// An engine that splits large files into several tasks uses these so a split boundary
+    /// never falls inside a row group. `Some` is always well defined (non-empty, strictly
+    /// ascending, below `file_size_in_bytes`), enforced by [`Self::validate`]; `None` when
+    /// the writer did not record them or recorded a list that is not.
+    #[builder(default)]
+    split_offsets: Option<Vec<u64>>,
 
     /// Whether this scan task should treat column names as case-sensitive when binding predicates.
     case_sensitive: bool,
@@ -253,9 +265,28 @@ impl FileScanTask {
         self.sort_order_id
     }
 
+    /// The data file's split offsets, see [`DataFile::split_offsets()`](crate::spec::DataFile::split_offsets).
+    ///
+    /// `Some` is always well defined: non-empty, strictly ascending, and with its last
+    /// offset below [`Self::file_size_in_bytes`], the conditions Java's `BaseFile.splitOffsets`
+    /// and `BaseContentScanTask.split` check before a file is cut on them. Planning drops a
+    /// list a writer recorded that fails that check, and building or deserializing a task
+    /// with one is an error, so an engine cutting a file at these offsets never cuts past
+    /// its end or out of order.
+    pub fn split_offsets(&self) -> Option<&[u64]> {
+        self.split_offsets.as_deref()
+    }
+
     /// Returns the sort order this file's rows are sorted by, if resolved.
     pub fn sort_order(&self) -> Option<&SortOrderRef> {
         self.sort_order.as_ref()
+    }
+
+    /// Returns the data file's column statistics for the columns requested with
+    /// [`TableScanBuilder::with_column_stats`](crate::scan::TableScanBuilder::with_column_stats),
+    /// or `None` if none were requested.
+    pub fn column_stats(&self) -> Option<&FileScanTaskColumnStats> {
+        self.column_stats.as_deref()
     }
 
     /// Returns whether names are treated as case-sensitive.
@@ -269,6 +300,16 @@ impl FileScanTask {
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(offsets) = &self.split_offsets
+            && !split_offsets_are_well_defined(offsets, self.file_size_in_bytes)
+        {
+            return Err(invalid_data!(
+                "FileScanTask split offsets for {} must be non-empty, strictly ascending, and below the file size {}, got {:?}",
+                self.data_file_path,
+                self.file_size_in_bytes,
+                offsets
+            ));
+        }
         match (self.partition.as_ref(), self.partition_spec.as_deref()) {
             (None, None) => Ok(()),
             (None, Some(partition_spec)) if partition_spec.is_unpartitioned() => Ok(()),
@@ -303,10 +344,25 @@ impl From<FileScanTask> for Result<FileScanTask> {
     }
 }
 
+/// Whether `offsets` can split a file of `file_size_in_bytes` bytes: non-empty, strictly
+/// ascending, and below the file size. Java's `BaseFile.splitOffsets` returns no offsets when
+/// the last one is not below the file size, and `BaseContentScanTask.split` cuts on them only
+/// when they are strictly ascending, falling back to fixed-size splits otherwise; the spec
+/// requires the list to be sorted ascending.
+pub(crate) fn split_offsets_are_well_defined(offsets: &[u64], file_size_in_bytes: u64) -> bool {
+    offsets
+        .last()
+        .is_some_and(|&last| last < file_size_in_bytes)
+        && offsets.windows(2).all(|pair| pair[0] < pair[1])
+}
+
 #[derive(Debug)]
 pub(crate) struct DeleteFileContext {
     pub(crate) manifest_entry: ManifestEntryRef,
     pub(crate) partition_spec_id: i32,
+    /// The delete file's partition spec, or `None` if the table metadata does not have it.
+    /// Building the delete file index fails for an equality delete without one.
+    pub(crate) partition_spec: Option<PartitionSpecRef>,
 }
 
 impl TryFrom<&DeleteFileContext> for FileScanTaskDeleteFile {
@@ -366,8 +422,19 @@ pub struct FileScanTaskDeleteFile {
     /// The delete file path
     file_path: String,
 
-    /// The total size of the delete file in bytes, from the manifest entry.
-    file_size_in_bytes: u64,
+    /// The total size of the delete file in bytes. Tasks planned from manifest entries carry
+    /// the recorded size, unless the scan was built with
+    /// [`TableScanBuilder::with_ignore_delete_file_sizes`](crate::scan::TableScanBuilder::with_ignore_delete_file_sizes).
+    /// An externally constructed task may pass `None` when the size is
+    /// unavailable or the recorded size can't be trusted, such as position delete files
+    /// rewritten by `rewrite_table_path` before Iceberg Java 1.12.0
+    /// (<https://github.com/apache/iceberg/issues/12554>). The Parquet delete-file loader then
+    /// resolves it with one metadata request when the file is first loaded. Deletion vectors
+    /// do not use it.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[builder(setter(strip_option(fallback = with_file_size_in_bytes_opt)))]
+    file_size_in_bytes: Option<u64>,
 
     /// delete file type
     file_type: DataContentType,
@@ -434,7 +501,7 @@ mod _serde {
 
     use serde::{Deserialize, Serialize};
 
-    use super::{FileScanTask, FileScanTaskDeleteFile};
+    use super::{FileScanTask, FileScanTaskColumnStats, FileScanTaskDeleteFile};
     use crate::error::invalid_data;
     use crate::expr::BoundPredicate;
     use crate::spec::{
@@ -468,7 +535,11 @@ mod _serde {
         #[serde(default)]
         sort_order_id: Option<i32>,
         #[serde(default)]
+        split_offsets: Option<Vec<u64>>,
+        #[serde(default)]
         sort_order: Option<SortOrderRef>,
+        #[serde(default)]
+        column_stats: Option<FileScanTaskColumnStats>,
         case_sensitive: bool,
         #[serde(default)]
         key_metadata: Option<Box<[u8]>>,
@@ -503,7 +574,11 @@ mod _serde {
         #[serde(skip_serializing_if = "Option::is_none")]
         sort_order_id: Option<i32>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        split_offsets: Option<&'a [u64]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         sort_order: Option<&'a SortOrderRef>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        column_stats: Option<&'a FileScanTaskColumnStats>,
         case_sensitive: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         key_metadata: Option<&'a [u8]>,
@@ -552,7 +627,9 @@ mod _serde {
                 name_mapping: value.name_mapping.as_ref(),
                 unified_partition_type: value.unified_partition_type.as_ref(),
                 sort_order_id: value.sort_order_id,
+                split_offsets: value.split_offsets.as_deref(),
                 sort_order: value.sort_order.as_ref(),
+                column_stats: value.column_stats.as_deref(),
                 case_sensitive: value.case_sensitive,
                 key_metadata: value.key_metadata.as_deref(),
             })
@@ -602,7 +679,9 @@ mod _serde {
                 .with_name_mapping(value.name_mapping)
                 .with_unified_partition_type(value.unified_partition_type)
                 .with_sort_order_id(value.sort_order_id)
+                .with_split_offsets(value.split_offsets)
                 .with_sort_order(value.sort_order)
+                .with_column_stats(value.column_stats)
                 .with_case_sensitive(value.case_sensitive)
                 .with_key_metadata(value.key_metadata)
                 .build()
@@ -612,7 +691,8 @@ mod _serde {
     #[derive(Deserialize)]
     pub(super) struct FileScanTaskDeleteFileSerde {
         file_path: String,
-        file_size_in_bytes: u64,
+        #[serde(default)]
+        file_size_in_bytes: Option<u64>,
         file_type: DataContentType,
         file_format: DataFileFormat,
         partition_spec_id: i32,
@@ -635,7 +715,7 @@ mod _serde {
         fn try_from(value: FileScanTaskDeleteFileSerde) -> Result<Self> {
             Self::builder()
                 .with_file_path(value.file_path)
-                .with_file_size_in_bytes(value.file_size_in_bytes)
+                .with_file_size_in_bytes_opt(value.file_size_in_bytes)
                 .with_file_type(value.file_type)
                 .with_file_format(value.file_format)
                 .with_partition_spec_id(value.partition_spec_id)
@@ -648,6 +728,52 @@ mod _serde {
                 .build()
         }
     }
+
+    /// Serializes column bounds as their type and the spec's single-value binary encoding,
+    /// because the JSON encoding of [`RawLiteral`] does not round-trip every float value.
+    pub(super) mod bounds {
+        use std::collections::HashMap;
+
+        use serde::ser::SerializeMap;
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+        use serde_bytes::ByteBuf;
+
+        use crate::spec::{Datum, PrimitiveType};
+
+        #[derive(Serialize, Deserialize)]
+        struct BoundSerde {
+            r#type: PrimitiveType,
+            bytes: ByteBuf,
+        }
+
+        pub(in crate::scan::task) fn serialize<S: Serializer>(
+            bounds: &HashMap<i32, Datum>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(bounds.len()))?;
+            for (field_id, datum) in bounds {
+                let bound = BoundSerde {
+                    r#type: datum.data_type().clone(),
+                    bytes: datum.to_bytes().map_err(serde::ser::Error::custom)?,
+                };
+                map.serialize_entry(field_id, &bound)?;
+            }
+            map.end()
+        }
+
+        pub(in crate::scan::task) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<HashMap<i32, Datum>, D::Error> {
+            HashMap::<i32, BoundSerde>::deserialize(deserializer)?
+                .into_iter()
+                .map(|(field_id, bound)| {
+                    Datum::try_from_bytes(&bound.bytes, bound.r#type)
+                        .map(|datum| (field_id, datum))
+                        .map_err(serde::de::Error::custom)
+                })
+                .collect()
+        }
+    }
 }
 
 impl FileScanTaskDeleteFile {
@@ -656,8 +782,9 @@ impl FileScanTaskDeleteFile {
         &self.file_path
     }
 
-    /// Returns the total size of the delete file in bytes.
-    pub fn file_size_in_bytes(&self) -> u64 {
+    /// Returns the total size of the delete file in bytes, or `None` if the task does not
+    /// carry it.
+    pub fn file_size_in_bytes(&self) -> Option<u64> {
         self.file_size_in_bytes
     }
 
@@ -704,6 +831,10 @@ impl FileScanTaskDeleteFile {
     /// Returns the key metadata for the encrypted delete file.
     pub fn key_metadata(&self) -> Option<&[u8]> {
         self.key_metadata.as_deref()
+    }
+
+    pub(crate) fn clear_file_size_in_bytes(&mut self) {
+        self.file_size_in_bytes = None;
     }
 
     fn is_deletion_vector(&self) -> bool {
@@ -760,6 +891,147 @@ impl From<FileScanTaskDeleteFile> for Result<FileScanTaskDeleteFile> {
     }
 }
 
+/// Column statistics of a [`FileScanTask`]'s data file, keyed by field id and limited to the
+/// columns requested for the scan.
+///
+/// A requested column missing from a map has unknown statistics of that kind. Bounds are
+/// inclusive, and all statistics cover the whole file, not the scan's filter, delete files or
+/// task splits.
+///
+/// A manifest written before a type promotion stores the narrower type, so bounds are promoted to
+/// the column's type in the scan schema: `int` to `long`, `float` to `double`, and a decimal to a
+/// wider precision with the same scale. A bound of any other type is omitted.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, TypedBuilder)]
+#[builder(field_defaults(default, setter(prefix = "with_")))]
+pub struct FileScanTaskColumnStats {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    column_sizes: HashMap<i32, u64>,
+
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    value_counts: HashMap<i32, u64>,
+
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    null_value_counts: HashMap<i32, u64>,
+
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    nan_value_counts: HashMap<i32, u64>,
+
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        with = "crate::scan::task::_serde::bounds"
+    )]
+    lower_bounds: HashMap<i32, Datum>,
+
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        with = "crate::scan::task::_serde::bounds"
+    )]
+    upper_bounds: HashMap<i32, Datum>,
+}
+
+/// The field id and type of each column whose statistics a scan keeps.
+pub(crate) type ColumnStatsColumns = Arc<[(i32, PrimitiveType)]>;
+
+/// Returns `bound` typed as `column_type`, or `None` if it cannot be promoted to it.
+fn bound_as_column_type(bound: &Datum, column_type: &PrimitiveType) -> Option<Datum> {
+    if bound.data_type() == column_type {
+        return Some(bound.clone());
+    }
+    // A date bound that overflows the promoted timestamp type is dropped, which
+    // only loses pruning for that column.
+    if let Ok(Some(promoted)) = bound.promote_to(column_type) {
+        return Some(promoted);
+    }
+    match (bound.data_type(), column_type) {
+        (
+            PrimitiveType::Decimal {
+                precision: from_precision,
+                scale: from_scale,
+            },
+            PrimitiveType::Decimal { precision, scale },
+        ) if from_scale == scale && from_precision <= precision => {
+            Some(Datum::new(column_type.clone(), bound.literal().clone()))
+        }
+        _ => None,
+    }
+}
+
+impl FileScanTaskColumnStats {
+    pub(crate) fn from_data_file(data_file: &DataFile, columns: &[(i32, PrimitiveType)]) -> Self {
+        fn retain<V: Clone>(
+            map: &HashMap<i32, V>,
+            columns: &[(i32, PrimitiveType)],
+        ) -> HashMap<i32, V> {
+            if map.is_empty() {
+                return HashMap::new();
+            }
+            let mut retained = HashMap::with_capacity(columns.len().min(map.len()));
+            retained.extend(
+                columns
+                    .iter()
+                    .filter_map(|(id, _)| map.get(id).map(|value| (*id, value.clone()))),
+            );
+            retained
+        }
+
+        fn retain_bounds(
+            bounds: &HashMap<i32, Datum>,
+            columns: &[(i32, PrimitiveType)],
+        ) -> HashMap<i32, Datum> {
+            if bounds.is_empty() {
+                return HashMap::new();
+            }
+            let mut retained = HashMap::with_capacity(columns.len().min(bounds.len()));
+            retained.extend(columns.iter().filter_map(|(id, column_type)| {
+                let bound = bound_as_column_type(bounds.get(id)?, column_type)?;
+                Some((*id, bound))
+            }));
+            retained
+        }
+
+        Self {
+            column_sizes: retain(data_file.column_sizes(), columns),
+            value_counts: retain(data_file.value_counts(), columns),
+            null_value_counts: retain(data_file.null_value_counts(), columns),
+            nan_value_counts: retain(data_file.nan_value_counts(), columns),
+            lower_bounds: retain_bounds(data_file.lower_bounds(), columns),
+            upper_bounds: retain_bounds(data_file.upper_bounds(), columns),
+        }
+    }
+
+    /// Returns the size in bytes of each column's data in the file, per field id.
+    pub fn column_sizes(&self) -> &HashMap<i32, u64> {
+        &self.column_sizes
+    }
+
+    /// Returns the number of values per field id, including nulls and NaNs.
+    pub fn value_counts(&self) -> &HashMap<i32, u64> {
+        &self.value_counts
+    }
+
+    /// Returns the number of null values per field id.
+    pub fn null_value_counts(&self) -> &HashMap<i32, u64> {
+        &self.null_value_counts
+    }
+
+    /// Returns the number of NaN values per field id.
+    pub fn nan_value_counts(&self) -> &HashMap<i32, u64> {
+        &self.nan_value_counts
+    }
+
+    /// Returns the inclusive lower bound per field id.
+    pub fn lower_bounds(&self) -> &HashMap<i32, Datum> {
+        &self.lower_bounds
+    }
+
+    /// Returns the inclusive upper bound per field id.
+    pub fn upper_bounds(&self) -> &HashMap<i32, Datum> {
+        &self.upper_bounds
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -767,8 +1039,8 @@ mod tests {
     use super::*;
     use crate::ErrorKind;
     use crate::spec::{
-        DataFileBuilder, Literal, ManifestEntry, ManifestStatus, NestedField, PrimitiveType,
-        Transform, Type,
+        DataFileBuilder, Literal, ManifestEntry, ManifestStatus, NestedField, PrimitiveLiteral,
+        PrimitiveType, Transform, Type,
     };
 
     fn build_file_scan_task(
@@ -892,6 +1164,35 @@ mod tests {
         .unwrap();
     }
 
+    fn build_file_scan_task_with_split_offsets(
+        split_offsets: Option<Vec<u64>>,
+    ) -> Result<FileScanTask> {
+        FileScanTask::builder()
+            .with_file_size_in_bytes(100)
+            .with_start(0)
+            .with_length(100)
+            .with_data_file_path("data_file_path".to_string())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(Arc::new(Schema::builder().build().unwrap()))
+            .with_project_field_ids(vec![])
+            .with_split_offsets(split_offsets)
+            .with_case_sensitive(false)
+            .build()
+    }
+
+    #[test]
+    fn test_file_scan_task_builder_rejects_split_offsets_that_are_not_well_defined() {
+        let err = build_file_scan_task_with_split_offsets(Some(vec![4, 100])).unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::DataInvalid,
+                "FileScanTask split offsets for data_file_path must be non-empty, strictly ascending, and below the file size 100, got [4, 100]"
+            )
+        );
+    }
+
     #[test]
     fn test_file_scan_task_builder_rejects_partition_arity_mismatch() {
         let (schema, partition_spec) = schema_and_spec(PrimitiveType::Long, Transform::Identity);
@@ -969,7 +1270,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(task.file_path(), "dv.puffin");
-        assert_eq!(task.file_size_in_bytes(), 100);
+        assert_eq!(task.file_size_in_bytes(), Some(100));
         assert_eq!(task.file_type(), DataContentType::PositionDeletes);
         assert_eq!(task.file_format(), DataFileFormat::Puffin);
         assert_eq!(task.partition_spec_id(), 7);
@@ -1098,6 +1399,7 @@ mod tests {
                     .build(),
             ),
             partition_spec_id: 0,
+            partition_spec: None,
         }
     }
 
@@ -1158,6 +1460,48 @@ mod tests {
             ),
             "delete file position-deletes.parquet has negative content_size_in_bytes -1",
         );
+    }
+
+    #[test]
+    fn test_bound_as_column_type() {
+        let decimal = |precision, scale| PrimitiveType::Decimal { precision, scale };
+        let decimal_datum =
+            |precision, scale| Datum::new(decimal(precision, scale), PrimitiveLiteral::Int128(150));
+        let cases = [
+            (Datum::int(-5), PrimitiveType::Long, Some(Datum::long(-5))),
+            (
+                Datum::float(f32::NEG_INFINITY),
+                PrimitiveType::Double,
+                Some(Datum::double(f64::NEG_INFINITY)),
+            ),
+            (
+                Datum::float(1.5_f32),
+                PrimitiveType::Double,
+                Some(Datum::double(1.5)),
+            ),
+            (
+                Datum::string("a"),
+                PrimitiveType::String,
+                Some(Datum::string("a")),
+            ),
+            (
+                decimal_datum(9, 2),
+                decimal(18, 2),
+                Some(decimal_datum(18, 2)),
+            ),
+            (decimal_datum(9, 2), decimal(18, 3), None),
+            (decimal_datum(38, 2), decimal(18, 2), None),
+            (Datum::long(6), PrimitiveType::Int, None),
+            (Datum::string("a"), PrimitiveType::Long, None),
+        ];
+
+        for (bound, column_type, expected) in cases {
+            assert_eq!(
+                bound_as_column_type(&bound, &column_type),
+                expected,
+                "{bound:?} as {column_type:?}"
+            );
+        }
     }
 
     #[test]

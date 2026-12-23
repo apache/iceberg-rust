@@ -610,8 +610,8 @@ impl fmt::Display for StructType {
     }
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize, Eq, Clone)]
-#[serde(try_from = "SerdeNestedField", into = "SerdeNestedField")]
+#[derive(Debug, PartialEq, Deserialize, Eq, Clone)]
+#[serde(try_from = "SerdeNestedField")]
 /// A struct is a tuple of typed values. Each field in the tuple is named and has an integer id that is unique in the table schema.
 /// Each field can be either optional or required, meaning that values can (or cannot) be null. Fields may be any type.
 /// Fields may have an optional comment or doc string. Fields can have default values.
@@ -675,19 +675,50 @@ impl TryFrom<SerdeNestedField> for NestedField {
     }
 }
 
-impl From<NestedField> for SerdeNestedField {
-    fn from(value: NestedField) -> Self {
-        let initial_default = value.initial_default.map(|x| x.try_into_json(&value.field_type).expect("We should have checked this in NestedField::with_initial_default, it can't be converted to json value"));
-        let write_default = value.write_default.map(|x| x.try_into_json(&value.field_type).expect("We should have checked this in NestedField::with_write_default, it can't be converted to json value"));
-        SerdeNestedField {
-            id: value.id,
-            name: value.name,
-            required: value.required,
-            field_type: value.field_type,
-            doc: value.doc,
+impl TryFrom<NestedField> for SerdeNestedField {
+    type Error = crate::Error;
+
+    fn try_from(value: NestedField) -> Result<Self> {
+        let NestedField {
+            id,
+            name,
+            required,
+            field_type,
+            doc,
             initial_default,
             write_default,
-        }
+        } = value;
+        let to_json = |default: Option<Literal>, kind: &'static str| {
+            default
+                .map(|default| {
+                    default.try_into_json(&field_type).map_err(|err| {
+                        err.with_context("field_id", id.to_string())
+                            .with_context("field_name", &name)
+                            .with_context("default", kind)
+                    })
+                })
+                .transpose()
+        };
+        let initial_default = to_json(initial_default, "initial-default")?;
+        let write_default = to_json(write_default, "write-default")?;
+        Ok(SerdeNestedField {
+            id,
+            name,
+            required,
+            field_type,
+            doc,
+            initial_default,
+            write_default,
+        })
+    }
+}
+
+impl Serialize for NestedField {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where S: Serializer {
+        SerdeNestedField::try_from(self.clone())
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
     }
 }
 
@@ -696,12 +727,12 @@ pub type NestedFieldRef = Arc<NestedField>;
 
 impl NestedField {
     /// Construct a new field.
-    pub fn new(id: i32, name: impl ToString, field_type: Type, required: bool) -> Self {
+    pub fn new(id: i32, name: impl ToString, field_type: impl Into<Type>, required: bool) -> Self {
         Self {
             id,
             name: name.to_string(),
             required,
-            field_type: Box::new(field_type),
+            field_type: Box::new(field_type.into()),
             doc: None,
             initial_default: None,
             write_default: None,
@@ -709,27 +740,27 @@ impl NestedField {
     }
 
     /// Construct a required field.
-    pub fn required(id: i32, name: impl ToString, field_type: Type) -> Self {
+    pub fn required(id: i32, name: impl ToString, field_type: impl Into<Type>) -> Self {
         Self::new(id, name, field_type, true)
     }
 
     /// Construct an optional field.
-    pub fn optional(id: i32, name: impl ToString, field_type: Type) -> Self {
+    pub fn optional(id: i32, name: impl ToString, field_type: impl Into<Type>) -> Self {
         Self::new(id, name, field_type, false)
     }
 
     /// Construct list type's element field.
-    pub fn list_element(id: i32, field_type: Type, required: bool) -> Self {
+    pub fn list_element(id: i32, field_type: impl Into<Type>, required: bool) -> Self {
         Self::new(id, LIST_FIELD_NAME, field_type, required)
     }
 
     /// Construct map type's key field.
-    pub fn map_key_element(id: i32, field_type: Type) -> Self {
+    pub fn map_key_element(id: i32, field_type: impl Into<Type>) -> Self {
         Self::required(id, MAP_KEY_FIELD_NAME, field_type)
     }
 
     /// Construct map type's value field.
-    pub fn map_value_element(id: i32, field_type: Type, required: bool) -> Self {
+    pub fn map_value_element(id: i32, field_type: impl Into<Type>, required: bool) -> Self {
         Self::new(id, MAP_VALUE_FIELD_NAME, field_type, required)
     }
 
@@ -921,7 +952,12 @@ impl MapType {
     }
 
     /// Construct an optional map type with the given key and value fields.
-    pub fn optional(key_id: i32, key_type: Type, value_id: i32, value_type: Type) -> Self {
+    pub fn optional(
+        key_id: i32,
+        key_type: impl Into<Type>,
+        value_id: i32,
+        value_type: impl Into<Type>,
+    ) -> Self {
         Self {
             key_field: NestedField::map_key_element(key_id, key_type).into(),
             value_field: NestedField::map_value_element(value_id, value_type, false).into(),
@@ -929,7 +965,12 @@ impl MapType {
     }
 
     /// Construct a required map type with the given key and value fields.
-    pub fn required(key_id: i32, key_type: Type, value_id: i32, value_type: Type) -> Self {
+    pub fn required(
+        key_id: i32,
+        key_type: impl Into<Type>,
+        value_id: i32,
+        value_type: impl Into<Type>,
+    ) -> Self {
         Self {
             key_field: NestedField::map_key_element(key_id, key_type).into(),
             value_field: NestedField::map_value_element(value_id, value_type, true).into(),
@@ -981,6 +1022,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::ErrorKind;
     use crate::spec::geospatial::{DEFAULT_GEOSPATIAL_CRS, EdgeInterpolationAlgorithm};
     use crate::spec::values::PrimitiveLiteral;
 
@@ -1696,6 +1738,41 @@ mod tests {
             let error = serde_json::from_str::<NestedField>(&json).unwrap_err();
             assert!(error.to_string().contains("must have the same length"));
         }
+    }
+
+    #[rstest::rstest]
+    #[case::initial_default(
+        NestedField::optional(1, "i", PrimitiveType::Int).with_initial_default(Literal::string("a"))
+    )]
+    #[case::write_default(
+        NestedField::optional(1, "i", PrimitiveType::Int).with_write_default(Literal::string("a"))
+    )]
+    fn nested_field_with_default_of_wrong_type_has_no_json_form(#[case] field: NestedField) {
+        let error = SerdeNestedField::try_from(field).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            error.message(),
+            "The iceberg value doesn't fit to the iceberg type."
+        );
+    }
+
+    #[test]
+    fn nested_field_serialization_fails_for_default_without_json_form() {
+        let field = NestedField::optional(
+            1,
+            "s",
+            StructType::new(vec![
+                NestedField::optional(2, "i", PrimitiveType::Int)
+                    .with_initial_default(Literal::string("a"))
+                    .into(),
+            ]),
+        );
+
+        let error = serde_json::to_string(&field).unwrap_err();
+
+        // serde keeps the iceberg error only as text, so the category is all there is to check.
+        assert!(error.is_data());
     }
 
     #[test]

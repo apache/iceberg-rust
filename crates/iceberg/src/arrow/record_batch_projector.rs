@@ -17,8 +17,9 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, RecordBatch, StructArray, make_array};
+use arrow_array::{Array, ArrayRef, StructArray, make_array};
 use arrow_buffer::NullBuffer;
+use arrow_cast::cast;
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 
 use crate::arrow::schema::{schema_to_arrow_schema, try_get_field_id_from_metadata};
@@ -144,13 +145,18 @@ impl RecordBatchProjector {
     }
 
     /// Return the reference of projected schema
+    #[cfg(test)]
     pub(crate) fn projected_schema_ref(&self) -> &SchemaRef {
         &self.projected_schema
     }
 
     /// Do projection with record batch
-    pub(crate) fn project_batch(&self, batch: RecordBatch) -> Result<RecordBatch> {
-        RecordBatch::try_new(
+    #[cfg(test)]
+    pub(crate) fn project_batch(
+        &self,
+        batch: arrow_array::RecordBatch,
+    ) -> Result<arrow_array::RecordBatch> {
+        arrow_array::RecordBatch::try_new(
             self.projected_schema.clone(),
             self.project_column(batch.columns())?,
         )
@@ -160,8 +166,21 @@ impl RecordBatchProjector {
     /// Do projection with columns
     pub fn project_column(&self, batch: &[ArrayRef]) -> Result<Vec<ArrayRef>> {
         let mut columns = Vec::with_capacity(self.field_indices.len());
-        for index_vec in &self.field_indices {
-            columns.push(Self::get_column_by_field_index(batch, index_vec)?);
+        for (index_vec, field) in self
+            .field_indices
+            .iter()
+            .zip(self.projected_schema.fields())
+        {
+            let column = Self::get_column_by_field_index(batch, index_vec)?;
+            let column = match (column.data_type(), field.data_type()) {
+                (DataType::LargeBinary, DataType::Binary) => cast(&column, &DataType::Binary)
+                    .map_err(|err| {
+                        invalid_data!("Failed to cast column {} to Binary", field.name())
+                            .with_source(err)
+                    })?,
+                _ => column,
+            };
+            columns.push(column);
         }
         Ok(columns)
     }

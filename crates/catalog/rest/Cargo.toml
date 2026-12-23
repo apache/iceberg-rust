@@ -32,19 +32,29 @@ repository = { workspace = true }
 [features]
 default = []
 # SigV4 request signing. Off by default to keep the AWS crates out.
-sigv4 = ["dep:aws-credential-types", "dep:aws-sigv4", "dep:base64", "dep:sha2"]
+sigv4 = [
+  "dep:aws-config",
+  "dep:aws-credential-types",
+  "dep:aws-sigv4",
+  "dep:base64",
+  "dep:sha2",
+  "tokio/time",
+]
 
 [dependencies]
 async-trait = { workspace = true }
+aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
 aws-sigv4 = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 chrono = { workspace = true }
+flate2 = { workspace = true }
 http = { workspace = true }
 iceberg = { workspace = true }
+iceberg-property-macro = { workspace = true }
 itertools = { workspace = true }
 moka = { workspace = true, features = ["sync"] }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["form", "query"] }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_json = { workspace = true }
@@ -61,7 +71,8 @@ iceberg_test_utils = { path = "../../test_utils", features = ["tests"] }
 mockito = { workspace = true }
 # `stream` lets tests build a streaming body to exercise HttpRequestBody::Streaming.
 reqwest = { workspace = true, features = ["stream"] }
-tokio = { workspace = true }
+rstest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

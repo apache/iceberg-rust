@@ -1,0 +1,6 @@
+error: Properties key fields must declare default or required in #[property(...)]
+  --> tests/compile-fail/derive-properties/key_without_default_or_required.rs:22:5
+   |
+22 | /     #[property(key = "uri")]
+23 | |     uri: String,
+   | |_______________^

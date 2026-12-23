@@ -26,7 +26,7 @@ use futures::lock::{Mutex, MutexGuard};
 use iceberg_property_macro::Properties;
 use itertools::Itertools;
 
-use super::namespace_state::NamespaceState;
+use super::namespace_state::{NamespaceState, table_already_exists_err};
 use crate::encryption::kms::{KeyManagementClient, KmsClientFactory};
 use crate::error::invalid_data;
 use crate::io::{FileIO, FileIOBuilder, MemoryStorageFactory, StorageFactory};
@@ -35,7 +35,7 @@ use crate::spec::{TableMetadata, TableMetadataBuilder};
 use crate::table::Table;
 use crate::{
     Catalog, CatalogBuilder, MetadataLocation, Namespace, NamespaceIdent, Result, TableCommit,
-    TableCreation, TableIdent,
+    TableCreation, TableIdent, UpdateTableResult, delete_removed_metadata_files,
 };
 
 /// Memory catalog warehouse location
@@ -383,9 +383,16 @@ impl Catalog for MemoryCatalog {
         metadata_location: String,
     ) -> Result<Table> {
         let mut root_namespace_state = self.root_namespace_state.lock().await;
-        root_namespace_state.insert_new_table(&table_ident.clone(), metadata_location.clone())?;
+        // check the identifier before reading, as the SQL catalog and Java's registerTable do, so an
+        // existing table or a missing namespace is reported even if the location can't be read
+        if root_namespace_state.table_exists(table_ident)? {
+            return table_already_exists_err(table_ident);
+        }
 
+        // read before registering, this way a failed read does not leave the table registered
         let metadata = TableMetadata::read_from(&self.file_io, &metadata_location).await?;
+
+        root_namespace_state.insert_new_table(&table_ident.clone(), metadata_location.clone())?;
 
         let mut builder = Table::builder()
             .file_io(self.file_io.clone())
@@ -399,13 +406,36 @@ impl Catalog for MemoryCatalog {
         builder.build()
     }
 
+    async fn unregister_table(&self, table_ident: &TableIdent) -> Result<Table> {
+        let (metadata_location, metadata) = {
+            let mut root_namespace_state = self.root_namespace_state.lock().await;
+            // read before removing, this way a failed read keeps the table registered
+            let location = root_namespace_state.get_existing_table_location(table_ident)?;
+            let metadata = TableMetadata::read_from(&self.file_io, location).await?;
+            let metadata_location = root_namespace_state.remove_existing_table(table_ident)?;
+            (metadata_location, metadata)
+        };
+        let mut builder = Table::builder()
+            .identifier(table_ident.clone())
+            .metadata(metadata)
+            .metadata_location(metadata_location)
+            .file_io(self.file_io.clone())
+            .runtime(self.runtime.clone())
+            .readonly(true);
+        if let Some(kms_client) = self.kms_client.clone() {
+            builder = builder.kms_client(kms_client);
+        }
+        builder.build()
+    }
+
     /// Update a table in the catalog.
-    async fn update_table(&self, commit: TableCommit) -> Result<Table> {
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         let mut root_namespace_state = self.root_namespace_state.lock().await;
 
         let current_table = self
             .load_table_from_locked_state(commit.identifier(), &root_namespace_state)
             .await?;
+        let base_metadata = current_table.metadata_ref();
 
         // Apply TableCommit to get staged table
         let staged_table = commit.apply(current_table)?;
@@ -420,8 +450,19 @@ impl Catalog for MemoryCatalog {
 
         // Flip the pointer to reference the new metadata file.
         let updated_table = root_namespace_state.commit_table_update(staged_table)?;
+        drop(root_namespace_state);
 
-        Ok(updated_table)
+        delete_removed_metadata_files(
+            updated_table.file_io(),
+            &base_metadata,
+            updated_table.metadata(),
+        )
+        .await;
+
+        Ok(UpdateTableResult::builder()
+            .metadata_location(metadata_location.to_string())
+            .metadata(updated_table.metadata_ref())
+            .build())
     }
 }
 
@@ -439,7 +480,9 @@ pub(crate) mod tests {
     use crate::ErrorKind;
     use crate::encryption::kms::MemoryKmsClientFactory;
     use crate::io::{FileIO, LocalFsStorageFactory};
-    use crate::spec::{NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder, Type};
+    use crate::spec::{
+        NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder, TableProperties, Type,
+    };
     use crate::test_utils::test_runtime;
     use crate::transaction::{ApplyTransactionAction, Transaction};
 
@@ -1945,6 +1988,124 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_register_table_with_unreadable_metadata_does_not_register() {
+        let catalog = new_memory_catalog().await;
+        let namespace_ident = NamespaceIdent::new("test_namespace".into());
+        create_namespace(&catalog, &namespace_ident).await;
+
+        let source_table_ident = TableIdent::new(namespace_ident.clone(), "source_table".into());
+        create_table(&catalog, &source_table_ident).await;
+        let metadata_location = catalog
+            .load_table(&source_table_ident)
+            .await
+            .unwrap()
+            .metadata_location()
+            .unwrap()
+            .to_string();
+
+        let register_table_ident = TableIdent::new(namespace_ident, "register_table".into());
+        catalog
+            .register_table(
+                &register_table_ident,
+                "memory://nonexistent/metadata.json".to_string(),
+            )
+            .await
+            .unwrap_err();
+        assert!(!catalog.table_exists(&register_table_ident).await.unwrap());
+
+        let registered_table = catalog
+            .register_table(&register_table_ident, metadata_location.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            registered_table.metadata_location().unwrap(),
+            metadata_location
+        );
+        assert!(catalog.table_exists(&register_table_ident).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_register_existing_table_with_unreadable_metadata_returns_already_exists() {
+        let catalog = new_memory_catalog().await;
+        let namespace_ident = NamespaceIdent::new("test_namespace".into());
+        create_namespace(&catalog, &namespace_ident).await;
+        let table_ident = TableIdent::new(namespace_ident, "test_table".into());
+        create_table(&catalog, &table_ident).await;
+
+        let err = catalog
+            .register_table(
+                &table_ident,
+                "memory://nonexistent/metadata.json".to_string(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TableAlreadyExists);
+    }
+
+    #[tokio::test]
+    async fn test_register_table_in_missing_namespace_with_unreadable_metadata_returns_not_found() {
+        let catalog = new_memory_catalog().await;
+        let table_ident =
+            TableIdent::new(NamespaceIdent::new("missing".into()), "test_table".into());
+
+        let err = catalog
+            .register_table(
+                &table_ident,
+                "memory://nonexistent/metadata.json".to_string(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NamespaceNotFound);
+    }
+
+    #[tokio::test]
+    async fn test_unregister_table() {
+        let catalog = new_memory_catalog().await;
+        let namespace = NamespaceIdent::new("unregister_namespace".into());
+        create_namespace(&catalog, &namespace).await;
+        let table_ident = TableIdent::new(namespace, "unregister_table".into());
+        create_table(&catalog, &table_ident).await;
+
+        let before = catalog.load_table(&table_ident).await.unwrap();
+        let unregistered = catalog.unregister_table(&table_ident).await.unwrap();
+        assert_eq!(unregistered.identifier(), &table_ident);
+        assert_eq!(unregistered.metadata_location(), before.metadata_location());
+        assert_eq!(unregistered.metadata(), before.metadata());
+        assert!(unregistered.readonly());
+        assert!(!catalog.table_exists(&table_ident).await.unwrap());
+
+        let err = catalog.unregister_table(&table_ident).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TableNotFound);
+
+        catalog
+            .register_table(
+                &table_ident,
+                unregistered.metadata_location().unwrap().to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(catalog.table_exists(&table_ident).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_unregister_table_keeps_table_when_metadata_read_fails() {
+        let catalog = new_memory_catalog().await;
+        let namespace = NamespaceIdent::new("unregister_namespace".into());
+        create_namespace(&catalog, &namespace).await;
+        let table_ident = TableIdent::new(namespace, "unregister_table".into());
+        let table = create_table(&catalog, &table_ident).await;
+
+        table
+            .file_io()
+            .delete(table.metadata_location().unwrap())
+            .await
+            .unwrap();
+
+        assert!(catalog.unregister_table(&table_ident).await.is_err());
+        assert!(catalog.table_exists(&table_ident).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_update_table() {
         let catalog = new_memory_catalog().await;
 
@@ -1980,6 +2141,200 @@ pub(crate) mod tests {
 
         assert!(
             table.metadata().metadata_log().len() < updated_table.metadata().metadata_log().len()
+        );
+    }
+
+    async fn create_table_with_properties<C: Catalog>(
+        catalog: &C,
+        properties: HashMap<String, String>,
+    ) -> Table {
+        let namespace_ident = NamespaceIdent::new("abc".into());
+        create_namespace(catalog, &namespace_ident).await;
+        catalog
+            .create_table(
+                &namespace_ident,
+                TableCreation::builder()
+                    .name("test".into())
+                    .schema(simple_table_schema())
+                    .properties(properties)
+                    .build(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn commit_property_update<C: Catalog>(catalog: &C, table: &Table, value: &str) -> Table {
+        let tx = Transaction::new(table);
+        tx.update_table_properties()
+            .set("key".to_string(), value.to_string())
+            .apply(tx)
+            .unwrap()
+            .commit(catalog)
+            .await
+            .unwrap()
+    }
+
+    /// Commits `num_commits` property updates and returns the metadata location of every
+    /// table version, oldest first.
+    async fn commit_metadata_versions<C: Catalog>(
+        catalog: &C,
+        mut table: Table,
+        num_commits: usize,
+    ) -> Vec<String> {
+        let mut locations = vec![table.metadata_location().unwrap().to_string()];
+        for i in 0..num_commits {
+            table = commit_property_update(catalog, &table, &i.to_string()).await;
+            locations.push(table.metadata_location().unwrap().to_string());
+        }
+        locations
+    }
+
+    async fn existing_files(file_io: &FileIO, locations: &[String]) -> Vec<String> {
+        let mut existing = Vec::new();
+        for location in locations {
+            if file_io.exists(location).await.unwrap() {
+                existing.push(location.clone());
+            }
+        }
+        existing
+    }
+
+    #[tokio::test]
+    async fn test_update_table_deletes_metadata_files_removed_from_log_when_enabled() {
+        let catalog = new_memory_catalog().await;
+        let table = create_table_with_properties(
+            &catalog,
+            HashMap::from([
+                (
+                    TableProperties::PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED.to_string(),
+                    "true".to_string(),
+                ),
+                (
+                    TableProperties::PROPERTY_METADATA_PREVIOUS_VERSIONS_MAX.to_string(),
+                    "1".to_string(),
+                ),
+            ]),
+        )
+        .await;
+        let file_io = table.file_io().clone();
+
+        let locations = commit_metadata_versions(&catalog, table, 3).await;
+
+        // The current metadata file and the one entry left in the metadata log remain.
+        assert_eq!(
+            existing_files(&file_io, &locations).await,
+            locations[2..].to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_table_deletes_removed_metadata_files_on_commit_that_enables_cleanup() {
+        let catalog = new_memory_catalog().await;
+        let table = create_table_with_properties(
+            &catalog,
+            HashMap::from([(
+                TableProperties::PROPERTY_METADATA_PREVIOUS_VERSIONS_MAX.to_string(),
+                "1".to_string(),
+            )]),
+        )
+        .await;
+        let file_io = table.file_io().clone();
+        let v0 = table.metadata_location().unwrap().to_string();
+        let v1_table = commit_property_update(&catalog, &table, "1").await;
+        let v1 = v1_table.metadata_location().unwrap().to_string();
+        let v2_table = commit_property_update(&catalog, &v1_table, "2").await;
+        let v2 = v2_table.metadata_location().unwrap().to_string();
+
+        let tx = Transaction::new(&v2_table);
+        let v3_table = tx
+            .update_table_properties()
+            .set(
+                TableProperties::PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED.to_string(),
+                "true".to_string(),
+            )
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let v3 = v3_table.metadata_location().unwrap().to_string();
+
+        // v0 fell out of the log while cleanup was disabled, so only v1 is deleted.
+        assert_eq!(
+            existing_files(&file_io, &[v0.clone(), v1, v2.clone(), v3.clone()]).await,
+            vec![v0, v2, v3]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_table_keeps_metadata_files_removed_from_log_when_not_enabled() {
+        for delete_after_commit in [None, Some("false")] {
+            let catalog = new_memory_catalog().await;
+            let mut properties = HashMap::from([(
+                TableProperties::PROPERTY_METADATA_PREVIOUS_VERSIONS_MAX.to_string(),
+                "1".to_string(),
+            )]);
+            if let Some(value) = delete_after_commit {
+                properties.insert(
+                    TableProperties::PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED.to_string(),
+                    value.to_string(),
+                );
+            }
+            let table = create_table_with_properties(&catalog, properties).await;
+            let file_io = table.file_io().clone();
+
+            let locations = commit_metadata_versions(&catalog, table, 3).await;
+
+            assert_eq!(existing_files(&file_io, &locations).await, locations);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_table_succeeds_when_deleting_removed_metadata_file_fails() {
+        let warehouse = TempDir::new().unwrap();
+        let catalog = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(LocalFsStorageFactory))
+            .load(
+                "memory",
+                HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_string(),
+                    warehouse.path().to_str().unwrap().to_string(),
+                )]),
+            )
+            .await
+            .unwrap();
+        let table = create_table_with_properties(
+            &catalog,
+            HashMap::from([
+                (
+                    TableProperties::PROPERTY_METADATA_DELETE_AFTER_COMMIT_ENABLED.to_string(),
+                    "true".to_string(),
+                ),
+                (
+                    TableProperties::PROPERTY_METADATA_PREVIOUS_VERSIONS_MAX.to_string(),
+                    "1".to_string(),
+                ),
+            ]),
+        )
+        .await;
+        let file_io = table.file_io().clone();
+        let v0 = table.metadata_location().unwrap().to_string();
+        let v1_table = commit_property_update(&catalog, &table, "1").await;
+        let v1 = v1_table.metadata_location().unwrap().to_string();
+
+        // A non-empty directory in place of v0 makes its deletion fail.
+        std::fs::remove_file(&v0).unwrap();
+        std::fs::create_dir(&v0).unwrap();
+        std::fs::write(format!("{v0}/blocker"), b"").unwrap();
+
+        let v2_table = commit_property_update(&catalog, &v1_table, "2").await;
+        let v2 = v2_table.metadata_location().unwrap().to_string();
+        let v3_table = commit_property_update(&catalog, &v2_table, "3").await;
+        let v3 = v3_table.metadata_location().unwrap().to_string();
+
+        assert_eq!(
+            existing_files(&file_io, &[v0.clone(), v1, v2.clone(), v3.clone()]).await,
+            vec![v0, v2, v3]
         );
     }
 
@@ -2084,8 +2439,8 @@ pub(crate) mod tests {
 
         let snapshot_ref = table.metadata().current_snapshot().unwrap();
         let manifest_list = table
-            .object_cache()
-            .get_manifest_list(snapshot_ref, &table.metadata_ref())
+            .manifest_list_reader(snapshot_ref)
+            .load()
             .await
             .unwrap();
         assert_eq!(manifest_list.entries().len(), 0);

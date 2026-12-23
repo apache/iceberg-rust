@@ -28,7 +28,7 @@ use super::transform::Transform;
 use super::{NestedField, PrimitiveType, Schema, SchemaRef, StructType};
 use crate::Result;
 use crate::error::invalid_data;
-use crate::spec::Struct;
+use crate::spec::{Literal, Struct};
 
 pub(crate) const UNPARTITIONED_LAST_ASSIGNED_ID: i32 = 999;
 pub(crate) const DEFAULT_PARTITION_SPEC_ID: i32 = 0;
@@ -178,6 +178,30 @@ impl PartitionSpec {
         }
 
         true
+    }
+
+    /// Resolves `partition` against the partition type this spec has under
+    /// `schema`, widening a value whose source column was promoted since it was
+    /// written (`int` to `long`, `float` to `double`).
+    ///
+    /// A partition value read from a manifest keeps the literal type it was
+    /// written with. Java reads manifests against the current partition type
+    /// and so never sees the difference; a caller that renders or compares a
+    /// stored value under the current schema resolves it first.
+    pub fn resolve(&self, schema: &Schema, partition: Struct) -> Result<Struct> {
+        let partition_type = self.partition_type(schema)?;
+        Ok(partition
+            .iter()
+            .zip(partition_type.fields())
+            .map(|(value, field)| {
+                value
+                    .and_then(Literal::as_primitive_literal)
+                    .zip(field.field_type.as_primitive_type())
+                    .and_then(|(literal, target)| literal.promote_to(target))
+                    .map(Literal::Primitive)
+                    .or_else(|| value.cloned())
+            })
+            .collect())
     }
 
     /// Returns partition path string containing partition type and partition
@@ -754,33 +778,38 @@ impl PartitionSpecBuilder {
 
     /// Ensure that the transformation of the field is compatible with type of the field
     /// in the schema. Implicitly also checks if the source field exists in the schema.
+    ///
+    /// A void field is not checked, as in Java's `PartitionSpec.checkCompatibility`: it reads
+    /// nothing from its source column, which may have been dropped since.
     fn check_transform_compatibility(field: &UnboundPartitionField, schema: &Schema) -> Result<()> {
         // A multi-argument field is rejected here on purpose: a bound `PartitionField` has
         // no place for more than one source id yet.
         let source_id = field.source_id()?;
+        if field.transform == Transform::Void {
+            return Ok(());
+        }
+
         let schema_field = schema.field_by_id(source_id).ok_or_else(|| {
             invalid_data!("Cannot find partition source field with id `{source_id}` in schema")
         })?;
 
-        if field.transform != Transform::Void {
-            if !schema_field.field_type.is_primitive() {
-                return Err(invalid_data!(
-                    "Cannot partition by non-primitive source field: '{}'.",
-                    schema_field.field_type
-                ));
-            }
+        if !schema_field.field_type.is_primitive() {
+            return Err(invalid_data!(
+                "Cannot partition by non-primitive source field: '{}'.",
+                schema_field.field_type
+            ));
+        }
 
-            if field
-                .transform
-                .result_type(&schema_field.field_type)
-                .is_err()
-            {
-                return Err(invalid_data!(
-                    "Invalid source type: '{}' for transform: '{}'.",
-                    schema_field.field_type,
-                    field.transform.dedup_name()
-                ));
-            }
+        if field
+            .transform
+            .result_type(&schema_field.field_type)
+            .is_err()
+        {
+            return Err(invalid_data!(
+                "Invalid source type: '{}' for transform: '{}'.",
+                schema_field.field_type,
+                field.transform.dedup_name()
+            ));
         }
 
         Ok(())
@@ -1213,9 +1242,9 @@ mod tests {
         assert_eq!(
             partition_spec.partition_type(&schema).unwrap(),
             StructType::new(vec![
-                NestedField::optional(1000, "ts_day", PrimitiveType::Date.into()).into(),
-                NestedField::optional(1001, "id_bucket", PrimitiveType::Int.into()).into(),
-                NestedField::optional(1002, "id_truncate", PrimitiveType::String.into()).into(),
+                NestedField::optional(1000, "ts_day", PrimitiveType::Date).into(),
+                NestedField::optional(1001, "id_bucket", PrimitiveType::Int).into(),
+                NestedField::optional(1002, "id_truncate", PrimitiveType::String).into(),
             ])
         );
 
@@ -1224,16 +1253,16 @@ mod tests {
         assert_eq!(
             partition_spec.partition_type(&empty_schema).unwrap(),
             StructType::new(vec![
-                NestedField::optional(1000, "ts_day", PrimitiveType::Date.into()).into(),
-                NestedField::optional(1001, "id_bucket", PrimitiveType::Int.into()).into(),
-                NestedField::optional(1002, "id_truncate", PrimitiveType::Unknown.into()).into(),
+                NestedField::optional(1000, "ts_day", PrimitiveType::Date).into(),
+                NestedField::optional(1001, "id_bucket", PrimitiveType::Int).into(),
+                NestedField::optional(1002, "id_truncate", PrimitiveType::Unknown).into(),
             ])
         );
 
         // Missing sources must not suppress validation of transforms on remaining sources.
         let incompatible_schema = Schema::builder()
             .with_fields(vec![
-                NestedField::required(1, "id", PrimitiveType::Boolean.into()).into(),
+                NestedField::required(1, "id", PrimitiveType::Boolean).into(),
             ])
             .build()
             .unwrap();
@@ -1273,7 +1302,7 @@ mod tests {
             assert_eq!(
                 spec.partition_type(&schema).unwrap(),
                 StructType::new(vec![
-                    NestedField::optional(1000, "partition", expected_type.into()).into(),
+                    NestedField::optional(1000, "partition", expected_type).into(),
                 ])
             );
         }
@@ -1635,6 +1664,82 @@ mod tests {
                 .collect(),
         };
         assert_eq!(spec, expected);
+    }
+
+    #[test]
+    fn test_bind_accepts_void_field_whose_source_is_dropped() {
+        let dropped_source = |name: &str, transform| UnboundPartitionSpec {
+            spec_id: Some(1),
+            fields: vec![UnboundPartitionField {
+                source_ids: vec![99],
+                field_id: Some(1000),
+                name: name.to_string(),
+                transform,
+            }],
+        };
+
+        let spec = dropped_source("gone", Transform::Void)
+            .bind(ts_schema())
+            .unwrap();
+
+        assert_eq!(spec.fields(), &[PartitionField {
+            source_id: 99,
+            field_id: 1000,
+            name: "gone".to_string(),
+            transform: Transform::Void,
+        }]);
+        // Java gives `struct<1000: gone: optional unknown>` for the same spec.
+        assert_eq!(
+            spec.partition_type(&ts_schema()).unwrap(),
+            StructType::new(vec![
+                NestedField::optional(1000, "gone", PrimitiveType::Unknown).into()
+            ])
+        );
+
+        // Any other transform still needs its source column.
+        let err = dropped_source("gone", Transform::Identity)
+            .bind(ts_schema())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(
+            err.message()
+                .contains("Cannot find partition source field with id `99`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_add_unbound_field_accepts_void_field_whose_source_is_dropped() {
+        let dropped_source = |transform| UnboundPartitionField {
+            source_ids: vec![99],
+            field_id: Some(1000),
+            name: "gone".to_string(),
+            transform,
+        };
+
+        let spec = PartitionSpec::builder(ts_schema())
+            .with_spec_id(1)
+            .add_unbound_field(dropped_source(Transform::Void))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(spec.fields(), &[PartitionField {
+            source_id: 99,
+            field_id: 1000,
+            name: "gone".to_string(),
+            transform: Transform::Void,
+        }]);
+
+        let err = PartitionSpec::builder(ts_schema())
+            .add_unbound_field(dropped_source(Transform::Identity))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(
+            err.message()
+                .contains("Cannot find partition source field with id `99`"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2090,11 +2195,26 @@ mod tests {
                 Literal::int(10),
                 "p=10",
             ),
+            (
+                PrimitiveType::Decimal {
+                    precision: 9,
+                    scale: 2,
+                },
+                Transform::Identity,
+                Literal::decimal(123),
+                "p=123",
+            ),
+            (
+                PrimitiveType::Uuid,
+                Transform::Identity,
+                Literal::uuid_from_str("f79c3e09-677c-4bbd-a479-3f349cb785e7").unwrap(),
+                "p=f79c3e09-677c-4bbd-a479-3f349cb785e7",
+            ),
         ] {
             let schema = Schema::builder()
                 .with_fields(vec![
-                    NestedField::required(1, "kept", PrimitiveType::Int.into()).into(),
-                    NestedField::required(2, "dropped", source_type.into()).into(),
+                    NestedField::required(1, "kept", PrimitiveType::Int).into(),
+                    NestedField::required(2, "dropped", source_type).into(),
                 ])
                 .build()
                 .unwrap();
@@ -2105,7 +2225,7 @@ mod tests {
                 .unwrap();
             let current_schema = Schema::builder()
                 .with_fields(vec![
-                    NestedField::required(1, "kept", PrimitiveType::Int.into()).into(),
+                    NestedField::required(1, "kept", PrimitiveType::Int).into(),
                 ])
                 .build()
                 .unwrap();
@@ -2151,6 +2271,86 @@ mod tests {
         assert_eq!(
             spec.partition_to_path(&data, schema.into()),
             "id=42/name=alice/ts_hour=1970-02-11-16/empty_void=null"
+        );
+    }
+
+    #[test]
+    fn test_resolve_widens_only_promoted_values() {
+        let field = |id, name, ty| NestedField::required(id, name, Type::Primitive(ty)).into();
+        let written = Schema::builder()
+            .with_fields(vec![
+                field(1, "i", PrimitiveType::Int),
+                field(2, "f", PrimitiveType::Float),
+                field(3, "s", PrimitiveType::String),
+            ])
+            .build()
+            .unwrap();
+        let spec = PartitionSpec::builder(written)
+            .add_partition_field("i", "i", Transform::Identity)
+            .unwrap()
+            .add_partition_field("f", "f", Transform::Identity)
+            .unwrap()
+            .add_partition_field("s", "s", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let promoted = Schema::builder()
+            .with_fields(vec![
+                field(1, "i", PrimitiveType::Long),
+                field(2, "f", PrimitiveType::Double),
+                field(3, "s", PrimitiveType::String),
+            ])
+            .build()
+            .unwrap();
+
+        let stale = Struct::from_iter([Some(Literal::int(7)), Some(Literal::float(0.1_f32)), None]);
+        assert_eq!(
+            spec.resolve(&promoted, stale).unwrap(),
+            Struct::from_iter([
+                Some(Literal::long(7)),
+                Some(Literal::double(f64::from(0.1_f32))),
+                None,
+            ])
+        );
+
+        let current = Struct::from_iter([
+            Some(Literal::long(7)),
+            Some(Literal::double(0.1)),
+            Some(Literal::string("s")),
+        ]);
+        assert_eq!(spec.resolve(&promoted, current.clone()).unwrap(), current);
+    }
+
+    /// A value written before its source column was promoted renders under
+    /// the promoted type once resolved: a `float` widened to `double` prints
+    /// as Java does.
+    #[test]
+    fn test_resolve_then_partition_to_path_matches_java() {
+        let written = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "f", Type::Primitive(PrimitiveType::Float)).into(),
+            ])
+            .build()
+            .unwrap();
+        let spec = PartitionSpec::builder(written)
+            .add_partition_field("f", "f", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let promoted: SchemaRef = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "f", Type::Primitive(PrimitiveType::Double)).into(),
+            ])
+            .build()
+            .unwrap()
+            .into();
+
+        let stale = Struct::from_iter([Some(Literal::float(0.1_f32))]);
+        let resolved = spec.resolve(&promoted, stale).unwrap();
+        // Not exact in f32: the widened double is rendered.
+        assert_eq!(
+            spec.partition_to_path(&resolved, promoted),
+            "f=0.10000000149011612"
         );
     }
 
