@@ -886,6 +886,7 @@ mod tests {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         };
 
         let file2 = DataFile {
@@ -918,6 +919,7 @@ mod tests {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         };
 
         collector.add_file(&file1, schema.clone(), partition_spec.clone());
@@ -976,6 +978,7 @@ mod tests {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         };
 
         // Java's `SnapshotSummary.Builder` files an unpartitioned file under the empty
@@ -1099,6 +1102,7 @@ mod tests {
                 referenced_data_file: None,
                 content_offset: None,
                 content_size_in_bytes: None,
+                absent_metrics: Default::default(),
             },
             schema.clone(),
             partition_spec.clone(),
@@ -1127,6 +1131,7 @@ mod tests {
                 referenced_data_file: None,
                 content_offset: None,
                 content_size_in_bytes: None,
+                absent_metrics: Default::default(),
             },
             schema.clone(),
             partition_spec.clone(),
@@ -1182,6 +1187,7 @@ mod tests {
                 referenced_data_file: None,
                 content_offset: None,
                 content_size_in_bytes: None,
+                absent_metrics: Default::default(),
             },
             schema.clone(),
             partition_spec.clone(),

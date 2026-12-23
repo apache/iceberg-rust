@@ -371,7 +371,7 @@ mod tests {
                     snapshot_id: None,
                     sequence_number: None,
                     file_sequence_number: None,
-                    data_file: DataFile {content:DataContentType::Data,file_path:"s3a://icebergdata/demo/s1/t1/data/00000-0-ba56fbfa-f2ff-40c9-bb27-565ad6dc2be8-00000.parquet".to_string(),file_format:DataFileFormat::Parquet,partition:Struct::empty(),record_count:1,file_size_in_bytes:5442,column_sizes:HashMap::from([(0,73),(6,34),(2,73),(7,61),(3,61),(5,62),(9,79),(10,73),(1,61),(4,73),(8,73)]),value_counts:HashMap::from([(4,1),(5,1),(2,1),(0,1),(3,1),(6,1),(8,1),(1,1),(10,1),(7,1),(9,1)]),null_value_counts:HashMap::from([(1,0),(6,0),(2,0),(8,0),(0,0),(3,0),(5,0),(9,0),(7,0),(4,0),(10,0)]),nan_value_counts:HashMap::new(),lower_bounds:HashMap::new(),upper_bounds:HashMap::new(),key_metadata:None,split_offsets:Some(vec![4]),equality_ids:Some(Vec::new()),sort_order_id:None, partition_spec_id: 0,first_row_id: None,referenced_data_file: None,content_offset: None,content_size_in_bytes: None }
+                    data_file: DataFile {content:DataContentType::Data,file_path:"s3a://icebergdata/demo/s1/t1/data/00000-0-ba56fbfa-f2ff-40c9-bb27-565ad6dc2be8-00000.parquet".to_string(),file_format:DataFileFormat::Parquet,partition:Struct::empty(),record_count:1,file_size_in_bytes:5442,column_sizes:HashMap::from([(0,73),(6,34),(2,73),(7,61),(3,61),(5,62),(9,79),(10,73),(1,61),(4,73),(8,73)]),value_counts:HashMap::from([(4,1),(5,1),(2,1),(0,1),(3,1),(6,1),(8,1),(1,1),(10,1),(7,1),(9,1)]),null_value_counts:HashMap::from([(1,0),(6,0),(2,0),(8,0),(0,0),(3,0),(5,0),(9,0),(7,0),(4,0),(10,0)]),nan_value_counts:HashMap::new(),lower_bounds:HashMap::new(),upper_bounds:HashMap::new(),key_metadata:None,split_offsets:Some(vec![4]),equality_ids:Some(Vec::new()),sort_order_id:None, partition_spec_id: 0,first_row_id: None,referenced_data_file: None,content_offset: None,content_size_in_bytes: None, absent_metrics: Default::default() }
                 }
             ];
 
@@ -464,6 +464,7 @@ mod tests {
                     referenced_data_file: None,
                     content_offset: None,
                     content_size_in_bytes: None,
+                    absent_metrics: Default::default(),
                 },
             };
 
@@ -677,6 +678,7 @@ mod tests {
                     referenced_data_file: None,
                     content_offset: None,
                     content_size_in_bytes: None,
+                    absent_metrics: Default::default(),
                 },
             }];
 
@@ -773,6 +775,7 @@ mod tests {
                     referenced_data_file: None,
                     content_offset: None,
                     content_size_in_bytes: None,
+                    absent_metrics: Default::default(),
                 }
             }];
 
@@ -880,6 +883,7 @@ mod tests {
                         referenced_data_file: None,
                         content_offset: None,
                         content_size_in_bytes: None,
+                        absent_metrics: Default::default(),
                     },
                 }
             ];
@@ -988,6 +992,7 @@ mod tests {
                     referenced_data_file: None,
                     content_offset: None,
                     content_size_in_bytes: None,
+                    absent_metrics: Default::default(),
                 },
             }];
 
@@ -1078,6 +1083,7 @@ mod tests {
                     referenced_data_file: None,
                     content_offset: None,
                     content_size_in_bytes: None,
+                    absent_metrics: Default::default(),
                 },
             })],
         };
@@ -1160,6 +1166,7 @@ mod tests {
                     referenced_data_file: None,
                     content_offset: None,
                     content_size_in_bytes: None,
+                    absent_metrics: Default::default(),
                 }
             },
                 ManifestEntry {
@@ -1195,6 +1202,7 @@ mod tests {
                         referenced_data_file: None,
                         content_offset: None,
                         content_size_in_bytes: None,
+                        absent_metrics: Default::default(),
                     }
                 },
                 ManifestEntry {
@@ -1230,6 +1238,7 @@ mod tests {
                         referenced_data_file: None,
                         content_offset: None,
                         content_size_in_bytes: None,
+                        absent_metrics: Default::default(),
                     }
                 },
                 ManifestEntry {
@@ -1265,6 +1274,7 @@ mod tests {
                         referenced_data_file: None,
                         content_offset: None,
                         content_size_in_bytes: None,
+                        absent_metrics: Default::default(),
                     }
                 },
         ];
@@ -1407,9 +1417,9 @@ mod tests {
                 { "key": 1, "value": 0 },
                 { "key": 2, "value": 1 }
             ],
-            "nan_value_counts": [],
-            "lower_bounds": [],
-            "upper_bounds": [],
+            "nan_value_counts": null,
+            "lower_bounds": null,
+            "upper_bounds": null,
             "key_metadata": null,
             "split_offsets": null,
             "equality_ids": null,
@@ -1438,9 +1448,9 @@ mod tests {
                 { "key": 1, "value": 10 },
                 { "key": 2, "value": 999 }
             ],
-            "nan_value_counts": [],
-            "lower_bounds": [],
-            "upper_bounds": [],
+            "nan_value_counts": null,
+            "lower_bounds": null,
+            "upper_bounds": null,
             "key_metadata": null,
             "split_offsets": null,
             "equality_ids": null,
@@ -1576,6 +1586,7 @@ mod tests {
         })
     }
 
+    /// The entry of [`v2_entry`], which has no metric maps.
     fn expected_entry(partition: Struct) -> ManifestEntry {
         ManifestEntry {
             status: ManifestStatus::Added,
@@ -1604,6 +1615,14 @@ mod tests {
                 referenced_data_file: None,
                 content_offset: None,
                 content_size_in_bytes: None,
+                absent_metrics: AbsentMetrics {
+                    column_sizes: true,
+                    value_counts: true,
+                    null_value_counts: true,
+                    nan_value_counts: true,
+                    lower_bounds: true,
+                    upper_bounds: true,
+                },
             },
         }
     }
@@ -1740,6 +1759,7 @@ mod tests {
         full_entry.sequence_number = Some(3);
         full_entry.file_sequence_number = Some(4);
         let data_file = &mut full_entry.data_file;
+        data_file.absent_metrics = AbsentMetrics::default();
         data_file.content = DataContentType::PositionDeletes;
         data_file.column_sizes = HashMap::from([(1, 40)]);
         data_file.value_counts = HashMap::from([(1, 10)]);
@@ -1772,22 +1792,28 @@ mod tests {
                 e.data_file.content = DataContentType::Data
             }),
             (&["data_file", "column_sizes"], |e| {
-                e.data_file.column_sizes.clear()
+                e.data_file.column_sizes.clear();
+                e.data_file.absent_metrics.column_sizes = true;
             }),
             (&["data_file", "value_counts"], |e| {
-                e.data_file.value_counts.clear()
+                e.data_file.value_counts.clear();
+                e.data_file.absent_metrics.value_counts = true;
             }),
             (&["data_file", "null_value_counts"], |e| {
-                e.data_file.null_value_counts.clear()
+                e.data_file.null_value_counts.clear();
+                e.data_file.absent_metrics.null_value_counts = true;
             }),
             (&["data_file", "nan_value_counts"], |e| {
-                e.data_file.nan_value_counts.clear()
+                e.data_file.nan_value_counts.clear();
+                e.data_file.absent_metrics.nan_value_counts = true;
             }),
             (&["data_file", "lower_bounds"], |e| {
-                e.data_file.lower_bounds.clear()
+                e.data_file.lower_bounds.clear();
+                e.data_file.absent_metrics.lower_bounds = true;
             }),
             (&["data_file", "upper_bounds"], |e| {
-                e.data_file.upper_bounds.clear()
+                e.data_file.upper_bounds.clear();
+                e.data_file.absent_metrics.upper_bounds = true;
             }),
             (&["data_file", "key_metadata"], |e| {
                 e.data_file.key_metadata = None
@@ -1851,6 +1877,7 @@ mod tests {
         full_entry.sequence_number = Some(0);
         full_entry.file_sequence_number = Some(0);
         let data_file = &mut full_entry.data_file;
+        data_file.absent_metrics = AbsentMetrics::default();
         data_file.column_sizes = HashMap::from([(1, 40)]);
         data_file.value_counts = HashMap::from([(1, 10)]);
         data_file.null_value_counts = HashMap::from([(1, 1)]);
@@ -1873,22 +1900,28 @@ mod tests {
             // Required in V1, but deprecated and not read.
             (&["data_file", "block_size_in_bytes"], |_| {}),
             (&["data_file", "column_sizes"], |e| {
-                e.data_file.column_sizes.clear()
+                e.data_file.column_sizes.clear();
+                e.data_file.absent_metrics.column_sizes = true;
             }),
             (&["data_file", "value_counts"], |e| {
-                e.data_file.value_counts.clear()
+                e.data_file.value_counts.clear();
+                e.data_file.absent_metrics.value_counts = true;
             }),
             (&["data_file", "null_value_counts"], |e| {
-                e.data_file.null_value_counts.clear()
+                e.data_file.null_value_counts.clear();
+                e.data_file.absent_metrics.null_value_counts = true;
             }),
             (&["data_file", "nan_value_counts"], |e| {
-                e.data_file.nan_value_counts.clear()
+                e.data_file.nan_value_counts.clear();
+                e.data_file.absent_metrics.nan_value_counts = true;
             }),
             (&["data_file", "lower_bounds"], |e| {
-                e.data_file.lower_bounds.clear()
+                e.data_file.lower_bounds.clear();
+                e.data_file.absent_metrics.lower_bounds = true;
             }),
             (&["data_file", "upper_bounds"], |e| {
-                e.data_file.upper_bounds.clear()
+                e.data_file.upper_bounds.clear();
+                e.data_file.absent_metrics.upper_bounds = true;
             }),
             (&["data_file", "key_metadata"], |e| {
                 e.data_file.key_metadata = None
@@ -1918,6 +1951,105 @@ mod tests {
             &optional,
             &required,
         );
+    }
+
+    #[tokio::test]
+    async fn test_written_entry_keeps_absent_metric_maps_absent() {
+        let metadata = writer_schema_test_metadata(FormatVersion::V2);
+        // No metric maps, as Java writes the entry of a deletion vector.
+        let writer_schema = v2_writer_schema(json!([
+            {"name": "id", "type": ["null", "long"], "default": null, "field-id": 1000},
+            {"name": "name", "type": ["null", "string"], "default": null, "field-id": 1001},
+            {"name": "score", "type": ["null", "double"], "default": null, "field-id": 1002},
+        ]));
+        let bs = write_with_writer_schema(&metadata, &writer_schema, vec![v2_entry(
+            json!({"id": 5, "name": "a", "score": 2.5}),
+        )]);
+        let read_without_maps = Manifest::parse_avro(&bs).unwrap().entries()[0]
+            .data_file()
+            .clone();
+        let mut builder = DataFileBuilder::default();
+        builder
+            .content(DataContentType::Data)
+            .file_path("s3://bucket/table/data/b.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .partition(read_without_maps.partition().clone())
+            .record_count(10)
+            .file_size_in_bytes(100)
+            .partition_spec_id(0);
+        let built_without_metrics = builder.build().unwrap();
+        let built_with_empty_metrics = builder
+            .column_sizes(HashMap::new())
+            .value_counts(HashMap::new())
+            .null_value_counts(HashMap::new())
+            .nan_value_counts(HashMap::new())
+            .lower_bounds(HashMap::new())
+            .upper_bounds(HashMap::new())
+            .build()
+            .unwrap();
+
+        let absent = AvroValue::Union(0, Box::new(AvroValue::Null));
+        let empty = AvroValue::Union(1, Box::new(AvroValue::Array(vec![])));
+        for (data_file, written) in [
+            (read_without_maps, absent.clone()),
+            (built_without_metrics, absent),
+            (built_with_empty_metrics, empty),
+        ] {
+            let tmp_dir = TempDir::new().unwrap();
+            let path = tmp_dir.path().join("manifest.avro");
+            let output_file = FileIO::new_with_fs()
+                .new_output(path.to_str().unwrap())
+                .unwrap();
+            let mut writer = ManifestWriterBuilder::new(
+                output_file,
+                Some(8),
+                metadata.schema.clone(),
+                metadata.partition_spec.clone(),
+            )
+            .build_v2_data();
+            writer
+                .add_existing_file(data_file.clone(), 7, 1, Some(1))
+                .unwrap();
+            writer.add_delete_file(data_file, 1, Some(1)).unwrap();
+            writer.write_manifest_file().await.unwrap();
+
+            let entries = AvroReader::new(fs::read(&path).unwrap().as_slice())
+                .unwrap()
+                .map(|entry| metric_maps(&entry.unwrap()))
+                .collect::<Vec<_>>();
+
+            let maps = METRIC_MAPS
+                .iter()
+                .map(|name| (name.to_string(), written.clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(entries, vec![maps.clone(), maps]);
+        }
+    }
+
+    const METRIC_MAPS: [&str; 6] = [
+        "column_sizes",
+        "value_counts",
+        "null_value_counts",
+        "nan_value_counts",
+        "lower_bounds",
+        "upper_bounds",
+    ];
+
+    /// The metric map fields of a manifest entry as Avro wrote them.
+    fn metric_maps(entry: &AvroValue) -> Vec<(String, AvroValue)> {
+        let AvroValue::Record(fields) = entry else {
+            panic!("not a record: {entry:?}");
+        };
+        let Some((_, AvroValue::Record(data_file))) =
+            fields.iter().find(|(name, _)| name == "data_file")
+        else {
+            panic!("no data_file record: {entry:?}");
+        };
+        data_file
+            .iter()
+            .filter(|(name, _)| METRIC_MAPS.contains(&name.as_str()))
+            .cloned()
+            .collect()
     }
 
     #[test]
@@ -2315,6 +2447,7 @@ mod tests {
             Some(Literal::double(2.5)),
         ]));
         expected.data_file.column_sizes = HashMap::from([(1, 40)]);
+        expected.data_file.absent_metrics.column_sizes = false;
         assert_eq!(manifest, Manifest::new(metadata, vec![expected]));
     }
 
@@ -2459,6 +2592,7 @@ mod tests {
                         referenced_data_file: None,
                         content_offset: None,
                         content_size_in_bytes: None,
+                        absent_metrics: Default::default(),
                     },
                 }
             })
