@@ -153,9 +153,12 @@ impl CompressionCodec {
             CompressionCodec::Lz4 => {
                 let content_size = lz4_frame_content_size(&bytes)?;
                 let mut decompressed = Vec::new();
-                FrameDecoder::new(&bytes[..]).read_to_end(&mut decompressed)?;
-                // lz4_flex checks the content size only when it reaches the end mark, and it
-                // treats input that stops between blocks as a complete frame.
+                FrameDecoder::new(Lz4FrameReader(&bytes))
+                    .read_to_end(&mut decompressed)
+                    .map_err(|e| {
+                        Error::new(ErrorKind::DataInvalid, "Failed to decode LZ4 frame")
+                            .with_source(e)
+                    })?;
                 if decompressed.len() as u64 != content_size {
                     return Err(Error::new(
                         ErrorKind::DataInvalid,
@@ -290,11 +293,34 @@ fn lz4_frame_content_size(frame: &[u8]) -> Result<u64> {
     }
 }
 
+/// Reads an LZ4 frame from a slice for lz4_flex, failing any `read_exact` past its end.
+///
+/// lz4_flex takes `UnexpectedEof` while reading a block header as the end of the frame, so a
+/// frame cut between blocks or inside its end mark would otherwise decode without an error.
+struct Lz4FrameReader<'a>(&'a [u8]);
+
+impl Read for Lz4FrameReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        if buf.len() > self.0.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "LZ4 frame is truncated",
+            ));
+        }
+        self.0.read_exact(buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
 
-    use lz4_flex::frame::FrameEncoder;
+    use lz4_flex::frame::{FrameEncoder, FrameInfo};
+    use rstest::rstest;
 
     use super::CompressionCodec;
     use crate::ErrorKind;
@@ -344,14 +370,31 @@ mod tests {
         assert_eq!(compressed[6..14], (input.len() as u64).to_le_bytes());
     }
 
-    #[tokio::test]
-    async fn test_lz4_frame_cut_after_header_is_rejected() {
-        let compressed = CompressionCodec::Lz4.compress(vec![1u8; 1_000]).unwrap();
-        // Magic number, FLG, BD, content size, and header checksum, with no data blocks.
-        let header_only = compressed[..15].to_vec();
+    // The frame starts with a 15-byte header and ends with its final data block, a 4-byte end
+    // mark, and a 4-byte content checksum.
+    #[rstest]
+    #[case::mid_header(|_| 10)]
+    #[case::after_header(|_| 15)]
+    #[case::mid_block(|len| len - 9)]
+    #[case::after_final_data_block(|len| len - 8)]
+    #[case::missing_checksum(|len| len - 4)]
+    fn test_truncated_lz4_frame_is_rejected(#[case] cut: fn(usize) -> usize) {
+        let input: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let frame_info = FrameInfo::new()
+            .content_size(Some(input.len() as u64))
+            .content_checksum(true);
+        let mut encoder = FrameEncoder::with_frame_info(frame_info, Vec::new());
+        encoder.write_all(&input).unwrap();
+        let frame = encoder.finish().unwrap();
+        assert_eq!(
+            CompressionCodec::Lz4.decompress(frame.clone()).unwrap(),
+            input
+        );
+
+        let truncated = frame[..cut(frame.len())].to_vec();
         assert_eq!(
             CompressionCodec::Lz4
-                .decompress(header_only)
+                .decompress(truncated)
                 .unwrap_err()
                 .kind(),
             ErrorKind::DataInvalid
