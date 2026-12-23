@@ -1434,7 +1434,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_write_poisoned_after_inner_write_failure() {
+    async fn test_write_does_not_buffer_full_blocks() {
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inner: Box<dyn FileWrite> = Box::new(SharedMemoryWrite { buffer });
+        let cipher = Arc::new(make_cipher(b"0123456789abcdef"));
+        let mut writer = AesGcmFileWrite::new(inner, cipher, b"aad-prefix-here!".to_vec());
+
+        let data = vec![0u8; 3 * PLAIN_BLOCK_SIZE as usize + 7];
+        writer.write(Bytes::from(data)).await.unwrap();
+
+        // The buffer never shrinks, so its capacity bounds the most it has held.
+        assert!(writer.buffer.capacity() < PLAIN_BLOCK_SIZE as usize);
+    }
+
+    #[rstest]
+    #[case::empty_buffer(0)]
+    #[case::partly_filled_buffer(7)]
+    #[tokio::test]
+    async fn test_write_poisoned_after_inner_write_failure(#[case] buffered: usize) {
         let cipher = Arc::new(make_cipher(b"0123456789abcdef"));
         // Fail on the second write (first write is the header, second is block data)
         let inner: Box<dyn FileWrite> = Box::new(FailingFileWrite {
@@ -1443,8 +1460,12 @@ mod tests {
         });
         let mut writer = AesGcmFileWrite::new(inner, cipher, b"aad-prefix-here!".to_vec());
 
-        // First write triggers header (succeeds) + block encrypt+write (fails)
-        let data = vec![0u8; PLAIN_BLOCK_SIZE as usize];
+        // First write triggers header (succeeds), second completes a block (fails)
+        writer
+            .write(Bytes::from(vec![0u8; buffered]))
+            .await
+            .unwrap();
+        let data = vec![0u8; PLAIN_BLOCK_SIZE as usize - buffered];
         let result = writer.write(Bytes::from(data)).await;
         assert!(result.is_err());
 
