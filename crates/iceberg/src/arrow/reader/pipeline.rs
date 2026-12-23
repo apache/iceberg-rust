@@ -175,7 +175,8 @@ impl FileScanTaskReader {
         let bytes_read = Arc::clone(self.scan_metrics.bytes_read_counter());
         let key_metadata = task.key_metadata().map(|km| km.to_vec());
         let parquet_read_options = self.parquet_read_options.clone().for_scan_task(
-            task.predicate().is_some() || !task.deletes().is_empty(),
+            task.predicate().is_some(),
+            task.deletes(),
             self.row_selection_enabled,
         );
         let opening = self
