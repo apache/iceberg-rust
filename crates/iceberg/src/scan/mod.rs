@@ -25,12 +25,14 @@ mod task;
 
 use std::collections::HashMap;
 use std::future::{Future, ready};
+use std::pin::pin;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use futures::channel::mpsc::{Sender, channel};
+use futures::future::FusedFuture;
 use futures::stream::BoxStream;
-use futures::{SinkExt, StreamExt, TryStreamExt};
+use futures::{FutureExt, SinkExt, StreamExt, TryStreamExt};
 pub use task::*;
 
 use crate::arrow::{ArrowReaderBuilder, ArrowReaderOptions};
@@ -490,6 +492,13 @@ impl<'a> TableScanBuilder<'a> {
     }
 }
 
+/// Whether the error only says that a spawned task was cancelled.
+fn is_cancelled(error: &Error) -> bool {
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<tokio::task::JoinError>())
+        .is_some_and(|error| error.is_cancelled())
+}
+
 /// Table scan.
 #[derive(Debug)]
 pub struct TableScan {
@@ -641,7 +650,19 @@ impl TableScan {
                     publish_delete_file_idx.await
                 };
                 let process_data_entries = async { process_data_entries.await? };
-                futures::try_join!(load_manifests, index_delete_files, process_data_entries)
+                let mut load_manifests = pin!(load_manifests.fuse());
+                let result = futures::try_join!(
+                    load_manifests.as_mut(),
+                    index_delete_files,
+                    process_data_entries
+                );
+                match result {
+                    // Prefers the error of a manifest, which names its path.
+                    Err(error) if is_cancelled(&error) && !load_manifests.is_terminated() => {
+                        load_manifests.await.and(Err(error))
+                    }
+                    result => result.map(|_| ()),
+                }
             })
             .abort_on_drop();
 
@@ -4086,6 +4107,24 @@ mod tests {
         }
     }
 
+    /// Returns the table with a storage that cannot read `broken_path`.
+    fn with_broken_manifest(
+        fixture: &TableTestFixture,
+        broken_path: String,
+        panics: bool,
+    ) -> Table {
+        let storage = Arc::new(BrokenStorage {
+            broken_path,
+            panics,
+        });
+        let table = fixture.table.clone().into_builder();
+        table
+            .file_io(FileIOBuilder::new(storage).build())
+            .disable_cache()
+            .build()
+            .unwrap()
+    }
+
     #[rstest::rstest]
     #[case::panic_on_data(0, true)]
     #[case::panic_on_deletes(1, true)]
@@ -4098,21 +4137,27 @@ mod tests {
         let mut fixture = TableTestFixture::new();
         fixture.setup_deadlock_manifests().await;
         let broken_path = manifest_paths(&fixture).await.remove(manifest);
-        let storage = Arc::new(BrokenStorage {
-            broken_path,
-            panics,
-        });
-        let table = fixture
-            .table
-            .clone()
-            .into_builder()
-            .file_io(FileIOBuilder::new(storage).build())
-            .disable_cache()
-            .build()
-            .unwrap();
+        let table = with_broken_manifest(&fixture, broken_path, panics);
 
         let err = only_error(table.scan().build().unwrap().plan_files().await).await;
         assert!(err.to_string().contains("broken manifest"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_plan_files_prefers_the_manifest_error_to_a_cancelled_task() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let path = first_manifest_path(&fixture).await;
+        let io_rt = tokio::runtime::Runtime::new().unwrap();
+        let cpu_rt = tokio::runtime::Runtime::new().unwrap();
+        let rt = Runtime::new_with_split(&io_rt, &cpu_rt);
+        // Cancels the tasks for the entries long before the manifest fails.
+        cpu_rt.shutdown_background();
+        let table = with_broken_manifest(&fixture, path, false).with_runtime(rt);
+
+        let err = only_error(table.scan().build().unwrap().plan_files().await).await;
+        assert!(err.to_string().contains("broken manifest"), "{err}");
+        io_rt.shutdown_background();
     }
 
     #[tokio::test]
