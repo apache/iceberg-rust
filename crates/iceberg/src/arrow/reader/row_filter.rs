@@ -517,6 +517,7 @@ mod tests {
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
+    use rstest::rstest;
     use tempfile::TempDir;
 
     use super::filter_schema;
@@ -3842,5 +3843,122 @@ mod tests {
             (b().is_null(), 0),
         ])
         .await;
+    }
+
+    enum UnprunedCheck {
+        Match,
+        // `b < 5` keeps all rows when pruning is off until #3508 lands.
+        SkipUntil3508,
+    }
+
+    /// A file written before optional column `b` was added (no default, not partitioned) skips
+    /// row groups and page indexes when filtered by predicates that cannot match null, while
+    /// keeping rows for `b IS NULL`.
+    #[rstest]
+    #[case::eq(Reference::new("b").equal_to(Datum::long(5)), 0, UnprunedCheck::Match)]
+    #[case::is_null(Reference::new("b").is_null(), 8192, UnprunedCheck::Match)]
+    #[case::or_eq(
+        Reference::new("a")
+            .less_than(Datum::long(10))
+            .or(Reference::new("b").equal_to(Datum::long(5))),
+        10,
+        UnprunedCheck::Match,
+    )]
+    #[case::lt(
+        Reference::new("b").less_than(Datum::long(5)),
+        0,
+        UnprunedCheck::SkipUntil3508,
+    )]
+    #[tokio::test]
+    async fn test_absent_column_without_default_prunes_row_groups_and_pages(
+        #[case] predicate: Predicate,
+        #[case] expected_rows: usize,
+        #[case] unpruned_check: UnprunedCheck,
+    ) {
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = format!("{}/absent_b.parquet", tmp_dir.path().to_str().unwrap());
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
+            "a",
+            DataType::Int64,
+            1,
+        )]));
+        let row_groups: Vec<_> = (0..2)
+            .map(|g| {
+                RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(Int64Array::from(
+                    ((g * 4096)..((g + 1) * 4096)).collect::<Vec<_>>(),
+                ))])
+                .unwrap()
+            })
+            .collect();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .build();
+        let file = File::create(&file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, arrow_schema, Some(props)).unwrap();
+        for batch in row_groups {
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+
+        let schema = schema_with_b(NestedField::optional(
+            2,
+            "b",
+            Type::Primitive(PrimitiveType::Long),
+        ));
+
+        let read_with_pruning = |rg_filter_enabled, row_selection_enabled, pred| {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_row_group_filtering_enabled(rg_filter_enabled)
+                        .with_row_selection_enabled(row_selection_enabled)
+                        .build(),
+                )
+                .with_parquet_options(
+                    ParquetReadOptions::builder()
+                        .with_metadata_size_hint(8 * 1024)
+                        .build(),
+                )
+                .build();
+            read_once(
+                reader,
+                &file_path,
+                schema.clone(),
+                vec![1, 2],
+                pred,
+                None,
+                vec![],
+            )
+        };
+
+        let (rg_batches, bytes_rg) = read_with_pruning(true, false, predicate.clone()).await;
+        let (page_batches, bytes_page) = read_with_pruning(false, true, predicate.clone()).await;
+        let rg = collapse(&rg_batches);
+        let page = collapse(&page_batches);
+        assert_eq!(rows(&rg), expected_rows, "{predicate}: row group pruning");
+        assert_eq!(rows(&page), expected_rows, "{predicate}: page pruning");
+        assert_eq!(rg, page, "{predicate}: row group vs page pruning mismatch");
+        if matches!(unpruned_check, UnprunedCheck::Match) {
+            let (off_batches, _) = read_with_pruning(false, false, predicate.clone()).await;
+            assert_eq!(
+                rg,
+                collapse(&off_batches),
+                "{predicate}: pruning changed the rows returned",
+            );
+        }
+        if expected_rows == 0 {
+            let (_, bytes_full_scan) =
+                read_with_pruning(false, false, Reference::new("b").is_null()).await;
+            assert!(
+                bytes_rg < bytes_full_scan / 2,
+                "{predicate}: row group pruning should skip data pages: {bytes_rg} vs {bytes_full_scan}",
+            );
+            assert!(
+                bytes_page < bytes_full_scan / 2,
+                "{predicate}: page pruning should skip data pages: {bytes_page} vs {bytes_full_scan}",
+            );
+        }
     }
 }
