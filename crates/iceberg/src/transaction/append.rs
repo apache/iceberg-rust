@@ -509,8 +509,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
-    #[tokio::test]
-    async fn test_fast_append_rejects_unknown_partition_transform() {
+    fn make_table_with_unknown_transform_default_spec() -> Table {
         let base = make_v2_minimal_table();
         let spec = PartitionSpec::builder(base.metadata().current_schema().clone())
             .add_partition_field("z", "z_zorder", Transform::Unknown)
@@ -527,7 +526,12 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = base.into_builder().metadata(metadata).build().unwrap();
+        base.into_builder().metadata(metadata).build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_rejects_unknown_partition_transform() {
+        let table = make_table_with_unknown_transform_default_spec();
         let data_file = DataFileBuilder::default()
             .content(DataContentType::Data)
             .file_path("test/1.parquet".to_string())
@@ -552,6 +556,25 @@ mod tests {
                 "Cannot write data files using partition spec 1: partition field 'z_zorder' uses an unknown transform"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_to_known_spec_alongside_unknown_transform_spec() {
+        let table = make_table_with_unknown_transform_default_spec();
+        let data_file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/1.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition_spec_id(0)
+            .partition(Struct::from_iter([Some(Literal::long(1))]))
+            .build()
+            .unwrap();
+
+        let tx = Transaction::new(&table);
+        let action = tx.fast_append().add_data_files(vec![data_file]);
+        assert!(commit_with_fresh_state(action, &table).await.is_ok());
     }
 
     #[tokio::test]

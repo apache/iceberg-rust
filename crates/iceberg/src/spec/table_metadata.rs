@@ -540,11 +540,7 @@ impl TableMetadata {
     /// writing them back would replace each of them with `unknown`.
     fn validate_no_unknown_transforms(&self) -> Result<()> {
         for spec in self.partition_specs_iter() {
-            if let Some(field) = spec
-                .fields()
-                .iter()
-                .find(|field| field.transform == Transform::Unknown)
-            {
+            if let Some(field) = spec.find_unknown_transform_field() {
                 return Err(Error::new(
                     ErrorKind::FeatureUnsupported,
                     format!(

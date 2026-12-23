@@ -45,8 +45,8 @@ use crate::spec::{
     DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
     ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
     Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
-    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, Transform,
-    set_iceberg_version, update_snapshot_summaries,
+    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, set_iceberg_version,
+    update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -390,11 +390,7 @@ fn validated_added_files<'a>(
                     data_files[0].file_path()
                 )
             })?;
-            if let Some(field) = partition_spec
-                .fields()
-                .iter()
-                .find(|field| field.transform == Transform::Unknown)
-            {
+            if let Some(field) = partition_spec.find_unknown_transform_field() {
                 return Err(Error::new(
                     ErrorKind::FeatureUnsupported,
                     format!(

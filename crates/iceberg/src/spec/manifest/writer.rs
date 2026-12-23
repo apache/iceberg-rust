@@ -34,7 +34,7 @@ use crate::spec::manifest::_serde::{ManifestEntryV1, ManifestEntryV2, ManifestEn
 use crate::spec::manifest::{manifest_schema_v1, manifest_schema_v2, manifest_schema_v3};
 use crate::spec::{
     DataContentType, DataFile, FieldSummary, ManifestEntry, ManifestFile, ManifestMetadata,
-    ManifestStatus, PrimitiveLiteral, SchemaRef, StructType, Transform, Type,
+    ManifestStatus, PrimitiveLiteral, SchemaRef, StructType, Type,
 };
 use crate::{Error, ErrorKind};
 
@@ -428,11 +428,7 @@ impl ManifestWriter {
     /// manifest's `partition-spec` header would replace each of them with `unknown`.
     fn validate_no_unknown_transforms(&self) -> Result<()> {
         let spec = &self.metadata.partition_spec;
-        if let Some(field) = spec
-            .fields()
-            .iter()
-            .find(|field| field.transform == Transform::Unknown)
-        {
+        if let Some(field) = spec.find_unknown_transform_field() {
             return Err(Error::new(
                 ErrorKind::FeatureUnsupported,
                 format!(
