@@ -54,7 +54,7 @@ enum DeleteFileIndexState {
 }
 
 #[derive(Debug)]
-struct PopulatedDeleteFileIndex {
+pub(crate) struct PopulatedDeleteFileIndex {
     global_equality_deletes: Vec<Arc<DeleteFileContext>>,
     eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
     pos_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
@@ -217,7 +217,7 @@ impl PopulatedDeleteFileIndex {
     ///    their manifest entry.
     /// 4. Equality deletes stored with an unpartitioned spec are applied as global
     ///    deletes, per the spec. All other equality deletes are indexed by partition.
-    fn new(files: Vec<DeleteFileContext>) -> Result<PopulatedDeleteFileIndex> {
+    pub(crate) fn new(files: Vec<DeleteFileContext>) -> Result<PopulatedDeleteFileIndex> {
         let mut eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>> =
             HashMap::default();
         let mut pos_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>> =
@@ -310,7 +310,7 @@ impl PopulatedDeleteFileIndex {
     /// spec guarantees a DV is only ever written at or after the sequence number of the data
     /// file it applies to, so either violation means the delete manifest is inconsistent, not
     /// that the DV simply doesn't apply.
-    fn get_deletes_for_data_file(
+    pub(crate) fn get_deletes_for_data_file(
         &self,
         data_file: &DataFile,
         seq_num: Option<i64>,
