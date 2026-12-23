@@ -1172,8 +1172,8 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{err}");
     }
 
-    /// Strings longer than parquet's 64 byte statistics are the min of one row
-    /// group and the max of the other. The file bounds still cover them.
+    /// Strings longer than parquet's 64 byte statistics widen both bounds of the
+    /// first row group. The file bounds still cover them.
     #[tokio::test]
     async fn test_truncated_statistics_bound_the_file() -> Result<()> {
         let temp_dir = TempDir::new().unwrap();
@@ -1186,7 +1186,7 @@ mod tests {
         ]));
         let low = "a".repeat(100);
         let high = "z".repeat(100);
-        let values = [low.as_str(), "c", "b", high.as_str()];
+        let values = ["b", "c", low.as_str(), high.as_str()];
         let batch =
             RecordBatch::try_new(schema.clone(), vec![
                 Arc::new(arrow_array::StringArray::from(values.to_vec())) as ArrayRef,
