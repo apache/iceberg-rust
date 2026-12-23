@@ -234,7 +234,7 @@ mod tests {
         "#;
 
         let field: SortField = serde_json::from_str(spec).unwrap();
-        assert_eq!(Transform::Bucket(4), field.transform);
+        assert_eq!(Transform::bucket(4), field.transform);
         assert_eq!(3, field.source_id);
         assert_eq!(SortDirection::Descending, field.direction);
         assert_eq!(NullOrder::Last, field.null_order);
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(SortDirection::Ascending, order.fields[0].direction);
         assert_eq!(NullOrder::First, order.fields[0].null_order);
 
-        assert_eq!(Transform::Bucket(4), order.fields[1].transform);
+        assert_eq!(Transform::bucket(4), order.fields[1].transform);
         assert_eq!(3, order.fields[1].source_id);
         assert_eq!(SortDirection::Descending, order.fields[1].direction);
         assert_eq!(NullOrder::Last, order.fields[1].null_order);
@@ -548,34 +548,6 @@ mod tests {
             err.message(),
             "int is not a valid input type of year transform"
         );
-    }
-
-    #[test]
-    fn test_build_should_reject_zero_transform_parameter() {
-        let schema = Schema::builder()
-            .with_fields(vec![
-                NestedField::required(1, "foo", Type::Primitive(PrimitiveType::Int)).into(),
-            ])
-            .build()
-            .unwrap();
-
-        let actual = [Transform::Bucket(0), Transform::Truncate(0)].map(|transform| {
-            SortOrder::builder()
-                .with_sort_field(
-                    SortField::builder()
-                        .source_id(1)
-                        .direction(SortDirection::Ascending)
-                        .null_order(NullOrder::First)
-                        .transform(transform)
-                        .build(),
-                )
-                .build(&schema)
-                .map_err(|err| err.kind())
-        });
-        assert_eq!(actual, [
-            Err(ErrorKind::DataInvalid),
-            Err(ErrorKind::DataInvalid)
-        ]);
     }
 
     #[test]

@@ -395,7 +395,7 @@ mod tests {
         let spec = PartitionSpec::builder(table.metadata().current_schema().clone())
             .add_partition_field("x", "x", Transform::Identity)
             .unwrap()
-            .add_partition_field("y", "y_bucket", Transform::Bucket(16))
+            .add_partition_field("y", "y_bucket", Transform::bucket(16))
             .unwrap()
             .build()
             .unwrap()

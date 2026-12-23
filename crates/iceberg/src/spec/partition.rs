@@ -800,8 +800,6 @@ impl PartitionSpecBuilder {
             ));
         }
 
-        field.transform.check_parameter()?;
-
         if field
             .transform
             .result_type(&schema_field.field_type)
@@ -921,12 +919,12 @@ mod tests {
         assert_eq!(1, partition_spec.fields[1].source_id);
         assert_eq!(1001, partition_spec.fields[1].field_id);
         assert_eq!("id_bucket", partition_spec.fields[1].name);
-        assert_eq!(Transform::Bucket(16), partition_spec.fields[1].transform);
+        assert_eq!(Transform::bucket(16), partition_spec.fields[1].transform);
 
         assert_eq!(2, partition_spec.fields[2].source_id);
         assert_eq!(1002, partition_spec.fields[2].field_id);
         assert_eq!("id_truncate", partition_spec.fields[2].name);
-        assert_eq!(Transform::Truncate(4), partition_spec.fields[2].transform);
+        assert_eq!(Transform::truncate(4), partition_spec.fields[2].transform);
     }
 
     #[test]
@@ -1031,12 +1029,12 @@ mod tests {
         assert_eq!(1, partition_spec.fields[1].source_id().unwrap());
         assert_eq!(Some(1001), partition_spec.fields[1].field_id);
         assert_eq!("id_bucket", partition_spec.fields[1].name);
-        assert_eq!(Transform::Bucket(16), partition_spec.fields[1].transform);
+        assert_eq!(Transform::bucket(16), partition_spec.fields[1].transform);
 
         assert_eq!(2, partition_spec.fields[2].source_id().unwrap());
         assert_eq!(Some(1002), partition_spec.fields[2].field_id);
         assert_eq!("id_truncate", partition_spec.fields[2].name);
-        assert_eq!(Transform::Truncate(4), partition_spec.fields[2].transform);
+        assert_eq!(Transform::truncate(4), partition_spec.fields[2].transform);
 
         let spec = r#"
 		{
@@ -1283,9 +1281,9 @@ mod tests {
         let schema = Schema::builder().build().unwrap();
         for (transform, expected_type) in [
             (Transform::Identity, PrimitiveType::Unknown),
-            (Transform::Truncate(4), PrimitiveType::Unknown),
+            (Transform::truncate(4), PrimitiveType::Unknown),
             (Transform::Void, PrimitiveType::Unknown),
-            (Transform::Bucket(16), PrimitiveType::Int),
+            (Transform::bucket(16), PrimitiveType::Int),
             (Transform::Year, PrimitiveType::Int),
             (Transform::Month, PrimitiveType::Int),
             (Transform::Day, PrimitiveType::Date),
@@ -1354,7 +1352,7 @@ mod tests {
                 source_ids: vec![2],
                 field_id: Some(1000),
                 name: "id_bucket".to_string(),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
             })
             .unwrap_err();
     }
@@ -1418,7 +1416,7 @@ mod tests {
 
         let spec = PartitionSpec::builder(schema.clone())
             .with_spec_id(1)
-            .add_partition_field("id", "id_bucket[16]", Transform::Bucket(16))
+            .add_partition_field("id", "id_bucket[16]", Transform::bucket(16))
             .unwrap()
             .build()
             .unwrap();
@@ -1429,7 +1427,7 @@ mod tests {
                 source_id: 1,
                 field_id: 1000,
                 name: "id_bucket[16]".to_string(),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
             }],
         });
         assert_eq!(
@@ -1461,7 +1459,7 @@ mod tests {
                 source_ids: vec![1],
                 field_id: None,
                 name: "id".to_string(),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
             })
             .unwrap_err();
         assert!(err.message().contains("conflicts with schema"))
@@ -1525,7 +1523,7 @@ mod tests {
                     source_ids: vec![1],
                     field_id: None,
                     name: "id_bucket".to_string(),
-                    transform: Transform::Bucket(16),
+                    transform: Transform::bucket(16),
                 },
                 UnboundPartitionField {
                     source_ids: vec![2],
@@ -1546,7 +1544,7 @@ mod tests {
                     source_ids: vec![1],
                     field_id: None,
                     name: "id_bucket".to_string(),
-                    transform: Transform::Bucket(16),
+                    transform: Transform::bucket(16),
                 },
                 UnboundPartitionField {
                     source_ids: vec![4],
@@ -1592,7 +1590,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![1])
                     .name("id_bucket[16]")
-                    .transform(Transform::Bucket(16))
+                    .transform(Transform::bucket(16))
                     .build()
                     .unwrap(),
             )
@@ -1601,7 +1599,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![1])
                     .name("id_bucket_with_other_name")
-                    .transform(Transform::Bucket(16))
+                    .transform(Transform::bucket(16))
                     .build()
                     .unwrap(),
             )
@@ -1763,7 +1761,7 @@ mod tests {
             source_ids: vec![2],
             field_id: Some(field_id),
             name: name.to_string(),
-            transform: Transform::Bucket(16),
+            transform: Transform::bucket(16),
         };
         let unbound = UnboundPartitionSpec {
             spec_id: Some(1),
@@ -1782,13 +1780,13 @@ mod tests {
                     source_id: 2,
                     field_id: 1000,
                     name: "id_bucket".to_string(),
-                    transform: Transform::Bucket(16),
+                    transform: Transform::bucket(16),
                 },
                 PartitionField {
                     source_id: 2,
                     field_id: 1001,
                     name: "id_bucket_2".to_string(),
-                    transform: Transform::Bucket(16),
+                    transform: Transform::bucket(16),
                 },
             ],
         };
@@ -1848,20 +1846,6 @@ mod tests {
     }
 
     #[test]
-    fn test_builder_rejects_zero_transform_parameter() {
-        let actual = [Transform::Bucket(0), Transform::Truncate(0)].map(|transform| {
-            PartitionSpec::builder(ts_schema())
-                .add_partition_field("id", "id_part", transform)
-                .and_then(PartitionSpecBuilder::build)
-                .map_err(|err| err.kind())
-        });
-        assert_eq!(actual, [
-            Err(ErrorKind::DataInvalid),
-            Err(ErrorKind::DataInvalid)
-        ]);
-    }
-
-    #[test]
     fn test_build_unbound_specs_without_partition_id() {
         let spec = UnboundPartitionSpec::builder()
             .with_spec_id(1)
@@ -1869,7 +1853,7 @@ mod tests {
                 source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket[16]".to_string(),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
             }])
             .unwrap()
             .build();
@@ -1880,7 +1864,7 @@ mod tests {
                 source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket[16]".to_string(),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
             }]
         });
     }
@@ -1901,7 +1885,7 @@ mod tests {
                 source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
             })
             .unwrap()
             .build()
@@ -1913,7 +1897,7 @@ mod tests {
                 source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
             })
             .unwrap()
             .build()
@@ -1937,7 +1921,7 @@ mod tests {
                 source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
             })
             .unwrap()
             .build()
@@ -1949,7 +1933,7 @@ mod tests {
                 source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
-                transform: Transform::Bucket(32),
+                transform: Transform::bucket(32),
             })
             .unwrap()
             .build()
@@ -1974,7 +1958,7 @@ mod tests {
                 source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
             })
             .unwrap()
             .build()
@@ -1986,7 +1970,7 @@ mod tests {
                 source_ids: vec![2],
                 field_id: None,
                 name: "id_bucket".to_string(),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
             })
             .unwrap()
             .build()
@@ -2011,7 +1995,7 @@ mod tests {
                 source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
             })
             .unwrap()
             .add_unbound_field(UnboundPartitionField {
@@ -2037,7 +2021,7 @@ mod tests {
                 source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
             })
             .unwrap()
             .build()
@@ -2207,7 +2191,7 @@ mod tests {
             ),
             (
                 PrimitiveType::Int,
-                Transform::Truncate(10),
+                Transform::truncate(10),
                 Literal::int(10),
                 "p=10",
             ),
@@ -2438,7 +2422,7 @@ mod tests {
         let spec = PartitionSpec::builder(schema.clone())
             .add_partition_field("data", "data", Transform::Identity)
             .unwrap()
-            .add_partition_field("data", "data_truc_10", Transform::Truncate(10))
+            .add_partition_field("data", "data_truc_10", Transform::truncate(10))
             .unwrap()
             .build()
             .unwrap();

@@ -19,6 +19,7 @@
 
 use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
+use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use chrono::Datelike;
@@ -76,7 +77,7 @@ pub enum Transform {
     /// - Source type could be `int`, `long`, `decimal`, `date`, `time`,
     ///   `timestamp`, `timestamptz`, `string`, `uuid`, `fixed`, `binary`.
     /// - Return type is `int`.
-    Bucket(u32),
+    Bucket(NonZeroU32),
     /// Value truncated to width `W`
     ///
     /// For `int`:
@@ -105,7 +106,7 @@ pub enum Transform {
     ///
     /// - Source type could be `int`, `long`, `decimal`, `string`
     /// - Return type is the same with source type.
-    Truncate(u32),
+    Truncate(NonZeroU32),
     /// Extract a date or timestamp year, as years from 1970
     ///
     /// - Source type could be `date`, `timestamp`, `timestamptz`
@@ -273,22 +274,9 @@ impl Transform {
         )
     }
 
-    /// Returns a `DataInvalid` error if the bucket count or truncate width is zero.
-    pub(crate) fn check_parameter(&self) -> Result<()> {
-        if matches!(self, Transform::Bucket(0) | Transform::Truncate(0)) {
-            return Err(invalid_data!(
-                "transform {self} is invalid: parameter must be greater than 0"
-            ));
-        }
-
-        Ok(())
-    }
-
     /// Get the return type of transform given the input type.
     /// Returns `None` if it can't be transformed.
     pub fn result_type(&self, input_type: &Type) -> Result<Type> {
-        self.check_parameter()?;
-
         match self {
             Transform::Identity => {
                 if matches!(
@@ -519,7 +507,7 @@ impl Transform {
                                 ));
                             }
                         };
-                        match len.cmp(&(*width as usize)) {
+                        match len.cmp(&(width.get() as usize)) {
                             Ordering::Less => Ok(Some(Predicate::Binary(BinaryExpression::new(
                                 PredicateOperator::StartsWith,
                                 Reference::new(name),
@@ -543,7 +531,7 @@ impl Transform {
                                 ));
                             }
                         };
-                        match len.cmp(&(*width as usize)) {
+                        match len.cmp(&(width.get() as usize)) {
                             Ordering::Less => Ok(Some(Predicate::Binary(BinaryExpression::new(
                                 PredicateOperator::NotStartsWith,
                                 Reference::new(name),
@@ -628,7 +616,7 @@ impl Transform {
             Transform::Truncate(width) => match predicate {
                 BoundPredicate::Unary(expr) => Self::project_unary(expr.op(), name),
                 BoundPredicate::Binary(expr) => {
-                    self.project_binary_with_adjusted_boundary(name, expr, &func, Some(*width))
+                    self.project_binary_with_adjusted_boundary(name, expr, &func, Some(width.get()))
                 }
                 BoundPredicate::Set(expr) => {
                     self.project_set_expr(expr, PredicateOperator::In, name, &func)
@@ -1175,10 +1163,10 @@ impl Transform {
                         invalid_data!("transform bucket type {v:?} is invalid").with_source(err)
                     })?;
 
-                if length == 0 {
-                    return zero.resolve("bucket");
+                match NonZeroU32::new(length) {
+                    Some(length) => Transform::Bucket(length),
+                    None => return zero.resolve("bucket"),
                 }
-                Transform::Bucket(length)
             }
             v if v.starts_with("truncate") => {
                 let width = v
@@ -1191,10 +1179,10 @@ impl Transform {
                         invalid_data!("transform truncate type {v:?} is invalid").with_source(err)
                     })?;
 
-                if width == 0 {
-                    return zero.resolve("truncate");
+                match NonZeroU32::new(width) {
+                    Some(width) => Transform::Truncate(width),
+                    None => return zero.resolve("truncate"),
                 }
-                Transform::Truncate(width)
             }
             v => {
                 return Err(invalid_data!("transform {v:?} is invalid"));
@@ -1234,6 +1222,17 @@ impl<'de> Deserialize<'de> for Transform {
 enum AdjustedProjection {
     Single(Datum),
     Set(FnvHashSet<Datum>),
+}
+
+#[cfg(test)]
+impl Transform {
+    pub(crate) fn bucket(n: u32) -> Self {
+        Transform::Bucket(NonZeroU32::new(n).unwrap())
+    }
+
+    pub(crate) fn truncate(width: u32) -> Self {
+        Transform::Truncate(NonZeroU32::new(width).unwrap())
+    }
 }
 
 #[cfg(test)]
@@ -1353,7 +1352,7 @@ mod tests {
             human(Transform::Identity, PrimitiveType::Date, 17332),
             "2017-06-15"
         );
-        assert_eq!(human(Transform::Bucket(16), PrimitiveType::Int, 5), "5");
+        assert_eq!(human(Transform::bucket(16), PrimitiveType::Int, 5), "5");
 
         // A literal that is not an `int` also defers to the datum rather than being
         // reported as `null`, so the temporal arms add no second behaviour change.

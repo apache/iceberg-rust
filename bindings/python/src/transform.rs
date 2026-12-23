@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::num::NonZeroU32;
+
 use arrow::array::{ArrayData, make_array};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use iceberg::spec::Transform;
@@ -54,12 +56,12 @@ pub fn hour(py: Python, array: Py<PyAny>) -> PyResult<Py<PyAny>> {
 }
 
 #[pyfunction]
-pub fn bucket(py: Python, array: Py<PyAny>, num_buckets: u32) -> PyResult<Py<PyAny>> {
+pub fn bucket(py: Python, array: Py<PyAny>, num_buckets: NonZeroU32) -> PyResult<Py<PyAny>> {
     apply(py, array, Transform::Bucket(num_buckets))
 }
 
 #[pyfunction]
-pub fn truncate(py: Python, array: Py<PyAny>, width: u32) -> PyResult<Py<PyAny>> {
+pub fn truncate(py: Python, array: Py<PyAny>, width: NonZeroU32) -> PyResult<Py<PyAny>> {
     apply(py, array, Transform::Truncate(width))
 }
 

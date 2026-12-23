@@ -2993,7 +2993,7 @@ mod tests {
             })
             .with_sort_field(SortField {
                 source_id: 3,
-                transform: Transform::Bucket(4),
+                transform: Transform::bucket(4),
                 direction: SortDirection::Descending,
                 null_order: NullOrder::Last,
             })
@@ -3226,7 +3226,7 @@ mod tests {
             })
             .with_sort_field(SortField {
                 source_id: 3,
-                transform: Transform::Bucket(4),
+                transform: Transform::bucket(4),
                 direction: SortDirection::Descending,
                 null_order: NullOrder::Last,
             })
@@ -3358,7 +3358,7 @@ mod tests {
             })
             .with_sort_field(SortField {
                 source_id: 3,
-                transform: Transform::Bucket(4),
+                transform: Transform::bucket(4),
                 direction: SortDirection::Descending,
                 null_order: NullOrder::Last,
             })

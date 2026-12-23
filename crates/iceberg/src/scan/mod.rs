@@ -3397,7 +3397,7 @@ mod tests {
     fn test_file_scan_task_serde_with_bucket_partition() {
         let task = file_scan_task_with_partition(
             PrimitiveType::String,
-            Transform::Bucket(4),
+            Transform::bucket(4),
             Literal::int(2),
         );
         assert_file_scan_task_serde_round_trip(task);
