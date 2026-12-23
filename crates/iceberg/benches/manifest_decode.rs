@@ -55,20 +55,21 @@ fn schema() -> Schema {
         .unwrap()
 }
 
-fn bounds(i: i64) -> HashMap<i32, Datum> {
+fn bounds(i: i64, upper: bool) -> HashMap<i32, Datum> {
+    let o = upper as i64;
     HashMap::from([
-        (1, Datum::long(i * 1000)),
+        (1, Datum::long((i + o) * 1000)),
         (2, Datum::int((i % 16) as i32)),
-        (3, Datum::string(format!("name-{i:08}"))),
-        (4, Datum::string(format!("city-{:04}", i % 500))),
-        (5, Datum::double(i as f64 * 1.5)),
-        (6, Datum::float(i as f32 * 0.5)),
-        (7, Datum::date(19_000 + (i % 365) as i32)),
-        (8, Datum::timestamp_micros(1_700_000_000_000_000 + i)),
-        (9, Datum::long(i)),
-        (10, Datum::bool(i % 2 == 0)),
-        (11, Datum::string(format!("comment-{i:016}"))),
-        (12, Datum::long(i * 7)),
+        (3, Datum::string(format!("name-{:08}", i + o))),
+        (4, Datum::string(format!("city-{:04}", i % 500 + o))),
+        (5, Datum::double((i + o) as f64 * 1.5)),
+        (6, Datum::float((i + o) as f32 * 0.5)),
+        (7, Datum::date(19_000 + (i % 365 + o) as i32)),
+        (8, Datum::timestamp_micros(1_700_000_000_000_000 + i + o)),
+        (9, Datum::long(i + o)),
+        (10, Datum::bool(upper)),
+        (11, Datum::string(format!("comment-{:016}", i + o))),
+        (12, Datum::long((i + o) * 7)),
     ])
 }
 
@@ -102,8 +103,8 @@ async fn write_manifest(io: &FileIO, path: &str, entries: usize) -> (Vec<u8>, Ma
             .value_counts(counts(100_000))
             .null_value_counts(counts(10))
             .nan_value_counts(HashMap::from([(5, 0), (6, 0)]))
-            .lower_bounds(bounds(i))
-            .upper_bounds(bounds(i + 1))
+            .lower_bounds(bounds(i, false))
+            .upper_bounds(bounds(i, true))
             .split_offsets(Some(vec![4]))
             .sort_order_id(0)
             .build()
@@ -129,67 +130,94 @@ async fn write_list(io: &FileIO, template: &ManifestFile, entries: usize) -> Vec
     io.new_input(&path).unwrap().read().await.unwrap().to_vec()
 }
 
-fn bench(c: &mut Criterion) {
+fn bench_manifest(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
     let io = FileIO::new_with_memory();
+    let fixtures: Vec<_> = ENTRY_COUNTS
+        .into_iter()
+        .map(|entries| {
+            let (bytes, manifest_file) = rt.block_on(write_manifest(
+                &io,
+                &format!("memory:///m-{entries}.avro"),
+                entries,
+            ));
+            assert_eq!(
+                Manifest::parse_avro(&bytes).unwrap().entries().len(),
+                entries
+            );
+            let rows: usize = read_manifest_entries(&bytes[..], &manifest_file)
+                .unwrap()
+                .map(|b| b.unwrap().num_rows())
+                .sum();
+            assert_eq!(rows, entries);
+            (entries, bytes, manifest_file)
+        })
+        .collect();
 
-    let mut group = c.benchmark_group("manifest_entries");
-    let mut template = None;
-    for entries in ENTRY_COUNTS {
-        let (bytes, manifest_file) = rt.block_on(write_manifest(
-            &io,
-            &format!("memory:///m-{entries}.avro"),
-            entries,
-        ));
-        assert_eq!(
-            Manifest::parse_avro(&bytes).unwrap().entries().len(),
-            entries
-        );
-        let rows: usize = read_manifest_entries(&bytes[..], &manifest_file)
-            .unwrap()
-            .map(|b| b.unwrap().num_rows())
-            .sum();
-        assert_eq!(rows, entries);
-        group.throughput(Throughput::Elements(entries as u64));
-        group.bench_with_input(BenchmarkId::new("serde", entries), &bytes, |b, bytes| {
-            b.iter(|| Manifest::parse_avro(black_box(bytes)).unwrap())
+    let mut group = c.benchmark_group("manifest/avro");
+    for (entries, bytes, _) in &fixtures {
+        group.throughput(Throughput::Elements(*entries as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(entries), bytes, |b, bytes| {
+            b.iter_with_large_drop(|| Manifest::parse_avro(black_box(bytes)).unwrap())
         });
-        group.bench_with_input(BenchmarkId::new("arrow", entries), &bytes, |b, bytes| {
-            b.iter(|| {
-                read_manifest_entries(black_box(&bytes[..]), &manifest_file)
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("manifest/arrow");
+    for (entries, bytes, manifest_file) in &fixtures {
+        group.throughput(Throughput::Elements(*entries as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(entries), bytes, |b, bytes| {
+            b.iter_with_large_drop(|| {
+                read_manifest_entries(black_box(&bytes[..]), manifest_file)
                     .unwrap()
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap()
             })
         });
-        template.get_or_insert(manifest_file);
     }
     group.finish();
+}
 
-    let template = template.unwrap();
-    let mut group = c.benchmark_group("manifest_list");
-    for entries in ENTRY_COUNTS {
-        let bytes = rt.block_on(write_list(&io, &template, entries));
-        assert_eq!(
-            ManifestList::parse_with_version(&bytes, FormatVersion::V2)
+fn bench_manifest_list(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+    let io = FileIO::new_with_memory();
+    let (_, template) = rt.block_on(write_manifest(&io, "memory:///template.avro", 1));
+    let fixtures: Vec<_> = ENTRY_COUNTS
+        .into_iter()
+        .map(|entries| {
+            let bytes = rt.block_on(write_list(&io, &template, entries));
+            assert_eq!(
+                ManifestList::parse_with_version(&bytes, FormatVersion::V2)
+                    .unwrap()
+                    .entries()
+                    .len(),
+                entries
+            );
+            let rows: usize = read_manifest_list(&bytes[..])
                 .unwrap()
-                .entries()
-                .len(),
-            entries
-        );
-        let rows: usize = read_manifest_list(&bytes[..])
-            .unwrap()
-            .map(|b| b.unwrap().num_rows())
-            .sum();
-        assert_eq!(rows, entries);
-        group.throughput(Throughput::Elements(entries as u64));
-        group.bench_with_input(BenchmarkId::new("serde", entries), &bytes, |b, bytes| {
-            b.iter(|| {
+                .map(|b| b.unwrap().num_rows())
+                .sum();
+            assert_eq!(rows, entries);
+            (entries, bytes)
+        })
+        .collect();
+
+    let mut group = c.benchmark_group("manifest_list/avro");
+    for (entries, bytes) in &fixtures {
+        group.throughput(Throughput::Elements(*entries as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(entries), bytes, |b, bytes| {
+            b.iter_with_large_drop(|| {
                 ManifestList::parse_with_version(black_box(bytes), FormatVersion::V2).unwrap()
             })
         });
-        group.bench_with_input(BenchmarkId::new("arrow", entries), &bytes, |b, bytes| {
-            b.iter(|| {
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("manifest_list/arrow");
+    for (entries, bytes) in &fixtures {
+        group.throughput(Throughput::Elements(*entries as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(entries), bytes, |b, bytes| {
+            b.iter_with_large_drop(|| {
                 read_manifest_list(black_box(&bytes[..]))
                     .unwrap()
                     .collect::<Result<Vec<_>, _>>()
@@ -200,5 +228,5 @@ fn bench(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench);
+criterion_group!(benches, bench_manifest, bench_manifest_list);
 criterion_main!(benches);
