@@ -5947,6 +5947,8 @@ mod tests {
         let no_restriction = [
             json!({}),
             json!({"required-column-projections": [], "required-row-filter": null}),
+            json!({"required-row-filter": true}),
+            json!({"required-row-filter": {"type": "true"}}),
         ];
         for restrictions in no_restriction {
             let mut server = Server::new_async().await;
@@ -5982,6 +5984,7 @@ mod tests {
     #[tokio::test]
     async fn test_load_table_with_read_restrictions_scan_fails_closed() {
         let restricting = [
+            json!({"required-row-filter": false}),
             json!({"required-column-projections": [
                 {"field-id": 1, "action": "replace-with-null"},
             ]}),

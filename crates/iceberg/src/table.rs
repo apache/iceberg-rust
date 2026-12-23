@@ -31,7 +31,22 @@ use crate::scan::TableScanBuilder;
 use crate::spec::{
     ManifestListReader, ManifestReader, SchemaRef, SnapshotRef, TableMetadata, TableMetadataRef,
 };
-use crate::{Labels, ReadRestrictions, Result, TableIdent};
+use crate::{Error, Labels, ReadRestrictions, Result, TableIdent};
+
+pub(crate) fn check_read_restrictions(
+    restricted_table: Option<&TableIdent>,
+    operation: &str,
+) -> Result<()> {
+    if let Some(identifier) = restricted_table {
+        return Err(Error::new(
+            crate::ErrorKind::FeatureUnsupported,
+            format!(
+                "Table {identifier} has read restrictions this client cannot enforce yet; refusing to {operation} it to avoid returning unrestricted data"
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// Builder to create table scan.
 pub struct TableBuilder {
@@ -245,6 +260,12 @@ impl Table {
         self.read_restrictions.as_ref()
     }
 
+    pub(crate) fn restricted_identifier(&self) -> Option<&TableIdent> {
+        self.read_restrictions()
+            .filter(|restrictions| !restrictions.is_empty())
+            .map(|_| &self.identifier)
+    }
+
     /// Returns this table bound to `runtime`, sharing its manifest cache.
     ///
     /// Tasks such as scan planning and reads are spawned on `runtime`. A table rebuilt
@@ -394,6 +415,7 @@ impl Table {
     /// Create a reader for the table.
     pub fn reader_builder(&self) -> ArrowReaderBuilder {
         ArrowReaderBuilder::new(self.file_io.clone(), self.runtime().clone())
+            .with_restricted_table(self.restricted_identifier().cloned())
     }
 }
 

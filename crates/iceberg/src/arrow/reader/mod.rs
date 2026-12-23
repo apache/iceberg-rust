@@ -17,6 +17,7 @@
 
 //! Parquet file data reader
 
+use crate::TableIdent;
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
 use crate::io::FileIO;
 use crate::runtime::Runtime;
@@ -55,6 +56,7 @@ pub struct ArrowReaderBuilder {
     options: ArrowReaderOptions,
     file_io: FileIO,
     runtime: Runtime,
+    restricted_table: Option<TableIdent>,
 }
 
 impl ArrowReaderBuilder {
@@ -64,7 +66,13 @@ impl ArrowReaderBuilder {
             options: ArrowReaderOptions::default(),
             file_io,
             runtime,
+            restricted_table: None,
         }
+    }
+
+    pub(crate) fn with_restricted_table(mut self, restricted_table: Option<TableIdent>) -> Self {
+        self.restricted_table = restricted_table;
+        self
     }
 
     /// Replaces all reader settings while preserving local I/O and runtime resources.
@@ -97,6 +105,7 @@ impl ArrowReaderBuilder {
                 self.runtime.clone(),
             ),
             runtime: self.runtime.clone(),
+            restricted_table: self.restricted_table,
         }
     }
 }
@@ -109,6 +118,7 @@ pub struct ArrowReader {
     delete_file_loader: CachingDeleteFileLoader,
 
     runtime: Runtime,
+    restricted_table: Option<TableIdent>,
 }
 
 #[cfg(test)]
