@@ -17,18 +17,20 @@
 
 //! Persistent producer for append-shaped snapshot actions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use uuid::Uuid;
 
 use super::{
-    AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
-    manifest_list_path, validated_added_files, write_added_manifest, write_snapshot_commit,
+    AddedManifests, AttemptContext, OwnedArtifacts, SnapshotCommitInput, current_manifests,
+    generate_snapshot_id, manifest_list_path, validated_added_files, write_added_manifest,
+    write_snapshot_commit,
 };
 use crate::error::Result;
 use crate::spec::{DataFile, ManifestContentType, ManifestFile, Operation};
 use crate::table::Table;
 use crate::transaction::ActionCommit;
+use crate::transaction::action::CommitStatus;
 
 /// What an append-shaped action asks the producer to do.
 ///
@@ -66,11 +68,8 @@ pub(crate) struct SimpleSnapshotProducer {
     /// Manifests written for the added files, reused across attempts.
     added_manifests: Option<AddedManifests>,
     /// Metadata files written by this producer (manifests and every attempt's
-    /// manifest list).
-    // TODO(#3417): cleanup is not implemented yet; terminal cleanup consumes
-    // this set.
-    #[allow(dead_code)]
-    owned_artifacts: HashSet<String>,
+    /// manifest list), consumed by [`SimpleSnapshotProducer::cleanup`].
+    owned_artifacts: OwnedArtifacts,
 }
 
 impl SimpleSnapshotProducer {
@@ -82,7 +81,7 @@ impl SimpleSnapshotProducer {
             attempt: 0,
             manifest_counter: 0,
             added_manifests: None,
-            owned_artifacts: HashSet::new(),
+            owned_artifacts: OwnedArtifacts::default(),
         }
     }
 
@@ -106,7 +105,7 @@ impl SimpleSnapshotProducer {
             );
         }
 
-        let manifest_list_path = self.next_manifest_list_path(table, snapshot_id)?;
+        let manifest_list_path = self.next_manifest_list_path(table, snapshot_id, &manifests)?;
 
         write_snapshot_commit(table, SnapshotCommitInput {
             snapshot_id,
@@ -128,10 +127,27 @@ impl SimpleSnapshotProducer {
             .get_or_insert_with(|| generate_snapshot_id(table))
     }
 
-    fn next_manifest_list_path(&mut self, table: &Table, snapshot_id: i64) -> Result<String> {
+    /// Deletes the metadata files this producer wrote that the transaction's
+    /// terminal result does not need. `table` is the committed table when
+    /// `status` is [`CommitStatus::Committed`].
+    pub(crate) async fn cleanup(self, table: &Table, status: CommitStatus) {
+        self.owned_artifacts
+            .cleanup(table, self.snapshot_id, status)
+            .await
+    }
+
+    /// Allocates this attempt's manifest list path and records it as owned,
+    /// along with the owned manifests among `manifests`, before it is written.
+    fn next_manifest_list_path(
+        &mut self,
+        table: &Table,
+        snapshot_id: i64,
+        manifests: &[ManifestFile],
+    ) -> Result<String> {
         let path = manifest_list_path(table, snapshot_id, self.attempt, self.commit_uuid)?;
         self.attempt += 1;
-        self.owned_artifacts.insert(path.clone());
+        self.owned_artifacts
+            .record_manifest_list(path.clone(), manifests);
         Ok(path)
     }
 
@@ -193,6 +209,8 @@ mod tests {
         NestedField, PrimitiveType, SnapshotRef, Struct, Type, UnboundPartitionSpec,
     };
     use crate::table::Table;
+    use crate::test_utils::with_snapshot;
+    use crate::transaction::action::CommitStatus;
     use crate::transaction::tests::{
         make_v1_table, make_v2_minimal_table, with_bucket_partition_spec,
     };
@@ -287,7 +305,80 @@ mod tests {
         assert_eq!(producer.manifest_counter, 1);
 
         // One manifest plus two manifest lists are owned.
-        assert_eq!(producer.owned_artifacts.len(), 3);
+        assert_eq!(producer.owned_artifacts.paths.len(), 3);
+    }
+
+    async fn existing(table: &Table, paths: &[&str]) -> Vec<bool> {
+        let mut existing = vec![];
+        for path in paths {
+            existing.push(table.file_io().exists(path).await.unwrap());
+        }
+        existing
+    }
+
+    /// A manifest written under v1 is replaced when a retry finds the table
+    /// upgraded. Once the retry commits, the v1 manifest is unreferenced.
+    #[tokio::test]
+    async fn test_cleanup_after_commit_deletes_manifests_the_retry_replaced() {
+        let table = make_v1_table();
+        let mut producer = producer(vec![data_file(&table, "test/1.parquet")]);
+        let first = added_snapshot(&mut producer.apply(&table).await.unwrap());
+        let first_list = table.manifest_list_reader(&first).load().await.unwrap();
+        let v1_manifest = first_list.entries()[0].manifest_path.clone();
+
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .upgrade_format_version(FormatVersion::V2)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let upgraded = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
+        let second = added_snapshot(&mut producer.apply(&upgraded).await.unwrap());
+        let second_list = upgraded.manifest_list_reader(&second).load().await.unwrap();
+        let v2_manifest = second_list.entries()[0].manifest_path.clone();
+
+        producer
+            .cleanup(
+                &with_snapshot(&upgraded, second.clone()),
+                CommitStatus::Committed,
+            )
+            .await;
+
+        assert_eq!(
+            existing(&table, &[
+                second.manifest_list(),
+                &v2_manifest,
+                first.manifest_list(),
+                &v1_manifest
+            ])
+            .await,
+            vec![true, true, false, false]
+        );
+    }
+
+    /// If the committed table does not have the producer's snapshot, what it
+    /// references cannot be established, so nothing is deleted.
+    #[tokio::test]
+    async fn test_cleanup_after_commit_keeps_everything_when_the_snapshot_is_absent() {
+        let table = make_v2_minimal_table();
+        let mut producer = producer(vec![data_file(&table, "test/1.parquet")]);
+        let first = added_snapshot(&mut producer.apply(&table).await.unwrap());
+        let second = added_snapshot(&mut producer.apply(&table).await.unwrap());
+
+        producer.cleanup(&table, CommitStatus::Committed).await;
+
+        assert_eq!(
+            existing(&table, &[first.manifest_list(), second.manifest_list()]).await,
+            vec![true, true]
+        );
     }
 
     /// The manifest's embedded schema still describes the same files after a
