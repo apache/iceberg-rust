@@ -163,8 +163,13 @@ impl FileScanTaskReader {
             return Ok(Box::pin(futures::stream::empty()));
         }
 
-        let should_load_page_index = (self.row_selection_enabled && task.predicate().is_some())
-            || !task.deletes().is_empty();
+        let has_predicate = task.predicate().is_some();
+        let has_deletes = !task.deletes().is_empty();
+        // Column indexes are only needed for page-index pruning (`row_selection_enabled`).
+        // Offset indexes also let parquet-rs skip non-matching pages for `RowFilter` predicates
+        // and positional/equality delete selections.
+        let should_load_column_index = self.row_selection_enabled && has_predicate;
+        let should_load_offset_index = has_predicate || has_deletes;
 
         let delete_filter_rx = self
             .delete_file_loader
@@ -182,7 +187,12 @@ impl FileScanTaskReader {
         let parquet_read_options = self
             .parquet_read_options
             .clone()
-            .with_preload_page_index(should_load_page_index);
+            .with_preload_column_index(
+                self.parquet_read_options.preload_column_index() && should_load_column_index,
+            )
+            .with_preload_offset_index(
+                self.parquet_read_options.preload_offset_index() && should_load_offset_index,
+            );
         let opening = self
             .runtime
             .io()
@@ -4837,10 +4847,10 @@ mod tests {
         const CONCURRENCY: usize = 2;
         /// Smaller than a footer, so one open takes more than one request.
         const METADATA_SIZE_HINT: usize = 64;
-        /// Bytes one open reads: the hint, then the footer and its indexes.
+        /// Bytes one open reads: the hint, then the footer (without page indexes).
         /// The footer stores the writer's `created_by` version, so a `parquet`
         /// upgrade can change this.
-        const OPEN_BYTES: u64 = 546;
+        const OPEN_BYTES: u64 = 513;
         /// Scheduler turns, far more than a request needs. A bound only because
         /// `#[tokio::test]` runs the test and the spawned reads on one thread.
         const YIELDS: usize = 100;

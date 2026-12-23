@@ -168,8 +168,13 @@ impl Default for ParquetReadOptions {
 }
 
 impl ParquetReadOptions {
-    pub(super) fn with_preload_page_index(mut self, enabled: bool) -> Self {
-        self.preload_page_index = enabled;
+    pub(super) fn with_preload_column_index(mut self, enabled: bool) -> Self {
+        self.preload_column_index = enabled;
+        self
+    }
+
+    pub(super) fn with_preload_offset_index(mut self, enabled: bool) -> Self {
+        self.preload_offset_index = enabled;
         self
     }
 

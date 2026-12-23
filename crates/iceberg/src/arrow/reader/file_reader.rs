@@ -119,10 +119,6 @@ impl AsyncFileReader for ArrowFileReader {
         async move {
             let reader = ParquetMetaDataReader::new()
                 .with_prefetch_hint(Some(self.parquet_read_options.metadata_size_hint()))
-                // Set the page policy first because it updates both column and offset policies.
-                .with_page_index_policy(PageIndexPolicy::from(
-                    self.parquet_read_options.preload_page_index(),
-                ))
                 .with_column_index_policy(PageIndexPolicy::from(
                     self.parquet_read_options.preload_column_index(),
                 ))
@@ -370,5 +366,111 @@ mod tests {
         assert_eq!(result[0], expected_0);
         assert_eq!(result[1], expected_1);
         assert_eq!(result[2], expected_2);
+    }
+
+    #[tokio::test]
+    async fn test_get_metadata_respects_preload_page_index() {
+        use std::sync::{Arc, Mutex};
+
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        struct RecordingRead {
+            data: bytes::Bytes,
+            reads: Arc<Mutex<Vec<Range<u64>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl FileRead for RecordingRead {
+            async fn read(&self, range: Range<u64>) -> crate::Result<bytes::Bytes> {
+                self.reads.lock().unwrap().push(range.clone());
+                Ok(self.data.slice(range.start as usize..range.end as usize))
+            }
+        }
+
+        // Write a Parquet file with multi-page column & offset indexes.
+        let schema = Arc::new(Schema::new(vec![Field::new("c0", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(
+            Int32Array::from_iter_values(0..1000),
+        )])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_write_batch_size(100)
+            .set_data_page_row_count_limit(100)
+            .build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let data = bytes::Bytes::from(buf);
+
+        let load = |options: ParquetReadOptions| {
+            let data = data.clone();
+            async move {
+                let reads = Arc::new(Mutex::new(Vec::new()));
+                let mut reader = ArrowFileReader::new(
+                    FileMetadata {
+                        size: data.len() as u64,
+                    },
+                    Box::new(RecordingRead {
+                        data,
+                        reads: Arc::clone(&reads),
+                    }),
+                )
+                .with_parquet_read_options(options);
+                let meta = reader.get_metadata(None).await.unwrap();
+                let recorded = reads.lock().unwrap().clone();
+                (meta, recorded)
+            }
+        };
+
+        let has_col_idx = |m: &parquet::file::metadata::ParquetMetaData| {
+            m.page_index().is_some_and(|p| p.has_column_indexes())
+        };
+        let has_off_idx = |m: &parquet::file::metadata::ParquetMetaData| {
+            m.page_index().is_some_and(|p| p.has_offset_indexes())
+        };
+
+        // 1. Default (`ArrowFileReader::new` / default `ParquetReadOptions`): both column and
+        // offset indexes are loaded, preserving public `ArrowFileReader::new` behavior.
+        let base_opts = ParquetReadOptions::builder()
+            .with_metadata_size_hint(0)
+            .build();
+        let (meta_default, reads_default) = load(base_opts.clone()).await;
+        assert!(has_col_idx(&meta_default));
+        assert!(has_off_idx(&meta_default));
+
+        // 2. Both indexes disabled (scan tasks without predicates or deletes): neither index is
+        // loaded, and no extra range read is issued beyond trailer + footer (2 reads with hint 0).
+        let none_opts = base_opts
+            .clone()
+            .with_preload_column_index(false)
+            .with_preload_offset_index(false);
+        let (meta_off, reads_off) = load(none_opts).await;
+        assert!(!has_col_idx(&meta_off));
+        assert!(!has_off_idx(&meta_off));
+        assert_eq!(reads_off.len(), 2);
+        assert!(reads_default.len() > reads_off.len());
+
+        // 3. Offset index only (filtered scans with default `row_selection_enabled = false`, or
+        // scans with deletes only): offset index is loaded for page skipping, column index is not.
+        let off_only = base_opts
+            .clone()
+            .with_preload_column_index(false)
+            .with_preload_offset_index(true);
+        let (meta_off_only, reads_off_only) = load(off_only).await;
+        assert!(!has_col_idx(&meta_off_only));
+        assert!(has_off_idx(&meta_off_only));
+        assert!(reads_off_only.len() > reads_off.len());
+
+        // 4. Column index only.
+        let col_only = base_opts
+            .with_preload_column_index(true)
+            .with_preload_offset_index(false);
+        let (meta_col_only, _) = load(col_only).await;
+        assert!(has_col_idx(&meta_col_only));
+        assert!(!has_off_idx(&meta_col_only));
     }
 }
