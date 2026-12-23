@@ -167,8 +167,6 @@ impl FileScanTaskReader {
         if task.record_count() == Some(0) {
             return Ok(Box::pin(futures::stream::empty()));
         }
-        let should_load_page_index = (self.row_selection_enabled && task.predicate().is_some())
-            || !task.deletes().is_empty();
 
         let delete_filter_rx = self
             .delete_file_loader
@@ -183,10 +181,11 @@ impl FileScanTaskReader {
         let file_size_in_bytes = task.file_size_in_bytes();
         let bytes_read = Arc::clone(self.scan_metrics.bytes_read_counter());
         let key_metadata = task.key_metadata().map(|km| km.to_vec());
-        let parquet_read_options = self
-            .parquet_read_options
-            .clone()
-            .with_preload_page_index(should_load_page_index);
+        let parquet_read_options = self.parquet_read_options.clone().for_scan_task(
+            task.predicate().is_some(),
+            task.deletes(),
+            self.row_selection_enabled,
+        );
         let opening = self
             .runtime
             .io()
@@ -4826,6 +4825,108 @@ mod tests {
         assert_eq!(total_rows, 3);
     }
 
+    fn page_index_lengths(file_path: &str) -> (u64, u64) {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let reader = SerializedFileReader::new(File::open(file_path).unwrap()).unwrap();
+        reader
+            .metadata()
+            .row_groups()
+            .iter()
+            .flat_map(|row_group| row_group.columns())
+            .fold((0, 0), |(column_len, offset_len), column| {
+                (
+                    column_len + column.column_index_length().unwrap_or(0) as u64,
+                    offset_len + column.offset_index_length().unwrap_or(0) as u64,
+                )
+            })
+    }
+
+    #[tokio::test]
+    async fn test_scan_preloads_only_page_indexes_used_by_row_selection() {
+        use crate::expr::{Bind, Reference};
+        use crate::spec::Datum;
+
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = write_plain_parquet(
+            tmp_dir.path().to_str().unwrap(),
+            "page_index.parquet",
+            vec![],
+            vec![],
+        );
+        let (column_index_len, offset_index_len) = page_index_lengths(&file_path);
+        assert!(column_index_len > 0);
+        assert!(offset_index_len > 0);
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let task = |predicate| {
+            FileScanTask::builder()
+                .with_file_size_in_bytes(std::fs::metadata(&file_path).unwrap().len())
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(file_path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(Arc::clone(&schema))
+                .with_project_field_ids(vec![1])
+                .with_predicate(predicate)
+                .with_case_sensitive(false)
+                .build()
+                .unwrap()
+        };
+        // A minimal prefetch hint keeps the page index out of the footer read, so
+        // fetching it shows up in `bytes_read`.
+        let options = crate::arrow::ParquetReadOptions::builder()
+            .with_metadata_size_hint(8)
+            .build();
+        let disabled = crate::arrow::ParquetReadOptions::builder()
+            .with_metadata_size_hint(8)
+            .with_preload_column_index(false)
+            .with_preload_offset_index(false)
+            .build();
+        let scan = |task: FileScanTask, row_selection_enabled, parquet_options| async move {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_row_selection_enabled(row_selection_enabled)
+                        .with_parquet_options(parquet_options)
+                        .build(),
+                )
+                .build();
+            let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+            let scan = reader.read(tasks).unwrap();
+            let metrics = scan.metrics().clone();
+            let batches: Vec<RecordBatch> = scan.stream().try_collect().await.unwrap();
+            (batches, metrics.bytes_read())
+        };
+
+        let predicate = Reference::new("id")
+            .greater_than_or_equal_to(Datum::int(0))
+            .bind(Arc::clone(&schema), false)
+            .unwrap();
+        let filtered = || task(Some(predicate.clone()));
+        let baseline = scan(task(None), false, options.clone()).await;
+        assert_eq!(scan(task(None), true, options.clone()).await, baseline);
+        assert_eq!(scan(filtered(), true, disabled).await, baseline);
+
+        let (rows, bytes) = baseline;
+        assert_eq!(
+            scan(filtered(), false, options.clone()).await,
+            (rows.clone(), bytes + offset_index_len)
+        );
+        assert_eq!(
+            scan(filtered(), true, options).await,
+            (rows, bytes + offset_index_len + column_index_len)
+        );
+    }
+
     /// The reads a data file needs must finish even when nothing polls the scan,
     /// and a dropped scan must stop reading (#3276).
     mod open_progress {
@@ -4854,10 +4955,10 @@ mod tests {
         const CONCURRENCY: usize = 2;
         /// Smaller than a footer, so one open takes more than one request.
         const METADATA_SIZE_HINT: usize = 64;
-        /// Bytes one open reads: the hint, then the footer and its indexes.
+        /// Bytes one open reads: the hint, then the rest of the footer.
         /// The footer stores the writer's `created_by` version, so a `parquet`
         /// upgrade can change this.
-        const OPEN_BYTES: u64 = 546;
+        const OPEN_BYTES: u64 = 513;
         /// Scheduler turns, far more than a request needs. A bound only because
         /// `#[tokio::test]` runs the test and the spawned reads on one thread.
         const YIELDS: usize = 100;

@@ -496,6 +496,8 @@ impl ProvideCredentials for CachedCredentials {
     fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
     where Self: 'a {
         future::ProvideCredentials::new(async move {
+            // Set on arrival, as the AWS SDK does, so waiting counts too.
+            let deadline = tokio::time::Instant::now() + CREDENTIALS_LOAD_TIMEOUT;
             // Held while resolving, so concurrent requests resolve once.
             let mut cached = self.cached.lock().await;
             let now = SystemTime::now();
@@ -504,16 +506,13 @@ impl ProvideCredentials for CachedCredentials {
             {
                 return Ok(credentials.clone());
             }
-            let loaded = tokio::time::timeout(
-                CREDENTIALS_LOAD_TIMEOUT,
-                self.provider.provide_credentials(),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(CredentialsError::provider_timed_out(
-                    CREDENTIALS_LOAD_TIMEOUT,
-                ))
-            });
+            let loaded = tokio::time::timeout_at(deadline, self.provider.provide_credentials())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(CredentialsError::provider_timed_out(
+                        CREDENTIALS_LOAD_TIMEOUT,
+                    ))
+                });
             let now = SystemTime::now();
             match (loaded, cached.as_mut()) {
                 (Ok(credentials), _) => {
@@ -639,7 +638,8 @@ impl AssumeRole {
 /// override the catalog session's; context credentials replace its credentials
 /// as a set, and so does a role that a context without them names in
 /// `client.assume-role.arn`, with its other `client.assume-role.*` values over
-/// the catalog's.
+/// the catalog's. Without `client.assume-role.region`, such a role is skipped
+/// with a warning, keeping the catalog session's credentials.
 ///
 /// As in Java, [`AuthManager::contextual_session`] accepts only a catalog
 /// session this manager created.
@@ -2192,20 +2192,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stalled_provider_times_out() {
+    async fn concurrent_requests_to_a_stalled_provider_time_out_together() {
         let stalled = SharedCredentialsProvider::new(
             aws_credential_types::credential_fn::provide_credentials_fn(std::future::pending),
         );
+        let cached = CachedCredentials::new(stalled);
+        let start = tokio::time::Instant::now();
 
-        let err = CachedCredentials::new(stalled)
-            .provide_credentials()
-            .await
-            .unwrap_err();
+        let (a, b) = tokio::join!(cached.provide_credentials(), cached.provide_credentials());
 
         assert!(
-            matches!(err, CredentialsError::ProviderTimedOut(_)),
-            "{err:?}"
+            matches!(a, Err(CredentialsError::ProviderTimedOut(_))),
+            "{a:?}"
         );
+        assert!(
+            matches!(b, Err(CredentialsError::ProviderTimedOut(_))),
+            "{b:?}"
+        );
+        assert_eq!(start.elapsed(), CREDENTIALS_LOAD_TIMEOUT);
     }
 
     #[rstest::rstest]

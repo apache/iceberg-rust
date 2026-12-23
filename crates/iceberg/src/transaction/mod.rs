@@ -55,6 +55,7 @@ mod action;
 pub use action::*;
 mod append;
 mod expire_snapshots;
+mod manage_snapshots;
 pub(crate) mod snapshot;
 mod sort_order;
 mod update_location;
@@ -74,13 +75,16 @@ use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
+pub use crate::transaction::manage_snapshots::{ManageSnapshotsAction, SnapshotTarget};
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
-use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate};
+use crate::{
+    Catalog, CommitErrorKind, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate,
+};
 
 /// Table transaction.
 pub struct Transaction {
@@ -197,10 +201,28 @@ impl Transaction {
         ExpireSnapshotsAction::new()
     }
 
+    /// Creates a manage snapshots action, for changing tags and ref retention.
+    pub fn manage_snapshots(&self) -> ManageSnapshotsAction {
+        ManageSnapshotsAction::new()
+    }
+
     /// Commit transaction.
     ///
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
+    ///
+    /// An attempt is retried when its error is retryable. Once the commit has
+    /// succeeded, or has failed and will not be retried, the metadata files
+    /// the actions wrote that the result does not need are deleted on a
+    /// best-effort basis. Files are deleted after a failure only when the
+    /// returned error is [`CommitErrorKind::Conflict`]; after any other error
+    /// the commit may have been applied, and nothing is deleted.
+    ///
+    /// Cleanup is best effort and awaited before `commit` returns. Deletes
+    /// that fail are logged and left for orphan file cleanup. A caller that
+    /// drops the `commit` future, for example with `tokio::time::timeout`,
+    /// after the catalog applied the commit loses the `Ok` and may leave
+    /// files behind.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -220,7 +242,7 @@ impl Transaction {
         let backoff = Self::build_backoff(table_props)?;
         let tx = self;
 
-        (|mut tx: Transaction| async {
+        let (tx, result) = (|mut tx: Transaction| async {
             let result = tx.do_commit(catalog).await;
             (tx, result)
         })
@@ -228,8 +250,26 @@ impl Transaction {
         .sleep(tokio::time::sleep)
         .context(tx)
         .when(|e| e.retryable())
-        .await
-        .1
+        .await;
+
+        let (status, table) = match &result {
+            Ok(committed) => (CommitStatus::Committed, committed.clone()),
+            Err(e) if e.kind() == ErrorKind::Commit(CommitErrorKind::Conflict) => {
+                (CommitStatus::Failed, tx.table)
+            }
+            Err(_) => (CommitStatus::Unknown, tx.table),
+        };
+        if status != CommitStatus::Unknown {
+            let io = table.runtime().io().clone();
+            futures::future::join_all(tx.actions.into_iter().map(|entry| {
+                let table = table.clone();
+                io.spawn(async move { entry.cleanup(&table, status).await })
+                    .abort_on_drop()
+            }))
+            .await;
+        }
+
+        result
     }
 
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
