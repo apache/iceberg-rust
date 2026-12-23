@@ -1135,10 +1135,27 @@ impl Display for Transform {
     }
 }
 
-impl FromStr for Transform {
-    type Err = Error;
+/// What a zero bucket count or truncate width parses to.
+#[derive(Clone, Copy)]
+enum ZeroParameter {
+    Reject,
+    /// Metadata written while zero was still accepted must stay loadable.
+    Unknown,
+}
 
-    fn from_str(s: &str) -> Result<Self> {
+impl ZeroParameter {
+    fn resolve(self, name: &str) -> Result<Transform> {
+        match self {
+            ZeroParameter::Reject => Err(invalid_data!(
+                "transform {name}[0] is invalid: parameter must be greater than 0"
+            )),
+            ZeroParameter::Unknown => Ok(Transform::Unknown),
+        }
+    }
+}
+
+impl Transform {
+    fn parse(s: &str, zero: ZeroParameter) -> Result<Self> {
         let t = match s {
             "identity" => Transform::Identity,
             "year" => Transform::Year,
@@ -1158,6 +1175,9 @@ impl FromStr for Transform {
                         invalid_data!("transform bucket type {v:?} is invalid").with_source(err)
                     })?;
 
+                if length == 0 {
+                    return zero.resolve("bucket");
+                }
                 Transform::Bucket(length)
             }
             v if v.starts_with("truncate") => {
@@ -1171,6 +1191,9 @@ impl FromStr for Transform {
                         invalid_data!("transform truncate type {v:?} is invalid").with_source(err)
                     })?;
 
+                if width == 0 {
+                    return zero.resolve("truncate");
+                }
                 Transform::Truncate(width)
             }
             v => {
@@ -1178,9 +1201,15 @@ impl FromStr for Transform {
             }
         };
 
-        t.check_parameter()?;
-
         Ok(t)
+    }
+}
+
+impl FromStr for Transform {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s, ZeroParameter::Reject)
     }
 }
 
@@ -1195,7 +1224,7 @@ impl<'de> Deserialize<'de> for Transform {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where D: Deserializer<'de> {
         let s = String::deserialize(deserializer)?;
-        s.parse().map_err(<D::Error as serde::de::Error>::custom)
+        Transform::parse(&s, ZeroParameter::Unknown).map_err(<D::Error as serde::de::Error>::custom)
     }
 }
 
@@ -1367,9 +1396,13 @@ mod tests {
     }
 
     #[test]
-    fn test_deserialize_rejects_zero_parameter() {
-        let actual = [r#""bucket[0]""#, r#""truncate[0]""#]
+    fn test_deserialize_maps_zero_parameter_to_unknown() {
+        let actual = [r#""bucket[0]""#, r#""truncate[0]""#, r#""bucket[]""#]
             .map(|json| serde_json::from_str::<Transform>(json).ok());
-        assert_eq!(actual, [None, None]);
+        assert_eq!(actual, [
+            Some(Transform::Unknown),
+            Some(Transform::Unknown),
+            None
+        ]);
     }
 }
