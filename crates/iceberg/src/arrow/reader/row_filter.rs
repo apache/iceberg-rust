@@ -3911,7 +3911,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn folded_nested_predicates_wrong_row() {
+    async fn folded_nested_predicates_with_other_column() {
+        // The stale index for `id` points to `other` when projected and is out of bounds otherwise.
         let predicate = Reference::new("b")
             .equal_to(Datum::long(7))
             .or(Reference::new("s.x").equal_to(Datum::long(0)))
@@ -3922,7 +3923,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn folded_nested_predicates_panic() {
+    async fn folded_nested_predicates_without_other_column() {
         let predicate = Reference::new("b")
             .equal_to(Datum::long(7))
             .or(Reference::new("s.x").equal_to(Datum::long(0)))
