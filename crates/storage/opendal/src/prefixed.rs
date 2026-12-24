@@ -37,46 +37,66 @@ use crate::OpenDalStorage;
 pub(crate) const DELETE_BATCH_SIZE: usize = 1000;
 
 /// Serves each path with the credential of its longest matching prefix, as
-/// Java's `S3FileIO.clientForStoragePath` does, else without credentials.
+/// Java's `S3FileIO.clientForStoragePath` does, falling back to a root-prefix
+/// credential when configured, else without credentials.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PrefixedStorage {
     default: OpenDalStorage,
     /// Longest prefix first.
     prefixed: Vec<(String, OpenDalStorage)>,
+    #[serde(default)]
+    root_index: Option<usize>,
 }
 
 impl PrefixedStorage {
     /// Builds the storage for `config` with `build_fn`, which is passed configs
     /// without storage credentials.
+    ///
+    /// When `root_prefix` is set (such as `"s3"`), credentials whose prefix
+    /// does not start with `root_prefix` are ignored, and an exact
+    /// `root_prefix` credential acts as the fallback for paths that match no
+    /// longer prefix.
     pub(crate) fn build(
         config: &StorageConfig,
+        root_prefix: Option<&str>,
         build_fn: impl Fn(&StorageConfig) -> Result<OpenDalStorage>,
     ) -> Result<Arc<dyn Storage>> {
         if config.storage_credentials().is_empty() {
             return Ok(Arc::new(build_fn(config)?));
         }
-        Ok(Arc::new(Self::new(config, build_fn)?))
+        let storage = Self::new(config, root_prefix, build_fn)?;
+        if storage.prefixed.is_empty() {
+            return Ok(Arc::new(storage.default));
+        }
+        Ok(Arc::new(storage))
     }
 
-    /// Builds one storage per credential of `config` and one for its props
-    /// alone, with `build_fn` as in [`Self::build`].
+    /// Builds one storage per matching credential of `config` and one for its
+    /// props alone, with `root_prefix` and `build_fn` as in [`Self::build`].
     pub(crate) fn new(
         config: &StorageConfig,
+        root_prefix: Option<&str>,
         build_fn: impl Fn(&StorageConfig) -> Result<OpenDalStorage>,
     ) -> Result<Self> {
         let base = StorageConfig::from_props(config.props().clone());
         let mut prefixed = config
             .storage_credentials()
             .iter()
+            .filter(|credential| {
+                root_prefix.is_none_or(|root| credential.prefix().starts_with(root))
+            })
             .map(|credential| {
                 let config = base.clone().with_props(credential.config().clone());
                 Ok((credential.prefix().to_string(), build_fn(&config)?))
             })
             .collect::<Result<Vec<_>>>()?;
         prefixed.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
+        let root_index =
+            root_prefix.and_then(|root| prefixed.iter().position(|(prefix, _)| prefix == root));
         Ok(Self {
             default: build_fn(&base)?,
             prefixed,
+            root_index,
         })
     }
 
@@ -85,11 +105,12 @@ impl PrefixedStorage {
         self.prefixed
             .iter()
             .position(|(prefix, _)| path.starts_with(prefix.as_str()))
+            .or_else(|| self.root_index.filter(|&index| index < self.prefixed.len()))
     }
 
     fn storage_at(&self, index: Option<usize>) -> &OpenDalStorage {
-        match index {
-            Some(index) => &self.prefixed[index].1,
+        match index.and_then(|index| self.prefixed.get(index)) {
+            Some((_, storage)) => storage,
             None => &self.default,
         }
     }
@@ -199,6 +220,13 @@ mod tests {
 
     /// Memory storages with an IO timeout of 1s by default and of `ms` under each `prefix`.
     fn memory_storage(credentials: &[(&str, u64)]) -> PrefixedStorage {
+        memory_storage_with_root(None, credentials)
+    }
+
+    fn memory_storage_with_root(
+        root_prefix: Option<&str>,
+        credentials: &[(&str, u64)],
+    ) -> PrefixedStorage {
         let config = StorageConfig::builder()
             .props(timeout_ms(1000))
             .storage_credentials(
@@ -208,7 +236,7 @@ mod tests {
                     .collect(),
             )
             .build();
-        PrefixedStorage::new(&config, |config| {
+        PrefixedStorage::new(&config, root_prefix, |config| {
             OpenDalStorageFactory::Memory.build_storage(config)
         })
         .unwrap()
@@ -282,6 +310,86 @@ mod tests {
                 r#"PrefixedStorage {{ default: {:?}, prefixes: ["memory:/table/"], .. }}"#,
                 storage.default
             )
+        );
+    }
+
+    #[rstest]
+    #[case::longer_prefix_wins("s3://bucket/table/f", 3000)]
+    #[case::root_covers_unmatched_s3_path("s3://other/f", 2000)]
+    #[case::root_covers_other_scheme_and_ignores_foreign_prefix("oss://bucket/f", 2000)]
+    fn test_root_prefix_filters_foreign_credentials_and_acts_as_fallback(
+        #[case] path: &str,
+        #[case] expected_ms: u64,
+    ) {
+        let storage = memory_storage_with_root(Some("s3"), &[
+            ("oss", 4000),
+            ("s3", 2000),
+            ("s3://bucket/table", 3000),
+        ]);
+
+        assert_eq!(
+            timeout_for(&storage, path),
+            Duration::from_millis(expected_ms)
+        );
+    }
+
+    #[test]
+    fn test_root_prefix_without_root_credential_falls_back_to_default() {
+        let storage =
+            memory_storage_with_root(Some("s3"), &[("oss", 4000), ("s3://bucket/t", 3000)]);
+
+        assert_eq!(
+            timeout_for(&storage, "s3://bucket/t/f"),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            timeout_for(&storage, "oss://bucket/f"),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            timeout_for(&storage, "s3://other/f"),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn test_root_prefix_ignores_invalid_foreign_credentials() {
+        let config = StorageConfig::builder()
+            .props(timeout_ms(1000))
+            .storage_credentials(vec![
+                StorageCredential::new(
+                    "oss",
+                    HashMap::from([(OPENDAL_IO_TIMEOUT_MS.to_string(), "invalid".to_string())]),
+                )
+                .unwrap(),
+            ])
+            .build();
+
+        let storage = PrefixedStorage::new(&config, Some("s3"), |config| {
+            OpenDalStorageFactory::Memory.build_storage(config)
+        })
+        .unwrap();
+        assert_eq!(
+            timeout_for(&storage, "oss://bucket/f"),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn test_root_prefix_survives_serde_round_trip() {
+        let storage =
+            memory_storage_with_root(Some("s3"), &[("s3", 2000), ("s3://bucket/t", 3000)]);
+
+        let json = serde_json::to_string(&storage).unwrap();
+        let restored: PrefixedStorage = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(
+            timeout_for(&restored, "s3://bucket/t/f"),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            timeout_for(&restored, "oss://bucket/f"),
+            Duration::from_secs(2)
         );
     }
 }
