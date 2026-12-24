@@ -78,8 +78,8 @@ impl OverwriteAction {
     ///
     /// # Errors
     ///
-    /// The commit fails with [`crate::ErrorKind::DataInvalid`] for non-data files and for
-    /// paths that are not live in the current snapshot.
+    /// The commit fails with [`crate::ErrorKind::DataInvalid`] for non-data files, for
+    /// paths this overwrite also adds and for paths that are not live in the current snapshot.
     pub fn delete_data_files(mut self, data_files: impl IntoIterator<Item = DataFile>) -> Self {
         self.deleted_data_files.extend(data_files);
         self
@@ -123,6 +123,16 @@ impl OverwriteAction {
             return Err(invalid_data!(
                 "Only data content type is allowed for overwrite, got {:?} for {}",
                 data_file.content_type(),
+                data_file.file_path()
+            ));
+        }
+        if let Some(data_file) = self
+            .deleted_data_files
+            .iter()
+            .find(|f| self.added_paths.contains(f.file_path()))
+        {
+            return Err(invalid_data!(
+                "Cannot delete and add the same path in one overwrite: {}",
                 data_file.file_path()
             ));
         }
@@ -273,9 +283,10 @@ mod tests {
         let file = data_file(&table, "test/a.parquet", 1);
         let table = append(&catalog, &table, vec![file.clone()]).await;
 
-        for deleted in [vec![], vec![file.clone()]] {
+        for (deleted, check_duplicate) in [(vec![], true), (vec![file.clone()], false)] {
             let action = Transaction::new(&table)
                 .overwrite()
+                .with_check_duplicate(check_duplicate)
                 .delete_data_files(deleted)
                 .add_data_files([file.clone()]);
             let err = commit_with_fresh_state(action, &table).await.err().unwrap();
