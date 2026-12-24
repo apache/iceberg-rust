@@ -16,8 +16,10 @@
 // under the License.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
+use moka::future::Cache;
 use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
 use tokio::sync::oneshot::Receiver;
@@ -26,8 +28,34 @@ use crate::arrow::caching_delete_file_loader::EqDeleteSet;
 use crate::delete_vector::DeleteVector;
 use crate::runtime::Runtime;
 use crate::scan::{FileScanTask, FileScanTaskDeleteFile};
-use crate::spec::DataContentType;
+use crate::spec::{DataContentType, Type};
 use crate::{Error, ErrorKind, Result};
+
+/// Maximum total equality-delete keys retained across all cached merged sets per [`DeleteFilter`].
+/// Weighing entries by key count bounds memory even when data files reference many overlapping
+/// combinations of large equality-delete files.
+const MAX_MERGED_EQ_DELETE_CACHE_KEYS: u64 = 1_000_000;
+
+/// Cache key for a merged equality-delete set shared across scan tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MergedEqDeleteCacheKey {
+    /// Sorted, deduplicated equality-delete file paths belonging to this layout group.
+    paths: Vec<String>,
+    /// Target `(name, field_id, field_type)` tuples in the task schema so tasks with promoted
+    /// or renamed columns never alias an incompatible merged set.
+    fields: Vec<(String, i32, Type)>,
+}
+
+impl Hash for MergedEqDeleteCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.paths.hash(state);
+        self.fields.len().hash(state);
+        for (name, id, _) in &self.fields {
+            name.hash(state);
+            id.hash(state);
+        }
+    }
+}
 
 #[derive(Debug)]
 enum EqDelState {
@@ -57,6 +85,9 @@ struct DeleteFileFilterState {
 #[derive(Clone, Debug)]
 pub(crate) struct DeleteFilter {
     state: Arc<RwLock<DeleteFileFilterState>>,
+    /// Lazily initialized bounded cache of merged [`EqDeleteSet`]s so multiple scan tasks
+    /// referencing the same equality-delete files share one unioned `Arc<EqDeleteSet>`.
+    merged_eq_deletes: Arc<OnceLock<Cache<MergedEqDeleteCacheKey, Arc<EqDeleteSet>>>>,
     runtime: Runtime,
 }
 
@@ -144,8 +175,18 @@ impl DeleteFilter {
     pub(crate) fn new(runtime: Runtime) -> Self {
         Self {
             state: Arc::new(RwLock::new(DeleteFileFilterState::default())),
+            merged_eq_deletes: Arc::new(OnceLock::new()),
             runtime,
         }
+    }
+
+    fn merged_eq_delete_cache(&self) -> &Cache<MergedEqDeleteCacheKey, Arc<EqDeleteSet>> {
+        self.merged_eq_deletes.get_or_init(|| {
+            Cache::builder()
+                .max_capacity(MAX_MERGED_EQ_DELETE_CACHE_KEYS)
+                .weigher(|_k, v: &Arc<EqDeleteSet>| v.keys.len().clamp(1, u32::MAX as usize) as u32)
+                .build()
+        })
     }
 
     /// Retrieve a delete vector for the data file associated with a given file scan task
@@ -286,7 +327,7 @@ impl DeleteFilter {
         &self,
         file_scan_task: &FileScanTask,
     ) -> Result<Vec<Arc<EqDeleteSet>>> {
-        let mut groups: HashMap<Vec<i32>, Vec<Arc<EqDeleteSet>>> = HashMap::new();
+        let mut groups: HashMap<Vec<i32>, Vec<(&str, Arc<EqDeleteSet>)>> = HashMap::new();
         for delete in file_scan_task.deletes() {
             if !is_equality_delete(delete) {
                 continue;
@@ -304,28 +345,72 @@ impl DeleteFilter {
                     ),
                 ));
             };
-            let set = set.convert_to_schema(file_scan_task.schema())?;
 
             let layout = set.fields.iter().map(|(_, id, _)| *id).collect();
-            groups.entry(layout).or_default().push(set);
+            groups
+                .entry(layout)
+                .or_default()
+                .push((delete.file_path(), set));
         }
 
+        let task_schema = file_scan_task.schema_ref();
         let mut result = Vec::with_capacity(groups.len());
-        for mut sets in groups.into_values() {
-            if sets.len() == 1 {
-                result.push(sets.pop().unwrap());
+        for mut entries in groups.into_values() {
+            // Canonicalize path order and deduplicate identical delete file references so tasks
+            // listing the same delete files in different orders hit the same cache entry.
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            entries.dedup_by(|(a, _), (b, _)| a == b);
+
+            if entries.len() == 1 {
+                result.push(entries.pop().unwrap().1.convert_to_schema(&task_schema)?);
             } else {
-                let base = sets
+                let fields: Vec<(String, i32, Type)> = entries[0]
+                    .1
+                    .fields
                     .iter()
-                    .enumerate()
-                    .max_by_key(|(_, set)| set.keys.len())
-                    .map(|(idx, _)| idx)
-                    .expect("group is non-empty");
-                let mut combined = (*sets.swap_remove(base)).clone();
-                for other in &sets {
-                    combined.union(other)?;
-                }
-                result.push(Arc::new(combined));
+                    .map(|(name, id, _)| {
+                        let field = task_schema.field_by_id(*id).ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::DataInvalid,
+                                format!("Equality delete field id {id} is not in the scan schema"),
+                            )
+                        })?;
+                        Ok((name.clone(), *id, field.field_type.as_ref().clone()))
+                    })
+                    .collect::<Result<_>>()?;
+                let paths: Vec<String> = entries.iter().map(|(p, _)| (*p).to_string()).collect();
+                let cache_key = MergedEqDeleteCacheKey { paths, fields };
+                let sets_to_merge: Vec<Arc<EqDeleteSet>> =
+                    entries.into_iter().map(|(_, set)| set).collect();
+                let schema_for_merge = Arc::clone(&task_schema);
+
+                let merged = self
+                    .merged_eq_delete_cache()
+                    .try_get_with(cache_key, async move {
+                        let mut converted = Vec::with_capacity(sets_to_merge.len());
+                        for set in sets_to_merge {
+                            converted.push(set.convert_to_schema(&schema_for_merge)?);
+                        }
+                        let base = converted
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, set)| set.keys.len())
+                            .map(|(idx, _)| idx)
+                            .expect("group is non-empty");
+                        let mut combined = (*converted.swap_remove(base)).clone();
+                        for other in &converted {
+                            combined.union(other)?;
+                        }
+                        Ok::<Arc<EqDeleteSet>, Error>(Arc::new(combined))
+                    })
+                    .await
+                    .map_err(|err| {
+                        Arc::try_unwrap(err).unwrap_or_else(|shared| {
+                            Error::new(shared.kind(), shared.message().to_string())
+                                .with_source(shared)
+                        })
+                    })?;
+                result.push(merged);
             }
         }
         Ok(result)
@@ -827,6 +912,140 @@ pub(crate) mod tests {
         assert_eq!(sets.len(), 1);
         assert_eq!(
             sets[0].keys,
+            EqDeleteKeySet::from_iter([
+                EqDeleteKey(vec![Some(Datum::long(1))]),
+                EqDeleteKey(vec![Some(Datum::long(2))]),
+            ])
+        );
+    }
+
+    // Multiple scan tasks referencing the same equality-delete files (even in a different order)
+    // share one cached merged `Arc<EqDeleteSet>`.
+    #[tokio::test]
+    async fn test_build_equality_delete_sets_caches_merged_set_across_tasks() {
+        let task_a = task_with_eq_deletes(&["eq-a.parquet", "eq-b.parquet"]);
+        let task_b = task_with_eq_deletes(&["eq-b.parquet", "eq-a.parquet"]);
+        let filter = DeleteFilter::new(Runtime::current());
+
+        let fields = vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))];
+        insert_set(&filter, "eq-a.parquet", EqDeleteSet {
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
+            fields: fields.clone(),
+        });
+        insert_set(&filter, "eq-b.parquet", EqDeleteSet {
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(2))])]),
+            fields,
+        });
+
+        let (sets_a, sets_b) = tokio::join!(
+            filter.build_equality_delete_sets(&task_a),
+            filter.build_equality_delete_sets(&task_b),
+        );
+        let sets_a = sets_a.unwrap();
+        let sets_b = sets_b.unwrap();
+        assert_eq!(sets_a.len(), 1);
+        assert_eq!(sets_b.len(), 1);
+        assert!(
+            Arc::ptr_eq(&sets_a[0], &sets_b[0]),
+            "concurrent tasks referencing the same delete files should share one cached merged Arc"
+        );
+    }
+
+    // Duplicate references to the same delete file in one task deduplicate to the original Arc.
+    #[tokio::test]
+    async fn test_build_equality_delete_sets_deduplicates_paths() {
+        let task = task_with_eq_deletes(&["eq-a.parquet", "eq-a.parquet"]);
+        let filter = DeleteFilter::new(Runtime::current());
+
+        let fields = vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))];
+        insert_set(&filter, "eq-a.parquet", EqDeleteSet {
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
+            fields,
+        });
+        let loaded = filter
+            .get_equality_delete_set_for_delete_file_path("eq-a.parquet")
+            .await
+            .unwrap();
+        let sets = filter.build_equality_delete_sets(&task).await.unwrap();
+        assert_eq!(sets.len(), 1);
+        assert!(Arc::ptr_eq(&sets[0], &loaded));
+    }
+
+    // Tasks with promoted schemas get separate cache entries rather than aliasing unpromoted types.
+    #[tokio::test]
+    async fn test_build_equality_delete_sets_cache_separates_promoted_schemas() {
+        let int_schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let long_schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let make_task = |schema: Arc<Schema>| {
+            FileScanTask::builder()
+                .with_start(0)
+                .with_length(0)
+                .with_file_size_in_bytes(0)
+                .with_data_file_path("data.parquet".to_string())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(schema)
+                .with_project_field_ids(vec![1])
+                .with_deletes(
+                    ["eq-a.parquet", "eq-b.parquet"]
+                        .iter()
+                        .map(|p| {
+                            FileScanTaskDeleteFile::builder()
+                                .with_file_path((*p).to_string())
+                                .with_file_size_in_bytes(0)
+                                .with_file_type(DataContentType::EqualityDeletes)
+                                .with_file_format(DataFileFormat::Parquet)
+                                .with_partition_spec_id(0)
+                                .build()
+                                .unwrap()
+                        })
+                        .collect(),
+                )
+                .with_case_sensitive(false)
+                .build()
+                .unwrap()
+        };
+
+        let filter = DeleteFilter::new(Runtime::current());
+        let fields = vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Int))];
+        insert_set(&filter, "eq-a.parquet", EqDeleteSet {
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::int(1))])]),
+            fields: fields.clone(),
+        });
+        insert_set(&filter, "eq-b.parquet", EqDeleteSet {
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::int(2))])]),
+            fields,
+        });
+
+        let int_sets = filter
+            .build_equality_delete_sets(&make_task(int_schema))
+            .await
+            .unwrap();
+        let long_sets = filter
+            .build_equality_delete_sets(&make_task(long_schema))
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&int_sets[0], &long_sets[0]));
+        assert_eq!(int_sets[0].fields[0].2, Type::Primitive(PrimitiveType::Int));
+        assert_eq!(
+            long_sets[0].fields[0].2,
+            Type::Primitive(PrimitiveType::Long)
+        );
+        assert_eq!(
+            long_sets[0].keys,
             EqDeleteKeySet::from_iter([
                 EqDeleteKey(vec![Some(Datum::long(1))]),
                 EqDeleteKey(vec![Some(Datum::long(2))]),
