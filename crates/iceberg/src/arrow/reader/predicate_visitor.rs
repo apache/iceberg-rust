@@ -24,12 +24,16 @@ use std::sync::Arc;
 
 use arrow_arith::boolean::{and, and_kleene, is_not_null, is_null, not, or, or_kleene};
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float32Type, Float64Type};
+use arrow_array::types::{
+    Date32Type, Decimal128Type, Float32Type, Float64Type, Int32Type, Int64Type,
+    Time64MicrosecondType, TimestampMicrosecondType, TimestampNanosecondType,
+};
 use arrow_array::{Array, ArrayRef, BooleanArray, Datum as ArrowDatum, RecordBatch, Scalar};
 use arrow_buffer::BooleanBuffer;
 use arrow_cast::cast::{CastOptions, cast_with_options};
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
-use arrow_schema::{ArrowError, DataType};
+use arrow_schema::{ArrowError, DataType, TimeUnit};
+use arrow_select::concat::concat;
 use arrow_string::like::starts_with;
 use fnv::FnvHashSet;
 use parquet::schema::types::SchemaDescriptor;
@@ -815,65 +819,418 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         &mut self,
         reference: &BoundReference,
         literals: &FnvHashSet<Datum>,
-        _predicate: &BoundPredicate,
+        predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literals: Vec<_> = literals
-                .iter()
-                .map(|lit| get_arrow_datum(lit).unwrap())
-                .collect();
-
-            Ok(Box::new(move |batch| {
-                // update this if arrow ever adds a native is_in kernel
-                let left = project_column(&batch, idx)?;
-
-                let mut acc = constant_bool_array(false, batch.num_rows());
-                for literal in &literals {
-                    let literal = try_cast_literal(literal, left.data_type())?;
-                    acc = or(&acc, &eq(&left, literal.as_ref())?)?
-                }
-
-                Ok(acc)
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_false()
-        }
+        self.build_set_predicate(reference, literals, predicate, false)
     }
 
     fn not_in(
         &mut self,
         reference: &BoundReference,
         literals: &FnvHashSet<Datum>,
-        _predicate: &BoundPredicate,
+        predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literals: Vec<_> = literals
-                .iter()
-                .map(|lit| get_arrow_datum(lit).unwrap())
-                .collect();
+        self.build_set_predicate(reference, literals, predicate, true)
+    }
+}
 
-            Ok(Box::new(move |batch| {
-                // update this if arrow ever adds a native not_in kernel
-                let left = project_column(&batch, idx)?;
-                let mut acc = constant_bool_array(true, batch.num_rows());
-                for literal in &literals {
-                    let literal = try_cast_literal(literal, left.data_type())?;
-                    acc = and(&acc, &neq(&left, literal.as_ref())?)?
-                }
+impl PredicateConverter<'_> {
+    fn build_set_predicate(
+        &mut self,
+        reference: &BoundReference,
+        literals: &FnvHashSet<Datum>,
+        predicate: &BoundPredicate,
+        negate: bool,
+    ) -> Result<Box<PredicateResult>> {
+        let Some(idx) = self.bound_reference(reference)? else {
+            return if negate {
+                self.build_always_true()
+            } else {
+                self.build_always_false()
+            };
+        };
 
-                Ok(acc)
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_true()
+        if literals.is_empty() {
+            return if negate {
+                self.build_always_true()
+            } else {
+                self.build_always_false()
+            };
         }
+
+        if literals.len() == 1 {
+            let literal = literals.iter().next().expect("checked non-empty");
+            return if negate {
+                self.not_eq(reference, literal, predicate)
+            } else {
+                self.eq(reference, literal, predicate)
+            };
+        }
+
+        let arrow_datums = literals
+            .iter()
+            .map(get_arrow_datum)
+            .collect::<Result<Vec<_>>>()?;
+        let array_refs: Vec<&dyn Array> = arrow_datums.iter().map(|d| d.get().0).collect();
+        let literals_array = concat(&array_refs)?;
+        let mut cached: Option<(DataType, InSet)> = None;
+
+        Ok(Box::new(move |batch| {
+            let left = project_column(&batch, idx)?;
+            let column_type = left.data_type();
+            if cached
+                .as_ref()
+                .is_none_or(|(cached_type, _)| cached_type != column_type)
+            {
+                let cast_array = try_cast_array(literals_array.as_ref(), column_type)?;
+                let in_set = InSet::from_array(&cast_array);
+                cached = Some((column_type.clone(), in_set));
+            }
+            let (_, in_set) = cached.as_ref().expect("populated above");
+            in_set.eval(&left, negate)
+        }))
+    }
+}
+
+enum InSet {
+    Int32(FnvHashSet<i32>),
+    Int64(FnvHashSet<i64>),
+    Int128(FnvHashSet<i128>),
+    Float32(FnvHashSet<u32>),
+    Float64(FnvHashSet<u64>),
+    Utf8(FnvHashSet<Box<str>>),
+    Binary(FnvHashSet<Box<[u8]>>),
+    Boolean { has_true: bool, has_false: bool },
+    Fallback(Vec<Arc<dyn ArrowDatum + Send + Sync>>),
+}
+
+impl InSet {
+    fn from_array(array: &ArrayRef) -> Self {
+        match array.data_type() {
+            DataType::Int32 => Self::Int32(
+                array
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .collect(),
+            ),
+            DataType::Date32 => Self::Int32(
+                array
+                    .as_primitive::<Date32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .collect(),
+            ),
+            DataType::Int64 => Self::Int64(
+                array
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .collect(),
+            ),
+            DataType::Time64(TimeUnit::Microsecond) => Self::Int64(
+                array
+                    .as_primitive::<Time64MicrosecondType>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .collect(),
+            ),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => Self::Int64(
+                array
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .collect(),
+            ),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => Self::Int64(
+                array
+                    .as_primitive::<TimestampNanosecondType>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .collect(),
+            ),
+            DataType::Decimal128(_, _) => Self::Int128(
+                array
+                    .as_primitive::<Decimal128Type>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .collect(),
+            ),
+            DataType::Float32 => Self::Float32(
+                array
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .map(f32::to_bits)
+                    .collect(),
+            ),
+            DataType::Float64 => Self::Float64(
+                array
+                    .as_primitive::<Float64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .map(f64::to_bits)
+                    .collect(),
+            ),
+            DataType::Utf8 => Self::Utf8(
+                array
+                    .as_string::<i32>()
+                    .iter()
+                    .flatten()
+                    .map(Box::from)
+                    .collect(),
+            ),
+            DataType::LargeUtf8 => Self::Utf8(
+                array
+                    .as_string::<i64>()
+                    .iter()
+                    .flatten()
+                    .map(Box::from)
+                    .collect(),
+            ),
+            DataType::Utf8View => Self::Utf8(
+                array
+                    .as_string_view()
+                    .iter()
+                    .flatten()
+                    .map(Box::from)
+                    .collect(),
+            ),
+            DataType::Binary => Self::Binary(
+                array
+                    .as_binary::<i32>()
+                    .iter()
+                    .flatten()
+                    .map(Box::from)
+                    .collect(),
+            ),
+            DataType::LargeBinary => Self::Binary(
+                array
+                    .as_binary::<i64>()
+                    .iter()
+                    .flatten()
+                    .map(Box::from)
+                    .collect(),
+            ),
+            DataType::BinaryView => Self::Binary(
+                array
+                    .as_binary_view()
+                    .iter()
+                    .flatten()
+                    .map(Box::from)
+                    .collect(),
+            ),
+            DataType::FixedSizeBinary(_) => Self::Binary(
+                array
+                    .as_fixed_size_binary()
+                    .iter()
+                    .flatten()
+                    .map(Box::from)
+                    .collect(),
+            ),
+            DataType::Boolean => {
+                let arr = array.as_boolean();
+                let mut has_true = false;
+                let mut has_false = false;
+                for v in arr.values() {
+                    if v {
+                        has_true = true;
+                    } else {
+                        has_false = true;
+                    }
+                    if has_true && has_false {
+                        break;
+                    }
+                }
+                Self::Boolean {
+                    has_true,
+                    has_false,
+                }
+            }
+            _ => {
+                let scalars = (0..array.len())
+                    .map(|i| {
+                        Arc::new(Scalar::new(array.slice(i, 1)))
+                            as Arc<dyn ArrowDatum + Send + Sync>
+                    })
+                    .collect();
+                Self::Fallback(scalars)
+            }
+        }
+    }
+
+    fn eval(
+        &self,
+        column: &ArrayRef,
+        negate: bool,
+    ) -> std::result::Result<BooleanArray, ArrowError> {
+        let len = column.len();
+        let values = match self {
+            Self::Int32(set) => match column.data_type() {
+                DataType::Int32 => {
+                    let arr = column.as_primitive::<Int32Type>();
+                    BooleanBuffer::from_iter(arr.values().iter().map(|v| set.contains(v)))
+                }
+                DataType::Date32 => {
+                    let arr = column.as_primitive::<Date32Type>();
+                    BooleanBuffer::from_iter(arr.values().iter().map(|v| set.contains(v)))
+                }
+                other => {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "Unexpected column type {other} for Int32 InSet"
+                    )));
+                }
+            },
+            Self::Int64(set) => match column.data_type() {
+                DataType::Int64 => {
+                    let arr = column.as_primitive::<Int64Type>();
+                    BooleanBuffer::from_iter(arr.values().iter().map(|v| set.contains(v)))
+                }
+                DataType::Time64(TimeUnit::Microsecond) => {
+                    let arr = column.as_primitive::<Time64MicrosecondType>();
+                    BooleanBuffer::from_iter(arr.values().iter().map(|v| set.contains(v)))
+                }
+                DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                    let arr = column.as_primitive::<TimestampMicrosecondType>();
+                    BooleanBuffer::from_iter(arr.values().iter().map(|v| set.contains(v)))
+                }
+                DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                    let arr = column.as_primitive::<TimestampNanosecondType>();
+                    BooleanBuffer::from_iter(arr.values().iter().map(|v| set.contains(v)))
+                }
+                other => {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "Unexpected column type {other} for Int64 InSet"
+                    )));
+                }
+            },
+            Self::Int128(set) => {
+                let arr = column.as_primitive::<Decimal128Type>();
+                BooleanBuffer::from_iter(arr.values().iter().map(|v| set.contains(v)))
+            }
+            Self::Float32(set) => {
+                let arr = column.as_primitive::<Float32Type>();
+                BooleanBuffer::from_iter(arr.values().iter().map(|v| set.contains(&v.to_bits())))
+            }
+            Self::Float64(set) => {
+                let arr = column.as_primitive::<Float64Type>();
+                BooleanBuffer::from_iter(arr.values().iter().map(|v| set.contains(&v.to_bits())))
+            }
+            Self::Utf8(set) => match column.data_type() {
+                DataType::Utf8 => {
+                    let arr = column.as_string::<i32>();
+                    BooleanBuffer::from_iter(
+                        arr.iter().map(|opt| opt.is_some_and(|v| set.contains(v))),
+                    )
+                }
+                DataType::LargeUtf8 => {
+                    let arr = column.as_string::<i64>();
+                    BooleanBuffer::from_iter(
+                        arr.iter().map(|opt| opt.is_some_and(|v| set.contains(v))),
+                    )
+                }
+                DataType::Utf8View => {
+                    let arr = column.as_string_view();
+                    BooleanBuffer::from_iter(
+                        arr.iter().map(|opt| opt.is_some_and(|v| set.contains(v))),
+                    )
+                }
+                other => {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "Unexpected column type {other} for Utf8 InSet"
+                    )));
+                }
+            },
+            Self::Binary(set) => match column.data_type() {
+                DataType::Binary => {
+                    let arr = column.as_binary::<i32>();
+                    BooleanBuffer::from_iter(
+                        arr.iter().map(|opt| opt.is_some_and(|v| set.contains(v))),
+                    )
+                }
+                DataType::LargeBinary => {
+                    let arr = column.as_binary::<i64>();
+                    BooleanBuffer::from_iter(
+                        arr.iter().map(|opt| opt.is_some_and(|v| set.contains(v))),
+                    )
+                }
+                DataType::BinaryView => {
+                    let arr = column.as_binary_view();
+                    BooleanBuffer::from_iter(
+                        arr.iter().map(|opt| opt.is_some_and(|v| set.contains(v))),
+                    )
+                }
+                DataType::FixedSizeBinary(_) => {
+                    let arr = column.as_fixed_size_binary();
+                    BooleanBuffer::from_iter(
+                        arr.iter().map(|opt| opt.is_some_and(|v| set.contains(v))),
+                    )
+                }
+                other => {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "Unexpected column type {other} for Binary InSet"
+                    )));
+                }
+            },
+            Self::Boolean {
+                has_true,
+                has_false,
+            } => match (*has_true, *has_false) {
+                (true, true) => BooleanBuffer::new_set(len),
+                (false, false) => BooleanBuffer::new_unset(len),
+                (true, false) => column.as_boolean().values().clone(),
+                (false, true) => !column.as_boolean().values(),
+            },
+            Self::Fallback(scalars) => {
+                return if negate {
+                    let mut acc = constant_bool_array(true, len);
+                    for literal in scalars {
+                        acc = and(&acc, &neq(column, literal.as_ref())?)?;
+                    }
+                    Ok(acc)
+                } else {
+                    let mut acc = constant_bool_array(false, len);
+                    for literal in scalars {
+                        acc = or(&acc, &eq(column, literal.as_ref())?)?;
+                    }
+                    Ok(acc)
+                };
+            }
+        };
+
+        let values = if negate { !&values } else { values };
+        Ok(BooleanArray::new(values, column.nulls().cloned()))
     }
 }
 
 /// The row filter converts its batches to the table schema, so a literal already has the
 /// column's Arrow type unless the two differ in representation only. Cast it in that case,
 /// failing rather than letting a lossy cast turn it into null.
+fn try_cast_array(
+    array: &dyn Array,
+    column_type: &DataType,
+) -> std::result::Result<ArrayRef, ArrowError> {
+    if array.data_type() == column_type {
+        return Ok(array.slice(0, array.len()));
+    }
+
+    // `safe: false` makes arrow return an error where the default would produce null.
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    cast_with_options(array, column_type, &options)
+}
+
 fn try_cast_literal(
     literal: &Arc<dyn ArrowDatum + Send + Sync>,
     column_type: &DataType,
@@ -885,12 +1242,7 @@ fn try_cast_literal(
         return Ok(Arc::clone(literal));
     }
 
-    // `safe: false` makes arrow return an error where the default would produce null.
-    let options = CastOptions {
-        safe: false,
-        ..Default::default()
-    };
-    let literal_array = cast_with_options(literal_array, column_type, &options)?;
+    let literal_array = try_cast_array(literal_array, column_type)?;
     Ok(Arc::new(Scalar::new(literal_array)))
 }
 
@@ -1041,9 +1393,10 @@ mod tests {
         let values = vec![Some(1.0f32), Some(f32::NAN), None, Some(0.0f32)];
 
         // is_nan: non-null-propagating per Java's implementation - NULL → false
-        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(Float32Array::from(
-            values.clone(),
-        ))])
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![Arc::new(Float32Array::from(values.clone()))],
+        )
         .unwrap();
         let result =
             apply_predicate_to_batch(Reference::new("qux").is_nan(), schema.clone(), QUX, batch)
@@ -1347,5 +1700,337 @@ mod tests {
             batch,
         );
         assert!(matches!(result, Err(ArrowError::CastError(_))));
+    }
+
+    #[test]
+    fn test_predicate_converter_in_and_not_in_nulls() {
+        use arrow_array::{LargeStringArray, StringArray, StringViewArray};
+
+        let int_schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "x", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let int_batch = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int32Array::from(vec![Some(1), Some(2), None, Some(3)])) as ArrayRef,
+        )])
+        .unwrap();
+
+        let in_res = apply_predicate_to_batch(
+            Reference::new("x").is_in([Datum::int(1), Datum::int(3)]),
+            int_schema.clone(),
+            "message schema { optional int32 x = 1; }",
+            int_batch.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            in_res,
+            BooleanArray::from(vec![Some(true), Some(false), None, Some(true)])
+        );
+
+        let not_in_res = apply_predicate_to_batch(
+            Reference::new("x").is_not_in([Datum::int(1), Datum::int(3)]),
+            int_schema,
+            "message schema { optional int32 x = 1; }",
+            int_batch,
+        )
+        .unwrap();
+        assert_eq!(
+            not_in_res,
+            BooleanArray::from(vec![Some(false), Some(true), None, Some(false)])
+        );
+
+        let str_schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "s", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let str_arrays: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![Some("a"), Some("b"), None])),
+            Arc::new(LargeStringArray::from(vec![Some("a"), Some("b"), None])),
+            Arc::new(StringViewArray::from(vec![Some("a"), Some("b"), None])),
+        ];
+        for arr in str_arrays {
+            let batch = RecordBatch::try_from_iter([("s", arr)]).unwrap();
+            let res = apply_predicate_to_batch(
+                Reference::new("s").is_in([Datum::string("a"), Datum::string("c")]),
+                str_schema.clone(),
+                "message schema { optional binary s (STRING) = 1; }",
+                batch,
+            )
+            .unwrap();
+            assert_eq!(res, BooleanArray::from(vec![Some(true), Some(false), None]));
+        }
+    }
+
+    #[test]
+    fn test_predicate_converter_in_empty_and_single() {
+        use fnv::FnvHashSet;
+
+        use crate::expr::{PredicateOperator, Reference, SetExpression};
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "x", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let parquet_type = parse_message_type("message schema { optional int32 x = 1; }").unwrap();
+        let parquet_schema = SchemaDescriptor::new(Arc::new(parquet_type));
+        let column_map = build_field_id_map(&parquet_schema).unwrap().unwrap();
+        let column_indices: Vec<usize> = (0..parquet_schema.num_columns()).collect();
+        let batch = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int32Array::from(vec![Some(1), Some(2), None])) as ArrayRef,
+        )])
+        .unwrap();
+
+        let mut converter = PredicateConverter {
+            parquet_schema: &parquet_schema,
+            column_map: &column_map,
+            column_indices: &column_indices,
+        };
+        let reference = Reference::new("x").bind(schema, true).unwrap();
+
+        let empty_in = BoundPredicate::Set(SetExpression::new(
+            PredicateOperator::In,
+            reference.clone(),
+            FnvHashSet::default(),
+        ));
+        let mut pred = visit(&mut converter, &empty_in).unwrap();
+        assert_eq!(
+            pred(batch.clone()).unwrap(),
+            BooleanArray::from(vec![false, false, false])
+        );
+
+        let empty_not_in = BoundPredicate::Set(SetExpression::new(
+            PredicateOperator::NotIn,
+            reference.clone(),
+            FnvHashSet::default(),
+        ));
+        let mut pred = visit(&mut converter, &empty_not_in).unwrap();
+        assert_eq!(
+            pred(batch.clone()).unwrap(),
+            BooleanArray::from(vec![true, true, true])
+        );
+
+        let mut one_lit = FnvHashSet::default();
+        one_lit.insert(Datum::int(1));
+        let single_in = BoundPredicate::Set(SetExpression::new(
+            PredicateOperator::In,
+            reference,
+            one_lit,
+        ));
+        let mut pred = visit(&mut converter, &single_in).unwrap();
+        assert_eq!(
+            pred(batch).unwrap(),
+            BooleanArray::from(vec![Some(true), Some(false), None])
+        );
+    }
+
+    #[test]
+    fn test_predicate_converter_in_float_edge_cases() {
+        use arrow_array::Float64Array;
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "f", Type::Primitive(PrimitiveType::Double)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let batch = RecordBatch::try_from_iter([(
+            "f",
+            Arc::new(Float64Array::from(vec![
+                Some(-0.0),
+                Some(0.0),
+                Some(1.0),
+                Some(f64::NAN),
+                None,
+            ])) as ArrayRef,
+        )])
+        .unwrap();
+
+        let in_res = apply_predicate_to_batch(
+            Reference::new("f").is_in([Datum::double(0.0), Datum::double(f64::NAN)]),
+            schema.clone(),
+            "message schema { optional double f = 1; }",
+            batch.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            in_res,
+            BooleanArray::from(vec![
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(true),
+                None,
+            ])
+        );
+
+        let not_in_res = apply_predicate_to_batch(
+            Reference::new("f").is_not_in([Datum::double(0.0), Datum::double(f64::NAN)]),
+            schema,
+            "message schema { optional double f = 1; }",
+            batch,
+        )
+        .unwrap();
+        assert_eq!(
+            not_in_res,
+            BooleanArray::from(vec![
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+                None,
+            ])
+        );
+    }
+
+    /// Multi-literal `IN` / `NOT IN` must agree with the `=` / `!=` kernel path (bitwise float
+    /// equality: `-0.0 != 0.0`, `NaN == NaN`), which bloom-filter pruning relies on.
+    #[test]
+    fn test_predicate_converter_in_matches_eq_kernel_for_floats() {
+        use arrow_array::{Float32Array, Float64Array};
+
+        let literal_sets: [&[f64]; 3] = [&[0.0, f64::NAN, 1.5], &[-0.0, 2.0], &[f64::NAN, -1.0]];
+        let values = [
+            Some(-0.0),
+            Some(0.0),
+            Some(1.5),
+            Some(2.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            None,
+        ];
+
+        for (iceberg_type, message_type) in [
+            (PrimitiveType::Float, "message schema { optional float f = 1; }"),
+            (PrimitiveType::Double, "message schema { optional double f = 1; }"),
+        ] {
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::optional(1, "f", Type::Primitive(iceberg_type.clone()))
+                            .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            );
+            let column: ArrayRef = match iceberg_type {
+                PrimitiveType::Float => Arc::new(Float32Array::from(
+                    values.iter().map(|v| v.map(|v| v as f32)).collect::<Vec<_>>(),
+                )),
+                _ => Arc::new(Float64Array::from(values.to_vec())),
+            };
+            let batch = RecordBatch::try_from_iter([("f", column)]).unwrap();
+            let datum = |v: f64| match iceberg_type {
+                PrimitiveType::Float => Datum::float(v as f32),
+                _ => Datum::double(v),
+            };
+
+            for literals in literal_sets {
+                let run = |predicate: Predicate| {
+                    apply_predicate_to_batch(predicate, schema.clone(), message_type, batch.clone())
+                        .unwrap()
+                };
+                let eq_chain = literals
+                    .iter()
+                    .map(|&v| Reference::new("f").equal_to(datum(v)))
+                    .reduce(Predicate::or)
+                    .unwrap();
+                let not_eq_chain = literals
+                    .iter()
+                    .map(|&v| Reference::new("f").not_equal_to(datum(v)))
+                    .reduce(Predicate::and)
+                    .unwrap();
+
+                assert_eq!(
+                    run(Reference::new("f").is_in(literals.iter().map(|&v| datum(v)))),
+                    run(eq_chain),
+                    "IN {literals:?} on {iceberg_type:?}"
+                );
+                assert_eq!(
+                    run(Reference::new("f").is_not_in(literals.iter().map(|&v| datum(v)))),
+                    run(not_eq_chain),
+                    "NOT IN {literals:?} on {iceberg_type:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_predicate_converter_in_rejects_lossy_literal_cast() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "x", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let column = Arc::new(Int32Array::from(vec![1])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("x", column)]).unwrap();
+        let result = apply_predicate_to_batch(
+            Reference::new("x").is_in([Datum::long(1), Datum::long(i64::from(i32::MAX) + 1)]),
+            schema,
+            "message schema { required int32 x = 1; }",
+            batch,
+        );
+        assert!(matches!(result, Err(ArrowError::CastError(_))));
+    }
+
+    #[test]
+    fn test_predicate_converter_in_dictionary_fallback_and_multi_batch() {
+        use arrow_array::DictionaryArray;
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "s", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let dict: DictionaryArray<arrow_array::types::Int32Type> =
+            vec![Some("a"), Some("b"), None].into_iter().collect();
+        let batch = RecordBatch::try_from_iter([("s", Arc::new(dict) as ArrayRef)]).unwrap();
+
+        let bound = Reference::new("s")
+            .is_in([Datum::string("a"), Datum::string("c")])
+            .bind(schema, true)
+            .unwrap();
+        let parquet_type =
+            parse_message_type("message schema { optional binary s (STRING) = 1; }").unwrap();
+        let parquet_schema = SchemaDescriptor::new(Arc::new(parquet_type));
+        let column_map = build_field_id_map(&parquet_schema).unwrap().unwrap();
+        let column_indices: Vec<usize> = (0..parquet_schema.num_columns()).collect();
+
+        let mut converter = PredicateConverter {
+            parquet_schema: &parquet_schema,
+            column_map: &column_map,
+            column_indices: &column_indices,
+        };
+        let mut pred = visit(&mut converter, &bound).unwrap();
+        assert_eq!(
+            pred(batch.clone()).unwrap(),
+            BooleanArray::from(vec![Some(true), Some(false), None])
+        );
+        assert_eq!(
+            pred(batch).unwrap(),
+            BooleanArray::from(vec![Some(true), Some(false), None])
+        );
     }
 }
