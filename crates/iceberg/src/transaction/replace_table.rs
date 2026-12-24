@@ -26,16 +26,15 @@ use crate::spec::{
 };
 use crate::table::Table;
 use crate::transaction::Transaction;
-use crate::transaction::action::{ActionCommit, ApplyTransactionAction, StatelessAction};
+use crate::transaction::action::{ActionCommit, ActionEntry, StatelessAction};
 use crate::{TableRequirement, TableUpdate};
 
 /// Replaces a table's schema, partition spec and sort order, leaving it with no current
 /// snapshot. Backs `REPLACE TABLE`.
 ///
-/// Must be the first action in its transaction: applying it to a transaction that already has
-/// actions returns [`ErrorKind::PreconditionFailed`]. Write the new contents against
-/// [`ReplaceTableAction::staged_table`] and add them with a later action, such as
-/// [`FastAppendAction`](crate::transaction::FastAppendAction).
+/// Start the transaction with [`Transaction::replace`], which makes this its first action. Write
+/// the new contents against [`ReplaceTableAction::staged_table`] and add them with a later action,
+/// such as [`FastAppendAction`](crate::transaction::FastAppendAction).
 ///
 /// Committing fails with [`ErrorKind::PreconditionFailed`], without retrying, if since the
 /// transaction started the table was dropped and recreated, a concurrent change assigned new
@@ -53,9 +52,10 @@ pub struct ReplaceTableAction {
 }
 
 impl ReplaceTableAction {
-    pub(crate) fn new(table: Table, schema: Schema) -> Self {
+    /// Creates a replacement of `table` with `schema`, an unpartitioned spec and no sort order.
+    pub fn new(table: &Table, schema: Schema) -> Self {
         Self {
-            table,
+            table: table.clone(),
             schema,
             partition_spec: UnboundPartitionSpec::builder().build(),
             sort_order: SortOrder::unsorted_order(),
@@ -125,19 +125,16 @@ impl ReplaceTableAction {
     }
 }
 
-impl ApplyTransactionAction for ReplaceTableAction {
-    fn apply(self, tx: Transaction) -> Result<Transaction> {
-        if !tx.actions.is_empty() {
-            return Err(Error::new(
-                ErrorKind::PreconditionFailed,
-                "Cannot replace table: it must be the first action in its transaction",
-            ));
-        }
-        ReplaceTable(self).apply(tx)
+impl ReplaceTableAction {
+    pub(super) fn into_transaction(self) -> Transaction {
+        let mut tx = Transaction::new(&self.table);
+        tx.actions
+            .push(Box::new(ActionEntry::new(ReplaceTable(self))));
+        tx
     }
 }
 
-/// The [`ReplaceTableAction`] as committed, behind its check that it is the first action.
+/// The [`ReplaceTableAction`] as the first action of a transaction from [`Transaction::replace`].
 #[derive(Clone)]
 struct ReplaceTable(ReplaceTableAction);
 
@@ -253,7 +250,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::ReplaceTable;
+    use super::{ReplaceTable, ReplaceTableAction};
     use crate::catalog::MockCatalog;
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
@@ -310,10 +307,9 @@ mod tests {
     }
 
     fn replace_with_new_contents(table: &Table) -> (Transaction, Table) {
-        let tx = Transaction::new(table);
-        let replace = tx.replace_table(replacement_schema());
+        let replace = ReplaceTableAction::new(table, replacement_schema());
         let staged = replace.staged_table().unwrap();
-        let tx = replace.apply(tx).unwrap();
+        let tx = Transaction::replace(replace);
         let tx = tx
             .fast_append()
             .add_data_files(vec![data_file(&staged, "test/new.parquet")])
@@ -542,10 +538,9 @@ mod tests {
             .await
             .unwrap();
 
-        let tx = Transaction::new(&table);
-        let replace = tx.replace_table(schema(&table));
+        let replace = ReplaceTableAction::new(&table, schema(&table));
         let staged = replace.staged_table().unwrap();
-        let tx = replace.apply(tx).unwrap();
+        let tx = Transaction::replace(replace);
         let tx = tx
             .fast_append()
             .add_data_files(vec![data_file(&staged, "test/new.parquet")])
@@ -616,13 +611,11 @@ mod tests {
         let table = catalog.load_table(table.identifier()).await.unwrap();
 
         let metadata = table.metadata();
-        let tx = Transaction::new(&table);
-        let replace = tx
-            .replace_table((**metadata.current_schema()).clone())
+        let replace = ReplaceTableAction::new(&table, (**metadata.current_schema()).clone())
             .set_partition_spec((**metadata.default_partition_spec()).clone())
             .set_sort_order((**metadata.default_sort_order()).clone());
         let staged = replace.staged_table().unwrap();
-        let tx = replace.apply(tx).unwrap();
+        let tx = Transaction::replace(replace);
         let tx = tx
             .fast_append()
             .add_data_files(vec![data_file(&staged, "test/new.parquet")])
@@ -734,36 +727,12 @@ mod tests {
         assert!(!err.retryable());
     }
 
-    #[test]
-    fn test_replace_table_must_be_the_first_action() {
-        let table = make_v2_table();
-        let tx = Transaction::new(&table);
-        let tx = tx
-            .update_table_properties()
-            .set("key".to_string(), "value".to_string())
-            .apply(tx)
-            .unwrap();
-
-        let err = tx
-            .replace_table(replacement_schema())
-            .apply(tx)
-            .err()
-            .unwrap();
-
-        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
-        assert_eq!(
-            err.message(),
-            "Cannot replace table: it must be the first action in its transaction"
-        );
-    }
-
     /// Returns the `RemoveSnapshotRef` updates that replacing `table` commits against it.
     async fn removed_refs(table: &Table) -> Vec<TableUpdate> {
-        let tx = Transaction::new(table);
-        let mut commit =
-            commit_with_fresh_state(ReplaceTable(tx.replace_table(replacement_schema())), table)
-                .await
-                .unwrap();
+        let replace = ReplaceTableAction::new(table, replacement_schema());
+        let mut commit = commit_with_fresh_state(ReplaceTable(replace), table)
+            .await
+            .unwrap();
         commit
             .take_updates()
             .into_iter()
@@ -795,11 +764,10 @@ mod tests {
     #[tokio::test]
     async fn test_replace_table_requires_the_base_it_replaced() {
         let table = make_v2_table();
-        let tx = Transaction::new(&table);
-        let mut commit =
-            commit_with_fresh_state(ReplaceTable(tx.replace_table(replacement_schema())), &table)
-                .await
-                .unwrap();
+        let replace = ReplaceTableAction::new(&table, replacement_schema());
+        let mut commit = commit_with_fresh_state(ReplaceTable(replace), &table)
+            .await
+            .unwrap();
 
         let base = table.metadata();
         assert_eq!(commit.take_requirements(), vec![
@@ -829,8 +797,7 @@ mod tests {
     #[test]
     fn test_staged_table_applies_the_location_format_version_and_properties() {
         let table = make_v2_table();
-        let staged = Transaction::new(&table)
-            .replace_table(replacement_schema())
+        let staged = ReplaceTableAction::new(&table, replacement_schema())
             .set_location("s3://bucket/moved".to_string())
             .set_format_version(FormatVersion::V3)
             .set_properties(HashMap::from([("key".to_string(), "value".to_string())]))

@@ -71,7 +71,7 @@ use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWi
 pub use update_schema::AddColumn;
 
 use crate::error::Result;
-use crate::spec::{Schema, TableProperties};
+use crate::spec::TableProperties;
 use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
@@ -95,6 +95,12 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// Starts a transaction that replaces the table `replace` was created from, keeping its
+    /// history.
+    pub fn replace(replace: ReplaceTableAction) -> Self {
+        replace.into_transaction()
+    }
+
     /// Creates a new transaction.
     pub fn new(table: &Table) -> Self {
         Self {
@@ -206,11 +212,6 @@ impl Transaction {
     /// Creates a manage snapshots action, for changing tags and ref retention.
     pub fn manage_snapshots(&self) -> ManageSnapshotsAction {
         ManageSnapshotsAction::new()
-    }
-
-    /// Replaces the table's schema, partition spec and sort order, keeping its history.
-    pub fn replace_table(&self, schema: Schema) -> ReplaceTableAction {
-        ReplaceTableAction::new(self.table.clone(), schema)
     }
 
     /// Commit transaction.
