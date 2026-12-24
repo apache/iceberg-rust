@@ -722,11 +722,47 @@ impl Transform {
                         d,
                     )),
                 };
-                return Ok(Some(predicate));
+                return match self.wrapped_truncate_result(&boundary, func)? {
+                    Some(wrapped) => Ok(Self::project_with_wrapped_partition(predicate, wrapped)),
+                    None => Ok(Some(predicate)),
+                };
             }
         };
 
         Ok(None)
+    }
+
+    /// Returns the truncate result of the values next to the type's minimum, if it wraps to the top
+    /// of the type's range. Truncate keeps the order of all other values.
+    fn wrapped_truncate_result(
+        &self,
+        datum: &Datum,
+        func: &BoxedTransformFunction,
+    ) -> Result<Option<Datum>> {
+        let min = match (self, datum.data_type()) {
+            (Transform::Truncate(_), PrimitiveType::Int) => Datum::int(i32::MIN),
+            (Transform::Truncate(_), PrimitiveType::Long) => Datum::long(i64::MIN),
+            _ => return Ok(None),
+        };
+        let truncated = func.transform_literal_result(&min)?;
+        Ok((truncated != min).then_some(truncated))
+    }
+
+    /// Widens an inclusive truncate projection so that it covers the partition with the value
+    /// `wrapped`, which holds the smallest source values.
+    fn project_with_wrapped_partition(predicate: Predicate, wrapped: Datum) -> Option<Predicate> {
+        let Predicate::Binary(expr) = &predicate else {
+            return Some(predicate);
+        };
+        let literal_wrapped = expr.literal() == &wrapped;
+        let is_wrapped = Reference::new(expr.term().name()).equal_to(wrapped);
+        match expr.op() {
+            PredicateOperator::LessThanOrEq if literal_wrapped => Some(is_wrapped),
+            PredicateOperator::LessThanOrEq => Some(predicate.or(is_wrapped)),
+            // Every other partition can hold larger values.
+            PredicateOperator::GreaterThanOrEq if literal_wrapped => None,
+            _ => Some(predicate),
+        }
     }
 
     /// Projects a set expression to a predicate,
@@ -1070,7 +1106,23 @@ impl Transform {
             _ => None,
         };
 
-        Ok(predicate)
+        let Some(wrapped) = self.wrapped_truncate_result(boundary, func)? else {
+            return Ok(predicate);
+        };
+        Ok(match predicate {
+            // The literal is in the partition with the smallest values, so no partition
+            // holds only smaller ones.
+            Some(Predicate::Binary(expr))
+                if expr.op() == PredicateOperator::LessThan && expr.literal() == &wrapped =>
+            {
+                None
+            }
+            Some(Predicate::Binary(expr)) if expr.op() == PredicateOperator::GreaterThan => {
+                let not_wrapped = Reference::new(name).not_equal_to(wrapped);
+                Some(Predicate::Binary(expr).and(not_wrapped))
+            }
+            predicate => predicate,
+        })
     }
 
     fn truncate_array_strict(
