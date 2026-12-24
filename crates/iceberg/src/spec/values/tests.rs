@@ -2618,6 +2618,30 @@ fn test_raw_literal_project_by_name_rejects_missing_required_field() {
     assert_eq!(err.kind(), ErrorKind::DataInvalid);
 }
 
+/// Expected values are the output of iceberg-java's `Transform.toHumanString` for an
+/// identity partition, which uses `TransformUtil.humanTime` and `TransformUtil.humanDay`.
+#[test]
+fn test_datum_to_human_string_time_and_date_match_java() {
+    let time = |micros: i64| Datum::time_micros(micros).unwrap().to_human_string();
+    // The seconds are left out only when the seconds and the fraction are both zero.
+    assert_eq!(time(0), "00:00");
+    assert_eq!(time(60_000_000), "00:01");
+    assert_eq!(time(81_060_000_000), "22:31");
+    assert_eq!(time(81_068_000_000), "22:31:08");
+    assert_eq!(time(81_068_120_000), "22:31:08.120");
+    assert_eq!(time(81_068_123_456), "22:31:08.123456");
+    assert_eq!(time(1), "00:00:00.000001");
+
+    // Years before 0 and after 9999 have no sign padding, as in the `day` transform.
+    let date = |days: i32| Datum::date(days).to_human_string();
+    assert_eq!(date(17_486), "2017-11-16");
+    assert_eq!(date(-1), "1969-12-31");
+    assert_eq!(date(-719_528), "0000-01-01");
+    assert_eq!(date(-719_529), "-001-12-31");
+    assert_eq!(date(2_932_896), "9999-12-31");
+    assert_eq!(date(2_932_897), "10000-01-01");
+}
+
 /// Expected values are the output of Java's `Double.toString` / `Float.toString` (JDK 21).
 #[test]
 fn test_datum_to_human_string_float_matches_java() {

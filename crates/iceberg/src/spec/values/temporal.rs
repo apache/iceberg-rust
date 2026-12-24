@@ -17,7 +17,7 @@
 
 //! Temporal value conversions for dates, times, and timestamps
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
 
 pub(crate) mod date {
     use super::*;
@@ -35,6 +35,12 @@ pub(crate) mod date {
         (DateTime::UNIX_EPOCH + TimeDelta::try_days(days as i64).unwrap())
             .naive_utc()
             .date()
+    }
+
+    /// Formats `days` since the epoch as `yyyy-MM-dd`, like Java's `TransformUtil.humanDay`.
+    pub(crate) fn human_day(days: i32) -> String {
+        let date = days_to_date(days);
+        format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
     }
 
     /// Returns unix epoch.

@@ -2380,6 +2380,37 @@ mod tests {
         );
     }
 
+    /// The expected path is the output of iceberg-java's `PartitionSpec.partitionToPath`.
+    #[test]
+    fn test_partition_to_path_time_and_date_match_java() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "t", Type::Primitive(PrimitiveType::Time)).into(),
+                NestedField::required(2, "d", Type::Primitive(PrimitiveType::Date)).into(),
+            ])
+            .build()
+            .unwrap();
+
+        let spec = PartitionSpec::builder(schema.clone())
+            .add_partition_field("t", "t", Transform::Identity)
+            .unwrap()
+            .add_partition_field("d", "d", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        // 22:31:00 and 10000-01-01.
+        let data = Struct::from_iter([
+            Some(Literal::time(81_060_000_000)),
+            Some(Literal::date(2_932_897)),
+        ]);
+
+        assert_eq!(
+            spec.partition_to_path(&data, schema.into()),
+            "t=22%3A31/d=10000-01-01"
+        );
+    }
+
     #[test]
     fn test_partition_to_path_escaped_strings() {
         let schema = Schema::builder()
