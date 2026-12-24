@@ -163,10 +163,12 @@ mod tests {
         );
 
         // Create partition spec - using the same pattern as data_file_writer tests
-        let partition_spec = PartitionSpec::builder(schema.clone()).build()?;
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .add_partition_field("region", "region", Transform::Identity)?
+            .build()?;
         let partition_value = Struct::from_iter([Some(Literal::string("US"))]);
         let partition_key =
-            PartitionKey::new(partition_spec, schema.clone(), partition_value.clone());
+            PartitionKey::new(partition_spec, schema.clone(), partition_value.clone()).unwrap();
 
         // Create writer builder
         let parquet_writer_builder =
@@ -259,7 +261,9 @@ mod tests {
         );
 
         // Create partition spec
-        let partition_spec = PartitionSpec::builder(schema.clone()).build()?;
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .add_partition_field("region", "region", Transform::Identity)?
+            .build()?;
 
         // Create partition keys for different regions
         let partition_value_us = Struct::from_iter([Some(Literal::string("US"))]);
@@ -267,21 +271,24 @@ mod tests {
             partition_spec.clone(),
             schema.clone(),
             partition_value_us.clone(),
-        );
+        )
+        .unwrap();
 
         let partition_value_eu = Struct::from_iter([Some(Literal::string("EU"))]);
         let partition_key_eu = PartitionKey::new(
             partition_spec.clone(),
             schema.clone(),
             partition_value_eu.clone(),
-        );
+        )
+        .unwrap();
 
         let partition_value_asia = Struct::from_iter([Some(Literal::string("ASIA"))]);
         let partition_key_asia = PartitionKey::new(
             partition_spec.clone(),
             schema.clone(),
             partition_value_asia.clone(),
-        );
+        )
+        .unwrap();
 
         // Create writer builder
         let parquet_writer_builder =
@@ -411,14 +418,16 @@ mod tests {
             partition_spec.clone(),
             schema.clone(),
             partition_value_neg_zero.clone(),
-        );
+        )
+        .unwrap();
 
         let partition_value_pos_zero = Struct::from_iter([Some(Literal::double(0.0))]);
         let partition_key_pos_zero = PartitionKey::new(
             partition_spec.clone(),
             schema.clone(),
             partition_value_pos_zero.clone(),
-        );
+        )
+        .unwrap();
 
         let parquet_writer_builder =
             ParquetWriterBuilder::new(WriterProperties::builder().build(), schema.clone());

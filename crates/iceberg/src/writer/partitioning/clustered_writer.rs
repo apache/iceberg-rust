@@ -186,10 +186,12 @@ mod tests {
         );
 
         // Create partition spec and key
-        let partition_spec = crate::spec::PartitionSpec::builder(schema.clone()).build()?;
+        let partition_spec = crate::spec::PartitionSpec::builder(schema.clone())
+            .add_partition_field("region", "region", crate::spec::Transform::Identity)?
+            .build()?;
         let partition_value = Struct::from_iter([Some(crate::spec::Literal::string("US"))]);
         let partition_key =
-            PartitionKey::new(partition_spec, schema.clone(), partition_value.clone());
+            PartitionKey::new(partition_spec, schema.clone(), partition_value.clone()).unwrap();
 
         // Create writer builder
         let parquet_writer_builder =
@@ -282,7 +284,9 @@ mod tests {
         );
 
         // Create partition spec
-        let partition_spec = crate::spec::PartitionSpec::builder(schema.clone()).build()?;
+        let partition_spec = crate::spec::PartitionSpec::builder(schema.clone())
+            .add_partition_field("region", "region", crate::spec::Transform::Identity)?
+            .build()?;
 
         // Create partition keys for different regions (in sorted order)
         let partition_value_asia = Struct::from_iter([Some(crate::spec::Literal::string("ASIA"))]);
@@ -290,21 +294,24 @@ mod tests {
             partition_spec.clone(),
             schema.clone(),
             partition_value_asia.clone(),
-        );
+        )
+        .unwrap();
 
         let partition_value_eu = Struct::from_iter([Some(crate::spec::Literal::string("EU"))]);
         let partition_key_eu = PartitionKey::new(
             partition_spec.clone(),
             schema.clone(),
             partition_value_eu.clone(),
-        );
+        )
+        .unwrap();
 
         let partition_value_us = Struct::from_iter([Some(crate::spec::Literal::string("US"))]);
         let partition_key_us = PartitionKey::new(
             partition_spec.clone(),
             schema.clone(),
             partition_value_us.clone(),
-        );
+        )
+        .unwrap();
 
         // Create writer builder
         let parquet_writer_builder =
@@ -420,7 +427,9 @@ mod tests {
         );
 
         // Create partition spec
-        let partition_spec = crate::spec::PartitionSpec::builder(schema.clone()).build()?;
+        let partition_spec = crate::spec::PartitionSpec::builder(schema.clone())
+            .add_partition_field("region", "region", crate::spec::Transform::Identity)?
+            .build()?;
 
         // Create partition keys for different regions
         let partition_value_us = Struct::from_iter([Some(crate::spec::Literal::string("US"))]);
@@ -428,14 +437,16 @@ mod tests {
             partition_spec.clone(),
             schema.clone(),
             partition_value_us.clone(),
-        );
+        )
+        .unwrap();
 
         let partition_value_eu = Struct::from_iter([Some(crate::spec::Literal::string("EU"))]);
         let partition_key_eu = PartitionKey::new(
             partition_spec.clone(),
             schema.clone(),
             partition_value_eu.clone(),
-        );
+        )
+        .unwrap();
 
         // Create writer builder
         let parquet_writer_builder =
@@ -534,8 +545,9 @@ mod tests {
             .build()?;
 
         let partition_value = |d: f64| Struct::from_iter([Some(crate::spec::Literal::double(d))]);
-        let partition_key =
-            |d: f64| PartitionKey::new(partition_spec.clone(), schema.clone(), partition_value(d));
+        let partition_key = |d: f64| {
+            PartitionKey::new(partition_spec.clone(), schema.clone(), partition_value(d)).unwrap()
+        };
 
         let arrow_schema = Arc::new(schema_to_arrow_schema(&schema)?);
         let batch = |id: i32, d: f64| {

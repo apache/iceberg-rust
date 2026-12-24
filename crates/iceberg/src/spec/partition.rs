@@ -204,9 +204,26 @@ impl PartitionSpec {
             .collect())
     }
 
+    /// Checks that `data` has one value for each field of this spec and that this spec binds
+    /// to `schema`, so that [`Self::partition_to_path`] can format it.
+    pub(crate) fn check_partition(&self, data: &Struct, schema: &Schema) -> Result<()> {
+        if data.fields().len() != self.fields.len() {
+            return Err(invalid_data!(
+                "Partition tuple has {} values, but partition spec {} has {} fields",
+                data.fields().len(),
+                self.spec_id,
+                self.fields.len()
+            ));
+        }
+        self.partition_type(schema)?;
+        Ok(())
+    }
+
     /// Returns partition path string containing partition type and partition
     /// value as key-value pairs.
-    pub fn partition_to_path(&self, data: &Struct, schema: SchemaRef) -> String {
+    ///
+    /// The caller checks `data` and `schema` with [`Self::check_partition`] first.
+    pub(crate) fn partition_to_path(&self, data: &Struct, schema: SchemaRef) -> String {
         let partition_type = self.partition_type(&schema).unwrap();
         let field_types = partition_type.fields();
 
@@ -242,17 +259,24 @@ pub struct PartitionKey {
 
 impl PartitionKey {
     /// Creates a new partition key with the given spec, schema, and data.
-    pub fn new(spec: PartitionSpec, schema: SchemaRef, data: Struct) -> Self {
-        Self { spec, schema, data }
+    ///
+    /// Returns an error if `data` doesn't have one value for each field of `spec`, or if
+    /// `spec` doesn't bind to `schema`.
+    pub fn new(spec: PartitionSpec, schema: SchemaRef, data: Struct) -> Result<Self> {
+        spec.check_partition(&data, &schema)?;
+        Ok(Self { spec, schema, data })
     }
 
     /// Creates a new partition key from another partition key, with a new data field.
-    pub fn copy_with_data(&self, data: Struct) -> Self {
-        Self {
+    ///
+    /// Returns an error if `data` doesn't have one value for each field of the spec.
+    pub fn copy_with_data(&self, data: Struct) -> Result<Self> {
+        self.spec.check_partition(&data, &self.schema)?;
+        Ok(Self {
             spec: self.spec.clone(),
             schema: self.schema.clone(),
             data,
-        }
+        })
     }
 
     /// Generates a partition path based on the partition values.
@@ -2234,6 +2258,70 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn test_partition_key_rejects_tuple_that_does_not_match_spec() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::required(2, "name", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(1)
+            .add_partition_field("name", "name_bucket", Transform::Bucket(4))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let key = PartitionKey::new(
+            spec.clone(),
+            schema.clone(),
+            Struct::from_iter([Some(Literal::int(3))]),
+        )
+        .unwrap();
+        assert_eq!(key.to_path(), "name_bucket=3");
+
+        // A tuple with fewer or more values than the spec has fields.
+        for data in [
+            Struct::empty(),
+            Struct::from_iter([Some(Literal::int(3)), Some(Literal::int(4))]),
+        ] {
+            let err = PartitionKey::new(spec.clone(), schema.clone(), data.clone()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+            assert!(
+                err.to_string()
+                    .contains("but partition spec 1 has 1 fields"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                key.copy_with_data(data).unwrap_err().kind(),
+                ErrorKind::DataInvalid
+            );
+        }
+
+        // `bucket` doesn't apply to the `boolean` that `name` is in this schema.
+        let boolean_schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::required(2, "name", Type::Primitive(PrimitiveType::Boolean))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let err = PartitionKey::new(
+            spec,
+            boolean_schema,
+            Struct::from_iter([Some(Literal::int(3))]),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
     #[test]

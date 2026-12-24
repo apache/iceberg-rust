@@ -382,7 +382,7 @@ pub(crate) mod test {
             Struct::from_iter([Some(Literal::int(42)), Some(Literal::string("alice"))]);
 
         // Create a partition key
-        let partition_key = PartitionKey::new(partition_spec, schema, partition_data);
+        let partition_key = PartitionKey::new(partition_spec, schema, partition_data).unwrap();
 
         let location_gen = DefaultLocationGenerator::with_data_location("/base/path".to_string());
         let file_name = "data-00000.parquet";
@@ -418,7 +418,7 @@ pub(crate) mod test {
             .build()
             .unwrap();
         let partition_data = Struct::from_iter([Some(Literal::string("val#1"))]);
-        let partition_key = PartitionKey::new(partition_spec, schema, partition_data);
+        let partition_key = PartitionKey::new(partition_spec, schema, partition_data).unwrap();
 
         let table_metadata = table_metadata_with("s3://data.db/table", HashMap::new());
         let location_gen = DefaultLocationGenerator::new(&table_metadata).unwrap();
@@ -471,7 +471,7 @@ pub(crate) mod test {
             .unwrap();
         let partition_data =
             Struct::from_iter([Some(Literal::int(0)), Some(Literal::string("apa"))]);
-        let partition_key = PartitionKey::new(partition_spec, schema, partition_data);
+        let partition_key = PartitionKey::new(partition_spec, schema, partition_data).unwrap();
 
         let table_metadata = table_metadata_with("s3://data.db/table", HashMap::new());
         let location_gen = ObjectStorageLocationGenerator::new(&table_metadata).unwrap();
@@ -506,7 +506,7 @@ pub(crate) mod test {
             .build()
             .unwrap();
         let partition_data = Struct::from_iter([Some(Literal::string("val#1"))]);
-        let partition_key = PartitionKey::new(partition_spec, schema, partition_data);
+        let partition_key = PartitionKey::new(partition_spec, schema, partition_data).unwrap();
 
         let table_metadata = table_metadata_with(
             "s3://data.db/table",
@@ -545,7 +545,7 @@ pub(crate) mod test {
             .build()
             .unwrap();
         let partition_data = Struct::from_iter([Some(Literal::int(0))]);
-        let partition_key = PartitionKey::new(partition_spec, schema, partition_data);
+        let partition_key = PartitionKey::new(partition_spec, schema, partition_data).unwrap();
 
         let table_metadata = table_metadata_with(
             "s3://data.db/table",
