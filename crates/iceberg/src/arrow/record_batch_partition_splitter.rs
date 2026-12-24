@@ -476,6 +476,57 @@ mod tests {
     }
 
     #[test]
+    fn test_record_batch_partition_split_void_field_with_dropped_source() {
+        let int = || Type::Primitive(crate::spec::PrimitiveType::Int);
+        let id = || NestedField::required(1, "id", int()).into();
+        let old_schema = Schema::builder()
+            .with_fields(vec![
+                id(),
+                NestedField::optional(2, "dropped", int()).into(),
+            ])
+            .build()
+            .unwrap();
+        let partition_spec = PartitionSpecBuilder::new(Arc::new(old_schema))
+            .add_partition_field("dropped", "dropped_void", Transform::Void)
+            .unwrap()
+            .add_partition_field("id", "id_partition", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let schema = Arc::new(Schema::builder().with_fields(vec![id()]).build().unwrap());
+        let splitter = RecordBatchPartitionSplitter::try_new_with_computed_values(
+            schema.clone(),
+            Arc::new(partition_spec),
+        )
+        .unwrap();
+        let batch = |ids: Vec<i32>| {
+            RecordBatch::try_new(Arc::new(schema_to_arrow_schema(&schema).unwrap()), vec![
+                Arc::new(Int32Array::from(ids)),
+            ])
+            .unwrap()
+        };
+
+        let mut partitions = splitter
+            .split(&batch(vec![1, 2, 1]))
+            .unwrap()
+            .into_iter()
+            .map(|(key, rows)| (key.data().clone(), rows))
+            .collect::<Vec<_>>();
+        partitions.sort_by_key(|(_, rows)| rows.num_rows());
+
+        assert_eq!(partitions, vec![
+            (
+                Struct::from_iter([None, Some(Literal::int(2))]),
+                batch(vec![2])
+            ),
+            (
+                Struct::from_iter([None, Some(Literal::int(1))]),
+                batch(vec![1, 1])
+            ),
+        ]);
+    }
+
+    #[test]
     fn test_record_batch_partition_split_signed_zero() {
         let schema = Arc::new(
             Schema::builder()
