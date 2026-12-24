@@ -25,6 +25,7 @@ use futures::channel::mpsc::{Sender, channel};
 use tokio::sync::Notify;
 
 use crate::error::invalid_data;
+use crate::expr::visitors::{finite_bound, scalar_bound};
 use crate::metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH;
 use crate::runtime::Runtime;
 use crate::scan::{DeleteFileContext, FileScanTaskDeleteFile};
@@ -130,10 +131,10 @@ fn can_contain_eq_deletes_for_file(data_file: &DataFile, delete_file: &DataFile)
         }
 
         let (Some(data_lower), Some(data_upper), Some(delete_lower), Some(delete_upper)) = (
-            data_file.lower_bounds().get(id),
-            data_file.upper_bounds().get(id),
-            delete_file.lower_bounds().get(id),
-            delete_file.upper_bounds().get(id),
+            finite_bound(scalar_bound(data_file.lower_bounds().get(id))),
+            finite_bound(scalar_bound(data_file.upper_bounds().get(id))),
+            finite_bound(scalar_bound(delete_file.lower_bounds().get(id))),
+            finite_bound(scalar_bound(delete_file.upper_bounds().get(id))),
         ) else {
             continue;
         };
@@ -1565,6 +1566,26 @@ mod tests {
     #[case::bounds_of_different_types(
         (Some(0), Some(100), Some((Datum::int(1), Datum::int(10)))),
         (Some(0), Some(1), longs(11, 20)),
+        true
+    )]
+    #[case::data_lower_nan(
+        (Some(0), Some(100), Some((Datum::double(f64::NAN), Datum::double(10.0)))),
+        (Some(0), Some(1), Some((Datum::double(11.0), Datum::double(20.0)))),
+        true
+    )]
+    #[case::data_upper_negative_nan(
+        (Some(0), Some(100), Some((Datum::float(1.0_f32), Datum::float(-f32::NAN)))),
+        (Some(0), Some(1), Some((Datum::float(5.0_f32), Datum::float(6.0_f32)))),
+        true
+    )]
+    #[case::deletes_lower_nan(
+        (Some(0), Some(100), Some((Datum::float(1.0_f32), Datum::float(10.0_f32)))),
+        (Some(0), Some(1), Some((Datum::float(f32::NAN), Datum::float(20.0_f32)))),
+        true
+    )]
+    #[case::deletes_upper_negative_nan(
+        (Some(0), Some(100), Some((Datum::double(1.0), Datum::double(10.0)))),
+        (Some(0), Some(1), Some((Datum::double(5.0), Datum::double(-f64::NAN)))),
         true
     )]
     fn test_can_contain_eq_deletes_for_file(
