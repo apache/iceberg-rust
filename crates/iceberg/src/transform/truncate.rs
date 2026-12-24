@@ -200,14 +200,19 @@ mod test {
     use arrow_array::{Decimal128Array, Int32Array, Int64Array};
 
     use crate::Result;
-    use crate::expr::{Predicate, PredicateOperator};
+    use crate::expr::visitors::bound_predicate_visitor::visit;
+    use crate::expr::visitors::expression_evaluator::ExpressionEvaluatorVisitor;
+    use crate::expr::{
+        BinaryExpression, Bind, BoundPredicate, Predicate, PredicateOperator, Reference,
+    };
     use crate::spec::PrimitiveType::{
         Binary, Date, Decimal, Fixed, Geometry, Int, Long, String as StringType, Time, Timestamp,
         TimestampNs, Timestamptz, TimestamptzNs, Uuid,
     };
     use crate::spec::Type::{Primitive, Struct};
     use crate::spec::{
-        Datum, GeometryType, NestedField, PrimitiveLiteral, PrimitiveType, StructType, Transform,
+        Datum, GeometryType, Literal, NestedField, PrimitiveLiteral, PrimitiveType, Schema,
+        StructType, Transform,
     };
     use crate::transform::test::{TestProjectionFixture, TestTransformFixture};
     use crate::transform::{TransformFunction, create_transform_function};
@@ -850,32 +855,10 @@ mod test {
         Ok(())
     }
 
-    /// Evaluates a projection against one partition value.
-    fn matches_partition(predicate: &Predicate, partition: &Datum) -> bool {
-        match predicate {
-            Predicate::And(expr) => {
-                let [left, right] = expr.inputs();
-                matches_partition(left, partition) && matches_partition(right, partition)
-            }
-            Predicate::Or(expr) => {
-                let [left, right] = expr.inputs();
-                matches_partition(left, partition) || matches_partition(right, partition)
-            }
-            Predicate::Binary(expr) => matches_value(expr.op(), partition, expr.literal()),
-            _ => unreachable!("unexpected projection {predicate}"),
-        }
-    }
-
-    fn matches_value(op: PredicateOperator, value: &Datum, literal: &Datum) -> bool {
-        match op {
-            PredicateOperator::LessThan => value < literal,
-            PredicateOperator::LessThanOrEq => value <= literal,
-            PredicateOperator::GreaterThan => value > literal,
-            PredicateOperator::GreaterThanOrEq => value >= literal,
-            PredicateOperator::Eq => value == literal,
-            PredicateOperator::NotEq => value != literal,
-            _ => unreachable!("unexpected operator {op}"),
-        }
+    /// Evaluates a predicate against a row that holds only `value`.
+    fn matches(predicate: &BoundPredicate, value: &Datum) -> Result<bool> {
+        let row = crate::spec::Struct::from_iter([Some(Literal::from(value.clone()))]);
+        visit(&mut ExpressionEvaluatorVisitor::new(&row), predicate)
     }
 
     fn assert_projections_near_type_bounds(
@@ -883,15 +866,21 @@ mod test {
         values: &[Datum],
         literals: &[Datum],
     ) -> Result<()> {
+        // Truncate keeps the type, so this one schema fits both the rows and their partitions.
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields([Arc::new(NestedField::required(
+                    1,
+                    "name",
+                    Primitive(primitive_type),
+                ))])
+                .build()?,
+        );
+        let bind = |predicate: Predicate| predicate.bind(schema.clone(), true);
         // 2^31 and 2^63 are multiples of 8, so nothing wraps for that width.
         for width in [7, 8, 10] {
             let transform = Transform::Truncate(width);
             let func = create_transform_function(&transform)?;
-            let fixture = TestProjectionFixture::new(
-                transform,
-                "name",
-                NestedField::required(1, "value", Primitive(primitive_type.clone())),
-            );
             for op in [
                 PredicateOperator::LessThan,
                 PredicateOperator::LessThanOrEq,
@@ -901,24 +890,37 @@ mod test {
                 PredicateOperator::NotEq,
             ] {
                 for literal in literals {
-                    let predicate = fixture.binary_predicate(op, literal.clone());
-                    let inclusive = transform.project("name", &predicate)?;
-                    let strict = transform.strict_project("name", &predicate)?;
+                    let predicate = bind(Predicate::Binary(BinaryExpression::new(
+                        op,
+                        Reference::new("name"),
+                        literal.clone(),
+                    )))?;
+                    let inclusive = transform
+                        .project("name", &predicate)?
+                        .map(bind)
+                        .transpose()?;
+                    let strict = transform
+                        .strict_project("name", &predicate)?
+                        .map(bind)
+                        .transpose()?;
                     for value in values {
                         let partition = func.transform_literal_result(value)?;
-                        let row_matches = matches_value(op, value, literal);
+                        let row_matches = matches(&predicate, value)?;
+                        // Without a projection, the partition is kept but not fully accepted.
+                        let kept = match &inclusive {
+                            Some(p) => matches(p, &partition)?,
+                            None => true,
+                        };
+                        let accepted = match &strict {
+                            Some(p) => matches(p, &partition)?,
+                            None => false,
+                        };
                         assert!(
-                            !row_matches
-                                || inclusive
-                                    .as_ref()
-                                    .is_none_or(|p| matches_partition(p, &partition)),
+                            kept || !row_matches,
                             "{transform}: {value} {op} {literal}, but {inclusive:?} prunes it"
                         );
                         assert!(
-                            row_matches
-                                || !strict
-                                    .as_ref()
-                                    .is_some_and(|p| matches_partition(p, &partition)),
+                            row_matches || !accepted,
                             "{transform}: not {value} {op} {literal}, but {strict:?} accepts it"
                         );
                     }
