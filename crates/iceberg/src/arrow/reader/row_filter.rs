@@ -30,7 +30,7 @@ use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelectio
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
-use super::{ArrowReader, PredicateConverter};
+use super::{ArrowReader, CollectFieldIdVisitor, PredicateConverter};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
 use crate::arrow::record_batch_transformer::{
@@ -52,11 +52,16 @@ impl ArrowReader {
     pub(super) fn build_scan_predicate(
         predicates: &BoundPredicate,
         parquet_schema: &SchemaDescriptor,
-        iceberg_field_ids: &HashSet<i32>,
         field_id_map: &HashMap<i32, usize>,
         snapshot_schema: &Schema,
         dictionary_field_ids: &Arc<BTreeSet<i32>>,
     ) -> Result<Box<dyn ArrowPredicate>> {
+        let mut collector = CollectFieldIdVisitor {
+            field_ids: HashSet::default(),
+        };
+        visit(&mut collector, predicates)?;
+        let iceberg_field_ids = collector.field_ids();
+
         // Collect Parquet column indices from field ids, keeping each column's field id.
         // If the field id is not found in Parquet schema, it will be ignored due to schema evolution.
         let mut columns = Vec::with_capacity(iceberg_field_ids.len());
@@ -3860,6 +3865,94 @@ mod tests {
             (b().is_null(), 0),
         ])
         .await;
+    }
+
+    async fn assert_folded_nested_predicates(predicate: Predicate) {
+        use arrow_array::StructArray;
+        use arrow_schema::Fields;
+
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(
+                        1,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::required(2, "x", long()).into(),
+                            NestedField::required(3, "y", long()).into(),
+                        ])),
+                    )
+                    .into(),
+                    NestedField::required(4, "id", long()).into(),
+                    NestedField::required(5, "other", long()).into(),
+                    NestedField::optional(6, "b", long())
+                        .with_initial_default(Literal::long(7))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let fields = Fields::from(vec![
+            field_with_id("x", DataType::Int64, 2),
+            field_with_id("y", DataType::Int64, 3),
+        ]);
+        let file_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("s", DataType::Struct(fields.clone()), 1),
+            field_with_id("id", DataType::Int64, 4),
+            field_with_id("other", DataType::Int64, 5),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StructArray::new(
+                fields,
+                vec![
+                    Arc::new(Int64Array::from(vec![10, 20])),
+                    Arc::new(Int64Array::from(vec![30, 40])),
+                ],
+                None,
+            )),
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![2, 1])),
+        ];
+        let batch = RecordBatch::try_new(file_schema.clone(), columns).unwrap();
+        let dir = TempDir::new().unwrap();
+        let path = format!("{}/1.parquet", dir.path().display());
+        write_row_groups(&path, file_schema, vec![batch], false);
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let (batches, _) = read_once(reader, &path, schema, vec![4], predicate, None, vec![]).await;
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_primitive::<Int64Type>().iter())
+            .collect();
+        assert_eq!(ids, vec![Some(1)]);
+    }
+
+    #[tokio::test]
+    async fn folded_nested_predicates_with_other_column() {
+        // The stale index for `id` points to `other` when projected and is out of bounds otherwise.
+        let predicate = Reference::new("b")
+            .equal_to(Datum::long(7))
+            .or(Reference::new("s.x").equal_to(Datum::long(0)))
+            .or(Reference::new("s.y").equal_to(Datum::long(0)))
+            .or(Reference::new("other").equal_to(Datum::long(0)))
+            .and(Reference::new("id").equal_to(Datum::long(1)));
+        assert_folded_nested_predicates(predicate).await;
+    }
+
+    #[tokio::test]
+    async fn folded_nested_predicates_without_other_column() {
+        let predicate = Reference::new("b")
+            .equal_to(Datum::long(7))
+            .or(Reference::new("s.x").equal_to(Datum::long(0)))
+            .or(Reference::new("s.y").equal_to(Datum::long(0)))
+            .and(Reference::new("id").equal_to(Datum::long(1)));
+        assert_folded_nested_predicates(predicate).await;
+    }
+
+    #[tokio::test]
+    async fn folded_nested_predicates_control() {
+        assert_folded_nested_predicates(Reference::new("id").equal_to(Datum::long(1))).await;
     }
 
     #[test]
