@@ -1597,6 +1597,75 @@ table {
     }
 
     #[test]
+    fn test_unknown_type_deserialization_rejects_required() {
+        let fields = [
+            serde_json::json!({ "id": 1, "name": "u", "required": true, "type": "unknown" }),
+            serde_json::json!({
+                "id": 1, "name": "l", "required": false,
+                "type": { "type": "list", "element-id": 2, "element-required": true, "element": "unknown" }
+            }),
+            serde_json::json!({
+                "id": 1, "name": "m", "required": false,
+                "type": {
+                    "type": "map", "key-id": 2, "key": "string",
+                    "value-id": 3, "value-required": true, "value": "unknown"
+                }
+            }),
+            serde_json::json!({
+                "id": 1, "name": "m", "required": false,
+                "type": {
+                    "type": "map", "key-id": 2, "key": "unknown",
+                    "value-id": 3, "value-required": false, "value": "string"
+                }
+            }),
+        ];
+        for field in fields {
+            let error = serde_json::from_value::<NestedField>(field.clone()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Cannot create required field with unknown type"),
+                "unexpected error: {error}"
+            );
+
+            let schema_json = serde_json::json!({
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [field]
+            });
+            assert!(serde_json::from_value::<Schema>(schema_json).is_err());
+        }
+    }
+
+    #[test]
+    fn test_unknown_type_deserialization_accepts_optional_container_fields() {
+        let schema_json = serde_json::json!({
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [
+                {
+                    "id": 1, "name": "l", "required": false,
+                    "type": { "type": "list", "element-id": 2, "element-required": false, "element": "unknown" }
+                },
+                {
+                    "id": 3, "name": "m", "required": false,
+                    "type": {
+                        "type": "map", "key-id": 4, "key": "string",
+                        "value-id": 5, "value-required": false, "value": "unknown"
+                    }
+                }
+            ]
+        });
+
+        let schema = serde_json::from_value::<Schema>(schema_json).unwrap();
+        for id in [2, 5] {
+            let field = schema.field_by_id(id).unwrap();
+            assert!(!field.required);
+            assert_eq!(*field.field_type, Primitive(PrimitiveType::Unknown));
+        }
+    }
+
+    #[test]
     fn test_unknown_type_deserialization_accepts_null_defaults() {
         let schema_json = serde_json::json!({
             "type": "struct",
