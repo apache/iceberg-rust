@@ -267,7 +267,11 @@ impl TableTestFixture {
 
         Self {
             table_location,
-            table: table.with_metadata(new_table_metadata).unwrap(),
+            table: table
+                .into_builder()
+                .metadata(new_table_metadata)
+                .build()
+                .unwrap(),
         }
     }
 
@@ -294,7 +298,9 @@ impl TableTestFixture {
         Self {
             table: fixture
                 .table
-                .with_metadata(Arc::new(new_table_metadata))
+                .into_builder()
+                .metadata(new_table_metadata)
+                .build()
                 .unwrap(),
             ..fixture
         }
@@ -930,7 +936,9 @@ impl TableTestFixture {
         self.table = self
             .table
             .clone()
-            .with_metadata(Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
 
         let current_snapshot = self.table.metadata().current_snapshot().unwrap();
@@ -1031,7 +1039,9 @@ impl TableTestFixture {
         self.table = self
             .table
             .clone()
-            .with_metadata(Arc::new(metadata))
+            .into_builder()
+            .metadata(metadata)
+            .build()
             .unwrap();
     }
 
@@ -1366,6 +1376,17 @@ impl TableTestFixture {
     /// Used to exercise the `_pos` metadata column through the real `TableScan`
     /// planning path across row-group boundaries and (optionally) positional deletes.
     pub(crate) async fn setup_multi_row_group_manifest(&mut self, delete_positions: &[i64]) {
+        self.setup_multi_row_group_manifest_with_delete_size_offset(delete_positions, 0)
+            .await;
+    }
+
+    /// Like [`Self::setup_multi_row_group_manifest`], but records the positional delete
+    /// file's size in the manifest as its actual size plus `delete_size_offset`.
+    pub(crate) async fn setup_multi_row_group_manifest_with_delete_size_offset(
+        &mut self,
+        delete_positions: &[i64],
+        delete_size_offset: i64,
+    ) {
         let current_snapshot = self.table.metadata().current_snapshot().unwrap();
         let current_schema = current_snapshot.schema(self.table.metadata()).unwrap();
         let current_partition_spec = self.table.metadata().default_partition_spec();
@@ -1430,7 +1451,9 @@ impl TableTestFixture {
                                 .content(DataContentType::PositionDeletes)
                                 .file_path(del_path)
                                 .file_format(DataFileFormat::Parquet)
-                                .file_size_in_bytes(del_size)
+                                .file_size_in_bytes(
+                                    del_size.saturating_add_signed(delete_size_offset),
+                                )
                                 .record_count(delete_positions.len() as u64)
                                 .partition(partition.clone())
                                 .build()

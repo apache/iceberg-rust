@@ -18,10 +18,11 @@
 //! Snapshot production for transaction actions.
 //!
 //! Producers (see [`simple`]) own retry-persistent state: identity, reusable
-//! artifacts, and the action's intent. The functions in this module are the
-//! stateless building blocks they share: they translate explicit inputs into
-//! Iceberg metadata and files, never select operation policy, and never cache
-//! across calls.
+//! artifacts, and the action's intent. This module holds what they share: the
+//! stateless functions that translate explicit inputs into Iceberg metadata
+//! and files, never select operation policy and never cache across calls, and
+//! the state types every producer keeps the same way ([`AddedManifests`],
+//! [`OwnedArtifacts`]).
 
 // TODO(#1607): remove the allows once `RowDeltaAction` consumes the merging
 // producer.
@@ -31,7 +32,7 @@ pub(crate) mod manifest_filter;
 pub(crate) mod merging;
 pub(crate) mod simple;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::TryStreamExt;
@@ -49,6 +50,7 @@ use crate::spec::{
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
+use crate::transaction::action::CommitStatus;
 use crate::{Error, ErrorKind, TableRequirement, TableUpdate};
 
 /// Generates a positive snapshot id not already present in `table`.
@@ -198,7 +200,7 @@ pub(crate) struct AttemptContext<'a> {
     /// collide across attempts.
     pub(crate) manifest_counter: &'a mut u64,
     /// Metadata files the producer wrote; consumed by terminal cleanup.
-    pub(crate) owned_artifacts: &'a mut HashSet<String>,
+    pub(crate) owned_artifacts: &'a mut OwnedArtifacts,
 }
 
 impl AttemptContext<'_> {
@@ -211,8 +213,105 @@ impl AttemptContext<'_> {
     pub(crate) fn next_manifest_path(&mut self) -> Result<String> {
         let path = manifest_path(self.table, self.commit_uuid, *self.manifest_counter)?;
         *self.manifest_counter += 1;
-        self.owned_artifacts.insert(path.clone());
+        self.owned_artifacts.record_manifest(path.clone());
         Ok(path)
+    }
+}
+
+/// The metadata files one producer wrote across the attempts of one
+/// execution: its manifests and every attempt's manifest list.
+///
+/// Data and delete files the action was given are not recorded here; the
+/// producer does not own them.
+#[derive(Default)]
+pub(crate) struct OwnedArtifacts {
+    /// Every path the producer allocated. A path is recorded before its file
+    /// is written, so a file left by a failed write is covered too.
+    paths: HashSet<String>,
+    /// For each manifest list, the owned manifests it references. A manifest
+    /// list also references manifests the producer carried forward; those are
+    /// not owned and not recorded.
+    manifests_by_list: HashMap<String, Vec<String>>,
+}
+
+impl OwnedArtifacts {
+    /// Records a manifest the producer is about to write.
+    fn record_manifest(&mut self, path: String) {
+        self.paths.insert(path);
+    }
+
+    /// Records a manifest list the producer is about to write, together with
+    /// the owned manifests among `manifests`, the entries it will hold.
+    fn record_manifest_list(&mut self, path: String, manifests: &[ManifestFile]) {
+        let owned = manifests
+            .iter()
+            .filter(|manifest| self.paths.contains(&manifest.manifest_path))
+            .map(|manifest| manifest.manifest_path.clone())
+            .collect();
+        self.manifests_by_list.insert(path.clone(), owned);
+        self.paths.insert(path);
+    }
+
+    /// Deletes the recorded files that the terminal result does not need.
+    ///
+    /// - [`CommitStatus::Failed`]: nothing was committed, so every file goes.
+    /// - [`CommitStatus::Committed`]: `table` is the committed table. The
+    ///   manifest list of the snapshot `snapshot_id` and the manifests it
+    ///   references stay; files from other attempts go. If `table` does not
+    ///   have that snapshot, or its manifest list is not one recorded here,
+    ///   what the table references cannot be established and every file stays.
+    /// - [`CommitStatus::Unknown`]: the commit may have been applied, so every
+    ///   file stays.
+    ///
+    /// Best effort: files that cannot be deleted are logged and left for
+    /// orphan file cleanup.
+    async fn cleanup(self, table: &Table, snapshot_id: Option<i64>, status: CommitStatus) {
+        let retained = match status {
+            CommitStatus::Failed => HashSet::new(),
+            CommitStatus::Committed => match self.referenced_paths(table, snapshot_id) {
+                Some(retained) => retained,
+                None => return,
+            },
+            CommitStatus::Unknown => return,
+        };
+
+        let paths: Vec<String> = self
+            .paths
+            .iter()
+            .filter(|path| !retained.contains(path.as_str()))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        // One stream, so storage that deletes in batches (S3's DeleteObjects)
+        // makes one request per batch rather than one per file.
+        if let Err(error) = table
+            .file_io()
+            .delete_stream(futures::stream::iter(paths.clone()))
+            .await
+        {
+            tracing::debug!(
+                ?paths,
+                %error,
+                "Failed to delete metadata files that were not committed"
+            );
+        }
+    }
+
+    /// The recorded files that the snapshot `snapshot_id` of `table`
+    /// references, or `None` if that cannot be established.
+    fn referenced_paths(&self, table: &Table, snapshot_id: Option<i64>) -> Option<HashSet<&str>> {
+        let snapshot = table.metadata().snapshot_by_id(snapshot_id?)?;
+        let (manifest_list, manifests) = self
+            .manifests_by_list
+            .get_key_value(snapshot.manifest_list())?;
+        Some(
+            std::iter::once(manifest_list)
+                .chain(manifests)
+                .map(String::as_str)
+                .collect(),
+        )
     }
 }
 
@@ -227,8 +326,7 @@ impl AttemptContext<'_> {
 /// long as the table still has it; see [`Self::check_partition_specs`].
 #[derive(TypedBuilder)]
 pub(crate) struct AddedManifests {
-    /// One per content type today. Several once added files are grouped by
-    /// partition spec (#3500) or rolled over at a target size (#3499).
+    /// Manifests grouped by content type and partition spec.
     manifests: Vec<ManifestFile>,
     format_version: FormatVersion,
 }
@@ -261,6 +359,52 @@ impl AddedManifests {
         }
         Ok(())
     }
+}
+
+struct DataFileGroup<'a> {
+    partition_spec: PartitionSpecRef,
+    data_files: Vec<&'a DataFile>,
+}
+
+fn validated_added_files<'a>(
+    table: &Table,
+    data_files: &'a [DataFile],
+) -> Result<Vec<DataFileGroup<'a>>> {
+    let metadata = table.metadata();
+    // BTreeMap keeps added manifests in deterministic partition spec order.
+    let mut data_files_by_spec: BTreeMap<i32, Vec<&DataFile>> = BTreeMap::new();
+    for data_file in data_files {
+        data_files_by_spec
+            .entry(data_file.partition_spec_id)
+            .or_default()
+            .push(data_file);
+    }
+
+    data_files_by_spec
+        .into_iter()
+        .map(|(spec_id, data_files)| {
+            let partition_spec = metadata.partition_spec_by_id(spec_id).ok_or_else(|| {
+                invalid_data!(
+                    "Cannot find partition spec {} for data file {}",
+                    spec_id,
+                    data_files[0].file_path()
+                )
+            })?;
+            let partition_type = partition_spec.partition_type(metadata.current_schema())?;
+            for data_file in &data_files {
+                validate_partition_value(data_file.partition(), &partition_type).map_err(
+                    |err| {
+                        err.with_context("file_path", data_file.file_path())
+                            .with_context("partition_spec_id", spec_id.to_string())
+                    },
+                )?;
+            }
+            Ok(DataFileGroup {
+                partition_spec: partition_spec.clone(),
+                data_files,
+            })
+        })
+        .collect()
 }
 
 /// Writes one manifest at `path` holding `files` as `Added` entries, all of
@@ -658,7 +802,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = table.with_metadata(Arc::new(metadata)).unwrap();
+        let table = table.into_builder().metadata(metadata).build().unwrap();
 
         let table = append_to(&table, vec![data_file(&table, "test/2.parquet", 1)]).await;
 
@@ -757,7 +901,7 @@ mod tests {
         .build()
         .unwrap()
         .metadata;
-        let table = table.with_metadata(Arc::new(metadata)).unwrap();
+        let table = table.into_builder().metadata(metadata).build().unwrap();
         let deleted = DataFileBuilder::default()
             .content(DataContentType::Data)
             .file_path("test/deleted.parquet".to_string())
@@ -829,7 +973,7 @@ mod tests {
         .build()
         .unwrap()
         .metadata;
-        let table = table.with_metadata(Arc::new(metadata)).unwrap();
+        let table = table.into_builder().metadata(metadata).build().unwrap();
         let deleted = DataFileBuilder::default()
             .content(DataContentType::Data)
             .file_path("test/deleted.parquet".to_string())

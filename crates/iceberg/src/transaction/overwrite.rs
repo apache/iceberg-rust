@@ -86,6 +86,11 @@ impl OverwriteAction {
     }
 
     /// Set commit UUID for the snapshot.
+    ///
+    /// The UUID names the metadata files this action writes, so it must be
+    /// unique to one execution of one action. Two actions or transactions
+    /// that reuse a UUID write to the same paths, and when one of them fails
+    /// the cleanup of its files deletes the other's.
     pub fn set_commit_uuid(mut self, commit_uuid: Uuid) -> Self {
         self.commit_uuid = Some(commit_uuid);
         self
@@ -163,9 +168,8 @@ impl TransactionAction for OverwriteAction {
         state.apply(table).await
     }
 
-    async fn cleanup(self, _state: MergingSnapshotProducer, _table: &Table, _status: CommitStatus) {
-        // TODO(#3417): remove the producer's uncommitted artifacts once terminal
-        // cleanup is wired up.
+    async fn cleanup(self, state: MergingSnapshotProducer, table: &Table, status: CommitStatus) {
+        state.cleanup(table, status).await
     }
 }
 
