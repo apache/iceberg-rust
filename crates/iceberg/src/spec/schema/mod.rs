@@ -71,6 +71,7 @@ pub struct Schema {
 
     alias_to_id: BiHashMap<String, i32>,
     id_to_field: HashMap<i32, NestedFieldRef>,
+    id_to_parent: HashMap<i32, i32>,
 
     name_to_id: HashMap<String, i32>,
     // `None` marks a lower-cased name that resolves to more than one field.
@@ -140,10 +141,11 @@ impl SchemaBuilder {
 
         let r#struct = StructType::new(self.fields);
         let id_to_field = index_by_id(&r#struct)?;
+        let id_to_parent = index_parents(&r#struct)?;
 
         Self::validate_identifier_ids(
-            &r#struct,
             &id_to_field,
+            &id_to_parent,
             self.identifier_field_ids.iter().copied(),
         )?;
 
@@ -170,6 +172,7 @@ impl SchemaBuilder {
             identifier_field_ids: self.identifier_field_ids,
             alias_to_id: self.alias_to_id,
             id_to_field,
+            id_to_parent,
 
             name_to_id,
             lowercase_name_to_id,
@@ -257,11 +260,10 @@ impl SchemaBuilder {
     /// - Identifier fields may be nested in structs but cannot be nested within maps or lists.
     /// - A nested field cannot be used as an identifier field if it is nested in an optional struct, to avoid null values in identifiers.
     fn validate_identifier_ids(
-        r#struct: &StructType,
         id_to_field: &HashMap<i32, NestedFieldRef>,
+        id_to_parent: &HashMap<i32, i32>,
         identifier_field_ids: impl Iterator<Item = i32>,
     ) -> Result<()> {
-        let id_to_parent = index_parents(r#struct)?;
         for identifier_field_id in identifier_field_ids {
             let field = id_to_field.get(&identifier_field_id).ok_or_else(|| {
                 invalid_data!(
@@ -435,6 +437,21 @@ impl Schema {
     /// Get an accessor for retrieving data in a struct
     pub fn accessor_by_field_id(&self, field_id: i32) -> Option<Arc<StructAccessor>> {
         self.field_id_to_accessor.get(&field_id).cloned()
+    }
+
+    pub(crate) fn all_ancestors_required(&self, field_id: i32) -> bool {
+        let mut cur_id = field_id;
+        while let Some(&parent_id) = self.id_to_parent.get(&cur_id) {
+            if !self
+                .id_to_field
+                .get(&parent_id)
+                .is_some_and(|parent| parent.required)
+            {
+                return false;
+            }
+            cur_id = parent_id;
+        }
+        true
     }
 
     /// Check if this schema is identical to another schema semantically - excluding schema id.

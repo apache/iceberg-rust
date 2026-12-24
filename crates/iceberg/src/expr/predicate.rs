@@ -383,24 +383,26 @@ impl Bind for Predicate {
                 })
             }
             Predicate::Unary(expr) => {
-                let bound_expr = expr.bind(schema, case_sensitive)?;
+                let bound_expr = expr.bind(schema.clone(), case_sensitive)?;
+                let field = bound_expr.term.field();
+                let never_null = field.required && schema.all_ancestors_required(field.id);
 
                 match &bound_expr.op {
                     &PredicateOperator::IsNull => {
-                        if bound_expr.term.field().required {
+                        if never_null {
                             return Ok(BoundPredicate::AlwaysFalse);
                         }
                     }
                     &PredicateOperator::NotNull => {
-                        if bound_expr.term.field().required {
+                        if never_null {
                             return Ok(BoundPredicate::AlwaysTrue);
                         }
                     }
                     &PredicateOperator::IsNan | &PredicateOperator::NotNan => {
-                        if !bound_expr.term.field().field_type.is_floating_type() {
+                        if !field.field_type.is_floating_type() {
                             return Err(invalid_data!(
                                 "Expecting floating point type, but found {}",
-                                bound_expr.term.field().field_type
+                                field.field_type
                             ));
                         }
                     }
@@ -821,7 +823,7 @@ mod tests {
 
     use crate::expr::Predicate::{AlwaysFalse, AlwaysTrue};
     use crate::expr::{Bind, BoundPredicate, Reference};
-    use crate::spec::{Datum, NestedField, PrimitiveType, Schema, SchemaRef, Type};
+    use crate::spec::{Datum, NestedField, PrimitiveType, Schema, SchemaRef, StructType, Type};
 
     #[test]
     fn test_logical_or_rewrite_not() {
@@ -1058,6 +1060,111 @@ mod tests {
         let bound_expr = expr.bind(schema, true).unwrap();
         assert_eq!(&format!("{bound_expr}"), "True");
         test_bound_predicate_serialize_diserialize(bound_expr);
+    }
+
+    #[test]
+    fn test_bind_is_null_and_not_null_nested_required_fields() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "opt_struct",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::required(
+                                2,
+                                "req_leaf",
+                                Type::Primitive(PrimitiveType::Int),
+                            )
+                            .into(),
+                            NestedField::required(
+                                3,
+                                "req_inner",
+                                Type::Struct(StructType::new(vec![
+                                    NestedField::required(
+                                        4,
+                                        "deep_req",
+                                        Type::Primitive(PrimitiveType::Int),
+                                    )
+                                    .into(),
+                                ])),
+                            )
+                            .into(),
+                        ])),
+                    )
+                    .into(),
+                    NestedField::required(
+                        5,
+                        "req_struct",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::required(
+                                6,
+                                "req_leaf",
+                                Type::Primitive(PrimitiveType::Int),
+                            )
+                            .into(),
+                            NestedField::optional(
+                                7,
+                                "opt_inner",
+                                Type::Struct(StructType::new(vec![
+                                    NestedField::required(
+                                        8,
+                                        "deep_req",
+                                        Type::Primitive(PrimitiveType::Int),
+                                    )
+                                    .into(),
+                                ])),
+                            )
+                            .into(),
+                            NestedField::required(
+                                9,
+                                "req_inner",
+                                Type::Struct(StructType::new(vec![
+                                    NestedField::required(
+                                        10,
+                                        "deep_req",
+                                        Type::Primitive(PrimitiveType::Int),
+                                    )
+                                    .into(),
+                                ])),
+                            )
+                            .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        for name in [
+            "opt_struct.req_leaf",
+            "opt_struct.req_inner.deep_req",
+            "req_struct.opt_inner.deep_req",
+        ] {
+            let bound_is_null = Reference::new(name)
+                .is_null()
+                .bind(schema.clone(), true)
+                .unwrap();
+            assert_eq!(format!("{bound_is_null}"), format!("{name} IS NULL"));
+            let bound_not_null = Reference::new(name)
+                .is_not_null()
+                .bind(schema.clone(), true)
+                .unwrap();
+            assert_eq!(format!("{bound_not_null}"), format!("{name} IS NOT NULL"));
+        }
+        for name in ["req_struct.req_leaf", "req_struct.req_inner.deep_req"] {
+            let bound_is_null = Reference::new(name)
+                .is_null()
+                .bind(schema.clone(), true)
+                .unwrap();
+            assert_eq!(bound_is_null, BoundPredicate::AlwaysFalse);
+            let bound_not_null = Reference::new(name)
+                .is_not_null()
+                .bind(schema.clone(), true)
+                .unwrap();
+            assert_eq!(bound_not_null, BoundPredicate::AlwaysTrue);
+        }
     }
 
     #[test]
