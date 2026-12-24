@@ -84,11 +84,10 @@ impl EqDeleteSet {
         self.keys.is_empty()
     }
 
-    /// Returns the set with its key columns typed as in `schema`. A reader keeps a loaded set
-    /// across tasks, and a later task's schema may have promoted a key column.
-    pub(crate) fn convert_to_schema(self: &Arc<Self>, schema: &Schema) -> Result<Arc<Self>> {
-        let fields = self
-            .fields
+    /// Resolves this delete set's fields against `schema`, returning `(name, id, field_type)` in
+    /// `self.fields` order.
+    pub(crate) fn fields_in_schema(&self, schema: &Schema) -> Result<Vec<(String, i32, Type)>> {
+        self.fields
             .iter()
             .map(|(name, id, _)| {
                 let field = schema.field_by_id(*id).ok_or_else(|| {
@@ -96,7 +95,13 @@ impl EqDeleteSet {
                 })?;
                 Ok((name.clone(), *id, field.field_type.as_ref().clone()))
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect()
+    }
+
+    /// Returns the set with its key columns typed as in `schema`. A reader keeps a loaded set
+    /// across tasks, and a later task's schema may have promoted a key column.
+    pub(crate) fn convert_to_schema(self: &Arc<Self>, schema: &Schema) -> Result<Arc<Self>> {
+        let fields = self.fields_in_schema(schema)?;
         if fields == self.fields {
             return Ok(Arc::clone(self));
         }

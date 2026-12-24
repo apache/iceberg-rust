@@ -31,10 +31,21 @@ use crate::scan::{FileScanTask, FileScanTaskDeleteFile};
 use crate::spec::{DataContentType, Type};
 use crate::{Error, ErrorKind, Result};
 
-/// Maximum total equality-delete keys retained across all cached merged sets per [`DeleteFilter`].
-/// Weighing entries by key count bounds memory even when data files reference many overlapping
-/// combinations of large equality-delete files.
-const MAX_MERGED_EQ_DELETE_CACHE_KEYS: u64 = 1_000_000;
+/// Maximum combined weight retained across all cached merged equality-delete sets per
+/// [`DeleteFilter`]. Each entry's weight accounts for both the merged set's keys and the
+/// owned path strings stored in its cache key, bounding memory even when many tasks reference
+/// long lists of delete files with few distinct keys.
+const MAX_MERGED_EQ_DELETE_CACHE_WEIGHT: u64 = 1_000_000;
+
+fn merged_eq_delete_entry_weight(key: &MergedEqDeleteCacheKey, value: &Arc<EqDeleteSet>) -> u32 {
+    let path_bytes: usize = key.paths.iter().map(String::len).sum();
+    value
+        .keys
+        .len()
+        .saturating_add(key.paths.len())
+        .saturating_add(path_bytes / 64)
+        .clamp(1, u32::MAX as usize) as u32
+}
 
 /// Cache key for a merged equality-delete set shared across scan tasks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,8 +194,8 @@ impl DeleteFilter {
     fn merged_eq_delete_cache(&self) -> &Cache<MergedEqDeleteCacheKey, Arc<EqDeleteSet>> {
         self.merged_eq_deletes.get_or_init(|| {
             Cache::builder()
-                .max_capacity(MAX_MERGED_EQ_DELETE_CACHE_KEYS)
-                .weigher(|_k, v: &Arc<EqDeleteSet>| v.keys.len().clamp(1, u32::MAX as usize) as u32)
+                .max_capacity(MAX_MERGED_EQ_DELETE_CACHE_WEIGHT)
+                .weigher(merged_eq_delete_entry_weight)
                 .build()
         })
     }
@@ -358,26 +369,13 @@ impl DeleteFilter {
         for mut entries in groups.into_values() {
             // Canonicalize path order and deduplicate identical delete file references so tasks
             // listing the same delete files in different orders hit the same cache entry.
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            entries.sort_by_key(|(a, _)| *a);
             entries.dedup_by(|(a, _), (b, _)| a == b);
 
             if entries.len() == 1 {
                 result.push(entries.pop().unwrap().1.convert_to_schema(&task_schema)?);
             } else {
-                let fields: Vec<(String, i32, Type)> = entries[0]
-                    .1
-                    .fields
-                    .iter()
-                    .map(|(name, id, _)| {
-                        let field = task_schema.field_by_id(*id).ok_or_else(|| {
-                            Error::new(
-                                ErrorKind::DataInvalid,
-                                format!("Equality delete field id {id} is not in the scan schema"),
-                            )
-                        })?;
-                        Ok((name.clone(), *id, field.field_type.as_ref().clone()))
-                    })
-                    .collect::<Result<_>>()?;
+                let fields = entries[0].1.fields_in_schema(&task_schema)?;
                 let paths: Vec<String> = entries.iter().map(|(p, _)| (*p).to_string()).collect();
                 let cache_key = MergedEqDeleteCacheKey { paths, fields };
                 let sets_to_merge: Vec<Arc<EqDeleteSet>> =
@@ -1050,6 +1048,34 @@ pub(crate) mod tests {
                 EqDeleteKey(vec![Some(Datum::long(1))]),
                 EqDeleteKey(vec![Some(Datum::long(2))]),
             ])
+        );
+    }
+
+    #[test]
+    fn test_merged_eq_delete_entry_weight_accounts_for_key_paths() {
+        let single_key_set = Arc::new(EqDeleteSet {
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
+            fields: vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))],
+        });
+        let small_key = MergedEqDeleteCacheKey {
+            paths: vec![
+                "s3://b/1.parquet".to_string(),
+                "s3://b/2.parquet".to_string(),
+            ],
+            fields: single_key_set.fields.clone(),
+        };
+        let large_key = MergedEqDeleteCacheKey {
+            paths: (0..1_000)
+                .map(|i| format!("s3://bucket/prefix/commit_{i:06}/eq_delete_{i:06}.parquet"))
+                .collect(),
+            fields: single_key_set.fields.clone(),
+        };
+
+        let small_weight = merged_eq_delete_entry_weight(&small_key, &single_key_set);
+        let large_weight = merged_eq_delete_entry_weight(&large_key, &single_key_set);
+        assert!(
+            large_weight > small_weight + 1_000,
+            "entry weight must grow with owned path count and bytes (small={small_weight}, large={large_weight})"
         );
     }
 }
