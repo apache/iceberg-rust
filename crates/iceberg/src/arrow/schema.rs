@@ -467,6 +467,12 @@ pub fn arrow_schema_to_schema_auto_assign_ids(schema: &ArrowSchema) -> Result<Sc
     visit_schema(schema, &mut visitor)
 }
 
+/// A non-nullable Arrow `Null` field still holds only nulls, and the spec requires a field of
+/// type `unknown` to be optional, so it converts to an optional field.
+fn is_required(field: &Field, field_type: &Type) -> bool {
+    !field.is_nullable() && *field_type != Type::Primitive(PrimitiveType::Unknown)
+}
+
 /// Convert Arrow type to iceberg type.
 pub fn arrow_type_to_type(ty: &DataType) -> Result<Type> {
     let mut visitor = ArrowSchemaConverter::new();
@@ -555,7 +561,7 @@ impl ArrowSchemaConverter {
                 id,
                 doc,
                 name: field.name().clone(),
-                required: !field.is_nullable(),
+                required: is_required(field, &field_type),
                 field_type: Box::new(field_type),
                 initial_default: None,
                 write_default: None,
@@ -645,7 +651,7 @@ impl ArrowSchemaVisitor for ArrowSchemaConverter {
         let id = self.get_field_id(element_field)?;
         let doc = get_field_doc(element_field);
         let mut element_field =
-            NestedField::list_element(id, value.clone(), !element_field.is_nullable());
+            NestedField::list_element(id, value.clone(), is_required(element_field, &value));
         if let Some(doc) = doc {
             element_field = element_field.with_doc(doc);
         }
@@ -679,7 +685,7 @@ impl ArrowSchemaVisitor for ArrowSchemaConverter {
                     let mut value_field = NestedField::map_value_element(
                         value_id,
                         value.clone(),
-                        !value_field.is_nullable(),
+                        is_required(value_field, &value),
                     );
                     if let Some(doc) = value_doc {
                         value_field = value_field.with_doc(doc);
@@ -1989,6 +1995,79 @@ mod tests {
             .with_fields(vec![
                 NestedField::optional(1, "list_view", int_list(2)).into(),
                 NestedField::optional(3, "large_list_view", int_list(4)).into(),
+            ])
+            .build()
+            .unwrap();
+
+        pretty_assertions::assert_eq!(arrow_schema_to_schema(&arrow_schema).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_arrow_schema_to_schema_converts_non_nullable_null_to_optional_unknown() {
+        let null = |name: &str, id: &str| Arc::new(simple_field(name, DataType::Null, false, id));
+        let arrow_schema = ArrowSchema::new(vec![
+            simple_field("n", DataType::Null, false, "1"),
+            simple_field("l", DataType::List(null("element", "3")), true, "2"),
+            simple_field(
+                "m",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            simple_field("key", DataType::Utf8, false, "5"),
+                            simple_field("value", DataType::Null, false, "6"),
+                        ])),
+                        false,
+                    )),
+                    false,
+                ),
+                true,
+                "4",
+            ),
+            simple_field(
+                "s",
+                DataType::Struct(Fields::from(vec![simple_field(
+                    "inner",
+                    DataType::Null,
+                    false,
+                    "8",
+                )])),
+                true,
+                "7",
+            ),
+        ]);
+
+        let unknown = || Type::Primitive(PrimitiveType::Unknown);
+        let expected = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "n", unknown()).into(),
+                NestedField::optional(
+                    2,
+                    "l",
+                    Type::List(ListType::new(
+                        NestedField::list_element(3, unknown(), false).into(),
+                    )),
+                )
+                .into(),
+                NestedField::optional(
+                    4,
+                    "m",
+                    Type::Map(MapType::optional(
+                        5,
+                        Type::Primitive(PrimitiveType::String),
+                        6,
+                        unknown(),
+                    )),
+                )
+                .into(),
+                NestedField::optional(
+                    7,
+                    "s",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(8, "inner", unknown()).into(),
+                    ])),
+                )
+                .into(),
             ])
             .build()
             .unwrap();
