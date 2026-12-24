@@ -107,15 +107,22 @@ pub(crate) fn visit_type<V: SchemaVisitor>(r#type: &Type, visitor: &mut V) -> Re
     }
 }
 
+/// Visit a struct field in post order.
+pub(crate) fn visit_field<V: SchemaVisitor>(
+    field: &NestedFieldRef,
+    visitor: &mut V,
+) -> Result<V::T> {
+    visitor.before_struct_field(field)?;
+    let result = visit_type(&field.field_type, visitor)?;
+    visitor.after_struct_field(field)?;
+    visitor.field(field, result)
+}
+
 /// Visit struct type in post order.
 pub fn visit_struct<V: SchemaVisitor>(s: &StructType, visitor: &mut V) -> Result<V::T> {
     let mut results = Vec::with_capacity(s.fields().len());
     for field in s.fields() {
-        visitor.before_struct_field(field)?;
-        let result = visit_type(&field.field_type, visitor)?;
-        visitor.after_struct_field(field)?;
-        let result = visitor.field(field, result)?;
-        results.push(result);
+        results.push(visit_field(field, visitor)?);
     }
 
     visitor.r#struct(s, results)
