@@ -22,14 +22,14 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch, StructArray};
+use arrow_array::{ArrayRef, RecordBatch, StructArray, new_null_array};
 use arrow_schema::DataType;
 
 use super::record_batch_projector::RecordBatchProjector;
 use super::type_to_arrow_type;
 use crate::Result;
 use crate::error::invalid_data;
-use crate::spec::{PartitionSpec, Schema, StructType, Type};
+use crate::spec::{PartitionSpec, Schema, StructType, Transform, Type};
 use crate::transform::{BoxedTransformFunction, create_transform_function};
 
 /// Calculator for partition values in Iceberg tables.
@@ -39,7 +39,9 @@ use crate::transform::{BoxedTransformFunction, create_transform_function};
 #[derive(Debug)]
 pub struct PartitionValueCalculator {
     projector: RecordBatchProjector,
-    transform_functions: Vec<BoxedTransformFunction>,
+    /// One entry per partition field, `None` for a void field. The projector only covers the
+    /// other fields, because the source column of a void field may have been dropped.
+    transform_functions: Vec<Option<BoxedTransformFunction>>,
     partition_type: StructType,
     partition_arrow_type: DataType,
 }
@@ -70,16 +72,20 @@ impl PartitionValueCalculator {
         }
 
         // Create transform functions for each partition field
-        let transform_functions: Vec<BoxedTransformFunction> = partition_spec
+        let transform_functions = partition_spec
             .fields()
             .iter()
-            .map(|pf| create_transform_function(&pf.transform))
+            .map(|pf| match pf.transform {
+                Transform::Void => Ok(None),
+                _ => create_transform_function(&pf.transform).map(Some),
+            })
             .collect::<Result<Vec<_>>>()?;
 
         // Extract source field IDs for projection
         let source_field_ids: Vec<i32> = partition_spec
             .fields()
             .iter()
+            .filter(|pf| pf.transform != Transform::Void)
             .map(|pf| pf.source_id)
             .collect();
 
@@ -145,9 +151,18 @@ impl PartitionValueCalculator {
         };
 
         // Apply transforms to each source column
+        let mut source_columns = source_columns.into_iter();
         let mut partition_values = Vec::with_capacity(self.transform_functions.len());
-        for (source_column, transform_fn) in source_columns.iter().zip(&self.transform_functions) {
-            let partition_value = transform_fn.transform(source_column.clone())?;
+        for (field, transform_fn) in expected_struct_fields.iter().zip(&self.transform_functions) {
+            let partition_value = match transform_fn {
+                Some(transform_fn) => {
+                    let source_column = source_columns.next().ok_or_else(|| {
+                        invalid_data!("Missing source column of partition field {}", field.name())
+                    })?;
+                    transform_fn.transform(source_column)?
+                }
+                None => new_null_array(field.data_type(), batch.num_rows()),
+            };
             partition_values.push(partition_value);
         }
 
@@ -163,7 +178,9 @@ impl PartitionValueCalculator {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{BinaryArray, Int32Array, LargeBinaryArray, RecordBatch, StringArray};
+    use arrow_array::{
+        BinaryArray, Int32Array, LargeBinaryArray, NullArray, RecordBatch, StringArray,
+    };
     use arrow_schema::{Field, Schema as ArrowSchema};
 
     use super::*;
@@ -272,6 +289,67 @@ mod tests {
                     None,
                     Some(b"z"),
                 ])),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            result.as_any().downcast_ref::<StructArray>().unwrap(),
+            &expected
+        );
+    }
+
+    #[test]
+    fn test_partition_calculator_void_fields() {
+        let int = || Type::Primitive(PrimitiveType::Int);
+        let id = || NestedField::required(1, "id", int()).into();
+        let name =
+            || NestedField::optional(3, "name", Type::Primitive(PrimitiveType::String)).into();
+        let old_schema = Schema::builder()
+            .with_fields(vec![
+                id(),
+                NestedField::optional(2, "dropped", int()).into(),
+                name(),
+            ])
+            .build()
+            .unwrap();
+        let partition_spec = PartitionSpecBuilder::new(Arc::new(old_schema))
+            .add_partition_field("dropped", "dropped_void", Transform::Void)
+            .unwrap()
+            .add_partition_field("name", "name_void", Transform::Void)
+            .unwrap()
+            .add_partition_field("id", "id_partition", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let table_schema = Schema::builder()
+            .with_fields(vec![id(), name()])
+            .build()
+            .unwrap();
+        let calculator = PartitionValueCalculator::try_new(&partition_spec, &table_schema).unwrap();
+
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("name", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20])),
+                Arc::new(StringArray::from(vec!["a", "b"])),
+            ],
+        )
+        .unwrap();
+        let result = calculator.calculate(&batch).unwrap();
+
+        let DataType::Struct(expected_fields) = calculator.partition_arrow_type() else {
+            unreachable!()
+        };
+        let expected = StructArray::try_new(
+            expected_fields.clone(),
+            vec![
+                Arc::new(NullArray::new(2)),
+                Arc::new(StringArray::new_null(2)),
+                Arc::new(Int32Array::from(vec![10, 20])),
             ],
             None,
         )
