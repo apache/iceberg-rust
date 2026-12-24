@@ -887,6 +887,18 @@ pub(crate) struct RecordBatchTransformer {
 }
 
 impl RecordBatchTransformer {
+    /// Validates the projected schema against the physical Arrow schema of the file.
+    pub(crate) fn validate_schema(&self, source_schema: &ArrowSchemaRef) -> Result<()> {
+        Self::generate_batch_transform(
+            source_schema,
+            self.snapshot_schema.as_ref(),
+            &self.projected_iceberg_field_ids,
+            &self.constant_fields,
+            &self.virtual_fields,
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn process_record_batch(
         &mut self,
         record_batch: RecordBatch,
