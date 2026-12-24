@@ -17,7 +17,7 @@
 
 //! Conversion between Arrow schema and Iceberg schema.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow_array::types::{Decimal128Type, validate_decimal_precision_and_scale};
@@ -26,12 +26,16 @@ use arrow_array::{
     FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array, Int64Array, Scalar, StringArray,
     TimestampMicrosecondArray, TimestampNanosecondArray,
 };
-use arrow_schema::extension::{ExtensionType, Uuid as UuidExtensionType};
+use arrow_schema::extension::{
+    EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType, Uuid as UuidExtensionType,
+};
 use arrow_schema::{
     ArrowError, DataType, Field, FieldRef, Fields, Schema as ArrowSchema, TimeUnit,
 };
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use parquet::basic::{ConvertedType, Type as PhysicalType};
 use parquet::file::statistics::Statistics;
+use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 use parquet_geospatial::{WkbEdges, WkbMetadata, WkbType, WkbTypeHint};
 use uuid::Uuid;
 
@@ -999,6 +1003,111 @@ pub fn schema_to_arrow_schema(schema: &Schema) -> Result<ArrowSchema> {
         ArrowSchemaOrFieldOrType::Schema(schema) => Ok(schema),
         _ => unreachable!(),
     }
+}
+
+/// The Arrow type of fields listed in `ArrowReaderOptions::dictionary_field_ids`.
+pub(crate) fn dictionary_string_type() -> DataType {
+    DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+}
+
+/// Checks that every id names a top-level `string` field of `schema`.
+pub(crate) fn validate_dictionary_field_ids(
+    schema: &Schema,
+    field_ids: &BTreeSet<i32>,
+) -> Result<()> {
+    for &id in field_ids {
+        let Some(field) = schema.field_by_id(id) else {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!("Cannot read field id {id} as a dictionary: the schema has no such field"),
+            ));
+        };
+        let reason = if schema.as_struct().field_by_id(id).is_none() {
+            "only top-level fields are supported"
+        } else if *field.field_type != Type::Primitive(PrimitiveType::String) {
+            "only string fields are supported"
+        } else {
+            continue;
+        };
+        return Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            format!(
+                "Cannot read field '{}' (id {id}, type {}) as a dictionary: {reason}",
+                field.name, field.field_type
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Retypes the top-level string fields of `schema` whose ids are in `field_ids` as
+/// [`dictionary_string_type`].
+///
+/// Fields that are already dictionaries, for example from a file's embedded Arrow
+/// schema, are normalized too (with `dict_is_ordered = false` and without incompatible
+/// extension metadata), so every file yields the same schema.
+///
+/// When `parquet_schema` is provided, only `BYTE_ARRAY` columns with
+/// `ConvertedType::UTF8` are hinted as dictionaries; non-UTF8 columns such as
+/// `LogicalType::Json` cannot use `parquet`'s dictionary reader because it decodes
+/// non-UTF8 columns as `Dictionary(Int32, Binary)`. If such a column already carries an
+/// embedded Arrow dictionary type, it is rewritten to `Utf8` so `parquet` decodes strings
+/// and `RecordBatchTransformer` casts them to [`dictionary_string_type`].
+///
+/// Returns `Ok(None)` when no field changes.
+pub(crate) fn with_dictionary_fields(
+    schema: &ArrowSchema,
+    field_ids: &BTreeSet<i32>,
+    parquet_schema: Option<&SchemaDescriptor>,
+) -> Result<Option<ArrowSchema>> {
+    if field_ids.is_empty() {
+        return Ok(None);
+    }
+
+    let parquet_fields = parquet_schema.map(|s| s.root_schema().get_fields());
+    let mut changed = false;
+    let fields = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(idx, field)| {
+            let (string_typed, already_dictionary) = match field.data_type() {
+                DataType::Dictionary(_, value_type) => (value_type.is_string(), true),
+                data_type => (data_type.is_string(), false),
+            };
+            let parquet_utf8 = match parquet_fields {
+                Some(pq_fields) => matches!(
+                    pq_fields.get(idx).map(Arc::as_ref),
+                    Some(ParquetType::PrimitiveType {
+                        physical_type: PhysicalType::BYTE_ARRAY,
+                        basic_info,
+                        ..
+                    }) if basic_info.converted_type() == ConvertedType::UTF8
+                ),
+                None => true,
+            };
+            let Some(id) = try_get_field_id_from_metadata(field)? else {
+                return Ok(Arc::clone(field));
+            };
+            if !string_typed || !field_ids.contains(&id) || (!parquet_utf8 && !already_dictionary) {
+                return Ok(Arc::clone(field));
+            }
+            changed = true;
+            let target_type = if parquet_utf8 {
+                dictionary_string_type()
+            } else {
+                DataType::Utf8
+            };
+            let mut metadata = field.metadata().clone();
+            metadata.remove(EXTENSION_TYPE_NAME_KEY);
+            metadata.remove(EXTENSION_TYPE_METADATA_KEY);
+            Ok(Arc::new(
+                Field::new(field.name(), target_type, field.is_nullable()).with_metadata(metadata),
+            ))
+        })
+        .collect::<Result<Vec<FieldRef>>>()?;
+
+    Ok(changed.then(|| ArrowSchema::new_with_metadata(fields, schema.metadata().clone())))
 }
 
 /// Convert iceberg type to an arrow type.
@@ -2200,7 +2309,7 @@ mod tests {
             .with_metadata(HashMap::from([
                 (PARQUET_FIELD_ID_META_KEY.to_string(), "31".to_string()),
                 (
-                    arrow_schema::extension::EXTENSION_TYPE_NAME_KEY.to_string(),
+                    EXTENSION_TYPE_NAME_KEY.to_string(),
                     "arrow.parquet.variant".to_string(),
                 ),
             ])),
@@ -2616,7 +2725,7 @@ mod tests {
         let field = Field::new("v", DataType::Int32, true).with_metadata(HashMap::from([
             (PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string()),
             (
-                arrow_schema::extension::EXTENSION_TYPE_NAME_KEY.to_string(),
+                EXTENSION_TYPE_NAME_KEY.to_string(),
                 VariantExtensionType::NAME.to_string(),
             ),
         ]));
