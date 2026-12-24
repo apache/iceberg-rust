@@ -23,6 +23,7 @@ use std::io::{Read, Write};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use lz4_flex::frame::{FrameDecoder, FrameEncoder, FrameInfo};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Error, ErrorKind, Result};
@@ -149,10 +150,26 @@ impl CompressionCodec {
     pub(crate) fn decompress(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
         match self {
             CompressionCodec::None => Ok(bytes),
-            CompressionCodec::Lz4 => Err(Error::new(
-                ErrorKind::FeatureUnsupported,
-                "LZ4 decompression is not supported currently",
-            )),
+            CompressionCodec::Lz4 => {
+                let content_size = lz4_frame_content_size(&bytes)?;
+                let mut decompressed = Vec::new();
+                FrameDecoder::new(Lz4FrameReader(&bytes))
+                    .read_to_end(&mut decompressed)
+                    .map_err(|e| {
+                        Error::new(ErrorKind::DataInvalid, "Failed to decode LZ4 frame")
+                            .with_source(e)
+                    })?;
+                if decompressed.len() as u64 != content_size {
+                    return Err(Error::new(
+                        ErrorKind::DataInvalid,
+                        format!(
+                            "LZ4 frame declares {content_size} bytes but decodes to {}",
+                            decompressed.len()
+                        ),
+                    ));
+                }
+                Ok(decompressed)
+            }
             CompressionCodec::Zstd(_) => Ok(zstd::stream::decode_all(&bytes[..])?),
             CompressionCodec::Gzip(_) => {
                 let mut decoder = GzDecoder::new(&bytes[..]);
@@ -182,10 +199,16 @@ impl CompressionCodec {
     pub(crate) fn compress(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
         match self {
             CompressionCodec::None => Ok(bytes),
-            CompressionCodec::Lz4 => Err(Error::new(
-                ErrorKind::FeatureUnsupported,
-                "LZ4 compression is not supported currently",
-            )),
+            CompressionCodec::Lz4 => {
+                // Puffin requires one LZ4 frame with content size present:
+                // https://iceberg.apache.org/puffin-spec/#footer-payload
+                let frame_info = FrameInfo::new().content_size(Some(bytes.len() as u64));
+                let mut encoder = FrameEncoder::with_frame_info(frame_info, Vec::new());
+                encoder.write_all(&bytes)?;
+                encoder.finish().map_err(|e| {
+                    Error::new(ErrorKind::Unexpected, "Failed to finish LZ4 frame").with_source(e)
+                })
+            }
             CompressionCodec::Zstd(level) => {
                 let writer = Vec::<u8>::new();
                 let mut encoder = zstd::stream::Encoder::new(writer, *level as i32)?;
@@ -228,7 +251,7 @@ impl CompressionCodec {
     ///
     /// # Errors
     ///
-    /// Returns an error for Lz4 and Zstd as they are not fully supported.
+    /// Returns an error for codecs without a file extension suffix.
     pub fn suffix(&self) -> Result<&'static str> {
         match self {
             CompressionCodec::None => Ok(""),
@@ -246,9 +269,61 @@ impl CompressionCodec {
     }
 }
 
+/// The magic number that starts an LZ4 frame.
+const LZ4_FRAME_MAGIC: [u8; 4] = [0x04, 0x22, 0x4D, 0x18];
+/// The bit in an LZ4 frame's FLG byte that marks a content size field.
+const LZ4_FRAME_CONTENT_SIZE_FLAG: u8 = 0x08;
+
+/// Reads the content size from an LZ4 frame header, which Puffin requires to be present.
+fn lz4_frame_content_size(frame: &[u8]) -> Result<u64> {
+    // The header starts with the magic number, FLG, and BD, followed by the 8-byte content
+    // size when FLG has the content size flag.
+    match frame.get(..14) {
+        Some(header)
+            if header[..4] == LZ4_FRAME_MAGIC && header[4] & LZ4_FRAME_CONTENT_SIZE_FLAG != 0 =>
+        {
+            let mut size = [0u8; 8];
+            size.copy_from_slice(&header[6..14]);
+            Ok(u64::from_le_bytes(size))
+        }
+        _ => Err(Error::new(
+            ErrorKind::DataInvalid,
+            "LZ4 frame header is missing or has no content size",
+        )),
+    }
+}
+
+/// Reads an LZ4 frame from a slice for lz4_flex, failing any `read_exact` past its end.
+///
+/// lz4_flex takes `UnexpectedEof` while reading a block header as the end of the frame, so a
+/// frame cut between blocks or inside its end mark would otherwise decode without an error.
+struct Lz4FrameReader<'a>(&'a [u8]);
+
+impl Read for Lz4FrameReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        if buf.len() > self.0.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "LZ4 frame is truncated",
+            ));
+        }
+        self.0.read_exact(buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use lz4_flex::frame::{FrameEncoder, FrameInfo};
+    use rstest::rstest;
+
     use super::CompressionCodec;
+    use crate::ErrorKind;
 
     #[tokio::test]
     async fn test_compression_codec_none() {
@@ -263,40 +338,99 @@ mod tests {
 
     #[tokio::test]
     async fn test_compression_codec_compress() {
-        let bytes_vec = [0_u8; 100].to_vec();
-
         let compression_codecs = [
+            CompressionCodec::Lz4,
             CompressionCodec::zstd_default(),
             CompressionCodec::gzip_default(),
         ];
 
         for codec in compression_codecs {
-            let compressed = codec.compress(bytes_vec.clone()).unwrap();
-            assert!(compressed.len() < bytes_vec.len());
-            let decompressed = codec.decompress(compressed).unwrap();
-            assert_eq!(decompressed, bytes_vec);
+            let empty: Vec<u8> = vec![];
+            let compressed = codec.compress(empty.clone()).unwrap();
+            assert_eq!(codec.decompress(compressed).unwrap(), empty);
+
+            let zeros = vec![0_u8; 100];
+            let compressed = codec.compress(zeros.clone()).unwrap();
+            assert!(compressed.len() < zeros.len());
+            assert_eq!(codec.decompress(compressed).unwrap(), zeros);
+
+            let mixed: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+            let compressed = codec.compress(mixed.clone()).unwrap();
+            assert_eq!(codec.decompress(compressed).unwrap(), mixed);
         }
     }
 
     #[tokio::test]
-    async fn test_compression_codec_unsupported() {
-        let unsupported_codecs = [
-            (CompressionCodec::Lz4, "LZ4"),
-            (CompressionCodec::Snappy, "Snappy"),
-        ];
+    async fn test_lz4_frame_header_has_content_size() {
+        let input = vec![0u8; 10_000];
+        let compressed = CompressionCodec::Lz4.compress(input.clone()).unwrap();
+        assert_eq!(&compressed[..4], &[0x04, 0x22, 0x4D, 0x18]);
+        // FLG bit 3 marks the content size, which follows FLG and BD as 8 bytes.
+        assert_eq!(compressed[4] & 0x08, 0x08);
+        assert_eq!(compressed[6..14], (input.len() as u64).to_le_bytes());
+    }
+
+    // The frame starts with a 15-byte header and ends with its final data block, a 4-byte end
+    // mark, and a 4-byte content checksum.
+    #[rstest]
+    #[case::mid_header(|_| 10)]
+    #[case::after_header(|_| 15)]
+    #[case::mid_block(|len| len - 9)]
+    #[case::after_final_data_block(|len| len - 8)]
+    #[case::missing_checksum(|len| len - 4)]
+    fn test_truncated_lz4_frame_is_rejected(#[case] cut: fn(usize) -> usize) {
+        let input: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let frame_info = FrameInfo::new()
+            .content_size(Some(input.len() as u64))
+            .content_checksum(true);
+        let mut encoder = FrameEncoder::with_frame_info(frame_info, Vec::new());
+        encoder.write_all(&input).unwrap();
+        let frame = encoder.finish().unwrap();
+        assert_eq!(
+            CompressionCodec::Lz4.decompress(frame.clone()).unwrap(),
+            input
+        );
+
+        let truncated = frame[..cut(frame.len())].to_vec();
+        assert_eq!(
+            CompressionCodec::Lz4
+                .decompress(truncated)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DataInvalid
+        );
+    }
+
+    #[test]
+    fn test_lz4_frame_without_content_size_is_rejected() {
+        let mut encoder = FrameEncoder::new(Vec::new());
+        encoder.write_all(&[1u8; 1_000]).unwrap();
+        let frame = encoder.finish().unwrap();
+        assert_eq!(
+            CompressionCodec::Lz4.decompress(frame).unwrap_err().kind(),
+            ErrorKind::DataInvalid
+        );
+    }
+
+    #[tokio::test]
+    async fn test_snappy_compression_is_unsupported() {
         let bytes_vec = [0_u8; 100].to_vec();
 
-        for (codec, name) in unsupported_codecs {
-            assert_eq!(
-                codec.compress(bytes_vec.clone()).unwrap_err().to_string(),
-                format!("FeatureUnsupported => {name} compression is not supported currently"),
-            );
+        assert_eq!(
+            CompressionCodec::Snappy
+                .compress(bytes_vec.clone())
+                .unwrap_err()
+                .to_string(),
+            "FeatureUnsupported => Snappy compression is not supported currently",
+        );
 
-            assert_eq!(
-                codec.decompress(bytes_vec.clone()).unwrap_err().to_string(),
-                format!("FeatureUnsupported => {name} decompression is not supported currently"),
-            );
-        }
+        assert_eq!(
+            CompressionCodec::Snappy
+                .decompress(bytes_vec)
+                .unwrap_err()
+                .to_string(),
+            "FeatureUnsupported => Snappy decompression is not supported currently",
+        );
     }
 
     #[test]
