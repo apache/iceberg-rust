@@ -210,6 +210,8 @@ impl Transaction {
     ///
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
+    /// Returns `CommitErrorKind::Conflict` if the transaction has actions and the
+    /// table was dropped and recreated since it was loaded.
     ///
     /// An attempt is retried when its error is retryable. Once the commit has
     /// succeeded, or has failed and will not be retried, the metadata files
@@ -288,6 +290,14 @@ impl Transaction {
     async fn do_commit(&mut self, catalog: &dyn Catalog) -> Result<Table> {
         let refreshed = catalog.load_table(self.table.identifier()).await?;
 
+        // A recreated table never gets its old UUID back, so do not retry.
+        let uuid_match = TableRequirement::UuidMatch {
+            uuid: self.table.metadata().uuid(),
+        };
+        uuid_match
+            .check(Some(refreshed.metadata()))
+            .map_err(|e| e.with_retryable(false))?;
+
         if self.table.metadata() != refreshed.metadata()
             || self.table.metadata_location() != refreshed.metadata_location()
         {
@@ -297,7 +307,7 @@ impl Transaction {
 
         let mut current_table = self.table.clone();
         let mut existing_updates: Vec<TableUpdate> = vec![];
-        let mut existing_requirements: Vec<TableRequirement> = vec![];
+        let mut existing_requirements = vec![uuid_match];
 
         for entry in self.actions.iter_mut() {
             let action_commit = entry.commit(&current_table).await?;
@@ -344,7 +354,7 @@ mod tests {
         Type,
     };
     use crate::table::{StaticTable, Table};
-    use crate::test_utils::{make_encrypted_table, test_runtime};
+    use crate::test_utils::{data_file, make_encrypted_table, test_runtime};
     use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
     use crate::{
         Catalog, CommitErrorKind, Error, ErrorKind, Labels, TableCreation, TableIdent,
@@ -644,6 +654,105 @@ mod tests {
             assert_eq!(err.message(), "Non-retryable error");
             assert!(!err.retryable(), "Error should not be retryable");
         }
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_rejects_recreated_table() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        catalog.drop_table(table.identifier()).await.unwrap();
+        let recreated = catalog
+            .create_table(
+                table.identifier().namespace(),
+                TableCreation::builder()
+                    .name(table.identifier().name().to_string())
+                    .schema((**table.metadata().current_schema()).clone())
+                    .partition_spec((**table.metadata().default_partition_spec()).clone())
+                    .format_version(crate::spec::FormatVersion::V3)
+                    .build(),
+            )
+            .await
+            .unwrap();
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .fast_append()
+            .add_data_files(vec![data_file(&table, "test/a.parquet", 1)]);
+        let err = action
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap_err();
+
+        assert_uuid_mismatch(&err, &table, &recreated);
+        let loaded = catalog.load_table(table.identifier()).await.unwrap();
+        assert_eq!(loaded.metadata(), recreated.metadata());
+    }
+
+    #[tokio::test]
+    async fn test_commit_rejects_table_recreated_after_refresh() {
+        let table = setup_test_table("3")
+            .into_builder()
+            .metadata_location(
+                "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json",
+            )
+            .build()
+            .unwrap();
+        let recreated_metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .assign_uuid(uuid::Uuid::now_v7())
+            .build()
+            .unwrap()
+            .metadata;
+        let recreated = table
+            .clone()
+            .into_builder()
+            .metadata(recreated_metadata)
+            .build()
+            .unwrap();
+
+        let mut mock_catalog = MockCatalog::new();
+        let mut loads = [table.clone(), recreated.clone()].into_iter();
+        mock_catalog
+            .expect_load_table()
+            .times(2)
+            .returning_st(move |_| {
+                let loaded = loads.next().unwrap();
+                Box::pin(async move { Ok(loaded) })
+            });
+        let current = recreated.clone();
+        mock_catalog
+            .expect_update_table()
+            .times(1)
+            .returning_st(move |commit| {
+                let current = current.clone();
+                Box::pin(async move { UpdateTableResult::from_table(&commit.apply(current)?) })
+            });
+
+        let err = create_test_transaction(&table)
+            .commit(&mock_catalog)
+            .await
+            .unwrap_err();
+
+        assert_uuid_mismatch(&err, &table, &recreated);
+    }
+
+    fn assert_uuid_mismatch(err: &Error, expected: &Table, found: &Table) {
+        assert_eq!(
+            (err.retryable(), err.to_string()),
+            (
+                false,
+                format!(
+                    "{}, context: {{ expected: {}, found: {} }} => Requirement failed: Table UUID does not match",
+                    ErrorKind::Commit(CommitErrorKind::Conflict),
+                    expected.metadata().uuid(),
+                    found.metadata().uuid()
+                )
+            )
+        );
     }
 
     #[tokio::test]
