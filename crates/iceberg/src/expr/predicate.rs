@@ -32,7 +32,7 @@ use crate::expr::visitors::bound_predicate_visitor::visit as visit_bound;
 use crate::expr::visitors::predicate_visitor::visit;
 use crate::expr::visitors::rewrite_not::RewriteNotVisitor;
 use crate::expr::{Bind, BoundReference, PredicateOperator, Reference};
-use crate::spec::{Datum, PrimitiveLiteral, SchemaRef};
+use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType, SchemaRef, Type};
 use crate::{Error, ErrorKind};
 
 /// Logical expression, such as `AND`, `OR`, `NOT`.
@@ -416,6 +416,21 @@ impl Bind for Predicate {
             }
             Predicate::Binary(expr) => {
                 let bound_expr = expr.bind(schema, case_sensitive)?;
+
+                if matches!(
+                    bound_expr.op,
+                    PredicateOperator::StartsWith | PredicateOperator::NotStartsWith
+                ) && !matches!(
+                    bound_expr.term.field().field_type.as_ref(),
+                    Type::Primitive(PrimitiveType::String)
+                ) {
+                    return Err(invalid_data!(
+                        "Expecting string type for {}, but found {}",
+                        bound_expr.op,
+                        bound_expr.term.field().field_type
+                    ));
+                }
+
                 let bound_literal = bound_expr.literal.to(&bound_expr.term.field().field_type)?;
 
                 match bound_literal.literal() {
@@ -819,6 +834,7 @@ mod tests {
     use std::ops::Not;
     use std::sync::Arc;
 
+    use crate::ErrorKind;
     use crate::expr::Predicate::{AlwaysFalse, AlwaysTrue};
     use crate::expr::{Bind, BoundPredicate, Reference};
     use crate::spec::{Datum, NestedField, PrimitiveType, Schema, SchemaRef, Type};
@@ -1344,6 +1360,26 @@ mod tests {
         let expr = Reference::new("bar").starts_with(Datum::string("abcd"));
         let bound_expr = expr.bind(schema, true);
         assert!(bound_expr.is_err());
+    }
+
+    #[test]
+    fn test_bind_starts_with_non_string_field() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "d", Type::Primitive(PrimitiveType::Date)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let starts_with = Reference::new("d").starts_with(Datum::date(13850));
+        let err = starts_with.bind(schema.clone(), true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+
+        let not_starts_with = Reference::new("d").not_starts_with(Datum::date(13850));
+        let err = not_starts_with.bind(schema, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
     #[test]

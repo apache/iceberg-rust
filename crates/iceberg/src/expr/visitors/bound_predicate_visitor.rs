@@ -406,6 +406,11 @@ mod tests {
                     "c",
                     Type::Primitive(PrimitiveType::Float),
                 )),
+                Arc::new(NestedField::required(
+                    4,
+                    "d",
+                    Type::Primitive(PrimitiveType::String),
+                )),
             ])
             .build()
             .unwrap();
@@ -679,8 +684,8 @@ mod tests {
     fn test_starts_with() {
         let predicate = Predicate::Binary(BinaryExpression::new(
             PredicateOperator::StartsWith,
-            Reference::new("a"),
-            Datum::int(10),
+            Reference::new("d"),
+            Datum::string("abc"),
         ));
         let bound_predicate = predicate.bind(create_test_schema(), false).unwrap();
 
@@ -695,8 +700,8 @@ mod tests {
     fn test_not_starts_with() {
         let predicate = Predicate::Binary(BinaryExpression::new(
             PredicateOperator::NotStartsWith,
-            Reference::new("a"),
-            Datum::int(10),
+            Reference::new("d"),
+            Datum::string("abc"),
         ));
         let bound_predicate = predicate.bind(create_test_schema(), false).unwrap();
 

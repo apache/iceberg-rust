@@ -1133,26 +1133,11 @@ mod tests {
 
     #[test]
     fn eval_error_for_starts_with_non_string_filter_datum() -> Result<()> {
-        let row_group_metadata = create_row_group_metadata(
-            1,
-            1,
-            None,
-            1,
-            Some(Statistics::byte_array(None, None, None, Some(0), false)),
-        )?;
+        let (iceberg_schema_ref, _field_id_map) = build_iceberg_schema_and_field_map()?;
 
-        let (iceberg_schema_ref, field_id_map) = build_iceberg_schema_and_field_map()?;
-
-        let filter = Reference::new("col_float")
+        let result = Reference::new("col_float")
             .starts_with(Datum::float(1.0_f32))
-            .bind(iceberg_schema_ref.clone(), false)?;
-
-        let result = RowGroupMetricsEvaluator::eval(
-            &filter,
-            &row_group_metadata,
-            &field_id_map,
-            iceberg_schema_ref.as_ref(),
-        );
+            .bind(iceberg_schema_ref, false);
 
         assert!(result.is_err());
         Ok(())
