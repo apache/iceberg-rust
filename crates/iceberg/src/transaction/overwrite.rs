@@ -103,15 +103,10 @@ impl OverwriteAction {
     }
 
     fn validate(&self) -> Result<()> {
-        // TODO: Allowing snapshot property setup with no data files is a workaround.
-        // For details, please refer to https://github.com/apache/iceberg-rust/issues/1548
-        if self.added_data_files.is_empty()
-            && self.deleted_data_files.is_empty()
-            && self.snapshot_properties.is_empty()
-        {
+        if self.added_data_files.is_empty() && self.deleted_data_files.is_empty() {
             return Err(Error::new(
                 ErrorKind::PreconditionFailed,
-                "No added or deleted data files or added snapshot properties found",
+                "No added or deleted data files found",
             ));
         }
         if let Some(data_file) = self
@@ -149,10 +144,9 @@ impl TransactionAction for OverwriteAction {
             self.added_data_files.is_empty(),
             self.deleted_data_files.is_empty(),
         ) {
-            (false, false) => Operation::Overwrite,
             (true, false) => Operation::Delete,
-            // Also a properties-only commit, the workaround from #1548.
-            _ => Operation::Append,
+            (false, true) => Operation::Append,
+            _ => Operation::Overwrite,
         };
         MergingSnapshotProducer::new(
             MergingIntent::builder()
@@ -255,6 +249,14 @@ mod tests {
             snapshot.summary().additional_properties["total-data-files"],
             "1"
         );
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .overwrite()
+            .add_data_files(vec![data_file(&table, "test/d.parquet", 1)]);
+        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        assert_eq!(snapshot.summary().operation, Operation::Append);
     }
 
     #[tokio::test]
