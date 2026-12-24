@@ -59,6 +59,7 @@ arrow-avro = { version = "60.2", default-features = false, features = [
 arrow-buffer = "60.2"
 arrow-cast = "60.2"
 arrow-ord = "60.2"
+arrow-row = "60.2"
 arrow-schema = "60.2"
 arrow-select = "60.2"
 arrow-string = "60.2"

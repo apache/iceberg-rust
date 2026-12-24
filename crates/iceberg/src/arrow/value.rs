@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+use arrow_array::builder::FixedSizeBinaryBuilder;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array,
     FixedSizeBinaryArray, FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array,
@@ -524,6 +525,220 @@ pub fn arrow_primitive_to_literal(
     )
 }
 
+/// Build an Arrow array of `data_type` from an iterator of optional Iceberg primitive literals.
+pub(crate) fn create_primitive_array<'a>(
+    data_type: &DataType,
+    values: impl ExactSizeIterator<Item = Option<&'a PrimitiveLiteral>>,
+) -> Result<ArrayRef> {
+    match data_type {
+        DataType::Null => {
+            let mut len = 0;
+            for v in values {
+                if let Some(other) = v {
+                    return Err(invalid_data!("Expected Null literal, got {other:?}"));
+                }
+                len += 1;
+            }
+            Ok(new_null_array(&DataType::Null, len))
+        }
+        DataType::Boolean => {
+            let arr: BooleanArray = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::Boolean(b)) => Ok(Some(*b)),
+                    Some(other) => Err(invalid_data!("Expected Boolean literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(arr))
+        }
+        DataType::Int32 => {
+            let arr: Int32Array = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::Int(i)) => Ok(Some(*i)),
+                    Some(other) => Err(invalid_data!("Expected Int literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(arr))
+        }
+        DataType::Date32 => {
+            let arr: Date32Array = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::Int(i)) => Ok(Some(*i)),
+                    Some(other) => Err(invalid_data!("Expected Date literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(arr))
+        }
+        DataType::Int64 => {
+            let arr: Int64Array = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::Long(i)) => Ok(Some(*i)),
+                    Some(PrimitiveLiteral::Int(i)) => Ok(Some(i64::from(*i))),
+                    Some(other) => Err(invalid_data!("Expected Long literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(arr))
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            let arr: Time64MicrosecondArray = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::Long(i)) => Ok(Some(*i)),
+                    Some(other) => Err(invalid_data!("Expected Time literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(arr))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            let arr: TimestampMicrosecondArray = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::Long(i)) => Ok(Some(*i)),
+                    Some(other) => Err(invalid_data!("Expected Timestamp literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            let arr = if let Some(tz) = tz {
+                arr.with_timezone(tz.clone())
+            } else {
+                arr
+            };
+            Ok(Arc::new(arr))
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            let arr: TimestampNanosecondArray = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::Long(i)) => Ok(Some(*i)),
+                    Some(other) => {
+                        Err(invalid_data!("Expected TimestampNs literal, got {other:?}"))
+                    }
+                })
+                .collect::<Result<_>>()?;
+            let arr = if let Some(tz) = tz {
+                arr.with_timezone(tz.clone())
+            } else {
+                arr
+            };
+            Ok(Arc::new(arr))
+        }
+        DataType::Float32 => {
+            let arr: Float32Array = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::Float(f)) => Ok(Some(f.0)),
+                    Some(other) => Err(invalid_data!("Expected Float literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(arr))
+        }
+        DataType::Float64 => {
+            let arr: Float64Array = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::Double(d)) => Ok(Some(d.0)),
+                    Some(other) => Err(invalid_data!("Expected Double literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(arr))
+        }
+        DataType::Decimal128(precision, scale) => {
+            let arr: Decimal128Array = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::Int128(i)) => Ok(Some(*i)),
+                    Some(PrimitiveLiteral::UInt128(u)) => Ok(Some(*u as i128)),
+                    Some(other) => Err(invalid_data!("Expected Decimal literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            let arr = arr
+                .with_precision_and_scale(*precision, *scale)
+                .map_err(|e| {
+                    invalid_data!(
+                        "Failed to create Decimal128Array with precision {precision} and scale {scale}: {e}"
+                    )
+                })?;
+            Ok(Arc::new(arr))
+        }
+        DataType::Utf8 => {
+            let arr: StringArray = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::String(s)) => Ok(Some(s.as_str())),
+                    Some(other) => Err(invalid_data!("Expected String literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(arr))
+        }
+        DataType::LargeUtf8 => {
+            let arr: LargeStringArray = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::String(s)) => Ok(Some(s.as_str())),
+                    Some(other) => Err(invalid_data!("Expected String literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(arr))
+        }
+        DataType::Binary => {
+            let arr: BinaryArray = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::Binary(b)) => Ok(Some(b.as_slice())),
+                    Some(other) => Err(invalid_data!("Expected Binary literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(arr))
+        }
+        DataType::LargeBinary => {
+            let arr: LargeBinaryArray = values
+                .map(|v| match v {
+                    None => Ok(None),
+                    Some(PrimitiveLiteral::Binary(b)) => Ok(Some(b.as_slice())),
+                    Some(other) => Err(invalid_data!("Expected Binary literal, got {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(arr))
+        }
+        DataType::FixedSizeBinary(len) => {
+            let mut builder = FixedSizeBinaryBuilder::with_capacity(values.len(), *len);
+            for v in values {
+                match v {
+                    None => builder.append_null(),
+                    Some(PrimitiveLiteral::UInt128(u)) if *len == 16 => {
+                        builder
+                            .append_value(u.to_be_bytes())
+                            .map_err(|e| invalid_data!("Invalid UUID literal: {e}"))?;
+                    }
+                    Some(PrimitiveLiteral::Binary(b)) => {
+                        if b.len() != *len as usize {
+                            return Err(invalid_data!(
+                                "FixedSizeBinary literal length {} does not match declared width {len}",
+                                b.len()
+                            ));
+                        }
+                        builder.append_value(b.as_slice()).map_err(|e| {
+                            invalid_data!("Failed to create FixedSizeBinary({len}) array: {e}")
+                        })?;
+                    }
+                    Some(other) => {
+                        return Err(invalid_data!(
+                            "Expected FixedSizeBinary({len}) literal, got {other:?}"
+                        ));
+                    }
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        dt => Err(Error::new(
+            ErrorKind::Unexpected,
+            format!("Unsupported Arrow data type for primitive literal array: {dt:?}"),
+        )),
+    }
+}
+
 /// Create a single-element array from a primitive literal.
 ///
 /// This is used for creating constant arrays (Run-End Encoded arrays) where we need
@@ -536,75 +751,7 @@ pub(crate) fn create_primitive_array_single_element(
     if prim_lit.is_none() {
         return Ok(new_null_array(data_type, 1));
     }
-    match (data_type, prim_lit) {
-        (DataType::Boolean, Some(PrimitiveLiteral::Boolean(v))) => {
-            Ok(Arc::new(BooleanArray::from(vec![*v])))
-        }
-        (DataType::Int32, Some(PrimitiveLiteral::Int(v))) => {
-            Ok(Arc::new(Int32Array::from(vec![*v])))
-        }
-        (DataType::Date32, Some(PrimitiveLiteral::Int(v))) => {
-            Ok(Arc::new(Date32Array::from(vec![*v])))
-        }
-        (DataType::Int64, Some(PrimitiveLiteral::Long(v))) => {
-            Ok(Arc::new(Int64Array::from(vec![*v])))
-        }
-        (DataType::Timestamp(TimeUnit::Microsecond, timezone), Some(PrimitiveLiteral::Long(v))) => {
-            let array = TimestampMicrosecondArray::from(vec![*v]);
-            if let Some(timezone) = timezone {
-                Ok(Arc::new(array.with_timezone(timezone.clone())))
-            } else {
-                Ok(Arc::new(array))
-            }
-        }
-        (DataType::Timestamp(TimeUnit::Nanosecond, timezone), Some(PrimitiveLiteral::Long(v))) => {
-            let array = TimestampNanosecondArray::from(vec![*v]);
-            if let Some(timezone) = timezone {
-                Ok(Arc::new(array.with_timezone(timezone.clone())))
-            } else {
-                Ok(Arc::new(array))
-            }
-        }
-        (DataType::Float32, Some(PrimitiveLiteral::Float(v))) => {
-            Ok(Arc::new(Float32Array::from(vec![v.0])))
-        }
-        (DataType::Float64, Some(PrimitiveLiteral::Double(v))) => {
-            Ok(Arc::new(Float64Array::from(vec![v.0])))
-        }
-        (DataType::Utf8, Some(PrimitiveLiteral::String(v))) => {
-            Ok(Arc::new(StringArray::from(vec![v.as_str()])))
-        }
-        (DataType::Binary, Some(PrimitiveLiteral::Binary(v))) => {
-            Ok(Arc::new(BinaryArray::from_vec(vec![v.as_slice()])))
-        }
-        (DataType::LargeBinary, Some(PrimitiveLiteral::Binary(v))) => {
-            Ok(Arc::new(LargeBinaryArray::from_vec(vec![v.as_slice()])))
-        }
-        (DataType::Decimal128(precision, scale), Some(PrimitiveLiteral::Int128(v))) => {
-            let array = Decimal128Array::from(vec![{ *v }])
-                .with_precision_and_scale(*precision, *scale)
-                .map_err(|e| {
-                    invalid_data!(
-                            "Failed to create Decimal128Array with precision {precision} and scale {scale}: {e}"
-                        )
-                })?;
-            Ok(Arc::new(array))
-        }
-        (DataType::Decimal128(precision, scale), Some(PrimitiveLiteral::UInt128(v))) => {
-            let array = Decimal128Array::from(vec![*v as i128])
-                .with_precision_and_scale(*precision, *scale)
-                .map_err(|e| {
-                    invalid_data!(
-                            "Failed to create Decimal128Array with precision {precision} and scale {scale}: {e}"
-                        )
-                })?;
-            Ok(Arc::new(array))
-        }
-        _ => Err(Error::new(
-            ErrorKind::Unexpected,
-            format!("Unsupported constant type combination: {data_type:?} with {prim_lit:?}"),
-        )),
-    }
+    create_primitive_array(data_type, std::iter::once(prim_lit))
 }
 
 /// Create a repeated array from a primitive literal for a given number of rows.
@@ -620,116 +767,15 @@ pub(crate) fn create_primitive_array_repeated(
     if prim_lit.is_none() {
         return Ok(new_null_array(data_type, num_rows));
     }
-    Ok(match (data_type, prim_lit) {
-        // --- Primitive Some arms ---
-        (DataType::Boolean, Some(PrimitiveLiteral::Boolean(value))) => {
-            let buffer = if *value {
-                BooleanBuffer::new_set(num_rows)
-            } else {
-                BooleanBuffer::new_unset(num_rows)
-            };
-            Arc::new(BooleanArray::new(buffer, None))
-        }
-        (DataType::Int32, Some(PrimitiveLiteral::Int(value))) => {
-            Arc::new(Int32Array::from(vec![*value; num_rows]))
-        }
-        (DataType::Date32, Some(PrimitiveLiteral::Int(value))) => {
-            Arc::new(Date32Array::from(vec![*value; num_rows]))
-        }
-        (DataType::Int64, Some(PrimitiveLiteral::Int(value))) => {
-            Arc::new(Int64Array::from(vec![i64::from(*value); num_rows]))
-        }
-        (DataType::Int64, Some(PrimitiveLiteral::Long(value))) => {
-            Arc::new(Int64Array::from(vec![*value; num_rows]))
-        }
-        (
-            DataType::Timestamp(TimeUnit::Microsecond, timezone),
-            Some(PrimitiveLiteral::Long(value)),
-        ) => {
-            let array = TimestampMicrosecondArray::from(vec![*value; num_rows]);
-            if let Some(timezone) = timezone {
-                Arc::new(array.with_timezone(timezone.clone()))
-            } else {
-                Arc::new(array)
-            }
-        }
-        (
-            DataType::Timestamp(TimeUnit::Nanosecond, timezone),
-            Some(PrimitiveLiteral::Long(value)),
-        ) => {
-            let array = TimestampNanosecondArray::from(vec![*value; num_rows]);
-            if let Some(timezone) = timezone {
-                Arc::new(array.with_timezone(timezone.clone()))
-            } else {
-                Arc::new(array)
-            }
-        }
-        (DataType::Float32, Some(PrimitiveLiteral::Float(value))) => {
-            Arc::new(Float32Array::from(vec![value.0; num_rows]))
-        }
-        (DataType::Float64, Some(PrimitiveLiteral::Double(value))) => {
-            Arc::new(Float64Array::from(vec![value.0; num_rows]))
-        }
-        (DataType::Utf8, Some(PrimitiveLiteral::String(value))) => Arc::new(
-            StringArray::from_iter_values(std::iter::repeat_n(value.as_str(), num_rows)),
-        ),
-        (DataType::Binary, Some(PrimitiveLiteral::Binary(value))) => Arc::new(
-            BinaryArray::from_iter_values(std::iter::repeat_n(value.as_slice(), num_rows)),
-        ),
-        (DataType::LargeBinary, Some(PrimitiveLiteral::Binary(value))) => Arc::new(
-            LargeBinaryArray::from_iter_values(std::iter::repeat_n(value.as_slice(), num_rows)),
-        ),
-        (DataType::FixedSizeBinary(len), Some(PrimitiveLiteral::Binary(value))) => {
-            // try_from_iter infers the width from the data, never from `len`, so a
-            // wrong-width literal would otherwise produce a FixedSizeBinary of the
-            // wrong width instead of erroring.
-            if value.len() != *len as usize {
-                return Err(invalid_data!(
-                    "FixedSizeBinary literal length {} does not match declared width {len}",
-                    value.len()
-                ));
-            }
-
-            Arc::new(
-                FixedSizeBinaryArray::try_from_iter(std::iter::repeat_n(value.as_slice(), num_rows))
-                    .map_err(|e| {
-                        invalid_data!("Failed to create FixedSizeBinary({len}) array: {e}")
-                    })?,
-            )
-        }
-        (DataType::Time64(TimeUnit::Microsecond), Some(PrimitiveLiteral::Long(value))) => {
-            Arc::new(Time64MicrosecondArray::from(vec![*value; num_rows]))
-        }
-        (DataType::Decimal128(precision, scale), Some(PrimitiveLiteral::Int128(value))) => {
-            Arc::new(
-                Decimal128Array::from(vec![*value; num_rows])
-                    .with_precision_and_scale(*precision, *scale)
-                    .map_err(|e| {
-                        invalid_data!(
-                                "Failed to create Decimal128Array with precision {precision} and scale {scale}: {e}"
-                            )
-                    })?,
-            )
-        }
-        (DataType::Decimal128(precision, scale), Some(PrimitiveLiteral::UInt128(value))) => {
-            Arc::new(
-                Decimal128Array::from(vec![*value as i128; num_rows])
-                    .with_precision_and_scale(*precision, *scale)
-                    .map_err(|e| {
-                        invalid_data!(
-                                "Failed to create Decimal128Array with precision {precision} and scale {scale}: {e}"
-                            )
-                    })?,
-            )
-        }
-
-        (dt, _) => {
-            return Err(Error::new(
-                ErrorKind::Unexpected,
-                format!("unexpected target column type {dt}, prim_lit {prim_lit:?}"),
-            ));
-        }
-    })
+    if let (DataType::Boolean, Some(PrimitiveLiteral::Boolean(value))) = (data_type, prim_lit) {
+        let buffer = if *value {
+            BooleanBuffer::new_set(num_rows)
+        } else {
+            BooleanBuffer::new_unset(num_rows)
+        };
+        return Ok(Arc::new(BooleanArray::new(buffer, None)));
+    }
+    create_primitive_array(data_type, std::iter::repeat_n(prim_lit, num_rows))
 }
 
 #[cfg(test)]
@@ -1918,15 +1964,14 @@ mod test {
     }
 
     #[test]
-    fn test_create_fixed_size_binary_repeated_empty_errors() {
-        // arrow's try_from_iter cannot infer the fixed width from an empty iterator,
-        // so num_rows == 0 over a fixed[n] column surfaces as an error rather than an
-        // empty fixed[n] array.
-        let result = create_primitive_array_repeated(
+    fn test_create_fixed_size_binary_repeated_empty() {
+        let array = create_primitive_array_repeated(
             &DataType::FixedSizeBinary(4),
             Some(&PrimitiveLiteral::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF])),
             0,
-        );
-        assert!(result.is_err());
+        )
+        .unwrap();
+        assert_eq!(array.len(), 0);
+        assert_eq!(array.data_type(), &DataType::FixedSizeBinary(4));
     }
 }

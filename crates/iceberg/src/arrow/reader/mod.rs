@@ -49,6 +49,7 @@ use projection::{
     add_fallback_field_ids_to_arrow_schema, apply_name_mapping_to_arrow_schema,
     coerce_list_layouts, find_leaf_by_field_id,
 };
+pub(crate) use row_filter::{EqDeleteProbe, EqDeleteProbeCacheKey};
 
 /// Builder to create ArrowReader
 pub struct ArrowReaderBuilder {

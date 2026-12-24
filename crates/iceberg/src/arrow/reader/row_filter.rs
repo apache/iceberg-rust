@@ -21,26 +21,33 @@
 //! filtering used for file splitting.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::Arc;
 
-use arrow_array::{BooleanArray, RecordBatch};
-use arrow_schema::{ArrowError, SchemaRef as ArrowSchemaRef};
+use arrow_array::{
+    Array, ArrayRef, ArrowPrimitiveType, BooleanArray, Float32Array, Float64Array, PrimitiveArray,
+    RecordBatch, StringArray,
+};
+use arrow_buffer::BooleanBuffer;
+use arrow_row::{RowConverter, Rows, SortField};
+use arrow_schema::{ArrowError, DataType, SchemaRef as ArrowSchemaRef};
+use fnv::FnvHashSet;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelection};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
 use super::{ArrowReader, PredicateConverter};
-use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
 use crate::arrow::record_batch_transformer::{RecordBatchTransformerBuilder, constants_map};
+use crate::arrow::{create_primitive_array, schema_to_arrow_schema};
 use crate::error::{Result, invalid_data};
 use crate::expr::BoundPredicate;
 use crate::expr::visitors::bound_predicate_visitor::visit;
 use crate::expr::visitors::page_index_evaluator::PageIndexEvaluator;
 use crate::expr::visitors::row_group_metrics_evaluator::RowGroupMetricsEvaluator;
 use crate::spec::{
-    Datum, Literal, NestedFieldRef, PartitionSpec, PrimitiveType, Schema, Struct, Type,
+    Datum, Literal, NestedFieldRef, PartitionSpec, PrimitiveLiteral, Schema, Struct, Type,
     prune_columns,
 };
 use crate::{Error, ErrorKind};
@@ -185,83 +192,80 @@ impl ArrowReader {
                 continue;
             }
 
-            // Position of each key column within the projected batch (parquet-rs presents the
-            // masked leaves in ascending leaf-index order).
-            let batch_positions: Vec<Option<usize>> = leaf_indices
+            // The delete keys were read in the table schema's types, so the probe converts the
+            // key columns to it the same way. Derive key indices from `target_schema`'s field
+            // order so delete arrays and probe batch columns are guaranteed to stay aligned.
+            let target_schema = Arc::new(filter_schema(schema, &stored_ids)?);
+            let target_arrow_schema = schema_to_arrow_schema(&target_schema)?;
+            let stored_key_indices: Vec<usize> = target_schema
+                .as_struct()
+                .fields()
                 .iter()
-                .map(|leaf| leaf.and_then(|idx| column_indices.binary_search(&idx).ok()))
-                .collect();
-
-            let key_types: Vec<PrimitiveType> = set
-                .fields
-                .iter()
-                .map(|(name, _, ty)| {
-                    ty.as_primitive_type().cloned().ok_or_else(|| {
-                        invalid_data!(
-                            "Equality delete key column `{name}` is not a primitive type."
-                        )
-                    })
+                .map(|field| {
+                    set.fields
+                        .iter()
+                        .position(|(_, id, _)| *id == field.id)
+                        .ok_or_else(|| {
+                            invalid_data!(
+                                "Stored equality delete field id {} not found in delete set",
+                                field.id
+                            )
+                        })
                 })
                 .collect::<Result<_>>()?;
-            let set = set.clone();
 
-            // The delete keys were read in the table schema's types, so the probe converts the
-            // key columns to it the same way.
-            let mut transformer = RecordBatchTransformerBuilder::new(
-                Arc::new(filter_schema(schema, &stored_ids)?),
-                &stored_ids,
-            )
-            .build();
+            let missing_constants: Vec<(usize, Option<Datum>)> = leaf_indices
+                .iter()
+                .enumerate()
+                .filter(|(_, leaf)| leaf.is_none())
+                .map(|(i, _)| (i, constant_key.0[i].clone()))
+                .collect();
+            let cache_key = EqDeleteProbeCacheKey {
+                stored_key_indices: stored_key_indices.clone(),
+                target_types: target_arrow_schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.data_type().clone())
+                    .collect(),
+                missing_constants,
+            };
+
+            let Some(probe) = set.get_or_build_probe(cache_key, || {
+                // Filter out delete keys whose missing-column values cannot match this file's
+                // constant values; if none remain, this file needs no predicate for `set`.
+                let matching_keys: Vec<&EqDeleteKey> = set
+                    .keys
+                    .iter()
+                    .filter(|key| {
+                        leaf_indices
+                            .iter()
+                            .enumerate()
+                            .all(|(i, leaf)| leaf.is_some() || key.0[i] == constant_key.0[i])
+                    })
+                    .collect();
+                if matching_keys.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(Arc::new(EqDeleteProbe::try_new(
+                    &matching_keys,
+                    &stored_key_indices,
+                    target_arrow_schema.fields(),
+                )?)))
+            })?
+            else {
+                continue;
+            };
+
+            let mut rows_buf = probe.empty_rows_buffer();
+            let mut transformer =
+                RecordBatchTransformerBuilder::new(target_schema, &stored_ids).build();
 
             let predicate_func =
                 move |batch: RecordBatch| -> std::result::Result<BooleanArray, ArrowError> {
                     let batch = transformer
                         .process_record_batch(batch)
                         .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
-                    let num_rows = batch.num_rows();
-
-                    let mut columns: Vec<Option<Vec<Option<Literal>>>> =
-                        Vec::with_capacity(key_types.len());
-                    for (i, key_type) in key_types.iter().enumerate() {
-                        // A column missing from this file; its value is in `constant_key`.
-                        let Some(pos) = batch_positions[i] else {
-                            columns.push(None);
-                            continue;
-                        };
-                        columns.push(Some(
-                            arrow_primitive_to_literal(
-                                batch.column(pos),
-                                &Type::Primitive(key_type.clone()),
-                            )
-                            .map_err(|e| ArrowError::ComputeError(e.to_string()))?,
-                        ));
-                    }
-
-                    // One hash lookup per row.
-                    let mut keep = Vec::with_capacity(num_rows);
-                    let mut probe = constant_key.clone();
-                    for row in 0..num_rows {
-                        for (i, column) in columns.iter_mut().enumerate() {
-                            let Some(column) = column else {
-                                continue;
-                            };
-                            // we can `take` because each cell is probed once.
-                            probe.0[i] = match column[row].take() {
-                                Some(Literal::Primitive(primitive)) => {
-                                    Some(Datum::new(key_types[i].clone(), primitive))
-                                }
-                                Some(other) => {
-                                    return Err(ArrowError::ComputeError(format!(
-                                        "equality delete key column {i} is not a primitive \
-                                         literal: {other:?}"
-                                    )));
-                                }
-                                None => None,
-                            };
-                        }
-                        keep.push(!set.keys.contains(&probe));
-                    }
-                    Ok(BooleanArray::from(keep))
+                    probe.probe(&batch, &mut rows_buf)
                 };
 
             predicates.push(Box::new(ArrowPredicateFn::new(
@@ -492,6 +496,346 @@ fn filter_schema(snapshot_schema: &Schema, leaf_ids: &[i32]) -> Result<Schema> {
     Schema::builder()
         .with_fields(pruned.fields().to_vec())
         .build()
+}
+
+/// Maximum rows per temporary Arrow chunk when encoding delete keys into row format.
+const DELETE_ENCODE_CHUNK_ROWS: usize = 8_192;
+
+/// Maximum variable-width (`Utf8`/`Binary`) bytes per temporary Arrow chunk when encoding delete
+/// keys so 32-bit Arrow byte-array builders can never overflow `i32::MAX`.
+const DELETE_ENCODE_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Cache key for sharing a compiled [`EqDeleteProbe`] across scan tasks backed by the same
+/// [`EqDeleteSet`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct EqDeleteProbeCacheKey {
+    pub(crate) stored_key_indices: Vec<usize>,
+    pub(crate) target_types: Vec<DataType>,
+    pub(crate) missing_constants: Vec<(usize, Option<Datum>)>,
+}
+
+/// Vectorized, immutable equality-delete probe for one `EqDeleteSet`, shared behind `Arc`
+/// across scan tasks. Uses native typed hash sets for common single-column keys (`Int32`,
+/// `Int64`, `Utf8`) and `arrow_row::RowConverter` for composite and other primitive keys.
+pub(crate) enum EqDeleteProbe {
+    Int32 {
+        values: FnvHashSet<i32>,
+        has_null: bool,
+    },
+    Int64 {
+        values: FnvHashSet<i64>,
+        has_null: bool,
+    },
+    Utf8 {
+        values: HashSet<Box<[u8]>>,
+        has_null: bool,
+    },
+    Rows {
+        converter: RowConverter,
+        delete_set: HashSet<Box<[u8]>>,
+        has_float_cols: bool,
+    },
+}
+
+/// Returns the next prefix of `keys` bounded by `max_rows` and `max_bytes` of variable-width
+/// (`String` / `Binary`) payload, always advancing by at least one key.
+fn next_encode_chunk<'a>(
+    keys: &'a [&EqDeleteKey],
+    stored_key_indices: &[usize],
+    max_rows: usize,
+    max_bytes: usize,
+) -> &'a [&'a EqDeleteKey] {
+    let mut count = 0;
+    let mut bytes = 0usize;
+    for key in keys {
+        let key_bytes: usize = stored_key_indices
+            .iter()
+            .map(|&idx| match key.0[idx].as_ref().map(Datum::literal) {
+                Some(PrimitiveLiteral::String(s)) => s.len(),
+                Some(PrimitiveLiteral::Binary(b)) => b.len(),
+                _ => 0,
+            })
+            .sum();
+        if count > 0 && (count >= max_rows || bytes.saturating_add(key_bytes) > max_bytes) {
+            break;
+        }
+        bytes = bytes.saturating_add(key_bytes);
+        count += 1;
+    }
+    &keys[..count]
+}
+
+fn probe_primitive_column<T>(
+    col: &ArrayRef,
+    values: &FnvHashSet<T::Native>,
+    has_null: bool,
+    type_name: &str,
+) -> std::result::Result<BooleanBuffer, ArrowError>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Eq + Hash,
+{
+    let arr = col
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .ok_or_else(|| {
+            ArrowError::ComputeError(format!("Expected {type_name} for equality delete probe"))
+        })?;
+    let num_rows = arr.len();
+    if arr.null_count() == 0 {
+        let slice = arr.values();
+        Ok(BooleanBuffer::collect_bool(num_rows, |i| {
+            !values.contains(&slice[i])
+        }))
+    } else {
+        Ok(BooleanBuffer::collect_bool(num_rows, |i| {
+            if arr.is_null(i) {
+                !has_null
+            } else {
+                !values.contains(&arr.value(i))
+            }
+        }))
+    }
+}
+
+impl EqDeleteProbe {
+    fn try_new(
+        matching_keys: &[&EqDeleteKey],
+        stored_key_indices: &[usize],
+        target_fields: &arrow_schema::Fields,
+    ) -> Result<Self> {
+        if stored_key_indices.len() == 1 {
+            let key_idx = stored_key_indices[0];
+            match target_fields[0].data_type() {
+                DataType::Int32 => {
+                    let mut values = FnvHashSet::with_capacity_and_hasher(
+                        matching_keys.len(),
+                        Default::default(),
+                    );
+                    let mut has_null = false;
+                    for key in matching_keys {
+                        match key.0[key_idx].as_ref().map(Datum::literal) {
+                            None => has_null = true,
+                            Some(PrimitiveLiteral::Int(v)) => {
+                                values.insert(*v);
+                            }
+                            Some(other) => {
+                                return Err(invalid_data!("Expected Int literal, got {other:?}"));
+                            }
+                        }
+                    }
+                    return Ok(Self::Int32 { values, has_null });
+                }
+                DataType::Int64 => {
+                    let mut values = FnvHashSet::with_capacity_and_hasher(
+                        matching_keys.len(),
+                        Default::default(),
+                    );
+                    let mut has_null = false;
+                    for key in matching_keys {
+                        match key.0[key_idx].as_ref().map(Datum::literal) {
+                            None => has_null = true,
+                            Some(PrimitiveLiteral::Long(v)) => {
+                                values.insert(*v);
+                            }
+                            Some(other) => {
+                                return Err(invalid_data!("Expected Long literal, got {other:?}"));
+                            }
+                        }
+                    }
+                    return Ok(Self::Int64 { values, has_null });
+                }
+                DataType::Utf8 => {
+                    let mut values = HashSet::with_capacity(matching_keys.len());
+                    let mut has_null = false;
+                    for key in matching_keys {
+                        match key.0[key_idx].as_ref().map(Datum::literal) {
+                            None => has_null = true,
+                            Some(PrimitiveLiteral::String(s)) => {
+                                values.insert(s.as_bytes().to_vec().into_boxed_slice());
+                            }
+                            Some(other) => {
+                                return Err(invalid_data!(
+                                    "Expected String literal, got {other:?}"
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(Self::Utf8 { values, has_null });
+                }
+                _ => {}
+            }
+        }
+
+        let sort_fields: Vec<SortField> = target_fields
+            .iter()
+            .map(|f| SortField::new(f.data_type().clone()))
+            .collect();
+        let has_float_cols = target_fields
+            .iter()
+            .any(|f| matches!(f.data_type(), DataType::Float32 | DataType::Float64));
+
+        let converter = RowConverter::new(sort_fields).map_err(|err| {
+            Error::new(
+                ErrorKind::DataInvalid,
+                "Failed to build RowConverter for equality delete probe",
+            )
+            .with_source(err)
+        })?;
+        let mut delete_set = HashSet::with_capacity(matching_keys.len());
+        let mut encode_buf = converter.empty_rows(0, 0);
+        let mut remaining = matching_keys;
+        while !remaining.is_empty() {
+            let chunk = next_encode_chunk(
+                remaining,
+                stored_key_indices,
+                DELETE_ENCODE_CHUNK_ROWS,
+                DELETE_ENCODE_CHUNK_BYTES,
+            );
+            remaining = &remaining[chunk.len()..];
+            let delete_arrays: Vec<ArrayRef> = stored_key_indices
+                .iter()
+                .zip(target_fields.iter())
+                .map(|(&key_idx, field)| {
+                    let arr = create_primitive_array(
+                        field.data_type(),
+                        chunk
+                            .iter()
+                            .map(|key| key.0[key_idx].as_ref().map(Datum::literal)),
+                    )?;
+                    Ok(canonicalize_float_column(&arr))
+                })
+                .collect::<Result<_>>()?;
+            encode_buf.clear();
+            converter
+                .append(&mut encode_buf, &delete_arrays)
+                .map_err(|err| {
+                    Error::new(
+                        ErrorKind::DataInvalid,
+                        "Failed to encode equality delete keys into Arrow row format",
+                    )
+                    .with_source(err)
+                })?;
+            for row in encode_buf.iter() {
+                delete_set.insert(row.as_ref().to_vec().into_boxed_slice());
+            }
+        }
+        Ok(Self::Rows {
+            converter,
+            delete_set,
+            has_float_cols,
+        })
+    }
+
+    fn empty_rows_buffer(&self) -> Option<Rows> {
+        match self {
+            Self::Rows { converter, .. } => Some(converter.empty_rows(0, 0)),
+            _ => None,
+        }
+    }
+
+    fn probe(
+        &self,
+        batch: &RecordBatch,
+        rows_buf: &mut Option<Rows>,
+    ) -> std::result::Result<BooleanArray, ArrowError> {
+        let num_rows = batch.num_rows();
+        let keep = match self {
+            Self::Int32 { values, has_null } => probe_primitive_column::<
+                arrow_array::types::Int32Type,
+            >(
+                batch.column(0), values, *has_null, "Int32Array"
+            )?,
+            Self::Int64 { values, has_null } => probe_primitive_column::<
+                arrow_array::types::Int64Type,
+            >(
+                batch.column(0), values, *has_null, "Int64Array"
+            )?,
+            Self::Utf8 { values, has_null } => {
+                let arr = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| {
+                        ArrowError::ComputeError(
+                            "Expected StringArray for equality delete probe".to_string(),
+                        )
+                    })?;
+                if arr.null_count() == 0 {
+                    BooleanBuffer::collect_bool(num_rows, |i| {
+                        !values.contains(arr.value(i).as_bytes())
+                    })
+                } else {
+                    let has_null = *has_null;
+                    BooleanBuffer::collect_bool(num_rows, |i| {
+                        if arr.is_null(i) {
+                            !has_null
+                        } else {
+                            !values.contains(arr.value(i).as_bytes())
+                        }
+                    })
+                }
+            }
+            Self::Rows {
+                converter,
+                delete_set,
+                has_float_cols,
+            } => {
+                let buffer = rows_buf.get_or_insert_with(|| converter.empty_rows(0, 0));
+                buffer.clear();
+                if *has_float_cols {
+                    let probe_cols: Vec<ArrayRef> = batch
+                        .columns()
+                        .iter()
+                        .map(canonicalize_float_column)
+                        .collect();
+                    converter.append(buffer, &probe_cols)?;
+                } else {
+                    converter.append(buffer, batch.columns())?;
+                }
+                BooleanBuffer::collect_bool(num_rows, |i| {
+                    !delete_set.contains(buffer.row(i).as_ref())
+                })
+            }
+        };
+        Ok(BooleanArray::from(keep))
+    }
+}
+
+/// Canonicalizes all NaN payloads to a single canonical NaN while preserving signed zeros
+/// (`-0.0 != +0.0`), matching Iceberg's `Float.compare` / `Double.compare` equality semantics.
+#[inline]
+fn canonicalize_f32(v: f32) -> f32 {
+    if v.is_nan() { f32::NAN } else { v }
+}
+
+#[inline]
+fn canonicalize_f64(v: f64) -> f64 {
+    if v.is_nan() { f64::NAN } else { v }
+}
+
+fn canonicalize_float_column(col: &ArrayRef) -> ArrayRef {
+    match col.data_type() {
+        DataType::Float32 => {
+            if let Some(arr) = col.as_any().downcast_ref::<Float32Array>()
+                && arr.values().iter().any(|v| v.is_nan())
+            {
+                Arc::new(arr.unary::<_, arrow_array::types::Float32Type>(canonicalize_f32))
+            } else {
+                Arc::clone(col)
+            }
+        }
+        DataType::Float64 => {
+            if let Some(arr) = col.as_any().downcast_ref::<Float64Array>()
+                && arr.values().iter().any(|v| v.is_nan())
+            {
+                Arc::new(arr.unary::<_, arrow_array::types::Float64Type>(canonicalize_f64))
+            } else {
+                Arc::clone(col)
+            }
+        }
+        _ => Arc::clone(col),
+    }
 }
 
 #[cfg(test)]
@@ -3093,8 +3437,8 @@ mod tests {
             ],
         );
 
-        // A NaN key matches the NaN row (IEEE-754 says NaN != NaN; `Double.compare`
-        // says otherwise), and a -0.0 key leaves the 0.0 row in place.
+        // A NaN key (including a negated NaN payload) matches the NaN row (IEEE-754 says
+        // NaN != NaN; `Double.compare` says otherwise), and a -0.0 key leaves the 0.0 row in place.
         let del_path = format!("{loc}/eq-del.parquet");
         eqd_write(
             &del_path,
@@ -3104,7 +3448,7 @@ mod tests {
                 2,
                 false,
             )])),
-            vec![Arc::new(Float64Array::from(vec![f64::NAN, -0.0])) as ArrayRef],
+            vec![Arc::new(Float64Array::from(vec![-f64::NAN, -0.0])) as ArrayRef],
         );
 
         let result = eqd_read(&data_path, table_schema, vec![1, 2], vec![eqd_delete_file(
@@ -3114,6 +3458,131 @@ mod tests {
         .await;
 
         assert_eq!(eqd_collect_i64(&result, 0), vec![1, 3, 5]);
+    }
+
+    #[tokio::test]
+    async fn test_eq_delete_missing_column_no_matching_keys_skips_predicate() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "added", Type::Primitive(PrimitiveType::String))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        // Old data file lacks `added` (so every row has `added = NULL`).
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                1,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef],
+        );
+
+        // Delete file only deletes rows where `added = "x"`, so no row in `data.parquet` matches.
+        let del_path = format!("{loc}/eq-del.parquet");
+        eqd_write(
+            &del_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("id", DataType::Int64, 1, false),
+                eqd_field("added", DataType::Utf8, 2, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("x"), Some("x")])) as ArrayRef,
+            ],
+        );
+
+        let result = eqd_read(&data_path, table_schema, vec![1, 2], vec![eqd_delete_file(
+            &del_path,
+            vec![1, 2],
+        )])
+        .await;
+
+        assert_eq!(eqd_collect_i64(&result, 0), vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn test_eq_delete_single_column_nullable_int64_and_utf8() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+
+        let table_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "row_id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "k_long", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(3, "k_str", Type::Primitive(PrimitiveType::String))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("row_id", DataType::Int64, 1, false),
+                eqd_field("k_long", DataType::Int64, 2, true),
+                eqd_field("k_str", DataType::Utf8, 3, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(10), None, Some(20), Some(30)])) as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("b"),
+                    None,
+                    Some("c"),
+                ])) as ArrayRef,
+            ],
+        );
+
+        let del_long_path = format!("{loc}/del-long.parquet");
+        eqd_write(
+            &del_long_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "k_long",
+                DataType::Int64,
+                2,
+                true,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![None, Some(30)])) as ArrayRef],
+        );
+
+        let del_str_path = format!("{loc}/del-str.parquet");
+        eqd_write(
+            &del_str_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "k_str",
+                DataType::Utf8,
+                3,
+                true,
+            )])),
+            vec![Arc::new(StringArray::from(vec![None, Some("a")])) as ArrayRef],
+        );
+
+        // row 1 deleted by k_str="a", row 2 by k_long=NULL, row 3 by k_str=NULL, row 4 by k_long=30.
+        let result = eqd_read(&data_path, table_schema, vec![1], vec![
+            eqd_delete_file(&del_long_path, vec![2]),
+            eqd_delete_file(&del_str_path, vec![3]),
+        ])
+        .await;
+
+        assert!(eqd_collect_i64(&result, 0).is_empty());
     }
 
     #[tokio::test]
@@ -3168,10 +3637,10 @@ mod tests {
     fn test_eq_delete_on_nested_key_column_is_rejected() {
         let message = "message schema { OPTIONAL group s = 2 { OPTIONAL INT64 f = 3; } }";
         let parquet_schema = SchemaDescriptor::new(Arc::new(parse_message_type(message).unwrap()));
-        let set = Arc::new(EqDeleteSet {
-            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(7))])]),
-            fields: vec![("s.f".to_string(), 3, Type::Primitive(PrimitiveType::Long))],
-        });
+        let set = Arc::new(EqDeleteSet::from_parts(
+            EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(7))])]),
+            vec![("s.f".to_string(), 3, Type::Primitive(PrimitiveType::Long))],
+        ));
 
         let result = ArrowReader::build_equality_delete_predicates(
             &[set],
@@ -3842,5 +4311,98 @@ mod tests {
             (b().is_null(), 0),
         ])
         .await;
+    }
+
+    #[test]
+    fn test_eq_delete_encode_chunk_bounds_bytes() {
+        let keys: Vec<EqDeleteKey> = (0..5)
+            .map(|i| EqDeleteKey(vec![Some(Datum::binary(vec![i as u8; 30]))]))
+            .collect();
+        let refs: Vec<&EqDeleteKey> = keys.iter().collect();
+
+        // With max_bytes = 64, each 30-byte key allows at most 2 keys per chunk (60 <= 64 < 90).
+        let mut remaining = refs.as_slice();
+        let mut chunk_sizes = Vec::new();
+        while !remaining.is_empty() {
+            let chunk = super::next_encode_chunk(remaining, &[0], 100, 64);
+            chunk_sizes.push(chunk.len());
+            remaining = &remaining[chunk.len()..];
+        }
+        assert_eq!(chunk_sizes, vec![2, 2, 1]);
+
+        // A single key larger than max_bytes still advances by 1 without stalling.
+        let chunk = super::next_encode_chunk(&refs, &[0], 100, 10);
+        assert_eq!(chunk.len(), 1);
+    }
+
+    #[test]
+    fn test_eq_delete_probe_cached_across_calls() {
+        let keys = EqDeleteKeySet::from_iter([
+            EqDeleteKey(vec![Some(Datum::long(1)), Some(Datum::string("a"))]),
+            EqDeleteKey(vec![Some(Datum::long(2)), Some(Datum::string("b"))]),
+        ]);
+        let set = EqDeleteSet::from_parts(keys, vec![
+            ("id".to_string(), 1, Type::Primitive(PrimitiveType::Long)),
+            (
+                "name".to_string(),
+                2,
+                Type::Primitive(PrimitiveType::String),
+            ),
+        ]);
+        let key_a = super::EqDeleteProbeCacheKey {
+            stored_key_indices: vec![0, 1],
+            target_types: vec![DataType::Int64, DataType::Utf8],
+            missing_constants: vec![],
+        };
+        let key_b = super::EqDeleteProbeCacheKey {
+            stored_key_indices: vec![0],
+            target_types: vec![DataType::Int64],
+            missing_constants: vec![(1, Some(Datum::string("a")))],
+        };
+
+        let fields_a = arrow_schema::Fields::from(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("name", DataType::Utf8, true),
+        ]);
+        let fields_b = arrow_schema::Fields::from(vec![Field::new("id", DataType::Int64, true)]);
+
+        let mut builds = 0usize;
+        let p1 = set
+            .get_or_build_probe(key_a.clone(), || {
+                builds += 1;
+                let refs: Vec<&EqDeleteKey> = set.keys.iter().collect();
+                Ok(Some(Arc::new(super::EqDeleteProbe::try_new(
+                    &refs,
+                    &[0, 1],
+                    &fields_a,
+                )?)))
+            })
+            .unwrap()
+            .unwrap();
+        let p2 = set
+            .get_or_build_probe(key_a, || {
+                builds += 1;
+                unreachable!("second lookup with identical key must hit cache");
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(builds, 1);
+        assert!(Arc::ptr_eq(&p1, &p2));
+
+        // Different missing-column constant builds a distinct probe and caches it separately.
+        let p3 = set
+            .get_or_build_probe(key_b, || {
+                builds += 1;
+                let refs: Vec<&EqDeleteKey> = set.keys.iter().collect();
+                Ok(Some(Arc::new(super::EqDeleteProbe::try_new(
+                    &refs,
+                    &[0],
+                    &fields_b,
+                )?)))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(builds, 2);
+        assert!(!Arc::ptr_eq(&p1, &p3));
     }
 }
