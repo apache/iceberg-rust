@@ -727,6 +727,7 @@ impl TableScan {
             let BoundPredicates {
                 snapshot_bound_predicate,
                 partition_bound_predicate,
+                ..
             } = bound_predicates.as_ref();
 
             let expression_evaluator_cache =
@@ -806,6 +807,7 @@ impl TableScan {
 pub(crate) struct BoundPredicates {
     partition_bound_predicate: BoundPredicate,
     snapshot_bound_predicate: BoundPredicate,
+    snapshot_predicate_has_is_nan: bool,
 }
 
 #[cfg(test)]
@@ -832,7 +834,7 @@ mod tests {
     use crate::arrow::{
         ArrowReaderBuilder, ArrowReaderOptions, ParquetReadOptions, schema_to_arrow_schema,
     };
-    use crate::expr::{BoundPredicate, Reference};
+    use crate::expr::{Bind, BoundPredicate, Predicate, Reference};
     use crate::io::FileIO;
     use crate::memory::tests::new_memory_catalog;
     use crate::metadata_columns::{
@@ -5093,5 +5095,308 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_plan_files_simplifies_is_nan_for_nan_free_files() {
+        let mut fixture = TableTestFixture::new();
+        let file_stats = |nan_value_counts: HashMap<i32, u64>| {
+            FileScanTaskColumnStats::builder()
+                .with_nan_value_counts(nan_value_counts)
+                .with_lower_bounds(HashMap::from([(5, Datum::double(0.0))]))
+                .with_upper_bounds(HashMap::from([(5, Datum::double(10.0))]))
+                .build()
+        };
+        fixture
+            .setup_manifest_files_with_column_stats(&[(None, vec![
+                file_stats(HashMap::from([(5, 0)])),
+                file_stats(HashMap::from([(5, 3)])),
+                file_stats(HashMap::new()),
+            ])])
+            .await;
+
+        let schema = fixture.table.metadata().current_schema().clone();
+        let bind = |predicate: Predicate| predicate.bind(schema.clone(), true).unwrap();
+        let dbl = || Reference::new("dbl");
+
+        let predicates_by_file = |filter: Predicate| {
+            let table = fixture.table.clone();
+            async move {
+                let mut tasks: Vec<_> = table
+                    .scan()
+                    .with_filter(filter)
+                    .build()
+                    .unwrap()
+                    .plan_files()
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                tasks.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
+                tasks
+                    .into_iter()
+                    .map(|task| task.predicate().cloned())
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let gt_only = bind(dbl().greater_than(Datum::double(2.0)));
+        let gt_or_nan = bind(dbl().greater_than(Datum::double(2.0)).or(dbl().is_nan()));
+        let not_nan = bind(dbl().is_not_nan());
+
+        assert_eq!(
+            predicates_by_file(dbl().greater_than(Datum::double(2.0)).or(dbl().is_nan())).await,
+            vec![
+                Some(gt_only.clone()),
+                Some(gt_or_nan.clone()),
+                Some(gt_or_nan.clone())
+            ]
+        );
+        assert_eq!(
+            predicates_by_file(
+                !(dbl()
+                    .less_than_or_equal_to(Datum::double(2.0))
+                    .and(dbl().is_not_nan()))
+            )
+            .await,
+            vec![Some(gt_only), Some(gt_or_nan.clone()), Some(gt_or_nan)]
+        );
+        for filter in [dbl().is_not_nan(), !dbl().is_nan()] {
+            assert_eq!(predicates_by_file(filter).await, vec![
+                Some(not_nan.clone()),
+                Some(not_nan.clone()),
+                Some(not_nan.clone())
+            ]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scan_prunes_row_groups_and_pages_for_is_nan_on_nan_free_file() {
+        use arrow_array::types::Float64Type;
+        use parquet::basic::Compression;
+
+        let catalog = new_memory_catalog().await;
+        let namespace = NamespaceIdent::new(format!("ns-{}", Uuid::new_v4()));
+        catalog
+            .create_namespace(&namespace, HashMap::new())
+            .await
+            .unwrap();
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "x", Type::Primitive(PrimitiveType::Double)).into(),
+            ])
+            .build()
+            .unwrap();
+
+        let append_with_props =
+            |table: Table, props: WriterProperties, batches: Vec<Vec<Option<f64>>>| {
+                let catalog = &catalog;
+                async move {
+                    let schema = table.metadata().current_schema().clone();
+                    let arrow_schema = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+                    let rolling_file_writer_builder =
+                        RollingFileWriterBuilder::new_with_default_file_size(
+                            ParquetWriterBuilder::new(props, schema),
+                            table.file_io().clone(),
+                            DefaultLocationGenerator::new(table.metadata()).unwrap(),
+                            DefaultFileNameGenerator::new(
+                                Uuid::new_v4().to_string(),
+                                None,
+                                DataFileFormat::Parquet,
+                            ),
+                        );
+                    let mut writer = DataFileWriterBuilder::new(rolling_file_writer_builder)
+                        .build(None)
+                        .await
+                        .unwrap();
+                    for values in batches {
+                        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(
+                            Float64Array::from(values),
+                        )
+                            as ArrayRef])
+                        .unwrap();
+                        writer.write(batch).await.unwrap();
+                    }
+                    let data_files = writer.close().await.unwrap();
+                    let file_path = data_files[0].file_path().to_string();
+                    let nan_counts = data_files[0].nan_value_counts().clone();
+                    let tx = Transaction::new(&table);
+                    let tx = tx
+                        .fast_append()
+                        .add_data_files(data_files)
+                        .apply(tx)
+                        .unwrap();
+                    let table = tx.commit(catalog).await.unwrap();
+                    (table, file_path, nan_counts)
+                }
+            };
+
+        let read_task = |file_io: FileIO,
+                         task: FileScanTask,
+                         row_group_filtering: bool,
+                         row_selection: bool| async move {
+            let options = ArrowReaderOptions::builder()
+                .with_row_group_filtering_enabled(row_group_filtering)
+                .with_row_selection_enabled(row_selection)
+                .with_parquet_options(
+                    ParquetReadOptions::builder()
+                        .with_metadata_size_hint(4 * 1024)
+                        .with_range_coalesce_bytes(0)
+                        .build(),
+                )
+                .build();
+            let result = ArrowReaderBuilder::new(file_io, Runtime::current())
+                .with_options(options)
+                .build()
+                .read(stream::iter(vec![Ok(task)]).boxed())
+                .unwrap();
+            let metrics = result.metrics().clone();
+            let batches: Vec<RecordBatch> = result.stream().try_collect().await.unwrap();
+            let values: Vec<Option<f64>> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<Float64Type>()
+                        .iter()
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            (values, metrics.bytes_read())
+        };
+
+        let filter = Reference::new("x")
+            .greater_than(Datum::double(2.0))
+            .or(Reference::new("x").is_nan());
+
+        let rg_table = catalog
+            .create_table(
+                &namespace,
+                TableCreation::builder()
+                    .name("rg_t".to_string())
+                    .schema(schema.clone())
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let rg_props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_max_row_group_row_count(Some(2048))
+            .build();
+        let (rg_table, nan_free_rg_path, nan_free_counts) =
+            append_with_props(rg_table, rg_props.clone(), vec![
+                vec![Some(1.0); 2048],
+                vec![Some(1.0); 2048],
+                vec![Some(1.0); 2048],
+                vec![Some(3.0); 2048],
+            ])
+            .await;
+        assert_eq!(nan_free_counts, HashMap::from([(1, 0)]));
+
+        let (rg_table, with_nan_path, with_nan_counts) =
+            append_with_props(rg_table, rg_props, vec![vec![
+                None,
+                Some(f64::NAN),
+                Some(1.0),
+            ]])
+            .await;
+        assert_eq!(with_nan_counts, HashMap::from([(1, 1)]));
+
+        let tasks: Vec<_> = rg_table
+            .scan()
+            .with_filter(filter.clone())
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let nan_free_task = tasks
+            .iter()
+            .find(|task| task.data_file_path() == nan_free_rg_path)
+            .unwrap()
+            .clone();
+        let with_nan_task = tasks
+            .iter()
+            .find(|task| task.data_file_path() == with_nan_path)
+            .unwrap()
+            .clone();
+
+        let (rg_pruned_vals, rg_pruned_bytes) = read_task(
+            rg_table.file_io().clone(),
+            nan_free_task.clone(),
+            true,
+            false,
+        )
+        .await;
+        let (rg_unpruned_vals, rg_unpruned_bytes) =
+            read_task(rg_table.file_io().clone(), nan_free_task, false, false).await;
+        assert_eq!(rg_pruned_vals, vec![Some(3.0); 2048]);
+        assert_eq!(rg_pruned_vals, rg_unpruned_vals);
+        assert!(
+            rg_pruned_bytes < rg_unpruned_bytes,
+            "expected row group pruning to reduce bytes read: pruned={rg_pruned_bytes}, unpruned={rg_unpruned_bytes}"
+        );
+
+        let (nan_vals, _) = read_task(rg_table.file_io().clone(), with_nan_task, true, true).await;
+        assert!(
+            matches!(nan_vals.as_slice(), [Some(v)] if v.is_nan()),
+            "expected only the NaN row, got {nan_vals:?}"
+        );
+
+        let page_table = catalog
+            .create_table(
+                &namespace,
+                TableCreation::builder()
+                    .name("page_t".to_string())
+                    .schema(schema)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let page_props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_max_row_group_row_count(None)
+            .set_data_page_row_count_limit(2048)
+            .set_write_batch_size(512)
+            .build();
+        let (page_table, _, page_nan_counts) = append_with_props(page_table, page_props, vec![
+            vec![Some(1.0); 2048],
+            vec![Some(1.0); 2048],
+            vec![Some(1.0); 2048],
+            vec![Some(3.0); 2048],
+        ])
+        .await;
+        assert_eq!(page_nan_counts, HashMap::from([(1, 0)]));
+
+        let page_tasks: Vec<_> = page_table
+            .scan()
+            .with_filter(filter)
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(page_tasks.len(), 1);
+        let page_task = page_tasks.into_iter().next().unwrap();
+
+        let (page_pruned_vals, page_pruned_bytes) =
+            read_task(page_table.file_io().clone(), page_task.clone(), false, true).await;
+        let (page_unpruned_vals, page_unpruned_bytes) =
+            read_task(page_table.file_io().clone(), page_task, false, false).await;
+        assert_eq!(page_pruned_vals, vec![Some(3.0); 2048]);
+        assert_eq!(page_pruned_vals, page_unpruned_vals);
+        assert!(
+            page_pruned_bytes < page_unpruned_bytes,
+            "expected page index pruning to reduce bytes read: pruned={page_pruned_bytes}, unpruned={page_unpruned_bytes}"
+        );
     }
 }

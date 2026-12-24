@@ -22,7 +22,7 @@ use futures::channel::mpsc::Sender;
 use futures::{SinkExt, TryFutureExt};
 
 use crate::delete_file_index::DeleteFileIndex;
-use crate::expr::{Bind, BoundPredicate, Predicate};
+use crate::expr::{Bind, BoundPredicate, Predicate, PredicateOperator};
 use crate::scan::{
     BoundPredicates, ColumnStatsColumns, ExpressionEvaluatorCache, FileScanTask,
     FileScanTaskColumnStats, ManifestEvaluatorCache, PartitionFilterCache,
@@ -201,6 +201,15 @@ impl ManifestEntryContext {
             )
             .await?;
 
+        let predicate = self.bound_predicates.map(|predicates| {
+            let nan_value_counts = self.manifest_entry.data_file().nan_value_counts();
+            if predicates.snapshot_predicate_has_is_nan && !nan_value_counts.is_empty() {
+                simplify_is_nan(&predicates.snapshot_bound_predicate, nan_value_counts)
+            } else {
+                predicates.snapshot_bound_predicate.clone()
+            }
+        });
+
         FileScanTask::builder()
             .with_file_size_in_bytes(self.manifest_entry.file_size_in_bytes())
             .with_start(0)
@@ -212,10 +221,7 @@ impl ManifestEntryContext {
             .with_data_file_format(self.manifest_entry.file_format())
             .with_schema(self.snapshot_schema)
             .with_project_field_ids(self.field_ids.to_vec())
-            .with_predicate(
-                self.bound_predicates
-                    .map(|x| x.as_ref().snapshot_bound_predicate.clone()),
-            )
+            .with_predicate(predicate)
             .with_deletes(deletes)
             .with_partition(Some(self.manifest_entry.data_file.partition.clone()))
             .with_partition_spec(self.partition_spec.clone())
@@ -260,6 +266,72 @@ fn split_offsets_if_well_defined(data_file: &DataFile) -> Option<Vec<u64>> {
         .map(|&offset| u64::try_from(offset).ok())
         .collect::<Option<_>>()?;
     split_offsets_are_well_defined(&offsets, data_file.file_size_in_bytes()).then_some(offsets)
+}
+
+fn contains_is_nan(predicate: &BoundPredicate) -> bool {
+    match predicate {
+        BoundPredicate::And(expr) | BoundPredicate::Or(expr) => {
+            let [lhs, rhs] = expr.inputs();
+            contains_is_nan(lhs) || contains_is_nan(rhs)
+        }
+        BoundPredicate::Unary(expr) => expr.op() == PredicateOperator::IsNan,
+        BoundPredicate::AlwaysTrue
+        | BoundPredicate::AlwaysFalse
+        | BoundPredicate::Not(_)
+        | BoundPredicate::Binary(_)
+        | BoundPredicate::Set(_) => false,
+    }
+}
+
+/// Replaces each `IS NAN` term whose field has a recorded NaN count of 0 with
+/// `AlwaysFalse` and folds constants. Leaves `NOT NAN`, `NOT` subtrees, and fields
+/// without a zero NaN count unchanged.
+fn simplify_is_nan(
+    predicate: &BoundPredicate,
+    nan_value_counts: &HashMap<i32, u64>,
+) -> BoundPredicate {
+    match predicate {
+        BoundPredicate::Unary(expr)
+            if expr.op() == PredicateOperator::IsNan
+                && nan_value_counts.get(&expr.term().field().id) == Some(&0) =>
+        {
+            BoundPredicate::AlwaysFalse
+        }
+        BoundPredicate::And(expr) => {
+            let [lhs, rhs] = expr.inputs();
+            let lhs = simplify_is_nan(lhs, nan_value_counts);
+            if matches!(lhs, BoundPredicate::AlwaysFalse) {
+                return BoundPredicate::AlwaysFalse;
+            }
+            let rhs = simplify_is_nan(rhs, nan_value_counts);
+            match (lhs, rhs) {
+                (_, BoundPredicate::AlwaysFalse) => BoundPredicate::AlwaysFalse,
+                (BoundPredicate::AlwaysTrue, other) | (other, BoundPredicate::AlwaysTrue) => other,
+                (lhs, rhs) => lhs.and(rhs),
+            }
+        }
+        BoundPredicate::Or(expr) => {
+            let [lhs, rhs] = expr.inputs();
+            let lhs = simplify_is_nan(lhs, nan_value_counts);
+            if matches!(lhs, BoundPredicate::AlwaysTrue) {
+                return BoundPredicate::AlwaysTrue;
+            }
+            let rhs = simplify_is_nan(rhs, nan_value_counts);
+            match (lhs, rhs) {
+                (_, BoundPredicate::AlwaysTrue) => BoundPredicate::AlwaysTrue,
+                (BoundPredicate::AlwaysFalse, other) | (other, BoundPredicate::AlwaysFalse) => {
+                    other
+                }
+                (lhs, rhs) => lhs.or(rhs),
+            }
+        }
+        BoundPredicate::AlwaysTrue
+        | BoundPredicate::AlwaysFalse
+        | BoundPredicate::Not(_)
+        | BoundPredicate::Unary(_)
+        | BoundPredicate::Binary(_)
+        | BoundPredicate::Set(_) => predicate.clone(),
+    }
 }
 
 /// PlanContext wraps a [`SnapshotRef`] alongside all the other
@@ -346,6 +418,11 @@ impl PlanContext {
             ManifestContentType::Data => 1,
         });
 
+        let snapshot_predicate_has_is_nan = self
+            .snapshot_bound_predicate
+            .as_deref()
+            .is_some_and(contains_is_nan);
+
         // TODO: Ideally we could ditch this intermediate Vec as we return an iterator.
         let mut filtered_mfcs = vec![];
         for manifest_file in manifest_files {
@@ -388,6 +465,7 @@ impl PlanContext {
             let mfc = self.create_manifest_file_context(
                 manifest_file,
                 partition_bound_predicate,
+                snapshot_predicate_has_is_nan,
                 tx,
                 delete_file_idx.clone(),
             );
@@ -402,6 +480,7 @@ impl PlanContext {
         &self,
         manifest_file: &ManifestFile,
         partition_filter: Option<Arc<BoundPredicate>>,
+        snapshot_predicate_has_is_nan: bool,
         sender: Sender<ManifestEntryContext>,
         delete_file_index: DeleteFileIndex,
     ) -> ManifestFileContext {
@@ -412,6 +491,7 @@ impl PlanContext {
                 Some(Arc::new(BoundPredicates {
                     partition_bound_predicate: partition_bound_predicate.as_ref().clone(),
                     snapshot_bound_predicate: snapshot_bound_predicate.as_ref().clone(),
+                    snapshot_predicate_has_is_nan,
                 }))
             } else {
                 None
@@ -435,6 +515,184 @@ impl PlanContext {
             unified_partition_type: self.unified_partition_type.clone(),
             sort_orders: self.sort_orders.clone(),
             column_stats_columns: self.column_stats_columns.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::{contains_is_nan, simplify_is_nan};
+    use crate::expr::{Bind, BoundPredicate, Predicate, Reference};
+    use crate::spec::{Datum, NestedField, PrimitiveType, Schema, SchemaRef, StructType, Type};
+
+    fn nan_test_schema() -> SchemaRef {
+        Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "x", Type::Primitive(PrimitiveType::Double)).into(),
+                    NestedField::optional(2, "y", Type::Primitive(PrimitiveType::Float)).into(),
+                    NestedField::optional(3, "z", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(4, "w", Type::Primitive(PrimitiveType::Double)).into(),
+                    NestedField::optional(
+                        5,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(6, "f", Type::Primitive(PrimitiveType::Double))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_contains_is_nan() {
+        let schema = nan_test_schema();
+        let bind = |predicate: Predicate| predicate.bind(schema.clone(), true).unwrap();
+        let x = || Reference::new("x");
+        let y = || Reference::new("y");
+        let z = || Reference::new("z");
+
+        let cases = [
+            ("is_nan leaf", x().is_nan(), true),
+            (
+                "or with is_nan",
+                x().greater_than(Datum::double(2.0)).or(x().is_nan()),
+                true,
+            ),
+            (
+                "nested is_nan",
+                x().greater_than(Datum::double(2.0))
+                    .and(z().equal_to(Datum::long(1)))
+                    .or(y().less_than(Datum::float(5.0_f32)).and(x().is_nan())),
+                true,
+            ),
+            ("not_nan leaf", x().is_not_nan(), false),
+            (
+                "no is_nan terms",
+                x().greater_than(Datum::double(2.0)).and(z().is_null()),
+                false,
+            ),
+            ("always_true", Predicate::AlwaysTrue, false),
+            ("always_false", Predicate::AlwaysFalse, false),
+            ("raw not wrapping is_nan", !x().is_nan(), false),
+        ];
+
+        for (label, predicate, expected) in cases {
+            assert_eq!(contains_is_nan(&bind(predicate)), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn test_simplify_is_nan() {
+        let schema = nan_test_schema();
+        let bind = |predicate: Predicate| predicate.bind(schema.clone(), true).unwrap();
+        let x = || Reference::new("x");
+        let y = || Reference::new("y");
+        let z = || Reference::new("z");
+        let w = || Reference::new("w");
+        let sf = || Reference::new("s.f");
+
+        let nan_counts = HashMap::from([(1, 0), (2, 2), (6, 0)]);
+
+        let cases = [
+            (
+                "x > 2 OR x IS NAN folds to x > 2",
+                bind(x().greater_than(Datum::double(2.0)).or(x().is_nan())),
+                bind(x().greater_than(Datum::double(2.0))),
+            ),
+            (
+                "x IS NAN OR x > 2 folds to x > 2",
+                bind(x().is_nan().or(x().greater_than(Datum::double(2.0)))),
+                bind(x().greater_than(Datum::double(2.0))),
+            ),
+            (
+                "x > 2 AND x IS NAN folds to AlwaysFalse",
+                bind(x().greater_than(Datum::double(2.0)).and(x().is_nan())),
+                BoundPredicate::AlwaysFalse,
+            ),
+            (
+                "x IS NAN AND x > 2 folds to AlwaysFalse",
+                bind(x().is_nan().and(x().greater_than(Datum::double(2.0)))),
+                BoundPredicate::AlwaysFalse,
+            ),
+            (
+                "(x > 2 AND x IS NAN) OR z = 1 folds across levels",
+                bind(
+                    x().greater_than(Datum::double(2.0))
+                        .and(x().is_nan())
+                        .or(z().equal_to(Datum::long(1))),
+                ),
+                bind(z().equal_to(Datum::long(1))),
+            ),
+            (
+                "standalone x IS NAN",
+                bind(x().is_nan()),
+                BoundPredicate::AlwaysFalse,
+            ),
+            (
+                "NOT NAN stays unchanged",
+                bind(x().is_not_nan()),
+                bind(x().is_not_nan()),
+            ),
+            (
+                "AND with NOT NAN stays unchanged",
+                bind(x().greater_than(Datum::double(2.0)).and(x().is_not_nan())),
+                bind(x().greater_than(Datum::double(2.0)).and(x().is_not_nan())),
+            ),
+            (
+                "positive NaN count keeps IS NAN",
+                bind(y().greater_than(Datum::float(2.0_f32)).or(y().is_nan())),
+                bind(y().greater_than(Datum::float(2.0_f32)).or(y().is_nan())),
+            ),
+            (
+                "missing NaN count keeps IS NAN",
+                bind(w().greater_than(Datum::double(2.0)).or(w().is_nan())),
+                bind(w().greater_than(Datum::double(2.0)).or(w().is_nan())),
+            ),
+            (
+                "mixed fields simplify only zero-count field",
+                bind(
+                    x().greater_than(Datum::double(2.0))
+                        .or(x().is_nan())
+                        .and(y().greater_than(Datum::float(2.0_f32)).or(y().is_nan())),
+                ),
+                bind(
+                    x().greater_than(Datum::double(2.0))
+                        .and(y().greater_than(Datum::float(2.0_f32)).or(y().is_nan())),
+                ),
+            ),
+            (
+                "nested field with zero NaN count simplifies",
+                bind(sf().greater_than(Datum::double(2.0)).or(sf().is_nan())),
+                bind(sf().greater_than(Datum::double(2.0))),
+            ),
+            (
+                "raw NOT subtree stays unchanged",
+                bind(!x().is_nan()),
+                bind(!x().is_nan()),
+            ),
+            (
+                "AlwaysTrue AND simplifies",
+                BoundPredicate::AlwaysTrue
+                    .and(bind(x().greater_than(Datum::double(2.0)).or(x().is_nan()))),
+                bind(x().greater_than(Datum::double(2.0))),
+            ),
+            (
+                "AlwaysTrue OR short-circuits to AlwaysTrue",
+                BoundPredicate::AlwaysTrue.or(bind(x().is_nan())),
+                BoundPredicate::AlwaysTrue,
+            ),
+        ];
+
+        for (label, input, expected) in cases {
+            assert_eq!(simplify_is_nan(&input, &nan_counts), expected, "{label}");
         }
     }
 }
