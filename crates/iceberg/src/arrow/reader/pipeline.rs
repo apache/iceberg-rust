@@ -565,14 +565,6 @@ impl FileScanTaskReader {
                 task.partition(),
             )?;
 
-            row_filter_predicates.push(ArrowReader::build_scan_predicate(
-                &predicate,
-                record_batch_stream_builder.parquet_schema(),
-                &iceberg_field_ids,
-                &field_id_map,
-                task.schema(),
-            )?);
-
             if self.row_group_filtering_enabled {
                 let candidates = candidate_row_groups(
                     selected_row_group_indices.as_deref(),
@@ -622,14 +614,40 @@ impl FileScanTaskReader {
                 }
             }
 
-            if self.row_selection_enabled {
-                row_selection = ArrowReader::get_row_selection_for_filter_predicate(
+            let all_selected_rows_match = if self.row_group_filtering_enabled {
+                let selected_candidates = candidate_row_groups(
+                    selected_row_group_indices.as_deref(),
+                    record_batch_stream_builder.metadata().num_row_groups(),
+                );
+                ArrowReader::all_selected_row_groups_match(
                     &predicate,
                     record_batch_stream_builder.metadata(),
-                    &selected_row_group_indices,
                     &field_id_map,
                     task.schema(),
-                )?;
+                    selected_candidates.as_ref(),
+                )?
+            } else {
+                false
+            };
+
+            if !all_selected_rows_match {
+                row_filter_predicates.push(ArrowReader::build_scan_predicate(
+                    &predicate,
+                    record_batch_stream_builder.parquet_schema(),
+                    &iceberg_field_ids,
+                    &field_id_map,
+                    task.schema(),
+                )?);
+
+                if self.row_selection_enabled {
+                    row_selection = ArrowReader::get_row_selection_for_filter_predicate(
+                        &predicate,
+                        record_batch_stream_builder.metadata(),
+                        &selected_row_group_indices,
+                        &field_id_map,
+                        task.schema(),
+                    )?;
+                }
             }
         }
 
