@@ -777,7 +777,7 @@ impl NestedField {
     }
 
     /// The spec requires a field of type `unknown` to be optional.
-    fn check_unknown_is_optional(&self) -> Result<()> {
+    pub(crate) fn check_unknown_is_optional(&self) -> Result<()> {
         ensure_data_valid!(
             !self.required || *self.field_type != Type::Primitive(PrimitiveType::Unknown),
             "Cannot create required field with unknown type: {}",
