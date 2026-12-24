@@ -508,18 +508,25 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use arrow_array::{
-        ArrayRef, Date32Array, Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array,
-        Int16Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
-        TimestampMicrosecondArray,
+        ArrayRef, Date32Array, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
+        FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
+        LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
     };
+    use arrow_buffer::i256;
     use arrow_schema::extension::Uuid as UuidExtensionType;
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use parquet::basic::Compression;
+    use parquet::data_type::{FixedLenByteArray, FixedLenByteArrayType};
     use parquet::file::metadata::page_index::PageIndexProvider;
-    use parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataBuilder};
+    use parquet::file::metadata::{
+        FileMetaData, ParquetMetaData, ParquetMetaDataBuilder, ParquetMetaDataWriter,
+    };
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use parquet::file::statistics::Statistics;
+    use parquet::file::writer::SerializedFileWriter;
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
     use tempfile::TempDir;
@@ -850,6 +857,368 @@ mod tests {
             ]))),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_read_projected_decimal_widths() {
+        let decimal32: ArrayRef = Arc::new(
+            Decimal32Array::from(vec![-4200, 4200])
+                .with_precision_and_scale(9, 2)
+                .unwrap(),
+        );
+        let decimal64: ArrayRef = Arc::new(
+            Decimal64Array::from(vec![-5_000_000_000, 5_000_000_000])
+                .with_precision_and_scale(18, 2)
+                .unwrap(),
+        );
+        let max_decimal = 10_i128.pow(38) - 1;
+        let decimal256: ArrayRef = Arc::new(
+            Decimal256Array::from(vec![
+                Some(i256::from_i128(-max_decimal)),
+                Some(i256::from_i128(max_decimal)),
+                None,
+            ])
+            .with_precision_and_scale(38, 2)
+            .unwrap(),
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_options(
+                ReaderOptions::builder()
+                    .with_row_group_filtering_enabled(false)
+                    .build(),
+            )
+            .build();
+        for (column, precision, values) in [
+            (decimal32.clone(), 9, vec![Some(-4200), Some(4200)]),
+            (decimal32, 12, vec![Some(-4200), Some(4200)]),
+            (decimal64, 18, vec![
+                Some(-5_000_000_000),
+                Some(5_000_000_000),
+            ]),
+            (decimal256, 38, vec![
+                Some(-max_decimal),
+                Some(max_decimal),
+                None,
+            ]),
+        ] {
+            let path = tmp.path().join(format!("{precision}.parquet"));
+            let source_type = column.data_type().clone();
+            let nullable = column.null_count() > 0;
+            let file_schema = Arc::new(ArrowSchema::new(vec![
+                field_with_id("amount", source_type.clone(), 5).with_nullable(nullable),
+            ]));
+            let batch = RecordBatch::try_new(file_schema.clone(), vec![column]).unwrap();
+            write_row_groups(path.to_str().unwrap(), file_schema, vec![batch], false);
+
+            let parquet =
+                ParquetRecordBatchReaderBuilder::try_new(File::open(&path).unwrap()).unwrap();
+            assert_eq!(parquet.schema().field(0).data_type(), &source_type);
+
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_fields([Arc::new(NestedField::new(
+                        5,
+                        "amount",
+                        Type::decimal(precision.into(), 2).unwrap(),
+                        !nullable,
+                    ))])
+                    .build()
+                    .unwrap(),
+            );
+            let output_schema = Arc::new(ArrowSchema::new(vec![
+                field_with_id("amount", DataType::Decimal128(precision, 2), 5)
+                    .with_nullable(nullable),
+            ]));
+            let predicate = Reference::new("amount")
+                .less_than(Datum::decimal_from_mantissa(0, precision.into(), 2).unwrap())
+                .bind(schema.clone(), true)
+                .unwrap();
+            let matching_values = vec![values[0]];
+            for (predicate, expected_values) in [(None, values), (Some(predicate), matching_values)]
+            {
+                let filtered = predicate.is_some();
+                let task = FileScanTask::builder()
+                    .with_file_size_in_bytes(path.metadata().unwrap().len())
+                    .with_start(0)
+                    .with_length(0)
+                    .with_data_file_path(path.to_str().unwrap().to_string())
+                    .with_data_file_format(DataFileFormat::Parquet)
+                    .with_schema(schema.clone())
+                    .with_project_field_ids(vec![5])
+                    .with_predicate(predicate)
+                    .with_case_sensitive(true)
+                    .build()
+                    .unwrap();
+                let tasks = Box::pin(futures::stream::iter([Ok(task)])) as FileScanTaskStream;
+                let batches: Vec<RecordBatch> = reader
+                    .clone()
+                    .read(tasks)
+                    .unwrap()
+                    .stream()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                let expected = RecordBatch::try_new(output_schema.clone(), vec![Arc::new(
+                    Decimal128Array::from(expected_values)
+                        .with_precision_and_scale(precision, 2)
+                        .unwrap(),
+                )])
+                .unwrap();
+                assert_eq!(
+                    collapse(&batches),
+                    Some(expected),
+                    "{source_type}, precision={precision}, filtered={filtered}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pruning_with_sign_extended_decimal256_bounds() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("decimal256.parquet");
+        write_wide_decimal_row_groups(&path, 17, &[&[-4200, 4200], &[4300]], Default::default());
+
+        let datum = |value| Datum::decimal_from_mantissa(value, 38, 2).unwrap();
+        let predicate = Reference::new("v")
+            .greater_than(datum(-5000))
+            .and(Reference::new("v").less_than(datum(0)));
+        let schema = value_schema(Type::decimal(38, 2).unwrap());
+        let read = |row_group_filtering_enabled| {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_row_group_filtering_enabled(row_group_filtering_enabled)
+                        .build(),
+                )
+                .with_parquet_options(
+                    ParquetReadOptions::builder()
+                        .with_metadata_size_hint(8)
+                        .build(),
+                )
+                .build();
+            read_once(
+                reader,
+                path.to_str().unwrap(),
+                schema.clone(),
+                vec![1],
+                predicate.clone(),
+                None,
+                vec![],
+            )
+        };
+        let (pruned, bytes_pruned) = read(true).await;
+        let (unpruned, bytes_unpruned) = read(false).await;
+        let output_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
+            "v",
+            DataType::Decimal128(38, 2),
+            1,
+        )]));
+        let expected = RecordBatch::try_new(output_schema, vec![Arc::new(
+            Decimal128Array::from(vec![-4200])
+                .with_precision_and_scale(38, 2)
+                .unwrap(),
+        )])
+        .unwrap();
+        assert_eq!(collapse(&pruned), Some(expected.clone()));
+        assert_eq!(collapse(&unpruned), Some(expected));
+        assert!(
+            bytes_pruned < bytes_unpruned,
+            "{bytes_pruned} vs {bytes_unpruned}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_page_pruning_with_sign_extended_decimal_bounds() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("wide-decimal-pages.parquet");
+        let page_rows = 1024;
+        let properties = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_data_page_row_count_limit(page_rows)
+            .set_write_batch_size(page_rows)
+            .build();
+        let values: Vec<i128> = [-400, -200, 300, 500]
+            .into_iter()
+            .flat_map(|value| std::iter::repeat_n(value, page_rows))
+            .collect();
+        write_wide_decimal_row_groups(&path, 17, &[&values], Arc::new(properties));
+
+        let datum = |value| Datum::decimal_from_mantissa(value, 38, 2).unwrap();
+        let schema = value_schema(Type::decimal(38, 2).unwrap());
+        let read = |row_selection_enabled, predicate| {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_row_group_filtering_enabled(false)
+                        .with_row_selection_enabled(row_selection_enabled)
+                        .build(),
+                )
+                .with_parquet_options(
+                    ParquetReadOptions::builder()
+                        .with_metadata_size_hint(8)
+                        .build(),
+                )
+                .build();
+            read_once(
+                reader,
+                path.to_str().unwrap(),
+                schema.clone(),
+                vec![1],
+                predicate,
+                None,
+                vec![],
+            )
+        };
+        let output_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
+            "v",
+            DataType::Decimal128(38, 2),
+            1,
+        )]));
+        for (predicate, expected_values) in [
+            (
+                Reference::new("v").greater_than(datum(-300)),
+                &values[page_rows..],
+            ),
+            (
+                Reference::new("v").less_than(datum(400)),
+                &values[..3 * page_rows],
+            ),
+        ] {
+            let (pruned, bytes_pruned) = read(true, predicate.clone()).await;
+            let (unpruned, bytes_unpruned) = read(false, predicate.clone()).await;
+            let expected = RecordBatch::try_new(output_schema.clone(), vec![Arc::new(
+                Decimal128Array::from(expected_values.to_vec())
+                    .with_precision_and_scale(38, 2)
+                    .unwrap(),
+            )])
+            .unwrap();
+            assert_eq!(collapse(&pruned), Some(expected.clone()), "{predicate}");
+            assert_eq!(collapse(&unpruned), Some(expected), "{predicate}");
+            assert!(
+                bytes_pruned < bytes_unpruned,
+                "{predicate}: {bytes_pruned} vs {bytes_unpruned}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pruning_with_unreliable_wide_decimal_bounds() {
+        let tmp = TempDir::new().unwrap();
+        let schema = value_schema(Type::decimal(38, 2).unwrap());
+        let datum = |value| Datum::decimal_from_mantissa(value, 38, 2).unwrap();
+        let predicates = [
+            Reference::new("v")
+                .greater_than(datum(100))
+                .and(Reference::new("v").less_than(datum(300))),
+            Reference::new("v").equal_to(datum(255)),
+            Reference::new("v").is_in([datum(255), datum(512)]),
+        ];
+        let output_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
+            "v",
+            DataType::Decimal128(38, 2),
+            1,
+        )]));
+        let expected = RecordBatch::try_new(output_schema, vec![Arc::new(
+            Decimal128Array::from(vec![255])
+                .with_precision_and_scale(38, 2)
+                .unwrap(),
+        )])
+        .unwrap();
+
+        let mut negative_overflow = vec![0xff; 17];
+        negative_overflow[1] = 0x7f;
+        let mut positive_overflow = vec![0; 17];
+        positive_overflow[1] = 0x80;
+        for (name, width, min, max, deprecated) in [
+            (
+                "truncated",
+                18,
+                wide_decimal_bytes(1, 18),
+                wide_decimal_bytes(1, 17),
+                false,
+            ),
+            (
+                "deprecated",
+                17,
+                wide_decimal_bytes(255, 17),
+                wide_decimal_bytes(1, 17),
+                true,
+            ),
+            (
+                "min_overflow",
+                17,
+                FixedLenByteArray::from(negative_overflow),
+                wide_decimal_bytes(255, 17),
+                false,
+            ),
+            (
+                "max_overflow",
+                17,
+                wide_decimal_bytes(1, 17),
+                FixedLenByteArray::from(positive_overflow),
+                false,
+            ),
+        ] {
+            let path = tmp.path().join(format!("{name}.parquet"));
+            write_wide_decimal_row_groups(&path, width, &[&[1, 255]], Default::default());
+            let file =
+                ParquetRecordBatchReaderBuilder::try_new(File::open(&path).unwrap()).unwrap();
+            let metadata = file.metadata();
+            let group = metadata.row_group(0).clone();
+            let column = group
+                .column(0)
+                .clone()
+                .into_builder()
+                .set_statistics(Statistics::fixed_len_byte_array(
+                    Some(min),
+                    Some(max),
+                    None,
+                    Some(0),
+                    deprecated,
+                ))
+                .build()
+                .unwrap();
+            let group = group
+                .into_builder()
+                .set_column_metadata(vec![column])
+                .build()
+                .unwrap();
+            let metadata = ParquetMetaData::new(metadata.file_metadata().clone(), vec![group]);
+            let footer = File::options().append(true).open(&path).unwrap();
+            ParquetMetaDataWriter::new(footer, &metadata)
+                .finish()
+                .unwrap();
+
+            for row_group_filtering_enabled in [false, true] {
+                let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                    .with_options(
+                        ReaderOptions::builder()
+                            .with_row_group_filtering_enabled(row_group_filtering_enabled)
+                            .build(),
+                    )
+                    .build();
+                for predicate in &predicates {
+                    let (batches, _) = read_once(
+                        reader.clone(),
+                        path.to_str().unwrap(),
+                        schema.clone(),
+                        vec![1],
+                        predicate.clone(),
+                        None,
+                        vec![],
+                    )
+                    .await;
+                    assert_eq!(
+                        collapse(&batches),
+                        Some(expected.clone()),
+                        "{name}, {predicate}, row_group_filtering_enabled={row_group_filtering_enabled}"
+                    );
+                }
+            }
+        }
     }
 
     /// Verifies that file splits respect byte ranges and only read specific row groups.
@@ -3216,6 +3585,41 @@ mod tests {
             PARQUET_FIELD_ID_META_KEY.to_string(),
             id.to_string(),
         )]))
+    }
+
+    fn wide_decimal_bytes(value: i128, width: usize) -> FixedLenByteArray {
+        let bytes = i256::from_i128(value).to_be_bytes();
+        FixedLenByteArray::from(bytes[bytes.len() - width..].to_vec())
+    }
+
+    fn write_wide_decimal_row_groups(
+        path: &std::path::Path,
+        width: usize,
+        groups: &[&[i128]],
+        properties: Arc<WriterProperties>,
+    ) {
+        let schema = parse_message_type(&format!(
+            "message schema {{ required fixed_len_byte_array({width}) v (DECIMAL(38,2)) = 1; }}"
+        ))
+        .unwrap();
+        let mut writer =
+            SerializedFileWriter::new(File::create(path).unwrap(), Arc::new(schema), properties)
+                .unwrap();
+        for values in groups {
+            let values: Vec<_> = values
+                .iter()
+                .map(|&value| wide_decimal_bytes(value, width))
+                .collect();
+            let mut group = writer.next_row_group().unwrap();
+            let mut column = group.next_column().unwrap().unwrap();
+            column
+                .typed::<FixedLenByteArrayType>()
+                .write_batch(&values, None, None)
+                .unwrap();
+            column.close().unwrap();
+            group.close().unwrap();
+        }
+        writer.close().unwrap();
     }
 
     /// Writes one row group per batch, optionally with bloom filters.
