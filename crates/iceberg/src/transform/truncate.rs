@@ -53,7 +53,8 @@ impl Truncate {
         // The spec requires a non-negative remainder, which `rem_euclid` computes without
         // overflow. Only the subtraction can overflow, when the result is below `i32::MIN`.
         // The spec doesn't cover that case, so wrap as Java's `TruncateUtil` does.
-        // The wrapped result isn't order-preserving, which truncate projection assumes.
+        // The wrapped result isn't order-preserving, so `Transform::project` and
+        // `Transform::strict_project` treat its partition separately.
         v.wrapping_sub(v.rem_euclid(width))
     }
 
@@ -199,17 +200,22 @@ mod test {
     use arrow_array::{Decimal128Array, Int32Array, Int64Array};
 
     use crate::Result;
-    use crate::expr::PredicateOperator;
+    use crate::expr::visitors::bound_predicate_visitor::visit;
+    use crate::expr::visitors::expression_evaluator::ExpressionEvaluatorVisitor;
+    use crate::expr::{
+        BinaryExpression, Bind, BoundPredicate, Predicate, PredicateOperator, Reference,
+    };
     use crate::spec::PrimitiveType::{
         Binary, Date, Decimal, Fixed, Geometry, Int, Long, String as StringType, Time, Timestamp,
         TimestampNs, Timestamptz, TimestamptzNs, Uuid,
     };
     use crate::spec::Type::{Primitive, Struct};
     use crate::spec::{
-        Datum, GeometryType, NestedField, PrimitiveLiteral, PrimitiveType, StructType, Transform,
+        Datum, GeometryType, Literal, NestedField, PrimitiveLiteral, PrimitiveType, Schema,
+        StructType, Transform,
     };
-    use crate::transform::TransformFunction;
     use crate::transform::test::{TestProjectionFixture, TestTransformFixture};
+    use crate::transform::{TransformFunction, create_transform_function};
 
     #[test]
     fn test_truncate_transform() {
@@ -625,12 +631,12 @@ mod test {
 
         fixture.assert_projection(
             &fixture.binary_predicate(PredicateOperator::LessThan, Datum::long(value)),
-            Some("name <= 90"),
+            Some("(name <= 90) OR (name = 9223372036854775806)"),
         )?;
 
         fixture.assert_projection(
             &fixture.binary_predicate(PredicateOperator::LessThanOrEq, Datum::long(value)),
-            Some("name <= 90"),
+            Some("(name <= 90) OR (name = 9223372036854775806)"),
         )?;
 
         fixture.assert_projection(
@@ -680,12 +686,12 @@ mod test {
 
         fixture.assert_projection(
             &fixture.binary_predicate(PredicateOperator::LessThan, Datum::long(value)),
-            Some("name <= 90"),
+            Some("(name <= 90) OR (name = 9223372036854775806)"),
         )?;
 
         fixture.assert_projection(
             &fixture.binary_predicate(PredicateOperator::LessThanOrEq, Datum::long(value)),
-            Some("name <= 100"),
+            Some("(name <= 100) OR (name = 9223372036854775806)"),
         )?;
 
         fixture.assert_projection(
@@ -735,12 +741,12 @@ mod test {
 
         fixture.assert_projection(
             &fixture.binary_predicate(PredicateOperator::LessThan, Datum::int(value)),
-            Some("name <= 90"),
+            Some("(name <= 90) OR (name = 2147483646)"),
         )?;
 
         fixture.assert_projection(
             &fixture.binary_predicate(PredicateOperator::LessThanOrEq, Datum::int(value)),
-            Some("name <= 90"),
+            Some("(name <= 90) OR (name = 2147483646)"),
         )?;
 
         fixture.assert_projection(
@@ -790,12 +796,12 @@ mod test {
 
         fixture.assert_projection(
             &fixture.binary_predicate(PredicateOperator::LessThan, Datum::int(value)),
-            Some("name <= 90"),
+            Some("(name <= 90) OR (name = 2147483646)"),
         )?;
 
         fixture.assert_projection(
             &fixture.binary_predicate(PredicateOperator::LessThanOrEq, Datum::int(value)),
-            Some("name <= 100"),
+            Some("(name <= 100) OR (name = 2147483646)"),
         )?;
 
         fixture.assert_projection(
@@ -844,6 +850,130 @@ mod test {
         fixture.assert_projection(
             &fixture.binary_predicate(PredicateOperator::Eq, Datum::int(1_500_000_000)),
             Some("name = 0"),
+        )?;
+
+        Ok(())
+    }
+
+    /// Evaluates a predicate against a row that holds only `value`.
+    fn matches(predicate: &BoundPredicate, value: &Datum) -> Result<bool> {
+        let row = crate::spec::Struct::from_iter([Some(Literal::from(value.clone()))]);
+        visit(&mut ExpressionEvaluatorVisitor::new(&row), predicate)
+    }
+
+    fn assert_projections_near_type_bounds(
+        primitive_type: PrimitiveType,
+        values: &[Datum],
+        literals: &[Datum],
+    ) -> Result<()> {
+        // Truncate keeps the type, so this one schema fits both the rows and their partitions.
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields([Arc::new(NestedField::required(
+                    1,
+                    "name",
+                    Primitive(primitive_type),
+                ))])
+                .build()?,
+        );
+        let bind = |predicate: Predicate| predicate.bind(schema.clone(), true);
+        // 2^31 and 2^63 are multiples of 8, so nothing wraps for that width.
+        for width in [7, 8, 10] {
+            let transform = Transform::Truncate(width);
+            let func = create_transform_function(&transform)?;
+            for op in [
+                PredicateOperator::LessThan,
+                PredicateOperator::LessThanOrEq,
+                PredicateOperator::GreaterThan,
+                PredicateOperator::GreaterThanOrEq,
+                PredicateOperator::Eq,
+                PredicateOperator::NotEq,
+            ] {
+                for literal in literals {
+                    let predicate = bind(Predicate::Binary(BinaryExpression::new(
+                        op,
+                        Reference::new("name"),
+                        literal.clone(),
+                    )))?;
+                    let inclusive = transform
+                        .project("name", &predicate)?
+                        .map(bind)
+                        .transpose()?;
+                    let strict = transform
+                        .strict_project("name", &predicate)?
+                        .map(bind)
+                        .transpose()?;
+                    for value in values {
+                        let partition = func.transform_literal_result(value)?;
+                        let row_matches = matches(&predicate, value)?;
+                        // Without a projection, the partition is kept but not fully accepted.
+                        let kept = match &inclusive {
+                            Some(p) => matches(p, &partition)?,
+                            None => true,
+                        };
+                        let accepted = match &strict {
+                            Some(p) => matches(p, &partition)?,
+                            None => false,
+                        };
+                        assert!(
+                            kept || !row_matches,
+                            "{transform}: {value} {op} {literal}, but {inclusive:?} prunes it"
+                        );
+                        assert!(
+                            row_matches || !accepted,
+                            "{transform}: not {value} {op} {literal}, but {strict:?} accepts it"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_projection_truncate_integer_near_type_bounds() -> Result<()> {
+        let values = (0..25)
+            .flat_map(|i| [i32::MIN + i, i - 12, i32::MAX - i])
+            .map(Datum::int)
+            .collect::<Vec<_>>();
+        // The projections shift the literal by one, which the type's bounds don't allow.
+        let literals = (1..25)
+            .flat_map(|i| [i32::MIN + i, i - 12, i32::MAX - i])
+            .map(Datum::int)
+            .collect::<Vec<_>>();
+        assert_projections_near_type_bounds(Int, &values, &literals)
+    }
+
+    #[test]
+    fn test_projection_truncate_long_near_type_bounds() -> Result<()> {
+        let values = (0..25)
+            .flat_map(|i| [i64::MIN + i, i - 12, i64::MAX - i])
+            .map(Datum::long)
+            .collect::<Vec<_>>();
+        let literals = (1..25)
+            .flat_map(|i| [i64::MIN + i, i - 12, i64::MAX - i])
+            .map(Datum::long)
+            .collect::<Vec<_>>();
+        assert_projections_near_type_bounds(Long, &values, &literals)
+    }
+
+    #[test]
+    fn test_projection_truncate_integer_wrapped_literal() -> Result<()> {
+        let fixture = TestProjectionFixture::new(
+            Transform::Truncate(10),
+            "name",
+            NestedField::required(1, "value", Primitive(Int)),
+        );
+        let literal = Datum::int(i32::MIN + 1);
+
+        fixture.assert_projection(
+            &fixture.binary_predicate(PredicateOperator::GreaterThanOrEq, literal.clone()),
+            None,
+        )?;
+
+        fixture.assert_projection(
+            &fixture.binary_predicate(PredicateOperator::LessThanOrEq, literal),
+            Some("name = 2147483646"),
         )?;
 
         Ok(())
