@@ -66,20 +66,20 @@ pub(crate) struct CommitValidator<'a> {
 impl CommitValidator<'_> {
     /// Fails if a delete file that applies to any of `data_files` was added
     /// since the starting snapshot.
-    pub(crate) async fn assert_no_new_deletes_for(&self, data_files: &[DataFile]) -> Result<()> {
-        self.assert_no_new_deletes(data_files, false).await
+    pub(crate) async fn validate_no_new_deletes_for(&self, data_files: &[DataFile]) -> Result<()> {
+        self.validate_no_new_deletes(data_files, false).await
     }
 
     /// Fails if a position delete file or deletion vector that applies to any
     /// of `data_files` was added since the starting snapshot.
-    pub(crate) async fn assert_no_new_position_deletes_for(
+    pub(crate) async fn validate_no_new_position_deletes_for(
         &self,
         data_files: &[DataFile],
     ) -> Result<()> {
-        self.assert_no_new_deletes(data_files, true).await
+        self.validate_no_new_deletes(data_files, true).await
     }
 
-    async fn assert_no_new_deletes(
+    async fn validate_no_new_deletes(
         &self,
         data_files: &[DataFile],
         ignore_equality_deletes: bool,
@@ -136,7 +136,7 @@ impl CommitValidator<'_> {
     /// the starting snapshot.
     ///
     /// With `skip_deletes`, files removed by "delete" operations are ignored.
-    pub(crate) async fn assert_data_files_exist(
+    pub(crate) async fn validate_data_files_exist(
         &self,
         required_data_files: &HashSet<String>,
         skip_deletes: bool,
@@ -182,7 +182,7 @@ impl CommitValidator<'_> {
 
     /// Fails if a deletion vector for any of `referenced_data_files` was added
     /// since the starting snapshot.
-    pub(crate) async fn assert_no_new_dvs_for(
+    pub(crate) async fn validate_no_new_dvs_for(
         &self,
         referenced_data_files: &HashSet<String>,
     ) -> Result<()> {
@@ -389,7 +389,7 @@ mod tests {
         .await;
 
         let err = validate_from(&current, &started)
-            .assert_no_new_deletes_for(std::slice::from_ref(&a))
+            .validate_no_new_deletes_for(std::slice::from_ref(&a))
             .await
             .unwrap_err();
         assert_eq!(
@@ -402,7 +402,7 @@ mod tests {
         );
 
         validate_from(&current, &current)
-            .assert_no_new_deletes_for(&[a])
+            .validate_no_new_deletes_for(&[a])
             .await
             .unwrap();
     }
@@ -425,7 +425,7 @@ mod tests {
             .table(&current)
             .starting_snapshot_id(None)
             .build()
-            .assert_no_new_deletes_for(&[a])
+            .validate_no_new_deletes_for(&[a])
             .await
             .unwrap_err();
         assert_eq!(
@@ -453,10 +453,13 @@ mod tests {
         let validator = validate_from(&current, &started);
 
         validator
-            .assert_no_new_position_deletes_for(std::slice::from_ref(&a))
+            .validate_no_new_position_deletes_for(std::slice::from_ref(&a))
             .await
             .unwrap();
-        let err = validator.assert_no_new_deletes_for(&[a]).await.unwrap_err();
+        let err = validator
+            .validate_no_new_deletes_for(&[a])
+            .await
+            .unwrap_err();
         assert_eq!(
             (err.kind(), err.message()),
             (
@@ -494,7 +497,7 @@ mod tests {
         .await;
 
         validate_from(&current, &started)
-            .assert_no_new_deletes_for(&[a])
+            .validate_no_new_deletes_for(&[a])
             .await
             .unwrap();
     }
@@ -529,7 +532,7 @@ mod tests {
         .await;
 
         let err = validate_from(&current, &started)
-            .assert_no_new_position_deletes_for(&[a])
+            .validate_no_new_position_deletes_for(&[a])
             .await
             .unwrap_err();
         assert_eq!(
@@ -562,7 +565,7 @@ mod tests {
         let required = paths(&["test/a.parquet", "test/b.parquet"]);
 
         let err = validator
-            .assert_data_files_exist(&required, false)
+            .validate_data_files_exist(&required, false)
             .await
             .unwrap_err();
         assert_eq!(
@@ -574,11 +577,11 @@ mod tests {
         );
 
         validator
-            .assert_data_files_exist(&required, true)
+            .validate_data_files_exist(&required, true)
             .await
             .unwrap();
         validator
-            .assert_data_files_exist(&paths(&["test/b.parquet"]), false)
+            .validate_data_files_exist(&paths(&["test/b.parquet"]), false)
             .await
             .unwrap();
     }
@@ -607,7 +610,7 @@ mod tests {
         let validator = validate_from(&current, &started);
 
         let err = validator
-            .assert_no_new_dvs_for(&paths(&["test/a.parquet"]))
+            .validate_no_new_dvs_for(&paths(&["test/a.parquet"]))
             .await
             .unwrap_err();
         assert_eq!(
@@ -619,7 +622,7 @@ mod tests {
         );
 
         validator
-            .assert_no_new_dvs_for(&paths(&["test/b.parquet"]))
+            .validate_no_new_dvs_for(&paths(&["test/b.parquet"]))
             .await
             .unwrap();
     }
@@ -634,7 +637,7 @@ mod tests {
             .table(&table)
             .starting_snapshot_id(Some(current_id + 1))
             .build()
-            .assert_data_files_exist(&HashSet::new(), false)
+            .validate_data_files_exist(&HashSet::new(), false)
             .await
             .unwrap_err();
         assert_eq!(
