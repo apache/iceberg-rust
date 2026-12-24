@@ -46,7 +46,7 @@ use crate::spec::{
     ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
     Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
     SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, set_iceberg_version,
-    update_snapshot_summaries,
+    set_manifest_counts, update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -606,6 +606,8 @@ pub(crate) struct SnapshotCommitInput<'a> {
     /// Must match the delete files marked Deleted by this commit, including their metrics.
     pub removed_delete_files: &'a [DataFile],
     pub manifests: Vec<ManifestFile>,
+    /// Number of existing manifests replaced by this commit.
+    pub manifests_replaced: usize,
     /// Whether the summary resets table totals (a full-table overwrite).
     pub truncate_full_table: bool,
 }
@@ -625,6 +627,7 @@ pub(crate) async fn write_snapshot_commit(
         removed_files,
         removed_delete_files,
         manifests,
+        manifests_replaced,
         truncate_full_table,
     } = input;
 
@@ -652,7 +655,7 @@ pub(crate) async fn write_snapshot_commit(
     let next_seq_num = metadata.next_sequence_number();
     let first_row_id = metadata.next_row_id();
 
-    let summary = build_summary(
+    let mut summary = build_summary(
         table,
         operation,
         properties,
@@ -664,6 +667,17 @@ pub(crate) async fn write_snapshot_commit(
     .map_err(|err| {
         Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.").with_source(err)
     })?;
+    let manifests_created = manifests
+        .iter()
+        .filter(|m| m.added_snapshot_id == snapshot_id)
+        .count();
+    let manifests_kept = manifests.len() - manifests_created;
+    set_manifest_counts(
+        &mut summary.additional_properties,
+        manifests_created,
+        manifests_kept,
+        manifests_replaced,
+    );
 
     let raw_output = table.file_io().new_output(manifest_list_path.clone())?;
     let (writer, encrypted_output) = match table.encryption_manager() {
@@ -870,6 +884,71 @@ mod tests {
         assert_eq!(properties.get("removed-files-size").unwrap(), "100");
     }
 
+    #[tokio::test]
+    async fn test_write_snapshot_commit_sets_and_overrides_manifest_counts() {
+        let table = make_v2_minimal_table();
+        let snapshot_id = generate_snapshot_id(&table);
+        let manifest_with_snapshot = |added_snapshot_id: i64, path: &str| ManifestFile {
+            manifest_path: path.to_string(),
+            manifest_length: 100,
+            partition_spec_id: 0,
+            content: ManifestContentType::Data,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_snapshot_id,
+            added_files_count: Some(1),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(1),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            partitions: None,
+            key_metadata: None,
+            first_row_id: None,
+        };
+        let manifests = vec![
+            manifest_with_snapshot(10, "m1.avro"),
+            manifest_with_snapshot(snapshot_id, "m2.avro"),
+            manifest_with_snapshot(snapshot_id, "m3.avro"),
+            manifest_with_snapshot(11, "m4.avro"),
+            manifest_with_snapshot(12, "m5.avro"),
+        ];
+        let user_props = HashMap::from([
+            ("manifests-created".to_string(), "99".to_string()),
+            ("manifests-kept".to_string(), "99".to_string()),
+            ("manifests-replaced".to_string(), "99".to_string()),
+        ]);
+
+        let mut commit = write_snapshot_commit(&table, SnapshotCommitInput {
+            snapshot_id,
+            manifest_list_path: manifest_list_path(&table, snapshot_id, 0, Uuid::now_v7()).unwrap(),
+            operation: Operation::Overwrite,
+            properties: user_props,
+            added_files: &[],
+            removed_files: &[],
+            removed_delete_files: &[],
+            manifests,
+            manifests_replaced: 3,
+            truncate_full_table: false,
+        })
+        .await
+        .unwrap();
+
+        let snapshot = commit
+            .take_updates()
+            .into_iter()
+            .find_map(|u| match u {
+                TableUpdate::AddSnapshot { snapshot } => Some(snapshot),
+                _ => None,
+            })
+            .expect("commit adds a snapshot");
+        let properties = &snapshot.summary().additional_properties;
+
+        assert_eq!(properties.get("manifests-created").unwrap(), "2");
+        assert_eq!(properties.get("manifests-kept").unwrap(), "3");
+        assert_eq!(properties.get("manifests-replaced").unwrap(), "3");
+    }
+
     /// A partition value written before its source column was promoted keeps
     /// the old literal type. The summary key renders it under the promoted
     /// type: a `float` widened to `double` prints as Java does.
@@ -1023,6 +1102,7 @@ mod tests {
             removed_files: &[deleted],
             removed_delete_files: &[],
             manifests: vec![],
+            manifests_replaced: 0,
             truncate_full_table: false,
         })
         .await
