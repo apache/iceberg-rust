@@ -16,8 +16,9 @@
 // under the License.
 
 use fnv::FnvHashSet;
+use ordered_float::OrderedFloat;
 
-use crate::spec::{Datum, PrimitiveType};
+use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType};
 
 pub(crate) mod bloom_filter_evaluator;
 pub(crate) mod bound_predicate_visitor;
@@ -71,6 +72,25 @@ pub(crate) fn all_literals_outside_bounds(
 /// finite bound is still a valid prune.
 pub(crate) fn finite_bound(bound: Option<&Datum>) -> Option<&Datum> {
     bound.filter(|datum| !datum.is_nan())
+}
+
+/// Reads a zero `float` or `double` bound from Parquet statistics as `zero`.
+///
+/// A writer that keeps minimums and maximums with `<` and `>`, as parquet-mr 1.9 did, treats
+/// `-0.0` and `0.0` as equal, so either zero can end up in a bound for values that include the
+/// other. Read a zero lower bound as `-0.0` and a zero upper bound as `0.0`, as parquet-java
+/// does for statistics with the type-defined column order.
+pub(crate) fn widen_zero_bound(bound: Datum, zero: f64) -> Datum {
+    let literal = match bound.literal() {
+        PrimitiveLiteral::Float(value) if value.0 == 0.0 => {
+            PrimitiveLiteral::Float(OrderedFloat(zero as f32))
+        }
+        PrimitiveLiteral::Double(value) if value.0 == 0.0 => {
+            PrimitiveLiteral::Double(OrderedFloat(zero))
+        }
+        _ => return bound,
+    };
+    Datum::new(bound.data_type().clone(), literal)
 }
 
 #[cfg(test)]
@@ -153,6 +173,31 @@ mod tests {
             Some(&upper),
             &mixed
         ));
+    }
+
+    #[test]
+    fn widen_zero_bound_replaces_either_zero() {
+        // The zero in each bound is the one a `<` or `>` comparison would keep.
+        assert_eq!(
+            widen_zero_bound(Datum::float(0.0_f32), -0.0),
+            Datum::float(-0.0_f32)
+        );
+        assert_eq!(
+            widen_zero_bound(Datum::float(-0.0_f32), 0.0),
+            Datum::float(0.0_f32)
+        );
+        assert_eq!(
+            widen_zero_bound(Datum::double(0.0), -0.0),
+            Datum::double(-0.0)
+        );
+        assert_eq!(
+            widen_zero_bound(Datum::double(-0.0), 0.0),
+            Datum::double(0.0)
+        );
+        assert_eq!(
+            widen_zero_bound(Datum::float(1.5_f32), -0.0),
+            Datum::float(1.5_f32)
+        );
     }
 
     #[test]
