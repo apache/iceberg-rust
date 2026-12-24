@@ -1526,6 +1526,16 @@ impl serde_core::ser::Serialize for iceberg::scan::FileScanTaskDeleteFile
 pub fn iceberg::scan::FileScanTaskDeleteFile::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for iceberg::scan::FileScanTaskDeleteFile
 pub fn iceberg::scan::FileScanTaskDeleteFile::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct iceberg::scan::FileScanTaskGroups(_)
+impl iceberg::scan::FileScanTaskGroups
+pub fn iceberg::scan::FileScanTaskGroups::groups(&self) -> &[alloc::vec::Vec<iceberg::scan::FileScanTask>]
+pub fn iceberg::scan::FileScanTaskGroups::new(groups: alloc::vec::Vec<alloc::vec::Vec<iceberg::scan::FileScanTask>>) -> Self
+impl core::fmt::Debug for iceberg::scan::FileScanTaskGroups
+pub fn iceberg::scan::FileScanTaskGroups::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for iceberg::scan::FileScanTaskGroups
+pub fn iceberg::scan::FileScanTaskGroups::serialize<S>(&self, serializer: S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error> where S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for iceberg::scan::FileScanTaskGroups
+pub fn iceberg::scan::FileScanTaskGroups::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub struct iceberg::scan::ScanMetrics
 impl iceberg::scan::ScanMetrics
 pub fn iceberg::scan::ScanMetrics::bytes_read(&self) -> u64
