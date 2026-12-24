@@ -25,7 +25,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use arrow_schema::{
-    DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+    DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef, TimeUnit,
 };
 use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
@@ -215,6 +215,29 @@ impl ArrowReader {
             }),
             arrow_schema.metadata().clone(),
         );
+        // A millisecond column whose Iceberg type differs from the table's would otherwise be
+        // dropped and read as nulls.
+        for field in projected_arrow_schema.flattened_fields() {
+            let mut value_type = field.data_type();
+            while let DataType::Dictionary(_, inner) = value_type {
+                value_type = inner.as_ref();
+            }
+            if let DataType::Timestamp(TimeUnit::Millisecond, _) = value_type
+                && let Some(field_id) = parquet_field_id(field)
+                && leaf_field_id_set.contains(&field_id)
+                && let Some(table_field) = iceberg_schema_of_task.field_by_id(field_id)
+            {
+                let file_type = arrow_type_to_type(value_type)?;
+                if file_type != *table_field.field_type {
+                    return Err(invalid_data!(
+                        "Cannot read column {} (field id {field_id}) as {}: the file stores {} which reads as {file_type}",
+                        table_field.name,
+                        table_field.field_type,
+                        field.data_type()
+                    ));
+                }
+            }
+        }
         let iceberg_schema = arrow_schema_to_schema(&projected_arrow_schema)?;
 
         tagged_fields.filter_leaves(|idx, field| {
@@ -991,6 +1014,7 @@ mod tests {
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
     use parquet_variant_compute::{VariantArray, cast_to_variant, json_to_variant, shred_variant};
+    use rstest::rstest;
     use tempfile::TempDir;
 
     use crate::arrow::{ArrowReader, ArrowReaderBuilder, ArrowReaderOptions as ReaderOptions};
@@ -1121,6 +1145,147 @@ message schema {
         )
         .expect("Some ProjectionMask");
         assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![0]));
+    }
+
+    #[rstest]
+    #[case::naive_under_timestamp("TIMESTAMP(MILLIS,false)", false, PrimitiveType::Timestamp, None)]
+    #[case::utc_under_timestamptz(
+        "TIMESTAMP(MILLIS,true)",
+        false,
+        PrimitiveType::Timestamptz,
+        None
+    )]
+    #[case::legacy_under_timestamptz("TIMESTAMP_MILLIS", false, PrimitiveType::Timestamptz, None)]
+    #[case::naive_under_timestamptz(
+        "TIMESTAMP(MILLIS,false)",
+        false,
+        PrimitiveType::Timestamptz,
+        Some("Timestamp(ms) which reads as timestamp")
+    )]
+    #[case::utc_under_timestamp(
+        "TIMESTAMP(MILLIS,true)",
+        false,
+        PrimitiveType::Timestamp,
+        Some("Timestamp(ms, \"UTC\") which reads as timestamptz")
+    )]
+    #[case::legacy_under_timestamp(
+        "TIMESTAMP_MILLIS",
+        false,
+        PrimitiveType::Timestamp,
+        Some("Timestamp(ms, \"UTC\") which reads as timestamptz")
+    )]
+    #[case::naive_under_timestamp_ns(
+        "TIMESTAMP(MILLIS,false)",
+        false,
+        PrimitiveType::TimestampNs,
+        Some("Timestamp(ms) which reads as timestamp")
+    )]
+    #[case::naive_under_timestamptz_ns(
+        "TIMESTAMP(MILLIS,false)",
+        false,
+        PrimitiveType::TimestamptzNs,
+        Some("Timestamp(ms) which reads as timestamp")
+    )]
+    #[case::utc_under_timestamp_ns(
+        "TIMESTAMP(MILLIS,true)",
+        false,
+        PrimitiveType::TimestampNs,
+        Some("Timestamp(ms, \"UTC\") which reads as timestamptz")
+    )]
+    #[case::utc_under_timestamptz_ns(
+        "TIMESTAMP(MILLIS,true)",
+        false,
+        PrimitiveType::TimestamptzNs,
+        Some("Timestamp(ms, \"UTC\") which reads as timestamptz")
+    )]
+    #[case::dict_naive_under_timestamp(
+        "TIMESTAMP(MILLIS,false)",
+        true,
+        PrimitiveType::Timestamp,
+        None
+    )]
+    #[case::dict_naive_under_timestamptz(
+        "TIMESTAMP(MILLIS,false)",
+        true,
+        PrimitiveType::Timestamptz,
+        Some("Dictionary(Int32, Timestamp(ms)) which reads as timestamp")
+    )]
+    #[case::dict_utc_under_timestamptz(
+        "TIMESTAMP(MILLIS,true)",
+        true,
+        PrimitiveType::Timestamptz,
+        None
+    )]
+    #[case::dict_utc_under_timestamp(
+        "TIMESTAMP(MILLIS,true)",
+        true,
+        PrimitiveType::Timestamp,
+        Some("Dictionary(Int32, Timestamp(ms, \"UTC\")) which reads as timestamptz")
+    )]
+    fn test_arrow_projection_mask_millisecond_column_must_match_table_type(
+        #[case] declared: &str,
+        #[case] dictionary: bool,
+        #[case] table_type: PrimitiveType,
+        #[case] rejected: Option<&str>,
+    ) {
+        let parquet_schema = SchemaDescriptor::new(Arc::new(
+            parse_message_type(&format!(
+                "message schema {{ required int32 id = 1; optional int64 ts ({declared}) = 2; }}"
+            ))
+            .unwrap(),
+        ));
+        let base_arrow_schema = parquet_to_arrow_schema(&parquet_schema, None).unwrap();
+        let arrow_schema = Arc::new(if dictionary {
+            let fields: Vec<Field> = base_arrow_schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    if f.name() == "ts" {
+                        f.as_ref().clone().with_data_type(DataType::Dictionary(
+                            Box::new(DataType::Int32),
+                            Box::new(f.data_type().clone()),
+                        ))
+                    } else {
+                        f.as_ref().clone()
+                    }
+                })
+                .collect();
+            ArrowSchema::new_with_metadata(fields, base_arrow_schema.metadata().clone())
+        } else {
+            base_arrow_schema
+        });
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "ts", Type::Primitive(table_type.clone())).into(),
+            ])
+            .build()
+            .unwrap();
+
+        let result = ArrowReader::get_arrow_projection_mask(
+            &[1, 2],
+            &schema,
+            &parquet_schema,
+            &arrow_schema,
+            false,
+        );
+
+        match rejected {
+            None => assert_eq!(
+                result.unwrap(),
+                ProjectionMask::leaves(&parquet_schema, vec![0, 1])
+            ),
+            Some(file_type) => {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::DataInvalid);
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "DataInvalid => Cannot read column ts (field id 2) as {table_type}: the file stores {file_type}"
+                    )
+                );
+            }
+        }
     }
 
     fn field_id_meta(id: i32) -> HashMap<String, String> {
@@ -4552,6 +4717,69 @@ message schema {
             .unwrap(),
             ProjectionMask::leaves(&parquet_schema, vec![6])
         );
+    }
+
+    #[test]
+    fn test_projection_mask_ignores_mismatched_millis_presence_leaf() {
+        let parquet_schema = SchemaDescriptor::new(Arc::new(
+            parse_message_type(
+                "
+                message schema {
+                  required int32 id = 1;
+                  optional group s = 2 {
+                    optional int64 ts (TIMESTAMP(MILLIS, false)) = 3;
+                  }
+                }
+                ",
+            )
+            .unwrap(),
+        ));
+        let file_arrow = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
+        let table = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(
+                    2,
+                    "s",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(3, "ts", Type::Primitive(PrimitiveType::Timestamptz))
+                            .into(),
+                        NestedField::optional(4, "added", Type::Primitive(PrimitiveType::Int))
+                            .into(),
+                    ])),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+
+        // Project `id` and `s.added` (missing from file) while retaining `s` for validity:
+        // `s.ts` is kept only as a presence leaf and must not fail the millisecond type check.
+        let projected = super::ProjectedFields {
+            leaf_ids: vec![1, 4],
+            struct_ids: HashSet::from([2]),
+        };
+        let mask = ArrowReader::get_arrow_projection_mask_with_field_ids(
+            &projected,
+            &table,
+            &parquet_schema,
+            &file_arrow,
+            |file_type, requested_type| file_type == requested_type,
+        )
+        .unwrap();
+        assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![0, 1]));
+
+        // Projecting `s.ts` itself still rejects the TIMESTAMP(MILLIS) mismatch.
+        let err = ArrowReader::get_arrow_projection_mask(
+            &[1, 2],
+            &table,
+            &parquet_schema,
+            &file_arrow,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
     /// Cases from Java's `ReadFormatModelTests` for #17320, without initial-defaults:
