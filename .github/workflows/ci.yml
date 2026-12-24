@@ -234,6 +234,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check out Iceberg verification fixtures
+        if: matrix.test-suite.name == 'default'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: apache/iceberg-verification
+          ref: 1ef6b840ed5a967718b79f3c8e38403471d9da06
+          path: iceberg-verification
+          persist-credentials: false
+
       - name: Setup Rust toolchain
         uses: $/.github/actions/setup-builder
 
@@ -261,6 +270,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_BUCKET: ${{ secrets.HF_BUCKET }}
           HF_DATASET: ${{ secrets.HF_DATASET }}
+          ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/iceberg-verification
         run: |
           if [ "${{ matrix.test-suite.name }}" = "default" ]; then
             cargo nextest run ${{ matrix.test-suite.args }}
