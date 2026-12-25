@@ -200,7 +200,8 @@ impl ViewMetadataBuilder {
 
         self.metadata.current_version_id = version_id;
 
-        if self.last_added_version_id == Some(version_id) {
+        // The receiver of the changes resolves `-1` to the version added last in them.
+        if self.last_version_added_in_changes() == Some(version_id) {
             self.changes.push(ViewUpdate::SetCurrentViewVersion {
                 view_version_id: Self::LAST_ADDED,
             });
@@ -255,14 +256,10 @@ impl ViewMetadataBuilder {
 
         if self.metadata.versions.contains_key(&version_id) {
             // The version exists or was already added by this builder. As in Java, no change
-            // is recorded: the receiver of the changes would not add the version either, and
-            // `-1` would then not refer to it. It is the last added version only if it is the
-            // last version this builder added.
-            let last_added_in_changes = self.changes.iter().rev().find_map(|update| match update {
-                ViewUpdate::AddViewVersion { view_version } => Some(view_version.version_id()),
-                _ => None,
-            });
-            self.last_added_version_id = last_added_in_changes.filter(|id| *id == version_id);
+            // is recorded. It still becomes the last added version, so that `-1` refers to it:
+            // PyIceberg sends `AddViewVersion` for a version the view has, followed by
+            // `SetCurrentViewVersion(-1)`.
+            self.last_added_version_id = Some(version_id);
             return Ok(version_id);
         }
 
@@ -347,6 +344,13 @@ impl ViewMetadataBuilder {
         self.changes.iter().any(|update| {
             matches!(update, ViewUpdate::AddViewVersion { view_version }
                 if view_version.version_id() == version_id)
+        })
+    }
+
+    fn last_version_added_in_changes(&self) -> Option<i32> {
+        self.changes.iter().rev().find_map(|update| match update {
+            ViewUpdate::AddViewVersion { view_version } => Some(view_version.version_id()),
+            _ => None,
         })
     }
 
@@ -1272,6 +1276,44 @@ mod test {
                 view_version: v3.with_version_id(3)
             },
             ViewUpdate::SetCurrentViewVersion { view_version_id: 2 }
+        ]);
+    }
+
+    #[test]
+    fn test_set_current_version_id_to_last_added_existing_version() {
+        let base = get_test_view_metadata("ViewMetadataV1Valid.json");
+        let v1 = Arc::unwrap_or_clone(base.versions[&1].clone());
+        let v2 = new_view_version(0, 1, "select count(1) as count from t2");
+        let v3 = new_view_version(0, 1, "select count(1) as count from t3");
+
+        let metadata_v2 = base
+            .into_builder()
+            .add_version(v2)
+            .unwrap()
+            .set_current_version_id(-1)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        let build_result = metadata_v2
+            .into_builder()
+            .add_version(v3.clone())
+            .unwrap()
+            .add_version(v1.with_version_id(0))
+            .unwrap()
+            .set_current_version_id(-1)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(build_result.metadata.current_version_id, 1);
+        // In the changes, `-1` would refer to the new version, so the version is set by its id.
+        assert_eq!(build_result.changes, vec![
+            ViewUpdate::AddViewVersion {
+                view_version: v3.with_version_id(3)
+            },
+            ViewUpdate::SetCurrentViewVersion { view_version_id: 1 }
         ]);
     }
 
