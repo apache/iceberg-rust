@@ -301,6 +301,182 @@ fn json_timestamptz() {
     );
 }
 
+/// Expected strings are what iceberg-java 1.10.0 `SingleValueParser` writes for
+/// the same values.
+#[test]
+fn json_date_outside_chrono_range() {
+    for (days, json) in [
+        // The first and last days chrono can represent, and one past each.
+        (95_026_236, r#""+262142-12-31""#),
+        (95_026_237, r#""+262143-01-01""#),
+        (-96_465_292, r#""-262143-01-01""#),
+        (-96_465_293, r#""-262144-12-31""#),
+        (106_751_991, r#""+294247-01-10""#),
+        (i32::MAX, r#""+5881580-07-11""#),
+        (i32::MIN, r#""-5877641-06-23""#),
+    ] {
+        check_json_serde(json, Literal::date(days), &Primitive(PrimitiveType::Date));
+    }
+}
+
+/// Expected strings are what iceberg-java 1.10.0 `SingleValueParser` writes for
+/// the same values, plus `+00:00` for `timestamptz`.
+#[test]
+fn json_timestamp_outside_chrono_range() {
+    for (micros, json) in [
+        // The first and last microseconds chrono can represent, and one past each.
+        (8_210_266_876_799_999_999, "+262142-12-31T23:59:59.999999"),
+        (8_210_266_876_800_000_000, "+262143-01-01T00:00:00"),
+        (-8_334_601_228_800_000_000, "-262143-01-01T00:00:00"),
+        (-8_334_601_228_800_000_001, "-262144-12-31T23:59:59.999999"),
+        (i64::MAX, "+294247-01-10T04:00:54.775807"),
+        (i64::MIN, "-290308-12-21T19:59:05.224192"),
+    ] {
+        check_json_serde(
+            &format!(r#""{json}""#),
+            Literal::timestamp(micros),
+            &Primitive(PrimitiveType::Timestamp),
+        );
+        check_json_serde(
+            &format!(r#""{json}+00:00""#),
+            Literal::timestamptz(micros),
+            &Primitive(PrimitiveType::Timestamptz),
+        );
+    }
+}
+
+#[test]
+fn json_temporal_outside_value_range_is_an_error() {
+    for (json, primitive) in [
+        // One day past `i32::MAX`, and one before `i32::MIN`.
+        ("+5881580-07-12", PrimitiveType::Date),
+        ("-5877641-06-22", PrimitiveType::Date),
+        ("+294247-02-30", PrimitiveType::Date),
+        ("+294247-1-10", PrimitiveType::Date),
+        // One microsecond past `i64::MAX`, and one before `i64::MIN`.
+        ("+294247-01-10T04:00:54.775808", PrimitiveType::Timestamp),
+        ("-290308-12-21T19:59:05.224191", PrimitiveType::Timestamp),
+        ("+294247-01-10 04:00:54", PrimitiveType::Timestamp),
+        (
+            "+294247-01-10T04:00:54.775808+00:00",
+            PrimitiveType::Timestamptz,
+        ),
+        ("+294247-01-10T04:00:54.775807", PrimitiveType::Timestamptz),
+        (
+            "+294247-01-10T04:00:54.775807+01:00",
+            PrimitiveType::Timestamptz,
+        ),
+    ] {
+        let err =
+            Literal::try_from_json(JsonValue::String(json.to_string()), &Primitive(primitive))
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid, "{json}");
+    }
+}
+
+#[test]
+fn json_temporal_parse_error_names_type_and_range() {
+    for (json, primitive, range) in [
+        ("+5881580-07-12", PrimitiveType::Date, "i32 days"),
+        (
+            "+294247-01-10T04:00:54.775808",
+            PrimitiveType::Timestamp,
+            "i64 microseconds",
+        ),
+        (
+            "+294247-01-10T04:00:54.775808+00:00",
+            PrimitiveType::Timestamptz,
+            "i64 microseconds",
+        ),
+    ] {
+        let err = Literal::try_from_json(
+            JsonValue::String(json.to_string()),
+            &Primitive(primitive.clone()),
+        )
+        .unwrap_err();
+        let message = err.message();
+        assert!(message.contains(json), "{message}");
+        assert!(message.contains(&format!("as {primitive}:")), "{message}");
+        assert!(message.contains(range), "{message}");
+    }
+}
+
+/// Like iceberg-java 1.10.0, a year past 9999 needs a sign.
+#[test]
+fn json_temporal_unsigned_five_digit_year_is_an_error() {
+    for (json, primitive) in [
+        ("12345-01-01", PrimitiveType::Date),
+        ("12345-01-01T00:00:00", PrimitiveType::Timestamp),
+        ("12345-01-01T00:00:00+00:00", PrimitiveType::Timestamptz),
+        ("294248-01-01", PrimitiveType::Date),
+        ("294248-01-01T00:00:00", PrimitiveType::Timestamp),
+        ("294248-01-01T00:00:00+00:00", PrimitiveType::Timestamptz),
+    ] {
+        let err =
+            Literal::try_from_json(JsonValue::String(json.to_string()), &Primitive(primitive))
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid, "{json}");
+    }
+}
+
+/// The fallback parsers read back every string the formatters write.
+#[test]
+fn iso_strings_round_trip() {
+    use super::temporal::{date, timestamp};
+
+    for days in (i32::MIN..=i32::MAX)
+        .step_by(100_003)
+        .chain([i32::MIN, -1, 0, i32::MAX])
+    {
+        let s = date::days_to_iso_string(days);
+        assert_eq!(date::iso_string_to_days(&s), Some(days), "{s}");
+    }
+    for micros in
+        (i64::MIN..=i64::MAX)
+            .step_by(1_000_000_000_000_037)
+            .chain([i64::MIN, -1, 0, i64::MAX])
+    {
+        let s = timestamp::microseconds_to_iso_string(micros);
+        assert_eq!(
+            timestamp::iso_string_to_microseconds(&s),
+            Some(micros),
+            "{s}"
+        );
+    }
+
+    // Leap days far outside chrono's range; 400100 is a century but not a leap year.
+    for s in ["+400000-02-29", "-400000-02-29"] {
+        let days = date::iso_string_to_days(s).unwrap();
+        assert_eq!(date::days_to_iso_string(days), s);
+    }
+    assert_eq!(date::iso_string_to_days("+400100-02-29"), None);
+}
+
+/// The formatters that cover every value agree with chrono wherever chrono has
+/// an answer, so JSON for values in its range is unchanged.
+#[test]
+fn iso_strings_match_chrono_inside_its_range() {
+    use super::temporal::{date, timestamp};
+
+    // Odd steps, to land on varied months, days and times of day.
+    for days in (-96_465_292..=95_026_236).step_by(10_007) {
+        assert_eq!(
+            date::days_to_iso_string(days),
+            date::days_to_date(days).to_string()
+        );
+    }
+    for micros in
+        (-8_334_601_228_800_000_000..=8_210_266_876_799_999_999i64).step_by(1_000_000_000_000_037)
+    {
+        assert_eq!(
+            timestamp::microseconds_to_iso_string(micros),
+            timestamp::microseconds_to_datetime(micros)
+                .format("%Y-%m-%dT%H:%M:%S%.f")
+                .to_string()
+        );
+    }
+}
+
 #[test]
 fn json_timestamp_ns() {
     let record = r#""2017-11-16T22:31:08.123456789""#;
