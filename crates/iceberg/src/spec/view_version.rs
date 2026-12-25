@@ -153,6 +153,11 @@ impl ViewVersion {
     }
 
     /// Change the timestamp of this view version, in milliseconds since epoch.
+    ///
+    /// Call this before passing the version to `ViewMetadataBuilder::add_version`;
+    /// the builder validates and records the timestamp it receives. If the view already
+    /// has a version that differs only in id and timestamp, the builder reuses that
+    /// version and ignores this timestamp.
     pub fn with_timestamp_ms(self, timestamp_ms: i64) -> Self {
         Self {
             timestamp_ms,

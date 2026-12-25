@@ -218,6 +218,9 @@ impl Snapshot {
     }
 
     /// Change the timestamp of this snapshot, in milliseconds since epoch.
+    ///
+    /// Call this before passing the snapshot to `TableMetadataBuilder::add_snapshot`;
+    /// the builder validates and records the timestamp it receives.
     pub fn with_timestamp_ms(self, timestamp_ms: i64) -> Self {
         Self {
             timestamp_ms,
