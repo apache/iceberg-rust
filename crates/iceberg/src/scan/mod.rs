@@ -47,7 +47,7 @@ use crate::runtime::Runtime;
 use crate::spec::{
     DataContentType, MAIN_BRANCH, Schema, SchemaRef, SnapshotRef, SortOrderRef, StructType,
 };
-use crate::table::Table;
+use crate::table::{Table, check_read_restrictions};
 use crate::util::available_parallelism;
 use crate::util::snapshot::snapshot_id_as_of_time;
 use crate::{Error, ErrorKind, Result};
@@ -361,7 +361,14 @@ impl<'a> TableScanBuilder<'a> {
     }
 
     /// Build the table scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::FeatureUnsupported`] if the table has non-empty read restrictions,
+    /// which this client cannot enforce yet.
     pub fn build(self) -> Result<TableScan> {
+        check_read_restrictions(self.table.restricted_identifier(), "scan")?;
+
         // Each selection carries whether to project the schema its snapshot was written with.
         let selected_snapshot = match (self.ref_name, self.snapshot_selection) {
             (Some(ref_name), Some(_)) => {
@@ -862,7 +869,10 @@ mod tests {
     };
     use crate::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
     use crate::writer::{IcebergWriter, IcebergWriterBuilder};
-    use crate::{Catalog, ErrorKind, NamespaceIdent, Result, Runtime, TableCreation, TableIdent};
+    use crate::{
+        Catalog, ErrorKind, NamespaceIdent, ReadRestrictions, Result, Runtime, TableCreation,
+        TableIdent,
+    };
 
     #[tokio::test]
     async fn test_table_scan_columns() {
@@ -1163,6 +1173,91 @@ mod tests {
         let err = table.scan().as_of_time(0).build().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.message().contains("No snapshot history"));
+    }
+
+    #[test]
+    fn test_table_scan_build_refuses_read_restrictions() {
+        let restrictions: ReadRestrictions = serde_json::from_value(serde_json::json!({
+            "required-column-projections": [{"field-id": 1, "action": "replace-with-null"}]
+        }))
+        .unwrap();
+        for table in [
+            TableTestFixture::new().table,
+            TableTestFixture::new_empty().table,
+        ] {
+            let restricted = table.with_read_restrictions(Some(restrictions.clone()));
+            let err = restricted.scan().build().unwrap_err();
+
+            let expected_message = format!(
+                "Table {} has read restrictions this client cannot enforce yet; refusing to scan it to avoid returning unrestricted data",
+                restricted.identifier()
+            );
+            assert_eq!(
+                (err.kind(), err.message()),
+                (ErrorKind::FeatureUnsupported, expected_message.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn test_table_scan_build_accepts_absent_or_empty_read_restrictions() {
+        let empty: ReadRestrictions = serde_json::from_value(serde_json::json!({})).unwrap();
+        let true_filter: ReadRestrictions =
+            serde_json::from_value(serde_json::json!({"required-row-filter": true})).unwrap();
+        let true_expression: ReadRestrictions = serde_json::from_value(serde_json::json!({
+            "required-row-filter": {"type": "true"},
+        }))
+        .unwrap();
+        for table in [
+            TableTestFixture::new().table,
+            TableTestFixture::new_empty().table,
+        ] {
+            let expected = table.scan().build().unwrap();
+            for restrictions in [
+                None,
+                Some(empty.clone()),
+                Some(true_filter.clone()),
+                Some(true_expression.clone()),
+            ] {
+                let scan = table
+                    .clone()
+                    .with_read_restrictions(restrictions)
+                    .scan()
+                    .build()
+                    .unwrap();
+                assert_eq!(scan.snapshot(), expected.snapshot());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_table_scan_to_arrow_accepts_true_read_restrictions() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        for filter in [serde_json::json!(true), serde_json::json!({"type": "true"})] {
+            let restrictions: ReadRestrictions = serde_json::from_value(serde_json::json!({
+                "required-row-filter": filter,
+            }))
+            .unwrap();
+            let table = fixture
+                .table
+                .clone()
+                .with_read_restrictions(Some(restrictions));
+            let batches: Vec<RecordBatch> = table
+                .scan()
+                .build()
+                .unwrap()
+                .to_arrow(ArrowReaderOptions::default())
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                2 * ROWS_PER_FIXTURE_FILE
+            );
+        }
     }
 
     #[test]
