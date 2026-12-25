@@ -830,14 +830,11 @@ impl TableMetadataBuilder {
 
     /// Validate partition field names against schema field names across all historical schemas.
     ///
-    /// Due to Iceberg's multi-version property, partition fields can share names with schema fields
-    /// if they meet specific requirements (identity or void transform + matching source field ID).
-    /// This validation enforces those rules across all historical schema versions.
+    /// A partition field may share its name with a field of the current schema only if that field
+    /// is its source, whatever its transform, as Java's `PartitionSpec.Builder.add` allows.
     ///
     /// # Errors
-    /// - Partition field name conflicts with schema field name but doesn't use identity or void
-    ///   transform.
-    /// - Partition field uses identity or void transform but references wrong source field ID.
+    /// - Partition field name conflicts with a schema field that is not its source.
     fn validate_partition_field_names(&self, unbound_spec: &UnboundPartitionSpec) -> Result<()> {
         if self.metadata.schemas.is_empty() {
             return Ok(());
@@ -855,25 +852,16 @@ impl TableMetadataBuilder {
             }
 
             // If name exists in schemas, validate against current schema rules
-            if let Some(schema_field) = current_schema.field_by_name(partition_field.name()) {
-                let has_matching_source_id = schema_field.id == partition_field.source_id()?;
-
-                if !partition_field.transform().may_share_name_with_source() {
-                    return Err(invalid_data!(
-                        "Cannot create partition with name '{}' that conflicts with schema field and is not an identity or void transform.",
-                        partition_field.name()
-                    ));
-                }
-
-                if !has_matching_source_id {
-                    return Err(invalid_data!(
-                        "Cannot create identity or void partition sourced from different field in schema. \
-                             Field name '{}' has id `{}` in schema but partition source id is `{}`",
-                        partition_field.name(),
-                        schema_field.id,
-                        partition_field.source_id()?
-                    ));
-                }
+            if let Some(schema_field) = current_schema.field_by_name(partition_field.name())
+                && schema_field.id != partition_field.source_id()?
+            {
+                return Err(invalid_data!(
+                    "Cannot create partition sourced from different field in schema. \
+                         Field name '{}' has id `{}` in schema but partition source id is `{}`",
+                    partition_field.name(),
+                    schema_field.id,
+                    partition_field.source_id()?
+                ));
             }
         }
 
@@ -3071,6 +3059,58 @@ mod tests {
         assert_eq!(metadata.default_partition_spec().as_ref(), &expected);
     }
 
+    #[test]
+    fn test_add_partition_spec_accepts_field_named_after_its_source_column() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .unwrap();
+        let added_spec = UnboundPartitionSpec {
+            spec_id: None,
+            fields: vec![
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .field_id(1000)
+                    .name("id")
+                    .transform(Transform::Bucket(4))
+                    .build()
+                    .unwrap(),
+            ],
+        };
+        let metadata = TableMetadataBuilder::new(
+            schema.clone(),
+            PartitionSpec::unpartition_spec(),
+            SortOrder::unsorted_order(),
+            TEST_LOCATION.to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+
+        let metadata = metadata
+            .into_builder(None)
+            .add_default_partition_spec(added_spec.clone())
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let metadata = metadata
+            .into_builder(None)
+            .set_properties(HashMap::from([("key".to_string(), "value".to_string())]))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        let expected = added_spec.with_spec_id(1).bind(schema).unwrap();
+        assert_eq!(metadata.default_partition_spec().as_ref(), &expected);
+    }
+
     /// Adds a branch snapshot from a writer whose clock is `skew_ms` ahead, then changes a
     /// property, which takes the current time. Returns the snapshot time and the second build.
     fn build_after_fast_branch_snapshot(skew_ms: i64) -> (i64, Result<TableMetadataBuildResult>) {
@@ -3666,9 +3706,8 @@ mod tests {
         let error_message = error.message();
         // The error comes from our multi-version validation
         assert!(error_message.contains(
-            "Cannot create partition with name 'existing_field' that conflicts with schema field"
+            "Field name 'existing_field' has id `2` in schema but partition source id is `1`"
         ));
-        assert!(error_message.contains("and is not an identity or void transform"));
     }
 
     #[test]
