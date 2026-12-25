@@ -1627,7 +1627,7 @@ mod tests {
             .with_order_id(1)
             .with_sort_field(SortField {
                 source_id: 3,
-                transform: Transform::Bucket(4),
+                transform: Transform::bucket(4),
                 direction: SortDirection::Descending,
                 null_order: NullOrder::First,
             })
@@ -2044,7 +2044,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![1])
                     .name("y_bucket[2]")
-                    .transform(Transform::Bucket(2))
+                    .transform(Transform::bucket(2))
                     .build()
                     .unwrap(),
             )
@@ -2066,7 +2066,7 @@ mod tests {
                     .source_ids(vec![1])
                     .field_id(1001)
                     .name("y_bucket[2]".to_string())
-                    .transform(Transform::Bucket(2))
+                    .transform(Transform::bucket(2))
                     .build()
                     .unwrap(),
             )
@@ -3500,7 +3500,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![1])
                     .name("bucket_data")
-                    .transform(Transform::Bucket(16))
+                    .transform(Transform::bucket(16))
                     .build()
                     .unwrap(),
             )
@@ -3566,7 +3566,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![1])
                     .name("partition_col")
-                    .transform(Transform::Bucket(16))
+                    .transform(Transform::bucket(16))
                     .build()
                     .unwrap(),
             )
@@ -3622,7 +3622,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![1])
                     .name("data_bucket")
-                    .transform(Transform::Bucket(16))
+                    .transform(Transform::bucket(16))
                     .build()
                     .unwrap(),
             )
@@ -3652,7 +3652,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![1])
                     .name("existing_field")
-                    .transform(Transform::Bucket(8))
+                    .transform(Transform::bucket(8))
                     .build()
                     .unwrap(),
             )
@@ -3689,7 +3689,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![1])
                     .name("bucket_data")
-                    .transform(Transform::Bucket(16))
+                    .transform(Transform::bucket(16))
                     .build()
                     .unwrap(),
             )
@@ -3847,7 +3847,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![1])
                     .name("bucket_data")
-                    .transform(Transform::Bucket(16))
+                    .transform(Transform::bucket(16))
                     .build()
                     .unwrap(),
             )
@@ -4035,7 +4035,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![1])
                     .name("bucket_data")
-                    .transform(Transform::Bucket(16))
+                    .transform(Transform::bucket(16))
                     .build()
                     .unwrap(),
             )
@@ -4112,7 +4112,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![1])
                     .name("bucket_data")
-                    .transform(Transform::Bucket(16))
+                    .transform(Transform::bucket(16))
                     .build()
                     .unwrap(),
             )
@@ -4170,7 +4170,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![1])
                     .name("data_bucket")
-                    .transform(Transform::Bucket(16))
+                    .transform(Transform::bucket(16))
                     .build()
                     .unwrap(),
             )
@@ -4201,7 +4201,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![2])
                     .name("new_partition_field")
-                    .transform(Transform::Bucket(8))
+                    .transform(Transform::bucket(8))
                     .build()
                     .unwrap(),
             )
@@ -4672,7 +4672,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![2])
                     .name("data_bucket")
-                    .transform(Transform::Bucket(10))
+                    .transform(Transform::bucket(10))
                     .build()
                     .unwrap(),
             )
@@ -4698,7 +4698,7 @@ mod tests {
                 UnboundPartitionField::builder()
                     .source_ids(vec![2])
                     .name("data_bucket")
-                    .transform(Transform::Bucket(10))
+                    .transform(Transform::bucket(10))
                     .build()
                     .unwrap(),
             ) // Should reuse 1001
@@ -4941,7 +4941,7 @@ mod tests {
             .build()
             .unwrap();
         let updated_spec = UnboundPartitionSpec::builder()
-            .add_partition_field(unbound_field(2, "z_bucket", Transform::Bucket(8)))
+            .add_partition_field(unbound_field(2, "z_bucket", Transform::bucket(8)))
             .unwrap()
             .add_partition_field(unbound_field(1, "x", Transform::Identity))
             .unwrap()
@@ -4964,7 +4964,7 @@ mod tests {
         let expected_spec = PartitionSpec::builder(metadata.current_schema().clone())
             .with_spec_id(1)
             .add_unbound_fields([
-                unbound_field(3, "z_bucket", Transform::Bucket(8)).with_field_id(1002),
+                unbound_field(3, "z_bucket", Transform::bucket(8)).with_field_id(1002),
                 unbound_field(1, "x", Transform::Identity).with_field_id(1000),
             ])
             .unwrap()
@@ -4989,7 +4989,7 @@ mod tests {
             .build()
             .unwrap();
         let updated_spec = UnboundPartitionSpec::builder()
-            .add_partition_field(unbound_field(2, "z_bucket", Transform::Bucket(8)))
+            .add_partition_field(unbound_field(2, "z_bucket", Transform::bucket(8)))
             .unwrap()
             .build();
 
@@ -5383,7 +5383,7 @@ mod tests {
         let builder = TableMetadataBuilder::new(
             schema(),
             UnboundPartitionSpec::builder()
-                .add_partition_field(unbound_field(1, "x_bucket", Transform::Bucket(8)))
+                .add_partition_field(unbound_field(1, "x_bucket", Transform::bucket(8)))
                 .unwrap()
                 .build(),
             SortOrder::unsorted_order(),
@@ -5535,15 +5535,15 @@ mod tests {
             field(1, 1000, Transform::Identity),
             field(2, 1003, Transform::Identity),
             field(1, 1006, Transform::Identity),
-            field(1, 1005, Transform::Bucket(16)),
+            field(1, 1005, Transform::bucket(16)),
             field(2, 1001, Transform::Identity),
             field(1, 1002, Transform::Identity),
-            field(1, 1004, Transform::Bucket(16)),
+            field(1, 1004, Transform::bucket(16)),
         ];
         let expected = HashMap::from([
             ((vec![1], Transform::Identity), 1006),
             ((vec![2], Transform::Identity), 1003),
-            ((vec![1], Transform::Bucket(16)), 1005),
+            ((vec![1], Transform::bucket(16)), 1005),
         ]);
 
         assert_eq!(

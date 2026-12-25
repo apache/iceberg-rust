@@ -1615,6 +1615,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{FormatVersion, MetadataLog, SnapshotLog, TableMetadataBuilder};
+    use crate::arrow::PartitionValueCalculator;
     use crate::catalog::MetadataLocation;
     use crate::compression::CompressionCodec;
     use crate::io::FileIO;
@@ -2992,7 +2993,7 @@ mod tests {
             })
             .with_sort_field(SortField {
                 source_id: 3,
-                transform: Transform::Bucket(4),
+                transform: Transform::bucket(4),
                 direction: SortDirection::Descending,
                 null_order: NullOrder::Last,
             })
@@ -3028,6 +3029,33 @@ mod tests {
         };
 
         check_table_metadata_serde(&metadata_str, expected);
+    }
+
+    #[test]
+    fn test_table_metadata_with_zero_transform_parameters_loads_as_unknown() {
+        let path = "testdata/table_metadata/TableMetadataV2Valid.json";
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let with_transforms = |partition: &str, sort: &str| {
+            let mut json = json.clone();
+            json["partition-specs"][0]["fields"][0]["transform"] = partition.into();
+            json["sort-orders"][0]["fields"][1]["transform"] = sort.into();
+            serde_json::from_value::<TableMetadata>(json).map_err(|err| err.to_string())
+        };
+
+        let actual = with_transforms("bucket[0]", "truncate[0]");
+        let expected = with_transforms("unknown", "unknown");
+        assert!(expected.is_ok(), "{expected:?}");
+        assert_eq!(actual, expected);
+
+        let metadata = actual.unwrap();
+        let write = PartitionValueCalculator::try_new(
+            metadata.default_partition_spec(),
+            metadata.current_schema(),
+        )
+        .map(|_| ())
+        .map_err(|err| err.kind());
+        assert_eq!(write, Err(ErrorKind::FeatureUnsupported));
     }
 
     #[test]
@@ -3198,7 +3226,7 @@ mod tests {
             })
             .with_sort_field(SortField {
                 source_id: 3,
-                transform: Transform::Bucket(4),
+                transform: Transform::bucket(4),
                 direction: SortDirection::Descending,
                 null_order: NullOrder::Last,
             })
@@ -3330,7 +3358,7 @@ mod tests {
             })
             .with_sort_field(SortField {
                 source_id: 3,
-                transform: Transform::Bucket(4),
+                transform: Transform::bucket(4),
                 direction: SortDirection::Descending,
                 null_order: NullOrder::Last,
             })

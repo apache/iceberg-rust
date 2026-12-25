@@ -1621,6 +1621,7 @@ pub(crate) use tests::RestCatalogTestFixture;
 mod tests {
     use std::fs::File;
     use std::io::{BufReader, Write};
+    use std::num::NonZeroU32;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -5613,7 +5614,7 @@ mod tests {
                         UnboundPartitionField::builder()
                             .source_ids(vec![1])
                             .name("id")
-                            .transform(Transform::Truncate(3))
+                            .transform(Transform::Truncate(NonZeroU32::new(3).unwrap()))
                             .build()
                             .unwrap(),
                     )

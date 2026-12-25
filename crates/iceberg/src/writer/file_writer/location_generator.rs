@@ -465,7 +465,7 @@ pub(crate) mod test {
         let partition_spec = PartitionSpec::builder(schema.clone())
             .add_partition_field("id", "id", Transform::Identity)
             .unwrap()
-            .add_partition_field("a", "a_trunc_3", Transform::Truncate(3))
+            .add_partition_field("a", "a_trunc_3", Transform::truncate(3))
             .unwrap()
             .build()
             .unwrap();

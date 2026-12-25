@@ -234,7 +234,7 @@ mod tests {
         let partition_spec = PartitionSpecBuilder::new(Arc::new(table_schema.clone()))
             .add_partition_field("key", "key_identity", Transform::Identity)
             .unwrap()
-            .add_partition_field("key", "key_trunc", Transform::Truncate(2))
+            .add_partition_field("key", "key_trunc", Transform::truncate(2))
             .unwrap()
             .build()
             .unwrap();

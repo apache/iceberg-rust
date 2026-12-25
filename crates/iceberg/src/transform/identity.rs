@@ -54,9 +54,9 @@ mod test {
             dedup_name: "identity".to_string(),
             preserves_order: true,
             satisfies_order_of: vec![
-                (Transform::Truncate(4), true),
-                (Transform::Truncate(2), true),
-                (Transform::Bucket(4), false),
+                (Transform::truncate(4), true),
+                (Transform::truncate(2), true),
+                (Transform::bucket(4), false),
                 (Transform::Void, false),
                 (Transform::Day, true),
             ],

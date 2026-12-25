@@ -62,8 +62,8 @@ pub fn create_transform_function(transform: &Transform) -> Result<BoxedTransform
         Transform::Month => Ok(Box::new(temporal::Month {})),
         Transform::Day => Ok(Box::new(temporal::Day {})),
         Transform::Hour => Ok(Box::new(temporal::Hour {})),
-        Transform::Bucket(mod_n) => Ok(Box::new(bucket::Bucket::new(*mod_n))),
-        Transform::Truncate(width) => Ok(Box::new(truncate::Truncate::new(*width))),
+        Transform::Bucket(mod_n) => Ok(Box::new(bucket::Bucket::new(mod_n.get()))),
+        Transform::Truncate(width) => Ok(Box::new(truncate::Truncate::new(width.get()))),
         Transform::Unknown => Err(Error::new(
             ErrorKind::FeatureUnsupported,
             "Transform Unknown is not implemented",
