@@ -458,6 +458,9 @@ impl Transform {
         name: &str,
         predicate: &BoundPredicate,
     ) -> Result<Option<Predicate>> {
+        if *self == Transform::Unknown {
+            return Ok(None);
+        }
         let func = create_transform_function(self)?;
 
         match self {
@@ -585,6 +588,9 @@ impl Transform {
     /// value should match `bucket(10, 37) as bs`, and we project `a = 10` to
     /// `bs = bucket(10, 37)`
     pub fn project(&self, name: &str, predicate: &BoundPredicate) -> Result<Option<Predicate>> {
+        if *self == Transform::Unknown {
+            return Ok(None);
+        }
         let func = create_transform_function(self)?;
 
         match self {
@@ -1342,10 +1348,6 @@ mod tests {
 
     #[test]
     fn test_parse_unrecognized_transform_as_unknown() {
-        // Per the spec, v3 readers are required to read tables with unknown
-        // transforms, ignoring them. This matches Java's Transforms.fromString,
-        // which falls back to an unknown transform for anything that is not an
-        // exactly well-formed known transform.
         for input in [
             "zorder",
             "bucketv2[4]",
