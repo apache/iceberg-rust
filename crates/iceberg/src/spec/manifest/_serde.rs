@@ -381,6 +381,7 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Arc;
 
+    use crate::ErrorKind;
     use crate::avro::{assert_deflate_codec, define_named_types_repeatedly};
     use crate::spec::manifest::_serde::{I64Entry, parse_i64_entry};
     use crate::spec::{
@@ -524,6 +525,62 @@ mod tests {
         .unwrap();
 
         assert_eq!(actual, data_files);
+    }
+
+    #[test]
+    fn test_data_files_with_partition_name_that_is_not_an_avro_name() {
+        let partition_type = StructType::new(vec![
+            NestedField::optional(1000, "event-date", Type::Primitive(PrimitiveType::String))
+                .into(),
+        ]);
+        let mut data_files = data_files();
+        data_files[0].partition = Struct::from_iter([Some(Literal::string("2026-12-16"))]);
+        for version in [FormatVersion::V1, FormatVersion::V2, FormatVersion::V3] {
+            let mut buffer = Vec::new();
+            write_data_files_to_avro(&mut buffer, data_files.clone(), &partition_type, version)
+                .unwrap();
+
+            let actual = read_data_files_from_avro(
+                &mut Cursor::new(buffer),
+                &schema(),
+                0,
+                &partition_type,
+                version,
+            )
+            .unwrap();
+
+            assert_eq!(actual, data_files);
+        }
+    }
+
+    #[test]
+    fn test_data_files_with_partition_fields_of_one_avro_name() {
+        let partition_type = StructType::new(vec![
+            NestedField::optional(1000, "a-b", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::optional(1001, "a_x2Db", Type::Primitive(PrimitiveType::String)).into(),
+        ]);
+
+        let write = write_data_files_to_avro(
+            &mut Vec::new(),
+            data_files(),
+            &partition_type,
+            FormatVersion::V2,
+        );
+        let read = read_data_files_from_avro(
+            &mut Cursor::new(Vec::new()),
+            &schema(),
+            0,
+            &partition_type,
+            FormatVersion::V2,
+        );
+
+        for err in [write.unwrap_err(), read.unwrap_err()] {
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+            assert_eq!(
+                err.message(),
+                "Fields `a-b` and `a_x2Db` have the same Avro name `a_x2Db`"
+            );
+        }
     }
 
     #[tokio::test]

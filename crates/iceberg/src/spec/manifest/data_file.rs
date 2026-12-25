@@ -28,7 +28,7 @@ use super::{
     Datum, FormatVersion, Schema, data_file_schema_v1, data_file_schema_v2, data_file_schema_v3,
 };
 use crate::Error;
-use crate::avro::new_writer;
+use crate::avro::{new_writer, with_avro_field_names};
 use crate::error::{Result, invalid_data};
 use crate::spec::{
     DEFAULT_PARTITION_SPEC_ID, Literal, NestedFieldRef, PrimitiveType, Struct, StructType, Type,
@@ -364,15 +364,15 @@ pub fn write_data_files_to_avro<W: Write>(
     version: FormatVersion,
 ) -> Result<usize> {
     let avro_schema = match version {
-        FormatVersion::V1 => data_file_schema_v1(partition_type).unwrap(),
-        FormatVersion::V2 => data_file_schema_v2(partition_type).unwrap(),
-        FormatVersion::V3 => data_file_schema_v3(partition_type).unwrap(),
+        FormatVersion::V1 => data_file_schema_v1(partition_type)?,
+        FormatVersion::V2 => data_file_schema_v2(partition_type)?,
+        FormatVersion::V3 => data_file_schema_v3(partition_type)?,
     };
     let mut writer = new_writer(&avro_schema, writer)?;
 
     // Wrap once and reuse across files so the field-name lookup is not rebuilt
     // for each data file.
-    let partition_struct_type = Type::Struct(partition_type.clone());
+    let partition_struct_type = Type::Struct(with_avro_field_names(partition_type));
     for data_file in data_files {
         let value = to_value(DataFileSerde::try_from(
             data_file,
@@ -395,9 +395,9 @@ pub fn read_data_files_from_avro<R: Read>(
     version: FormatVersion,
 ) -> Result<Vec<DataFile>> {
     let avro_schema = match version {
-        FormatVersion::V1 => data_file_schema_v1(partition_type).unwrap(),
-        FormatVersion::V2 => data_file_schema_v2(partition_type).unwrap(),
-        FormatVersion::V3 => data_file_schema_v3(partition_type).unwrap(),
+        FormatVersion::V1 => data_file_schema_v1(partition_type)?,
+        FormatVersion::V2 => data_file_schema_v2(partition_type)?,
+        FormatVersion::V3 => data_file_schema_v3(partition_type)?,
     };
 
     let reader = AvroReader::builder(reader)
@@ -405,7 +405,7 @@ pub fn read_data_files_from_avro<R: Read>(
         .build()?;
     // Wrap once and reuse across files so the field-name lookup is not rebuilt
     // for each data file.
-    let partition_struct_type = Type::Struct(partition_type.clone());
+    let partition_struct_type = Type::Struct(with_avro_field_names(partition_type));
     reader
         .into_iter()
         .map(|value| {
