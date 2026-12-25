@@ -27,6 +27,7 @@ mod reader;
 pub use reader::*;
 mod writer;
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -60,14 +61,23 @@ impl Manifest {
         bs: &[u8],
         location: Option<&str>,
     ) -> Result<(ManifestMetadata, Vec<ManifestEntry>)> {
+        Self::try_from_avro_blocks(bs, &[], location)
+    }
+
+    /// Like [`Self::try_from_avro_bytes`], for the Avro file `header` followed by `blocks`.
+    pub(crate) fn try_from_avro_blocks(
+        header: &[u8],
+        blocks: &[u8],
+        location: Option<&str>,
+    ) -> Result<(ManifestMetadata, Vec<ManifestEntry>)> {
         let rewritten;
-        let reader = match AvroReader::new(bs) {
+        let reader = match AvroReader::new(header.chain(blocks)) {
             Ok(reader) => reader,
             // iceberg-rust repeated `decimal` definitions before
             // `schema_to_avro_schema` defined each named type once, so this
             // fallback stays while tables can contain manifests it wrote.
             Err(e) if matches!(e.details(), Details::AmbiguousSchemaDefinition(_)) => {
-                let (bs, repeated) = match define_named_types_once(bs) {
+                let (bs, repeated) = match define_named_types_once(header) {
                     Ok(Some(rewrite)) => rewrite,
                     Ok(None) => return Err(e.into()),
                     Err(rewrite_error) => {
@@ -78,12 +88,13 @@ impl Manifest {
                     }
                 };
                 rewritten = bs;
-                let reader = AvroReader::new(rewritten.as_slice()).map_err(|retry_error| {
-                    Error::from(e).with_context(
-                        "error after defining each named type once",
-                        retry_error.to_string(),
-                    )
-                })?;
+                let reader =
+                    AvroReader::new(rewritten.as_slice().chain(blocks)).map_err(|retry_error| {
+                        Error::from(e).with_context(
+                            "error after defining each named type once",
+                            retry_error.to_string(),
+                        )
+                    })?;
                 let location = location.unwrap_or("<unknown location>");
                 if WARNED_REPEATED_DEFINITIONS.swap(true, Ordering::Relaxed) {
                     tracing::debug!(
