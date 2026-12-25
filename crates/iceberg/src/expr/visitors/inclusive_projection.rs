@@ -296,6 +296,27 @@ mod tests {
     }
 
     #[test]
+    fn test_inclusive_projection_unknown_transform() {
+        let schema = Arc::new(build_test_schema());
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(1)
+            .add_partition_field("a", "a_zorder", Transform::Unknown)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let bound_predicate = Reference::new("a")
+            .less_than(Datum::int(10))
+            .bind(schema, false)
+            .unwrap();
+
+        let mut inclusive_projection = InclusiveProjection::new(Arc::new(partition_spec));
+        let result = inclusive_projection.project(&bound_predicate).unwrap();
+
+        assert_eq!(result, Predicate::AlwaysTrue);
+    }
+
+    #[test]
     fn test_inclusive_projection_identity_transform() {
         let schema = build_test_schema();
         let arc_schema = Arc::new(schema);

@@ -845,8 +845,8 @@ mod tests {
         MAIN_BRANCH, ManifestEntry, ManifestListWriter, ManifestStatus, ManifestWriterBuilder,
         MappedField, NameMapping, NestedField, NullOrder, Operation, PartitionSpec, PrimitiveType,
         Schema, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention, SortDirection,
-        SortField, SortOrder, Struct, StructType, Summary, TableMetadataBuilder, TableProperties,
-        Transform, Type, UnboundPartitionSpec,
+        SortField, SortOrder, Struct, StructType, Summary, TableMetadata, TableMetadataBuilder,
+        TableProperties, Transform, Type, UnboundPartitionSpec,
     };
     use crate::table::Table;
     use crate::test_utils::scan::{
@@ -2093,6 +2093,51 @@ mod tests {
             .unwrap();
         let batches: Vec<_> = batch_stream.try_collect().await.unwrap();
         assert!(batches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_plan_files_on_table_with_unknown_transform_spec() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+
+        let mut metadata = serde_json::to_value(fixture.table.metadata()).unwrap();
+        metadata["partition-specs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "spec-id": 1,
+                "fields": [{"name": "x_zorder", "transform": "zorder", "source-id": 1, "field-id": 1001}]
+            }));
+        metadata["default-spec-id"] = serde_json::json!(1);
+        metadata["last-partition-id"] = serde_json::json!(1001);
+        let table = fixture
+            .table
+            .clone()
+            .into_builder()
+            .metadata(serde_json::from_value::<TableMetadata>(metadata).unwrap())
+            .build()
+            .unwrap();
+
+        let data_file_paths = |table: Table| async move {
+            let mut paths = table
+                .scan()
+                .build()
+                .unwrap()
+                .plan_files()
+                .await
+                .unwrap()
+                .map_ok(|task| task.data_file_path().to_string())
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            paths.sort();
+            paths
+        };
+
+        assert_eq!(
+            data_file_paths(table).await,
+            data_file_paths(fixture.table.clone()).await
+        );
     }
 
     #[tokio::test]

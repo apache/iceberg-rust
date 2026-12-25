@@ -253,10 +253,40 @@ mod tests {
     use uuid::Uuid;
 
     use crate::expr::visitors::strict_projection::StrictProjection;
-    use crate::expr::{Bind, Reference};
+    use crate::expr::{Bind, Predicate, Reference};
     use crate::spec::{
         Datum, NestedField, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema, Transform, Type,
     };
+
+    #[test]
+    fn test_strict_projection_unknown_transform() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![Arc::new(NestedField::required(
+                    1,
+                    "a",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(1)
+            .add_partition_field("a", "a_zorder", Transform::Unknown)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let bound_predicate = Reference::new("a")
+            .less_than(Datum::int(10))
+            .bind(schema, false)
+            .unwrap();
+
+        let mut strict_projection = StrictProjection::new(Arc::new(partition_spec));
+        let result = strict_projection.strict_project(&bound_predicate).unwrap();
+
+        assert_eq!(result, Predicate::AlwaysFalse);
+    }
 
     #[tokio::test]
     async fn test_strict_projection_month_epoch() {
