@@ -43,7 +43,7 @@ use crate::metadata_columns::{
 };
 use crate::scan::FileScanTaskColumnStats;
 use crate::spec::{
-    DataContentType, DataFileBuilder, DataFileFormat, FormatVersion, Literal, ManifestEntry,
+    DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal, ManifestEntry,
     ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriterBuilder, NestedField,
     PartitionSpec, PrimitiveType, Schema, SchemaRef, Struct, StructType, TableMetadata,
     TableMetadataBuilder, Transform, Type, UnboundPartitionSpec,
@@ -677,6 +677,18 @@ impl TableTestFixture {
         current_schema: &Schema,
         partition: Struct,
     ) -> (SchemaRef, ManifestFile) {
+        self.write_unpromoted_data_manifest_with_bounds(current_schema, partition, None)
+            .await
+    }
+
+    /// As [`Self::write_unpromoted_data_manifest`], also stamping column-1 (`x`) bounds
+    /// as `int`, i.e. the type `x` had before its promotion, when `bounds` is given.
+    async fn write_unpromoted_data_manifest_with_bounds(
+        &self,
+        current_schema: &Schema,
+        partition: Struct,
+        bounds: Option<(i32, i32)>,
+    ) -> (SchemaRef, ManifestFile) {
         let current_snapshot = self.table.metadata().current_snapshot().unwrap();
         let parent_snapshot = current_snapshot
             .parent_snapshot(self.table.metadata())
@@ -687,6 +699,12 @@ impl TableTestFixture {
         // partition source `x` still `int`.
         let mut fields = current_schema.as_struct().fields().to_vec();
         fields[0] = NestedField::required(1, "x", PrimitiveType::Int).into();
+        if bounds.is_some() {
+            // `i64` (field 7) was still `int` when this manifest was written; the current
+            // schema promotes it to `long`, so its int-typed bounds need projecting.
+            let idx = fields.iter().position(|f| f.id == 7).expect("field 7");
+            fields[idx] = NestedField::optional(7, "i64", PrimitiveType::Int).into();
+        }
         let written_schema = Arc::new(
             Schema::builder()
                 .with_schema_id(0)
@@ -715,24 +733,66 @@ impl TableTestFixture {
                     .snapshot_id(parent_snapshot.snapshot_id())
                     .sequence_number(parent_snapshot.sequence_number())
                     .file_sequence_number(parent_snapshot.sequence_number())
-                    .data_file(
-                        DataFileBuilder::default()
+                    .data_file({
+                        let mut data_file = DataFileBuilder::default();
+                        data_file
                             .partition_spec_id(current_partition_spec.spec_id())
                             .content(DataContentType::Data)
                             .file_path(format!("{}/x7.parquet", &self.table_location))
                             .file_format(DataFileFormat::Parquet)
                             .file_size_in_bytes(100)
                             .record_count(1)
-                            .partition(partition)
-                            .build()
-                            .unwrap(),
-                    )
+                            .partition(partition);
+                        if let Some((lower, upper)) = bounds {
+                            data_file.lower_bounds(HashMap::from([(7, Datum::int(lower))]));
+                            data_file.upper_bounds(HashMap::from([(7, Datum::int(upper))]));
+                        }
+                        data_file.build().unwrap()
+                    })
                     .build(),
             )
             .unwrap();
         let data_manifest = data_writer.write_manifest_file().await.unwrap();
 
         (written_schema, data_manifest)
+    }
+
+    /// Writes one data manifest under the older schema where `x` is still `int`, with
+    /// `int`-typed column-1 bounds, and promotes `x` to `long` in the current schema.
+    /// The reader must project the bounds to `long` so a `long` predicate prunes or
+    /// keeps the file correctly. No equality delete; no parquet is written.
+    pub(crate) async fn setup_promoted_column_bounds(&mut self, lower: i32, upper: i32) {
+        let current_snapshot = self.table.metadata().current_snapshot().unwrap();
+        let current_schema = current_snapshot.schema(self.table.metadata()).unwrap();
+        let current_partition_spec = self.table.metadata().default_partition_spec();
+        let (_, data_manifest) = self
+            .write_unpromoted_data_manifest_with_bounds(
+                &current_schema,
+                Struct::from_iter([Some(Literal::int(7))]),
+                Some((lower, upper)),
+            )
+            .await;
+
+        let manifest_list_writer = self
+            .table
+            .file_io()
+            .new_output(current_snapshot.manifest_list())
+            .unwrap()
+            .writer()
+            .await
+            .unwrap();
+        let mut manifest_list_write = ManifestListWriter::v2(
+            manifest_list_writer,
+            current_snapshot.snapshot_id(),
+            current_snapshot.parent_snapshot_id(),
+            current_snapshot.sequence_number(),
+        );
+        manifest_list_write
+            .add_manifests(vec![data_manifest].into_iter())
+            .unwrap();
+        manifest_list_write.close().await.unwrap();
+        // Keep the partition spec reachable for the scan.
+        let _ = current_partition_spec;
     }
 
     /// Writes manifests for int-partitioned data and an equality delete.

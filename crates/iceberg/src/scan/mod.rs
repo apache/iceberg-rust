@@ -2203,6 +2203,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_scan_projects_old_column_bounds_so_pruning_matches() {
+        // `i64` (field 7) was still `int` when this data manifest was written, so its
+        // column bounds are int-typed. The current schema promotes it to `long`; the
+        // reader projects the bounds to `long` in the same per-entry pass that widens
+        // partition tuples, so a `long` predicate prunes or keeps the file by its real
+        // range instead of failing open. Bounds are [6, 10] as ints. `i64` is not a
+        // partition column, so partition pruning does not mask the bounds.
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_promoted_column_bounds(6, 10).await;
+
+        let plan = |filter| {
+            let scan = fixture.table.scan().with_filter(filter).build().unwrap();
+            async move {
+                scan.plan_files()
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<FileScanTask>>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert_eq!(
+            plan(Reference::new("i64").greater_than(Datum::long(0)))
+                .await
+                .len(),
+            1,
+            "a long filter below the promoted int range must keep the file"
+        );
+        assert!(
+            plan(Reference::new("i64").greater_than(Datum::long(10)))
+                .await
+                .is_empty(),
+            "a long filter above the promoted int range must prune the file"
+        );
+        assert_eq!(
+            plan(Reference::new("i64").equal_to(Datum::long(7)))
+                .await
+                .len(),
+            1,
+            "a long filter inside the promoted int range must keep the file"
+        );
+        assert!(
+            plan(Reference::new("i64").equal_to(Datum::long(5)))
+                .await
+                .is_empty(),
+            "a long filter below the promoted int range must prune the file"
+        );
+    }
+
+    #[tokio::test]
     async fn test_scan_widens_old_partition_with_pre_promotion_delete() {
         // Data file and equality delete both written before the promotion (int
         // partition). They matched on main; after both sides widen to long they must
