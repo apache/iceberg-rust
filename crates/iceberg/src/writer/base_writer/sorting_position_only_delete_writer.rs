@@ -107,9 +107,15 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::Unexpected`] if the writer is closed.
+    /// Returns [`ErrorKind::Unexpected`] if the writer is closed, and [`ErrorKind::DataInvalid`]
+    /// if a position is above `i64::MAX`, the highest one a delete file can hold.
     pub fn merge(&mut self, file_path: &str, positions: DeleteVector) -> Result<()> {
         self.ensure_open()?;
+        if let Some(position) = positions.max()
+            && position > i64::MAX as u64
+        {
+            return Err(invalid_data!("Position delete exceeds i64::MAX: {position}"));
+        }
         self.deletes.merge(file_path, positions);
         Ok(())
     }
@@ -155,11 +161,10 @@ where
             let end = (start + 1..batch.num_rows())
                 .find(|row| paths.value(*row) != path)
                 .unwrap_or(batch.num_rows());
-            let mut run = DeleteVector::default();
+            let deleted = self.deletes.positions_mut(path);
             for position in &positions[start..end] {
-                run.insert(*position as u64);
+                deleted.insert(*position as u64);
             }
-            self.deletes.merge(path, run);
             start = end;
         }
         Ok(())
@@ -311,14 +316,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rejected_batch_leaves_the_writer_unchanged() {
+    async fn test_rejected_deletes_leave_the_writer_unchanged() {
         let temp_dir = TempDir::new().unwrap();
         let mut writer = writer(&temp_dir, usize::MAX).await;
-        let error = writer
-            .write(batch(&[("a", 1), ("a", -1)]))
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        writer.write(batch(&[("a", 1)])).await.unwrap();
+
+        let mut too_large = DeleteVector::default();
+        too_large
+            .insert_positions(&[2, i64::MAX as u64 + 1])
+            .unwrap();
+        for error in [
+            writer.write(batch(&[("a", 3), ("a", -1)])).await.unwrap_err(),
+            writer.merge("b", too_large).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        }
+
+        let files = writer.close().await.unwrap();
+        assert_eq!(read_rows(&files[0]), rows(&[("a", 1)]));
+    }
+
+    #[tokio::test]
+    async fn test_empty_input_writes_no_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = writer(&temp_dir, usize::MAX).await;
+        writer.write(batch(&[])).await.unwrap();
+        writer.merge("a", DeleteVector::default()).unwrap();
         assert_eq!(writer.close().await.unwrap(), vec![]);
         assert_eq!(std::fs::read_dir(temp_dir.path()).unwrap().count(), 0);
     }

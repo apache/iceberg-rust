@@ -87,6 +87,11 @@ impl DeleteVector {
         self.inner.len()
     }
 
+    /// The highest deleted position.
+    pub(crate) fn max(&self) -> Option<u64> {
+        self.inner.max()
+    }
+
     /// Whether no position is deleted.
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()

@@ -80,19 +80,22 @@ impl PositionDeletes {
 
     /// Records `positions` of `path` as deleted, in addition to those already recorded.
     pub(crate) fn merge(&mut self, path: &str, positions: DeleteVector) {
-        if positions.is_empty() {
-            return;
-        }
-        match self.rows.get_mut(path) {
-            Some(existing) => *existing |= positions,
-            None => {
-                self.rows.insert(path.to_string(), positions);
-            }
+        if !positions.is_empty() {
+            *self.positions_mut(path) |= positions;
         }
     }
 
-    /// Returns whether no positions have been recorded. `insert` never leaves an empty
-    /// treemap behind, so an empty map means no positions.
+    /// The positions recorded for `path`. The caller adds at least one, so that an empty map
+    /// still means no positions.
+    pub(crate) fn positions_mut(&mut self, path: &str) -> &mut DeleteVector {
+        if !self.rows.contains_key(path) {
+            self.rows.insert(path.to_string(), DeleteVector::default());
+        }
+        self.rows.get_mut(path).expect("inserted above")
+    }
+
+    /// Returns whether no positions have been recorded. No method leaves an empty
+    /// vector behind, so an empty map means no positions.
     pub(crate) fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
