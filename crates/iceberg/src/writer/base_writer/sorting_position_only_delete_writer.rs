@@ -86,6 +86,10 @@ where
 /// Writes unordered position deletes of one spec/partition as sorted, de-duplicated files.
 ///
 /// Deletes stay in memory, and no file is opened, until [`close`](IcebergWriter::close).
+///
+/// [`merge`](Self::merge) is not part of [`IcebergWriter`], so a caller that needs it has to own
+/// this writer directly: partitioning writers such as
+/// [`FanoutWriter`](crate::writer::partitioning::fanout_writer::FanoutWriter) don't expose it.
 #[derive(Debug)]
 pub struct SortingPositionOnlyDeleteWriter<
     B: FileWriterBuilder,
@@ -163,10 +167,8 @@ where
             let end = (start + 1..batch.num_rows())
                 .find(|row| paths.value(*row) != path)
                 .unwrap_or(batch.num_rows());
-            let deleted = self.deletes.positions_mut(path);
-            for position in &positions[start..end] {
-                deleted.insert(*position as u64);
-            }
+            self.deletes
+                .extend(path, positions[start..end].iter().map(|pos| *pos as u64));
             start = end;
         }
         Ok(())
@@ -186,14 +188,19 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Int64Array, StringArray};
+    use arrow_array::{Int64Array, LargeStringArray, StringArray};
+    use arrow_schema::{DataType, Schema as ArrowSchema};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::file::properties::WriterProperties;
     use tempfile::TempDir;
 
     use super::*;
     use crate::io::FileIO;
-    use crate::spec::{DataContentType, DataFileFormat};
+    use crate::metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH;
+    use crate::spec::{
+        DataContentType, DataFileFormat, Datum, Literal, NestedField, PartitionSpec, PrimitiveType,
+        Schema, Struct, Transform, Type,
+    };
     use crate::writer::base_writer::position_delete_writer::{
         position_delete_arrow_schema, position_delete_schema,
     };
@@ -209,6 +216,14 @@ mod tests {
     >;
 
     async fn writer(temp_dir: &TempDir, target_file_size: usize) -> TestWriter {
+        partitioned_writer(temp_dir, target_file_size, None).await
+    }
+
+    async fn partitioned_writer(
+        temp_dir: &TempDir,
+        target_file_size: usize,
+        partition_key: Option<PartitionKey>,
+    ) -> TestWriter {
         let rolling_writer = RollingFileWriterBuilder::new(
             ParquetWriterBuilder::new(
                 WriterProperties::builder().build(),
@@ -222,7 +237,7 @@ mod tests {
             DefaultFileNameGenerator::new("deletes".to_string(), None, DataFileFormat::Parquet),
         );
         SortingPositionOnlyDeleteWriterBuilder::new(rolling_writer)
-            .build(None)
+            .build(partition_key)
             .await
             .unwrap()
     }
@@ -315,6 +330,74 @@ mod tests {
         assert_eq!(written, rows(&expected));
     }
 
+    /// The files after the first roll must carry the partition too. A file that holds deletes of
+    /// one data file must keep that path as both bounds, because readers use equal bounds to
+    /// apply the file to that data file only.
+    #[tokio::test]
+    async fn test_rolled_files_keep_order_partition_and_path_bounds() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(7)
+            .add_partition_field("id", "id", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let partition = Struct::from_iter([Some(Literal::int(42))]);
+        let partition_key = PartitionKey::new(spec, schema, partition.clone());
+
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = partitioned_writer(&temp_dir, 1, Some(partition_key)).await;
+        // Longer than the 64 bytes that Parquet truncates statistics to by default.
+        let directory = "x".repeat(80);
+        let [a, b] = ["a", "b"].map(|name| format!("s3://bucket/{directory}/{name}.parquet"));
+        let expected: Vec<_> = (0..1500)
+            .map(|position| (a.as_str(), position))
+            .chain((0..1500).map(|position| (b.as_str(), position)))
+            .collect();
+        let input: Vec<_> = expected.iter().rev().copied().collect();
+        writer.write(batch(&input)).await.unwrap();
+        let files = writer.close().await.unwrap();
+
+        let written: Vec<_> = files.iter().flat_map(read_rows).collect();
+        assert_eq!(written, rows(&expected));
+        for file in &files {
+            assert_eq!(file.partition(), &partition);
+            assert_eq!(file.partition_spec_id, 7);
+            assert_eq!(file.sort_order_id(), None);
+        }
+        let bounds: Vec<_> = files
+            .iter()
+            .map(|file| {
+                [file.lower_bounds(), file.upper_bounds()]
+                    .map(|bounds| bounds[&RESERVED_FIELD_ID_DELETE_FILE_PATH].clone())
+            })
+            .collect();
+        let [a, b] = [a, b].map(Datum::string);
+        let expected_bounds = [[a.clone(), a.clone()], [a, b.clone()], [b.clone(), b]];
+        assert_eq!(bounds, expected_bounds);
+    }
+
+    #[tokio::test]
+    async fn test_writes_merged_positions_alone() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = writer(&temp_dir, usize::MAX).await;
+        for (path, position) in [("b", 1), ("a", 5), ("a", 3)] {
+            writer
+                .merge(path, DeleteVector::new([position].into_iter().collect()))
+                .unwrap();
+        }
+        let files = writer.close().await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(read_rows(&files[0]), rows(&[("a", 3), ("a", 5), ("b", 1)]));
+    }
+
     #[tokio::test]
     async fn test_rejected_deletes_leave_the_writer_unchanged() {
         let temp_dir = TempDir::new().unwrap();
@@ -325,7 +408,16 @@ mod tests {
         too_large
             .insert_positions(&[2, i64::MAX as u64 + 1])
             .unwrap();
+        let schema = position_delete_arrow_schema();
+        let large_path = schema.field(0).clone().with_data_type(DataType::LargeUtf8);
+        let schema = ArrowSchema::new(vec![large_path, schema.field(1).clone()]);
+        let wrong_schema = RecordBatch::try_new(Arc::new(schema), vec![
+            Arc::new(LargeStringArray::from(vec!["a"])),
+            Arc::new(Int64Array::from(vec![4])),
+        ])
+        .unwrap();
         for error in [
+            writer.write(wrong_schema).await.unwrap_err(),
             writer
                 .write(batch(&[("a", 3), ("a", -1)]))
                 .await

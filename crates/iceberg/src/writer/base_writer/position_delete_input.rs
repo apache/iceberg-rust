@@ -78,7 +78,8 @@ impl PositionDeletes {
         );
     }
 
-    /// Records `positions` of `path` as deleted, in addition to those already recorded.
+    /// Records `positions` of `path` as deleted. Like [`extend`](Self::extend), it accepts
+    /// positions that are already recorded.
     pub(crate) fn merge(&mut self, path: &str, positions: DeleteVector) {
         if positions.is_empty() {
             return;
@@ -91,13 +92,15 @@ impl PositionDeletes {
         }
     }
 
-    /// The positions recorded for `path`. The caller adds at least one, so that an empty map
-    /// still means no positions.
-    pub(crate) fn positions_mut(&mut self, path: &str) -> &mut DeleteVector {
-        if !self.rows.contains_key(path) {
-            self.rows.insert(path.to_string(), DeleteVector::default());
+    /// Records `positions` of `path` as deleted. Unlike [`insert`](Self::insert), it accepts
+    /// positions that are already recorded.
+    pub(crate) fn extend(&mut self, path: &str, positions: impl Iterator<Item = u64>) {
+        match self.rows.get_mut(path) {
+            Some(existing) => positions.for_each(|position| {
+                existing.insert(position);
+            }),
+            None => self.merge(path, DeleteVector::new(positions.collect())),
         }
-        self.rows.get_mut(path).expect("inserted above")
     }
 
     /// Returns whether no positions have been recorded. No method leaves an empty
@@ -390,6 +393,21 @@ mod test {
             deletes.insert("s3://bucket/data/f0.parquet", 1);
             assert_eq!(deletes.len(), 3);
         }
+    }
+
+    #[test]
+    fn test_extend_and_merge_accept_duplicates_and_ignore_empty_input() {
+        let mut deletes = PositionDeletes::new();
+        deletes.extend("a", std::iter::empty());
+        deletes.merge("a", DeleteVector::default());
+        assert!(deletes.is_empty());
+
+        deletes.extend("a", [3, 1, 3].into_iter());
+        deletes.extend("a", [1, 2].into_iter());
+        deletes.merge("a", DeleteVector::new([2, 4].into_iter().collect()));
+        let (paths, positions) = columns(&deletes.to_record_batch().unwrap());
+        assert_eq!(paths, vec!["a"; 4]);
+        assert_eq!(positions, vec![1, 2, 3, 4]);
     }
 
     #[test]
