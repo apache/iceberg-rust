@@ -192,6 +192,7 @@ impl FileScanTaskReader {
                     parquet_read_options,
                     &bytes_read,
                     key_metadata.as_deref(),
+                    false,
                 )
                 .await
             })
@@ -838,6 +839,9 @@ impl FileScanTaskReader {
 impl ArrowReader {
     /// Opens a Parquet file and loads its metadata, wrapping the reader with
     /// [`CountingFileRead`] so all I/O is accumulated into `bytes_read`.
+    ///
+    /// With `skip_arrow_metadata`, an Arrow schema stored in the file is not decoded, and the
+    /// Arrow types come from the Parquet schema alone.
     pub(crate) async fn open_parquet_file(
         data_file_path: &str,
         file_io: &FileIO,
@@ -845,6 +849,7 @@ impl ArrowReader {
         parquet_read_options: ParquetReadOptions,
         bytes_read: &Arc<AtomicU64>,
         key_metadata: Option<&[u8]>,
+        skip_arrow_metadata: bool,
     ) -> Result<(ArrowFileReader, ArrowReaderMetadata)> {
         let parquet_file = file_io.new_input(data_file_path)?;
         let counting_reader =
@@ -854,6 +859,7 @@ impl ArrowReader {
             file_size_in_bytes,
             parquet_read_options,
             key_metadata,
+            skip_arrow_metadata,
         )
         .await
     }
@@ -863,6 +869,7 @@ impl ArrowReader {
         file_size_in_bytes: u64,
         parquet_read_options: ParquetReadOptions,
         key_metadata: Option<&[u8]>,
+        skip_arrow_metadata: bool,
     ) -> Result<(ArrowFileReader, ArrowReaderMetadata)> {
         let mut reader = ArrowFileReader::new(
             FileMetadata {
@@ -872,7 +879,8 @@ impl ArrowReader {
         )
         .with_parquet_read_options(parquet_read_options);
 
-        let arrow_reader_options = Self::build_arrow_reader_options(key_metadata)?;
+        let arrow_reader_options = Self::build_arrow_reader_options(key_metadata)?
+            .with_skip_arrow_metadata(skip_arrow_metadata);
 
         let arrow_metadata = ArrowReaderMetadata::load_async(&mut reader, arrow_reader_options)
             .await

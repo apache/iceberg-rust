@@ -18,12 +18,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::cast::AsArray;
-use arrow_array::types::Int64Type;
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, StructArray};
+use arrow_array::{
+    Array, ArrayRef, Int64Array, RecordBatch, RecordBatchOptions, StringArray, StructArray,
+};
 use arrow_schema::{FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use futures::{StreamExt, TryStreamExt};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ParquetRecordBatchStreamBuilder, ProjectionMask};
 
 use crate::arrow::ArrowReader;
@@ -82,7 +82,7 @@ impl BasicDeleteFileLoader {
         key_metadata: Option<&[u8]>,
     ) -> Result<ArrowRecordBatchStream> {
         let (parquet_file_reader, arrow_metadata) = self
-            .open_parquet(data_file_path, file_size_in_bytes, key_metadata)
+            .open_parquet(data_file_path, file_size_in_bytes, key_metadata, false)
             .await?;
         let record_batch_stream =
             ParquetRecordBatchStreamBuilder::new_with_metadata(parquet_file_reader, arrow_metadata)
@@ -97,6 +97,7 @@ impl BasicDeleteFileLoader {
         data_file_path: &str,
         file_size_in_bytes: Option<u64>,
         key_metadata: Option<&[u8]>,
+        skip_arrow_metadata: bool,
     ) -> Result<(ArrowFileReader, ArrowReaderMetadata)> {
         /*
            Essentially a super-cut-down ArrowReader. We can't use ArrowReader directly
@@ -132,6 +133,7 @@ impl BasicDeleteFileLoader {
             parquet_read_options,
             self.scan_metrics.bytes_read_counter(),
             key_metadata,
+            skip_arrow_metadata,
         )
         .await
     }
@@ -199,18 +201,16 @@ pub async fn load_file_scoped_position_deletes(
         return Err(other_data_file(referenced));
     }
 
+    // Skips the Arrow schema a writer may have stored. Strings then always decode as `Utf8`, and a
+    // stored schema that is malformed or does not match the columns cannot fail the load.
     let (reader, metadata) = BasicDeleteFileLoader::new(file_io.clone(), ScanMetrics::new())
         .open_parquet(
             path,
             delete_file.file_size_in_bytes(),
             delete_file.key_metadata(),
+            true,
         )
         .await?;
-    // Without the Arrow schema a writer may have stored, strings always decode as `Utf8`.
-    let metadata = ArrowReaderMetadata::try_new(
-        Arc::clone(metadata.metadata()),
-        ArrowReaderOptions::new().with_skip_arrow_metadata(true),
-    )?;
     let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata);
     // Leaves out the optional `row` column, which holds whole deleted rows.
     let columns = position_delete_columns(builder.schema(), path)?;
@@ -220,22 +220,53 @@ pub async fn load_file_scoped_position_deletes(
 
     let mut deletes = DeleteVector::default();
     while let Some(batch) = stream.try_next().await? {
-        let paths = batch.column(path_column).as_string::<i32>();
-        let positions = batch.column(pos_column).as_primitive::<Int64Type>();
-        for (file_path, pos) in paths.iter().zip(positions) {
-            let (Some(file_path), Some(pos)) = (file_path, pos) else {
-                return Err(invalid_data!("Position delete file {path} has null values"));
-            };
+        for row in iter_position_deletes(&batch, path_column, pos_column)? {
+            let (file_path, pos) = row.map_err(|e| e.with_context("delete_file", path))?;
             if file_path != data_file_path {
                 return Err(other_data_file(file_path));
             }
-            let pos = u64::try_from(pos).map_err(|_| {
-                invalid_data!("Position delete file {path} has a negative position: {pos}")
-            })?;
             deletes.insert(pos);
         }
     }
     Ok(deletes)
+}
+
+/// Iterates over the `(file_path, pos)` rows of a position delete file's `batch`.
+///
+/// Fails with [`ErrorKind::DataInvalid`] if the columns are not `Utf8` and `Int64`, and yields that
+/// error for a row with a null value or a negative position.
+pub(crate) fn iter_position_deletes<'a>(
+    batch: &'a RecordBatch,
+    path_column: usize,
+    pos_column: usize,
+) -> Result<impl Iterator<Item = Result<(&'a str, u64)>> + 'a> {
+    let columns = batch.columns();
+    let Some(file_paths) = columns
+        .get(path_column)
+        .and_then(|col| col.as_any().downcast_ref::<StringArray>())
+    else {
+        return Err(invalid_data!(
+            "Could not downcast file paths array to StringArray"
+        ));
+    };
+    let Some(positions) = columns
+        .get(pos_column)
+        .and_then(|col| col.as_any().downcast_ref::<Int64Array>())
+    else {
+        return Err(invalid_data!(
+            "Could not downcast positions array to Int64Array"
+        ));
+    };
+
+    let rows = file_paths.iter().zip(positions.iter());
+    Ok(rows.map(|(file_path, pos)| {
+        let (Some(file_path), Some(pos)) = (file_path, pos) else {
+            return Err(invalid_data!("null values in position delete file"));
+        };
+        let pos = u64::try_from(pos)
+            .map_err(|_| invalid_data!("negative position for data file {file_path}: {pos}"))?;
+        Ok((file_path, pos))
+    }))
 }
 
 /// Finds the `file_path` and `pos` columns of the position delete file at `path` by field id.
@@ -480,8 +511,9 @@ impl DeleteFileLoader for BasicDeleteFileLoader {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Int64Array, StringArray};
-    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_writer::ArrowWriterOptions;
+    use parquet::arrow::{ARROW_SCHEMA_META_KEY, ArrowWriter, encode_arrow_schema};
+    use parquet::file::metadata::KeyValue;
     use parquet::file::properties::WriterProperties;
     use tempfile::TempDir;
 
@@ -716,16 +748,32 @@ mod tests {
     /// Writes `columns` as a Parquet file with two rows per row group, and loads its deletes of
     /// [`DATA_FILE`].
     async fn write_and_load(columns: Vec<(FieldRef, ArrayRef)>) -> Result<Vec<u64>> {
+        write_and_load_with_arrow_schema(columns, None).await
+    }
+
+    /// Like [`write_and_load`], but stores `arrow_schema`, if any, in place of the encoded Arrow
+    /// schema of `columns`.
+    async fn write_and_load_with_arrow_schema(
+        columns: Vec<(FieldRef, ArrayRef)>,
+        arrow_schema: Option<String>,
+    ) -> Result<Vec<u64>> {
         let (fields, arrays): (Vec<FieldRef>, Vec<_>) = columns.into_iter().unzip();
         let batch =
             RecordBatch::try_new(Arc::new(ArrowSchema::new(Fields::from(fields))), arrays).unwrap();
         let tmp_dir = TempDir::new().unwrap();
         let path = tmp_dir.path().join("deletes.parquet");
+        let skip_arrow_metadata = arrow_schema.is_some();
+        let key_values =
+            arrow_schema.map(|s| vec![KeyValue::new(ARROW_SCHEMA_META_KEY.to_string(), s)]);
         let properties = WriterProperties::builder()
             .set_max_row_group_row_count(Some(2))
+            .set_key_value_metadata(key_values)
             .build();
+        let options = ArrowWriterOptions::new()
+            .with_properties(properties)
+            .with_skip_arrow_metadata(skip_arrow_metadata);
         let file = std::fs::File::create(&path).unwrap();
-        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties)).unwrap();
+        let mut writer = ArrowWriter::try_new_with_options(file, batch.schema(), options).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
 
@@ -796,6 +844,21 @@ mod tests {
             let path = column("file_path", RESERVED_FIELD_ID_DELETE_FILE_PATH, values);
             let loaded = write_and_load(vec![path, positions(&[Some(4)])]).await;
             assert_eq!(loaded.unwrap(), vec![4], "{data_type}");
+        }
+    }
+
+    /// A rewrite that keeps the footer entries can leave a stored Arrow schema that no longer fits.
+    #[tokio::test]
+    async fn test_load_file_scoped_position_deletes_ignores_invalid_stored_arrow_schema() {
+        let other = arrow_schema::Field::new("other", arrow_schema::DataType::Int64, true);
+        let other_columns = encode_arrow_schema(&ArrowSchema::new(vec![other]));
+        for (case, arrow_schema) in [
+            ("malformed", "not base64".to_string()),
+            ("other columns", other_columns),
+        ] {
+            let columns = vec![paths(&[Some(DATA_FILE)]), positions(&[Some(4)])];
+            let loaded = write_and_load_with_arrow_schema(columns, Some(arrow_schema)).await;
+            assert_eq!(loaded.unwrap(), vec![4], "{case}");
         }
     }
 
@@ -882,6 +945,10 @@ mod tests {
         ] {
             let error = write_and_load(columns).await.expect_err(case);
             assert_eq!(error.kind(), ErrorKind::DataInvalid, "{case}: {error}");
+            assert!(
+                error.to_string().contains("deletes.parquet"),
+                "{case}: {error}"
+            );
         }
     }
 
