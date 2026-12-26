@@ -29,7 +29,7 @@ use arrow_array::{Array, ArrayRef, BooleanArray, Datum as ArrowDatum, RecordBatc
 use arrow_buffer::BooleanBuffer;
 use arrow_cast::cast::{CastOptions, cast_with_options};
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
-use arrow_schema::{ArrowError, DataType};
+use arrow_schema::{ArrowError, DataType, Schema as ArrowSchema};
 use arrow_string::like::starts_with;
 use fnv::FnvHashSet;
 use parquet::schema::types::SchemaDescriptor;
@@ -206,14 +206,15 @@ impl BoundPredicateVisitor for CollectFieldIdVisitor {
 ///
 /// A nested leaf with an identity partition value folds the same way when its ancestor
 /// structs are present in the file: the partition value is the leaf's value on every row
-/// of the file. If an ancestor struct is absent, projection returns null for that struct,
-/// so the leaf does not fold and reads as null instead. Nested `initial-default`s do not
-/// fold, as applying them is not supported yet (#3261), so a nested leaf without a
-/// partition value is kept and reads as null when its ancestor struct is missing or null.
+/// of the file, so no row can hold a null ancestor. If an ancestor struct is absent,
+/// projection returns null for that struct, so the leaf does not fold and reads as null
+/// instead. Nested `initial-default`s do not fold, as applying them is not supported yet
+/// (#3261), so a nested leaf without a partition value is kept and reads as null.
 pub(super) fn residual_for_missing_fields(
     predicate: BoundPredicate,
     predicate_field_ids: &HashSet<i32>,
     field_id_map: &HashMap<i32, usize>,
+    file_schema: &ArrowSchema,
     schema: &Schema,
     partition_spec: Option<&PartitionSpec>,
     partition: Option<&Struct>,
@@ -225,7 +226,7 @@ pub(super) fn residual_for_missing_fields(
         .collect();
     let values = missing_field_values(
         &missing_field_ids,
-        field_id_map,
+        file_schema,
         schema,
         partition_spec,
         partition,
@@ -931,13 +932,14 @@ mod tests {
         CollectFieldIdVisitor, PredicateConverter, constant_bool_array, residual_for_missing_fields,
     };
     use crate::arrow::reader::projection::build_field_id_map;
+    use crate::arrow::schema_to_arrow_schema;
     use crate::expr::visitors::bound_predicate_visitor::visit;
     use crate::expr::{
         Bind, BoundPredicate, Predicate, PredicateOperator, Reference, SetExpression,
     };
     use crate::spec::{
         Datum, Literal, NestedField, PartitionSpec, PrimitiveType, Schema, SchemaRef, Struct,
-        StructType, Transform, Type,
+        StructType, Transform, Type, prune_columns,
     };
 
     fn table_schema_simple() -> SchemaRef {
@@ -1157,6 +1159,18 @@ mod tests {
         assert!(!result.is_null(2));
     }
 
+    /// The Arrow schema of a file that stores only `leaf_ids` of `schema`.
+    fn file_schema(schema: &Schema, leaf_ids: impl IntoIterator<Item = i32>) -> ArrowSchema {
+        let Type::Struct(stored) = prune_columns(schema, leaf_ids, false).unwrap() else {
+            unreachable!()
+        };
+        let stored = Schema::builder()
+            .with_fields(stored.fields().to_vec())
+            .build()
+            .unwrap();
+        schema_to_arrow_schema(&stored).unwrap()
+    }
+
     /// Returns the residual of `predicate` for a data file that stores only field 1.
     fn residual_for_file_with_field_1(
         schema: &SchemaRef,
@@ -1172,6 +1186,7 @@ mod tests {
             predicate,
             &collector.field_ids(),
             &HashMap::from([(1, 0)]),
+            &file_schema(schema, [1]),
             schema,
             partition.map(|(spec, _)| spec),
             partition.map(|(_, data)| data),
@@ -1487,6 +1502,7 @@ mod tests {
                 bound,
                 &collector.field_ids(),
                 &HashMap::from([(1, 0), (4, 1)]),
+                &file_schema(&schema, [1, 4]),
                 &schema,
                 Some(&partition_spec),
                 Some(&partition),
@@ -1608,6 +1624,7 @@ mod tests {
                     bound,
                     &collector.field_ids(),
                     &field_id_map,
+                    &file_schema(&schema, field_id_map.keys().copied()),
                     &schema,
                     Some(&partition_spec),
                     Some(&partition),

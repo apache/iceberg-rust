@@ -567,7 +567,7 @@ fn build_field_id_map_from_arrow_schema(arrow_schema: &ArrowSchemaRef) -> HashMa
 }
 
 /// Returns the field ID in `field`'s `PARQUET:field_id` metadata, if it has a valid one.
-fn parquet_field_id(field: &Field) -> Option<i32> {
+pub(super) fn parquet_field_id(field: &Field) -> Option<i32> {
     field
         .metadata()
         .get(PARQUET_FIELD_ID_META_KEY)

@@ -24,12 +24,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{BooleanArray, RecordBatch};
-use arrow_schema::{ArrowError, SchemaRef as ArrowSchemaRef};
+use arrow_schema::{
+    ArrowError, DataType, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelection};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
+use super::projection::parquet_field_id;
 use super::{ArrowReader, CollectFieldIdVisitor, PredicateConverter};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
@@ -128,7 +131,7 @@ impl ArrowReader {
             .collect();
         let missing_values = missing_field_values(
             &missing_field_ids,
-            &field_id_map,
+            arrow_schema,
             schema,
             partition_spec,
             partition,
@@ -443,7 +446,7 @@ impl ArrowReader {
 /// Nested `initial-default`s are left out, as projection does not apply them yet (#3261).
 pub(super) fn missing_field_values(
     field_ids: &HashSet<i32>,
-    field_id_map: &HashMap<i32, usize>,
+    file_schema: &ArrowSchema,
     schema: &Schema,
     partition_spec: Option<&PartitionSpec>,
     partition: Option<&Struct>,
@@ -462,7 +465,7 @@ pub(super) fn missing_field_values(
         add_nested_partition_values(
             field,
             field_ids,
-            field_id_map,
+            file_schema.fields(),
             &partition_constants,
             &mut values,
         );
@@ -491,39 +494,31 @@ pub(super) fn missing_field_values(
 }
 
 /// Adds the identity partition value of each field in `field_ids` nested in the struct `parent`,
-/// unless the file does not store the struct.
+/// unless `file_fields`, the file's fields at the level of `parent`, does not hold the struct. Like
+/// projection, this looks up the struct itself, as the table may have dropped every child it stores.
 fn add_nested_partition_values(
     parent: &NestedField,
     field_ids: &HashSet<i32>,
-    field_id_map: &HashMap<i32, usize>,
+    file_fields: &Fields,
     partition_constants: &HashMap<i32, Datum>,
     values: &mut HashMap<i32, Datum>,
 ) {
     let Type::Struct(struct_type) = &*parent.field_type else {
         return;
     };
-    if !has_leaf_in_file(parent, field_id_map) {
+    let file_parent = file_fields
+        .iter()
+        .find(|field| parquet_field_id(field) == Some(parent.id));
+    let Some(DataType::Struct(file_children)) = file_parent.map(|field| field.data_type()) else {
         return;
-    }
+    };
     for field in struct_type.fields() {
         if field_ids.contains(&field.id)
             && let Some(datum) = partition_constants.get(&field.id)
         {
             values.insert(field.id, datum.clone());
         }
-        add_nested_partition_values(field, field_ids, field_id_map, partition_constants, values);
-    }
-}
-
-/// Whether the file stores any leaf under `field`. A struct with no stored leaf is absent from the
-/// file, so projection returns null for the whole struct.
-fn has_leaf_in_file(field: &NestedField, field_id_map: &HashMap<i32, usize>) -> bool {
-    match &*field.field_type {
-        Type::Struct(struct_type) => struct_type
-            .fields()
-            .iter()
-            .any(|child| has_leaf_in_file(child, field_id_map)),
-        _ => field_id_map.contains_key(&field.id),
+        add_nested_partition_values(field, field_ids, file_children, partition_constants, values);
     }
 }
 
@@ -3219,6 +3214,117 @@ mod tests {
         .await;
 
         assert_eq!(eqd_collect_i64(&result, 0), vec![1, 2, 3]);
+    }
+
+    /// A nested field `s.region` that the file does not store, with identity partition value "us",
+    /// reads as "us" if the file stores `s`, whether or not the table still has the stored child,
+    /// and as null otherwise. Filters and equality deletes must both agree with projection.
+    #[tokio::test]
+    async fn test_nested_identity_partition_value_matches_projection() {
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+        let ids = || Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
+        let id_field = eqd_field("id", DataType::Int64, 1, false);
+
+        let x_fields = arrow_schema::Fields::from(vec![eqd_field("x", DataType::Int64, 4, true)]);
+        let with_s = format!("{loc}/with-s.parquet");
+        eqd_write(
+            &with_s,
+            Arc::new(ArrowSchema::new(vec![
+                id_field.clone(),
+                eqd_field("s", DataType::Struct(x_fields.clone()), 2, true),
+            ])),
+            vec![
+                ids(),
+                Arc::new(arrow_array::StructArray::new(x_fields, vec![ids()], None)),
+            ],
+        );
+        let without_s = format!("{loc}/without-s.parquet");
+        eqd_write(
+            &without_s,
+            Arc::new(ArrowSchema::new(vec![id_field])),
+            vec![ids()],
+        );
+
+        let delete_of = |region: &str| {
+            let path = format!("{loc}/delete-{region}.parquet");
+            let field = eqd_field("region", DataType::Utf8, 3, true);
+            let keys = Arc::new(StringArray::from(vec![region])) as ArrayRef;
+            eqd_write(&path, Arc::new(ArrowSchema::new(vec![field])), vec![keys]);
+            eqd_delete_file(&path, vec![3])
+        };
+        let (delete_us, delete_ca) = (delete_of("us"), delete_of("ca"));
+
+        for (path, x_dropped, reads_as) in [
+            (&with_s, false, Some("us")),
+            (&with_s, true, Some("us")),
+            (&without_s, false, None),
+        ] {
+            let mut children: Vec<NestedFieldRef> = vec![
+                NestedField::optional(3, "region", Type::Primitive(PrimitiveType::String)).into(),
+            ];
+            if !x_dropped {
+                children.push(
+                    NestedField::optional(4, "x", Type::Primitive(PrimitiveType::Long)).into(),
+                );
+            }
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_schema_id(1)
+                    .with_fields(vec![
+                        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                        NestedField::optional(2, "s", Type::Struct(StructType::new(children)))
+                            .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            );
+            let spec = PartitionSpec::builder(schema.clone())
+                .with_spec_id(1)
+                .add_partition_field("s.region", "region", Transform::Identity)
+                .unwrap()
+                .build()
+                .unwrap();
+            let partition = Some((
+                Arc::new(spec),
+                Struct::from_iter([Some(Literal::string("us"))]),
+            ));
+            let read = |predicate: Option<Predicate>, deletes| {
+                let predicate = predicate.map(|p| p.bind(schema.clone(), true).unwrap());
+                eqd_read_with(
+                    path,
+                    schema.clone(),
+                    vec![1, 2],
+                    deletes,
+                    predicate,
+                    false,
+                    partition.clone(),
+                )
+            };
+            let case = format!("{path}, x_dropped={x_dropped}");
+
+            let batches = read(None, vec![]).await;
+            let region = batches[0].column(1).as_struct().column(0);
+            assert_eq!(
+                region.as_string::<i32>().iter().collect::<Vec<_>>(),
+                vec![reads_as; 2],
+                "projection: {case}"
+            );
+
+            let is_us = Reference::new("s.region").equal_to(Datum::string("us"));
+            let kept = eqd_collect_i64(&read(Some(is_us), vec![]).await, 0);
+            let all = vec![1, 2];
+            let (expected_kept, expected_live) = match reads_as {
+                Some(_) => (all.clone(), vec![]),
+                None => (vec![], all.clone()),
+            };
+            assert_eq!(kept, expected_kept, "filter: {case}");
+
+            let live = eqd_collect_i64(&read(None, vec![delete_us.clone()]).await, 0);
+            assert_eq!(live, expected_live, "delete us: {case}");
+            let live = eqd_collect_i64(&read(None, vec![delete_ca.clone()]).await, 0);
+            assert_eq!(live, all, "delete ca: {case}");
+        }
     }
 
     #[test]
