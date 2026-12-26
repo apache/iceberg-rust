@@ -272,7 +272,7 @@ impl ManifestFilterManager {
         source: &ManifestFile,
         to_remove: &HashSet<RemovedFileIdentity>,
     ) -> Result<FilteredManifest> {
-        let manifest = ctx.table.object_cache().get_manifest(source).await?;
+        let manifest = ctx.table.manifest_reader().read(source).await?;
 
         let mut removed_files: Vec<DataFile> = Vec::new();
         for entry in manifest.entries() {

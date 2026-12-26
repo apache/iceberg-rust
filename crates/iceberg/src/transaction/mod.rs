@@ -55,6 +55,7 @@ mod action;
 pub use action::*;
 mod append;
 mod expire_snapshots;
+mod manage_snapshots;
 pub(crate) mod snapshot;
 mod sort_order;
 mod update_location;
@@ -63,7 +64,6 @@ mod update_schema;
 mod update_statistics;
 mod upgrade_format_version;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWithContext};
@@ -75,13 +75,16 @@ use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
+pub use crate::transaction::manage_snapshots::{ManageSnapshotsAction, SnapshotTarget};
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
-use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate};
+use crate::{
+    Catalog, CommitErrorKind, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate,
+};
 
 /// Table transaction.
 pub struct Transaction {
@@ -104,7 +107,10 @@ impl Transaction {
             metadata_builder = update.clone().apply(metadata_builder)?;
         }
 
-        table.with_metadata(Arc::new(metadata_builder.build()?.metadata))
+        table
+            .into_builder()
+            .metadata(metadata_builder.build()?.metadata)
+            .build()
     }
 
     /// Applies an [`ActionCommit`] to the given [`Table`], returning a new [`Table`] with updated metadata.
@@ -195,10 +201,28 @@ impl Transaction {
         ExpireSnapshotsAction::new()
     }
 
+    /// Creates a manage snapshots action, for changing tags and ref retention.
+    pub fn manage_snapshots(&self) -> ManageSnapshotsAction {
+        ManageSnapshotsAction::new()
+    }
+
     /// Commit transaction.
     ///
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
+    ///
+    /// An attempt is retried when its error is retryable. Once the commit has
+    /// succeeded, or has failed and will not be retried, the metadata files
+    /// the actions wrote that the result does not need are deleted on a
+    /// best-effort basis. Files are deleted after a failure only when the
+    /// returned error is [`CommitErrorKind::Conflict`]; after any other error
+    /// the commit may have been applied, and nothing is deleted.
+    ///
+    /// Cleanup is best effort and awaited before `commit` returns. Deletes
+    /// that fail are logged and left for orphan file cleanup. A caller that
+    /// drops the `commit` future, for example with `tokio::time::timeout`,
+    /// after the catalog applied the commit loses the `Ok` and may leave
+    /// files behind.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -218,7 +242,7 @@ impl Transaction {
         let backoff = Self::build_backoff(table_props)?;
         let tx = self;
 
-        (|mut tx: Transaction| async {
+        let (tx, result) = (|mut tx: Transaction| async {
             let result = tx.do_commit(catalog).await;
             (tx, result)
         })
@@ -226,8 +250,26 @@ impl Transaction {
         .sleep(tokio::time::sleep)
         .context(tx)
         .when(|e| e.retryable())
-        .await
-        .1
+        .await;
+
+        let (status, table) = match &result {
+            Ok(committed) => (CommitStatus::Committed, committed.clone()),
+            Err(e) if e.kind() == ErrorKind::Commit(CommitErrorKind::Conflict) => {
+                (CommitStatus::Failed, tx.table)
+            }
+            Err(_) => (CommitStatus::Unknown, tx.table),
+        };
+        if status != CommitStatus::Unknown {
+            let io = table.runtime().io().clone();
+            futures::future::join_all(tx.actions.into_iter().map(|entry| {
+                let table = table.clone();
+                io.spawn(async move { entry.cleanup(&table, status).await })
+                    .abort_on_drop()
+            }))
+            .await;
+        }
+
+        result
     }
 
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
@@ -278,8 +320,11 @@ impl Transaction {
         Ok(self
             .table
             .clone()
-            .with_metadata(result.metadata_ref())?
-            .with_metadata_location(result.metadata_location().to_string()))
+            .into_builder()
+            .metadata(result.metadata_ref())
+            .metadata_location(result.metadata_location().to_string())
+            .build()?
+            .with_labels(refreshed.labels().cloned()))
     }
 }
 
@@ -288,7 +333,6 @@ mod tests {
     use std::collections::HashMap;
     use std::fs::File;
     use std::io::BufReader;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::catalog::{MockCatalog, UpdateTableResult};
@@ -302,7 +346,10 @@ mod tests {
     use crate::table::{StaticTable, Table};
     use crate::test_utils::{make_encrypted_table, test_runtime};
     use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
-    use crate::{Catalog, Error, ErrorKind, TableCreation, TableIdent, TableRequirement};
+    use crate::{
+        Catalog, CommitErrorKind, Error, ErrorKind, Labels, TableCreation, TableIdent,
+        TableRequirement,
+    };
 
     pub fn make_v1_table() -> Table {
         let file = File::open(format!(
@@ -402,7 +449,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        table.with_metadata(Arc::new(metadata)).unwrap()
+        table.into_builder().metadata(metadata).build().unwrap()
     }
 
     async fn make_v2_minimal_readonly_table() -> Table {
@@ -481,7 +528,7 @@ mod tests {
             .unwrap()
             .metadata;
 
-        table.with_metadata(Arc::new(metadata)).unwrap()
+        table.into_builder().metadata(metadata).build().unwrap()
     }
 
     /// Helper function to create a transaction with a simple update action
@@ -513,10 +560,11 @@ mod tests {
                     attempts.fetch_add(1, Ordering::SeqCst);
                     if attempts.load(Ordering::SeqCst) <= success_after_attempts {
                         Box::pin(async move {
-                            Err(
-                                Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict")
-                                    .with_retryable(true),
+                            Err(Error::new(
+                                ErrorKind::Commit(CommitErrorKind::Conflict),
+                                "Commit conflict",
                             )
+                            .with_retryable(true))
                         })
                     } else {
                         Box::pin(async move { UpdateTableResult::from_table(&make_v2_table()) })
@@ -524,10 +572,11 @@ mod tests {
                 } else {
                     // Always fail with retryable error
                     Box::pin(async move {
-                        Err(
-                            Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict")
-                                .with_retryable(true),
+                        Err(Error::new(
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
+                            "Commit conflict",
                         )
+                        .with_retryable(true))
                     })
                 }
             });
@@ -614,7 +663,7 @@ mod tests {
         // Verify the result
         assert!(result.is_err(), "Transaction should fail after max retries");
         if let Err(err) = result {
-            assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+            assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
             assert_eq!(err.message(), "Commit conflict");
             assert!(err.retryable(), "Error should be retryable");
         }
@@ -795,10 +844,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_to_encrypted_table() {
-        let table = make_encrypted_table().await.with_metadata_location(
-            "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
-                .to_string(),
-        );
+        let table = make_encrypted_table()
+            .await
+            .into_builder()
+            .metadata_location(
+                "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json",
+            )
+            .build()
+            .unwrap();
         let refreshed_table = table.clone();
         let update_table = table.clone();
         let mut mock_catalog = MockCatalog::new();
@@ -845,6 +898,44 @@ mod tests {
         assert!(updated_table.encryption_manager().is_some());
     }
 
+    fn labels_with_owner(owner: &str) -> Labels {
+        Labels {
+            object_labels: HashMap::from([("owner".to_string(), owner.to_string())]),
+            fields: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_commit_carries_loaded_labels() {
+        let base_table = make_v2_table().with_labels(Some(labels_with_owner("finance")));
+        let loaded_labels = labels_with_owner("marketing");
+        let loaded_table = base_table.clone().with_labels(Some(loaded_labels.clone()));
+        let updated_table = make_v2_table();
+
+        let mut mock_catalog = MockCatalog::new();
+        mock_catalog
+            .expect_load_table()
+            .times(1)
+            .returning_st(move |_| {
+                let loaded_table = loaded_table.clone();
+                Box::pin(async move { Ok(loaded_table) })
+            });
+        mock_catalog
+            .expect_update_table()
+            .times(1)
+            .returning_st(move |_| {
+                let updated_table = updated_table.clone();
+                Box::pin(async move { UpdateTableResult::from_table(&updated_table) })
+            });
+
+        let table = create_test_transaction(&base_table)
+            .commit(&mock_catalog)
+            .await
+            .unwrap();
+
+        assert_eq!(table.labels(), Some(&loaded_labels));
+    }
+
     #[tokio::test]
     async fn test_commit_readonly_table_fails() {
         let table = make_v2_minimal_readonly_table().await;
@@ -888,8 +979,10 @@ mod test_row_lineage {
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, Struct,
     };
+    use crate::test_utils::data_file;
     use crate::transaction::tests::make_v3_minimal_table_in_catalog;
     use crate::transaction::{ApplyTransactionAction, Transaction};
+    use crate::{Catalog, ErrorKind};
 
     #[tokio::test]
     async fn test_fast_append_with_row_lineage() {
@@ -953,5 +1046,39 @@ mod test_row_lineage {
         assert_eq!(manifest_list.entries().len(), 2);
         let manifest_file = &manifest_list.entries()[1];
         assert_eq!(manifest_file.first_row_id, Some(30));
+    }
+
+    #[tokio::test]
+    async fn test_fast_append_rejects_caller_first_row_id() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .fast_append()
+            .add_data_files(vec![data_file(&table, "test/a.parquet", 10)]);
+        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        // Row ids 0..10 already belong to a.parquet.
+        let tx = Transaction::new(&table);
+        let action = tx.fast_append().add_data_files(vec![DataFile {
+            first_row_id: Some(0),
+            ..data_file(&table, "test/b.parquet", 5)
+        }]);
+        let err = action
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .expect_err("a caller-set first_row_id must fail the commit");
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::DataInvalid,
+                "Cannot add data file test/b.parquet with first_row_id 0: first_row_id must not be assigned for added files"
+            )
+        );
+        let reloaded = catalog.load_table(table.identifier()).await.unwrap();
+        assert_eq!(reloaded.metadata(), table.metadata());
     }
 }
