@@ -32,6 +32,7 @@ mod manifest;
 pub use manifest::{
     ManifestEntryBatchReader, ManifestListBatchReader, read_manifest_entries, read_manifest_list,
 };
+pub(crate) mod position_delete_runs;
 mod reader;
 /// RecordBatch projection utilities
 pub mod record_batch_projector;

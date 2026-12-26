@@ -21,9 +21,8 @@
 //! its output by data file: for `write.delete.granularity=file`, use one writer per data file.
 
 use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
-use arrow_array::types::Int64Type;
 
+use crate::arrow::position_delete_runs::position_delete_runs;
 use crate::delete_vector::DeleteVector;
 use crate::error::invalid_data;
 use crate::spec::{DataFile, PartitionKey};
@@ -153,23 +152,8 @@ where
     async fn write(&mut self, batch: RecordBatch) -> Result<()> {
         self.ensure_open()?;
         validate_position_delete_batch(&batch)?;
-        let paths = batch.column(0).as_string::<i32>();
-        let positions = batch.column(1).as_primitive::<Int64Type>().values();
-        if let Some(position) = positions.iter().find(|position| **position < 0) {
-            return Err(invalid_data!(
-                "Position delete has a negative position: {position}"
-            ));
-        }
-
-        let mut start = 0;
-        while start < batch.num_rows() {
-            let path = paths.value(start);
-            let end = (start + 1..batch.num_rows())
-                .find(|row| paths.value(*row) != path)
-                .unwrap_or(batch.num_rows());
-            self.deletes
-                .extend(path, positions[start..end].iter().map(|pos| *pos as u64));
-            start = end;
+        for (path, positions) in position_delete_runs(&batch)? {
+            self.deletes.extend(path, positions);
         }
         Ok(())
     }
@@ -188,6 +172,8 @@ where
 mod tests {
     use std::sync::Arc;
 
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
     use arrow_array::{Int64Array, LargeStringArray, StringArray};
     use arrow_schema::{DataType, Schema as ArrowSchema};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -419,7 +405,7 @@ mod tests {
         for error in [
             writer.write(wrong_schema).await.unwrap_err(),
             writer
-                .write(batch(&[("a", 3), ("a", -1)]))
+                .write(batch(&[("a", 3), ("b", -1)]))
                 .await
                 .unwrap_err(),
             writer.merge("b", too_large).unwrap_err(),

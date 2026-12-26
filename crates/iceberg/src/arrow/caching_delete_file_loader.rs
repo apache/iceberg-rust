@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, Int64Array, StringArray, StructArray};
+use arrow_array::{Array, ArrayRef, StructArray};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use tokio::sync::oneshot::{Receiver, channel};
@@ -27,6 +27,7 @@ use super::delete_filter::{DeleteFilter, PosDelLoadAction, PosDelLoadGuard};
 use crate::arrow::delete_file_loader::{
     BasicDeleteFileLoader, evolve_equality_delete_stream, validate_equality_ids,
 };
+use crate::arrow::position_delete_runs::position_delete_runs;
 use crate::arrow::scan_metrics::ScanMetrics;
 use crate::arrow::{arrow_primitive_to_literal, arrow_schema_to_schema};
 use crate::delete_vector::DeleteVector;
@@ -510,58 +511,13 @@ impl CachingDeleteFileLoader {
         let mut run_positions: Vec<u64> = Vec::new();
 
         while let Some(batch) = stream.next().await {
-            // run_positions is reused across batches, so the end-of-batch flush
-            // below must drain it before the next batch opens a new run.
-            debug_assert!(run_positions.is_empty());
-
             let batch = batch?;
-            let columns = batch.columns();
-
-            let Some(file_paths) = columns[0].as_any().downcast_ref::<StringArray>() else {
-                return Err(invalid_data!(
-                    "Could not downcast file paths array to StringArray"
-                ));
-            };
-            let Some(positions) = columns[1].as_any().downcast_ref::<Int64Array>() else {
-                return Err(invalid_data!(
-                    "Could not downcast positions array to Int64Array"
-                ));
-            };
-
-            // Within a batch, positional deletes are sorted by (file_path, pos),
-            // so the rows for one data file form a contiguous run. Buffer each
-            // run and merge it with a single map lookup, allocating and hashing
-            // the key once per run instead of once per row. Grouping is per
-            // batch, not across the whole stream: a run never spans batch
-            // boundaries, so a path that also appears in another batch merges
-            // into its existing delete vector (order does not affect the result).
-            let mut run_path: Option<&str> = None;
-
-            for (file_path, pos) in file_paths.iter().zip(positions.iter()) {
-                let (Some(file_path), Some(pos)) = (file_path, pos) else {
-                    return Err(invalid_data!("null values in delete file"));
-                };
-                if pos < 0 {
-                    return Err(invalid_data!(
-                        "negative position in delete file {file_path}: {pos}"
-                    ));
-                }
-
-                if run_path != Some(file_path) {
-                    if let Some(prev_path) = run_path {
-                        Self::merge_delete_positions(&mut result, prev_path, &run_positions);
-                        run_positions.clear();
-                    }
-
-                    run_path = Some(file_path);
-                }
-
-                run_positions.push(pos as u64);
-            }
-
-            if let Some(prev_path) = run_path {
-                Self::merge_delete_positions(&mut result, prev_path, &run_positions);
+            // A path can have several runs, within a batch or across batches. They all merge
+            // into its delete vector, in any order.
+            for (file_path, positions) in position_delete_runs(&batch)? {
                 run_positions.clear();
+                run_positions.extend(positions);
+                Self::merge_delete_positions(&mut result, file_path, &run_positions);
             }
         }
 
@@ -575,7 +531,7 @@ impl CachingDeleteFileLoader {
         file_path: &str,
         positions: &[u64],
     ) {
-        // Callers only flush a run after pushing at least one position onto it.
+        // A run holds at least one row.
         debug_assert!(!positions.is_empty());
 
         let delete_vector = result.entry(file_path.to_string()).or_default();
