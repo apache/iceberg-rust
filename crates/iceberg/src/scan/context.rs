@@ -120,13 +120,13 @@ impl ManifestFileContext {
 
         let manifest = manifest_reader.read(&manifest_file).await?;
 
-        // A manifest written under an older schema stores partition values in that
-        // schema's (narrower) types. When the current partition type widens the one the
-        // manifest was written with (e.g. an int source column promoted to long), widen
-        // each entry's partition tuple here so the pruning evaluator and the delete-file
-        // index compare like-typed values. The gate compares the partition types
-        // themselves, not schema ids, since v1 may omit them (defaulting to 0). Column
-        // bounds are widened lazily where the metrics evaluator compares them.
+        // A manifest written under an older schema stores partition values and column
+        // bounds in that schema's (narrower) types. When the current schema widens one of
+        // them (e.g. an int source column promoted to long), normalize each entry's
+        // partition tuple and column bounds here so there is a single promotion point:
+        // the pruning evaluators and the delete-file index then compare like-typed values
+        // and do no promotion of their own. The partition gate compares the partition
+        // types themselves, not schema ids, since v1 may omit them (defaulting to 0).
         let promotion_target: Option<(StructType, StructType)> = match partition_spec.as_ref() {
             Some(spec) => {
                 let current = spec.partition_type(&snapshot_schema)?;
@@ -141,7 +141,7 @@ impl ManifestFileContext {
                 continue;
             }
 
-            let manifest_entry = match promotion_target.as_ref() {
+            let partition_entry = match promotion_target.as_ref() {
                 Some((current, written)) => {
                     let mut entry = manifest_entry.as_ref().clone();
                     entry.data_file.partition =
@@ -149,6 +149,22 @@ impl ManifestFileContext {
                     Arc::new(entry)
                 }
                 None => manifest_entry.clone(),
+            };
+            // The bounds are projected to the current schema here, in the same per-entry
+            // pass as the partition tuple, so a file's bounds compare against predicates
+            // bound to the current schema without the evaluator promoting them on demand.
+            // `None` when nothing widens, so the common case is not copied.
+            let manifest_entry = match partition_entry
+                .data_file
+                .promoted_bounds(&snapshot_schema)?
+            {
+                Some((lower_bounds, upper_bounds)) => {
+                    let mut entry = partition_entry.as_ref().clone();
+                    entry.data_file.lower_bounds = lower_bounds;
+                    entry.data_file.upper_bounds = upper_bounds;
+                    Arc::new(entry)
+                }
+                None => partition_entry,
             };
 
             // Carry the raw id through unresolved, then resolve it to an order for the

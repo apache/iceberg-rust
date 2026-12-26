@@ -214,6 +214,9 @@ fn promote_partition_value(
     }
 }
 
+/// A data file's lower and upper column bounds, keyed by field id.
+pub(crate) type ColumnBounds = (HashMap<i32, Datum>, HashMap<i32, Datum>);
+
 impl DataFile {
     /// Returns this file's partition tuple normalized to the current schema: a field
     /// promoted (`int` -> `long`, `float` -> `double`) since the manifest was written is
@@ -250,6 +253,44 @@ impl DataFile {
                 promote_partition_value(value, current_field, written_field)
             })
             .collect())
+    }
+
+    /// Returns this file's column bounds projected to the current schema, or `None` when
+    /// no bound needs it: a bound written under a type that the current schema promotes
+    /// (`int` -> `long`, `float` -> `double`, `date` -> `timestamp` / `timestamp_ns`) is
+    /// widened to its current type, and every other bound is left as it is. Callers get
+    /// bounds that compare against predicates bound to `current` without a separate
+    /// promotion.
+    ///
+    /// # Errors
+    /// Returns `DataInvalid` if a `date` bound is outside the range of the timestamp
+    /// type it is promoted to.
+    pub(crate) fn promoted_bounds(&self, current: &Schema) -> Result<Option<ColumnBounds>> {
+        fn project(
+            bounds: &HashMap<i32, Datum>,
+            current: &Schema,
+        ) -> Result<(HashMap<i32, Datum>, bool)> {
+            let mut changed = false;
+            let mut out = HashMap::with_capacity(bounds.len());
+            for (field_id, bound) in bounds {
+                let promoted = match current.field_by_id(*field_id) {
+                    Some(field) => match field.field_type.as_primitive_type() {
+                        Some(target) => bound
+                            .promote_to(target)
+                            .map_err(|err| err.with_context("field", field.name.clone()))?,
+                        None => None,
+                    },
+                    None => None,
+                };
+                changed |= promoted.is_some();
+                out.insert(*field_id, promoted.unwrap_or_else(|| bound.clone()));
+            }
+            Ok((out, changed))
+        }
+
+        let (lower, lower_changed) = project(&self.lower_bounds, current)?;
+        let (upper, upper_changed) = project(&self.upper_bounds, current)?;
+        Ok((lower_changed || upper_changed).then_some((lower, upper)))
     }
 
     /// Get the content type of the data file (data, equality deletes, or position deletes)
