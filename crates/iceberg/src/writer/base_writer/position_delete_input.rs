@@ -80,8 +80,14 @@ impl PositionDeletes {
 
     /// Records `positions` of `path` as deleted, in addition to those already recorded.
     pub(crate) fn merge(&mut self, path: &str, positions: DeleteVector) {
-        if !positions.is_empty() {
-            *self.positions_mut(path) |= positions;
+        if positions.is_empty() {
+            return;
+        }
+        match self.rows.get_mut(path) {
+            Some(existing) => *existing |= positions,
+            None => {
+                self.rows.insert(path.to_string(), positions);
+            }
         }
     }
 
