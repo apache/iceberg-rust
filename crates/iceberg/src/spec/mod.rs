@@ -17,6 +17,10 @@
 
 //! Spec for Iceberg.
 
+// TODO(#3513): remove the allow once the task 5.1 manifest reader and the task 2.5
+// manifest writers use content stats.
+#[allow(dead_code)]
+pub(crate) mod content_stats;
 mod datatypes;
 mod encrypted_key;
 pub mod geospatial;
