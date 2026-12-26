@@ -503,7 +503,7 @@ impl CachingDeleteFileLoader {
     /// Parses a record batch stream coming from positional delete files
     ///
     /// Returns a map of data file path to a delete vector
-    pub(crate) async fn parse_positional_deletes_record_batch_stream(
+    async fn parse_positional_deletes_record_batch_stream(
         mut stream: ArrowRecordBatchStream,
     ) -> Result<HashMap<String, DeleteVector>> {
         let mut result: HashMap<String, DeleteVector> = HashMap::default();

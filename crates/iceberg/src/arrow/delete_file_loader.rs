@@ -18,22 +18,24 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, StructArray};
 use arrow_schema::{FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use futures::{StreamExt, TryStreamExt};
-use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ParquetRecordBatchStreamBuilder};
+use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ParquetRecordBatchStreamBuilder, ProjectionMask};
 
 use crate::arrow::ArrowReader;
-use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
-use crate::arrow::reader::ParquetReadOptions;
+use crate::arrow::reader::{ArrowFileReader, ParquetReadOptions};
 use crate::arrow::record_batch_transformer::RecordBatchTransformerBuilder;
 use crate::arrow::scan_metrics::ScanMetrics;
 use crate::arrow::schema::try_get_field_id_from_metadata;
 use crate::delete_vector::DeleteVector;
 use crate::error::invalid_data;
 use crate::io::FileIO;
+use crate::metadata_columns::{delete_file_path_field, delete_file_pos_field};
 use crate::scan::{ArrowRecordBatchStream, FileScanTaskDeleteFile};
-use crate::spec::{DataContentType, DataFileFormat, Schema, SchemaRef, prune_columns};
+use crate::spec::{DataContentType, DataFileFormat, NestedFieldRef, Schema, SchemaRef, prune_columns};
 use crate::{Error, ErrorKind, Result};
 
 /// Delete File Loader
@@ -76,6 +78,21 @@ impl BasicDeleteFileLoader {
         file_size_in_bytes: Option<u64>,
         key_metadata: Option<&[u8]>,
     ) -> Result<ArrowRecordBatchStream> {
+        let record_batch_stream = self
+            .open_parquet(data_file_path, file_size_in_bytes, key_metadata)
+            .await?
+            .build()?
+            .map_err(|e| Error::new(ErrorKind::Unexpected, format!("{e}")));
+
+        Ok(Box::pin(record_batch_stream) as ArrowRecordBatchStream)
+    }
+
+    async fn open_parquet(
+        &self,
+        data_file_path: &str,
+        file_size_in_bytes: Option<u64>,
+        key_metadata: Option<&[u8]>,
+    ) -> Result<ParquetRecordBatchStreamBuilder<ArrowFileReader>> {
         /*
            Essentially a super-cut-down ArrowReader. We can't use ArrowReader directly
            as that introduces a circular dependency.
@@ -113,12 +130,10 @@ impl BasicDeleteFileLoader {
         )
         .await?;
 
-        let record_batch_stream =
-            ParquetRecordBatchStreamBuilder::new_with_metadata(parquet_file_reader, arrow_metadata)
-                .build()?
-                .map_err(|e| Error::new(ErrorKind::Unexpected, format!("{e}")));
-
-        Ok(Box::pin(record_batch_stream) as ArrowRecordBatchStream)
+        Ok(ParquetRecordBatchStreamBuilder::new_with_metadata(
+            parquet_file_reader,
+            arrow_metadata,
+        ))
     }
 
     /// Evolves the schema of the RecordBatches from an equality delete file.
@@ -152,8 +167,8 @@ impl BasicDeleteFileLoader {
 /// # Errors
 ///
 /// Returns [`ErrorKind::FeatureUnsupported`] if `delete_file` is not a Parquet position delete
-/// file, and [`ErrorKind::DataInvalid`] if it deletes rows of any other data file, because
-/// replacing it would lose them.
+/// file, for example a deletion vector. Returns [`ErrorKind::DataInvalid`] if it is malformed, or
+/// if it deletes rows of any other data file, because replacing it would lose them.
 pub async fn load_file_scoped_position_deletes(
     file_io: &FileIO,
     delete_file: &FileScanTaskDeleteFile,
@@ -172,23 +187,72 @@ pub async fn load_file_scoped_position_deletes(
             ),
         ));
     }
+    let other_data_file = |other: &str| {
+        invalid_data!(
+            "Position delete file {path} deletes rows of {other}, expected only {data_file_path}"
+        )
+    };
+    if let Some(referenced) = delete_file.referenced_data_file()
+        && referenced != data_file_path
+    {
+        return Err(other_data_file(referenced));
+    }
 
-    let stream = BasicDeleteFileLoader::new(file_io.clone(), ScanMetrics::new())
-        .parquet_to_batch_stream(
+    let builder = BasicDeleteFileLoader::new(file_io.clone(), ScanMetrics::new())
+        .open_parquet(
             path,
             delete_file.file_size_in_bytes(),
             delete_file.key_metadata(),
         )
         .await?;
-    let mut deletes =
-        CachingDeleteFileLoader::parse_positional_deletes_record_batch_stream(stream).await?;
-    let positions = deletes.remove(data_file_path).unwrap_or_default();
-    if let Some(other) = deletes.keys().next() {
-        return Err(invalid_data!(
-            "Position delete file {path} is not scoped to {data_file_path}: it also deletes rows of {other}"
-        ));
+    // Leaves out the optional `row` column, which holds whole deleted rows.
+    let columns = [
+        column_index(builder.schema(), delete_file_path_field(), path)?,
+        column_index(builder.schema(), delete_file_pos_field(), path)?,
+    ];
+    let projection = ProjectionMask::roots(builder.parquet_schema(), columns);
+    let mut stream = builder.with_projection(projection).build()?;
+    let path_column = column_index(stream.schema(), delete_file_path_field(), path)?;
+    let pos_column = column_index(stream.schema(), delete_file_pos_field(), path)?;
+
+    let mut deletes = DeleteVector::default();
+    while let Some(batch) = stream.try_next().await? {
+        let (Some(paths), Some(positions)) = (
+            batch.column(path_column).as_string_opt::<i32>(),
+            batch.column(pos_column).as_primitive_opt::<Int64Type>(),
+        ) else {
+            return Err(invalid_data!(
+                "Position delete file {path} has columns of the wrong type"
+            ));
+        };
+        for (file_path, pos) in paths.iter().zip(positions) {
+            let (Some(file_path), Some(pos)) = (file_path, pos) else {
+                return Err(invalid_data!("Position delete file {path} has null values"));
+            };
+            if file_path != data_file_path {
+                return Err(other_data_file(file_path));
+            }
+            let pos = u64::try_from(pos).map_err(|_| {
+                invalid_data!("Position delete file {path} has a negative position: {pos}")
+            })?;
+            deletes.insert(pos);
+        }
     }
-    Ok(positions)
+    Ok(deletes)
+}
+
+/// Finds `field` in the schema of the position delete file at `path` by its field id.
+fn column_index(schema: &ArrowSchema, field: &NestedFieldRef, path: &str) -> Result<usize> {
+    for (index, column) in schema.fields().iter().enumerate() {
+        if try_get_field_id_from_metadata(column)? == Some(field.id) {
+            return Ok(index);
+        }
+    }
+    Err(invalid_data!(
+        "Position delete file {path} has no `{}` column with field id {}",
+        field.name,
+        field.id
+    ))
 }
 
 /// Checks that every equality id is a field of the scan schema. Java's `DeleteFilter` fails the
@@ -411,11 +475,15 @@ impl DeleteFileLoader for BasicDeleteFileLoader {
 mod tests {
     use arrow_array::{Int64Array, StringArray};
     use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
     use tempfile::TempDir;
 
     use super::*;
     use crate::arrow::delete_filter::tests::setup;
     use crate::arrow::test_utils::write_encrypted_parquet;
+    use crate::metadata_columns::{
+        RESERVED_FIELD_ID_DELETE_FILE_PATH, RESERVED_FIELD_ID_DELETE_FILE_POS,
+    };
 
     #[tokio::test]
     async fn test_basic_delete_file_loader_read_delete_file() {
@@ -619,67 +687,147 @@ mod tests {
         }
     }
 
-    fn write_position_deletes(path: &str, rows: &[(&str, i64)]) {
-        let schema = crate::arrow::delete_filter::tests::create_pos_del_schema();
-        let batch = RecordBatch::try_new(schema.clone(), vec![
-            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
-            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
-        ])
-        .unwrap();
-        let file = std::fs::File::create(path).unwrap();
-        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
+    const DATA_FILE: &str = "data.parquet";
+
+    fn column(name: &str, field_id: i32, values: ArrayRef) -> (FieldRef, ArrayRef) {
+        let field = arrow_schema::Field::new(name, values.data_type().clone(), true).with_metadata(HashMap::from([
+            (PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string()),
+        ]));
+        (Arc::new(field), values)
     }
 
-    fn delete_file(path: &str, format: DataFileFormat) -> FileScanTaskDeleteFile {
-        FileScanTaskDeleteFile::builder()
-            .with_file_path(path.to_string())
-            .with_file_size_in_bytes_opt(None)
+    fn paths(values: &[Option<&str>]) -> (FieldRef, ArrayRef) {
+        let values = Arc::new(StringArray::from(values.to_vec()));
+        column("file_path", RESERVED_FIELD_ID_DELETE_FILE_PATH, values)
+    }
+
+    fn positions(values: &[Option<i64>]) -> (FieldRef, ArrayRef) {
+        let values = Arc::new(Int64Array::from(values.to_vec()));
+        column("pos", RESERVED_FIELD_ID_DELETE_FILE_POS, values)
+    }
+
+    /// Writes `columns` as a Parquet file with two rows per row group, and loads its deletes of
+    /// [`DATA_FILE`].
+    async fn write_and_load(columns: Vec<(FieldRef, ArrayRef)>) -> Result<Vec<u64>> {
+        let (fields, arrays): (Vec<FieldRef>, Vec<_>) = columns.into_iter().unzip();
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(Fields::from(fields))), arrays).unwrap();
+        let tmp_dir = TempDir::new().unwrap();
+        let path = tmp_dir.path().join("deletes.parquet");
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let size = std::fs::metadata(&path).unwrap().len();
+        let task = FileScanTaskDeleteFile::builder()
+            .with_file_path(path.to_str().unwrap().to_string())
+            .with_file_size_in_bytes(size)
             .with_file_type(DataContentType::PositionDeletes)
-            .with_file_format(format)
+            .with_file_format(DataFileFormat::Parquet)
             .with_partition_spec_id(0)
             .build()
-            .unwrap()
+            .unwrap();
+        let positions =
+            load_file_scoped_position_deletes(&FileIO::new_with_fs(), &task, DATA_FILE).await?;
+        Ok(positions.iter().collect())
     }
 
     #[tokio::test]
-    async fn test_load_file_scoped_position_deletes() {
-        let tmp_dir = TempDir::new().unwrap();
-        let path = tmp_dir.path().join("deletes.parquet");
-        let path = path.to_str().unwrap();
-        let file_io = FileIO::new_with_fs();
-        let task = delete_file(path, DataFileFormat::Parquet);
+    async fn test_load_file_scoped_position_deletes_across_row_groups() {
+        let deletes = [Some(7), Some(2), Some(9), Some(7), Some(0)];
+        let loaded = write_and_load(vec![paths(&[Some(DATA_FILE); 5]), positions(&deletes)]).await;
+        assert_eq!(loaded.unwrap(), vec![0, 2, 7, 9]);
+        let loaded = write_and_load(vec![paths(&[]), positions(&[])]).await;
+        assert_eq!(loaded.unwrap(), Vec::<u64>::new());
+    }
 
-        for (rows, expected) in [
-            (vec![("a", 7), ("a", 2), ("a", 7)], vec![2, 7]),
-            (vec![], vec![]),
+    #[tokio::test]
+    async fn test_load_file_scoped_position_deletes_resolves_columns_by_field_id() {
+        let row = column(
+            "row",
+            RESERVED_FIELD_ID_DELETE_FILE_PATH - 2,
+            Arc::new(Int64Array::from(vec![1])),
+        );
+        let loaded =
+            write_and_load(vec![row, positions(&[Some(4)]), paths(&[Some(DATA_FILE)])]).await;
+        assert_eq!(loaded.unwrap(), vec![4]);
+    }
+
+    #[tokio::test]
+    async fn test_load_file_scoped_position_deletes_rejects_invalid_files() {
+        let path = || paths(&[Some(DATA_FILE)]);
+        let pos = || positions(&[Some(1)]);
+        let unrelated = |values: ArrayRef| column("other", 1, values);
+        for (case, columns) in [
+            ("no path column", vec![pos()]),
+            ("no position column", vec![path()]),
+            ("other field ids", vec![unrelated(path().1), unrelated(pos().1)]),
+            ("wrong type", vec![
+                path(),
+                column(
+                    "pos",
+                    RESERVED_FIELD_ID_DELETE_FILE_POS,
+                    Arc::new(StringArray::from(vec!["1"])),
+                ),
+            ]),
+            ("null path", vec![paths(&[None]), pos()]),
+            ("null position", vec![path(), positions(&[None])]),
+            ("negative position", vec![path(), positions(&[Some(-1)])]),
+            ("other data file", vec![paths(&[Some("other")]), pos()]),
+            ("two data files", vec![
+                paths(&[Some(DATA_FILE), Some(DATA_FILE), Some("other")]),
+                positions(&[Some(1), Some(2), Some(1)]),
+            ]),
         ] {
-            write_position_deletes(path, &rows);
-            let positions = load_file_scoped_position_deletes(&file_io, &task, "a")
-                .await
-                .unwrap();
-            assert_eq!(positions.iter().collect::<Vec<_>>(), expected);
+            let error = write_and_load(columns).await.expect_err(case);
+            assert_eq!(error.kind(), ErrorKind::DataInvalid, "{case}: {error}");
         }
     }
 
+    /// The file does not exist, so these fail with another error if anything is read.
     #[tokio::test]
-    async fn test_load_file_scoped_position_deletes_rejects_other_files() {
-        let tmp_dir = TempDir::new().unwrap();
-        let path = tmp_dir.path().join("deletes.parquet");
-        let path = path.to_str().unwrap();
-        let file_io = FileIO::new_with_fs();
-        write_position_deletes(path, &[("a", 1), ("b", 1)]);
-
-        for (format, kind) in [
-            (DataFileFormat::Parquet, ErrorKind::DataInvalid),
-            (DataFileFormat::Avro, ErrorKind::FeatureUnsupported),
+    async fn test_load_file_scoped_position_deletes_checks_metadata_before_reading() {
+        let task = |file_type, format, referenced: Option<&str>| {
+            let equality_ids = (file_type == DataContentType::EqualityDeletes).then(|| vec![1]);
+            FileScanTaskDeleteFile::builder()
+                .with_file_path("/missing.parquet".to_string())
+                .with_file_size_in_bytes_opt(None)
+                .with_file_type(file_type)
+                .with_file_format(format)
+                .with_partition_spec_id(0)
+                .with_equality_ids(equality_ids)
+                .with_referenced_data_file(referenced.map(str::to_string))
+                .build()
+                .unwrap()
+        };
+        let position = DataContentType::PositionDeletes;
+        let equality = DataContentType::EqualityDeletes;
+        for (task, kind, message) in [
+            (
+                task(equality, DataFileFormat::Parquet, None),
+                ErrorKind::FeatureUnsupported,
+                "Expected a Parquet position delete file",
+            ),
+            (
+                task(position, DataFileFormat::Avro, None),
+                ErrorKind::FeatureUnsupported,
+                "Expected a Parquet position delete file",
+            ),
+            (
+                task(position, DataFileFormat::Parquet, Some("other")),
+                ErrorKind::DataInvalid,
+                "deletes rows of other",
+            ),
         ] {
-            let error =
-                load_file_scoped_position_deletes(&file_io, &delete_file(path, format), "a")
-                    .await
-                    .unwrap_err();
-            assert_eq!(error.kind(), kind);
+            let error = load_file_scoped_position_deletes(&FileIO::new_with_fs(), &task, DATA_FILE)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), kind, "{error}");
+            assert!(error.message().contains(message), "{error}");
         }
     }
 }
