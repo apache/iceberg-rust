@@ -574,7 +574,7 @@ impl StructType {
         self.field_name_to_index(name).map(|idx| &self.fields[idx])
     }
 
-    fn field_name_to_index(&self, name: &str) -> Option<usize> {
+    pub(super) fn field_name_to_index(&self, name: &str) -> Option<usize> {
         self.name_lookup
             .get_or_init(|| {
                 HashMap::from_iter(

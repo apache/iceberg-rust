@@ -3403,6 +3403,74 @@ mod tests {
         assert_file_scan_task_serde_round_trip(task);
     }
 
+    #[test]
+    fn test_file_scan_task_serde_with_reordered_partition_fields() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "region", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::required(2, "day", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .add_partition_field("region", "region", Transform::Identity)
+            .unwrap()
+            .add_partition_field("day", "day", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let task = FileScanTask::builder()
+            .with_data_file_path("data_file_path".to_string())
+            .with_file_size_in_bytes(100)
+            .with_start(0)
+            .with_length(100)
+            .with_project_field_ids(vec![1, 2])
+            .with_schema(schema)
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_partition(Some(Struct::from_iter([
+                Some(Literal::int(10)),
+                Some(Literal::int(20)),
+            ])))
+            .with_partition_spec(Some(Arc::new(partition_spec)))
+            .with_case_sensitive(true)
+            .build()
+            .unwrap();
+
+        // `serde_json::Value` sorts object keys.
+        let serialized = serde_json::to_value(&task).unwrap();
+        let deserialized: FileScanTask = serde_json::from_value(serialized).unwrap();
+
+        assert_eq!(deserialized, task);
+    }
+
+    #[test]
+    fn test_file_scan_task_deserialize_rejects_missing_or_unknown_partition_field() {
+        let task = file_scan_task_with_partition(
+            PrimitiveType::Long,
+            Transform::Identity,
+            Literal::long(42),
+        );
+        for (partition, expected_message) in [
+            (
+                serde_json::json!({}),
+                "FileScanTask partition has 0 fields but partition spec has 1 fields",
+            ),
+            (
+                serde_json::json!({"x_partition": 42, "y": 42}),
+                "field y is not exist",
+            ),
+        ] {
+            let mut serialized = serde_json::to_value(&task).unwrap();
+            serialized["partition"] = partition;
+
+            let err = serde_json::from_value::<FileScanTask>(serialized).unwrap_err();
+
+            assert!(err.to_string().contains(expected_message), "{err}");
+        }
+    }
+
     #[tokio::test]
     async fn test_select_with_file_column() {
         let mut fixture = TableTestFixture::new();
