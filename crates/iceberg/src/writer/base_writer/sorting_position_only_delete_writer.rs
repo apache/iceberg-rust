@@ -114,7 +114,9 @@ where
         if let Some(position) = positions.max()
             && position > i64::MAX as u64
         {
-            return Err(invalid_data!("Position delete exceeds i64::MAX: {position}"));
+            return Err(invalid_data!(
+                "Position delete exceeds i64::MAX: {position}"
+            ));
         }
         self.deletes.merge(file_path, positions);
         Ok(())
@@ -309,10 +311,8 @@ mod tests {
         let counts: Vec<_> = files.iter().map(DataFile::record_count).collect();
         assert_eq!(counts, vec![1000, 1000, 500]);
         let written: Vec<_> = files.iter().flat_map(read_rows).collect();
-        assert_eq!(
-            written,
-            rows(&(0..2500).map(|position| ("a", position)).collect::<Vec<_>>())
-        );
+        let expected: Vec<_> = (0..2500).map(|position| ("a", position)).collect();
+        assert_eq!(written, rows(&expected));
     }
 
     #[tokio::test]
@@ -326,7 +326,10 @@ mod tests {
             .insert_positions(&[2, i64::MAX as u64 + 1])
             .unwrap();
         for error in [
-            writer.write(batch(&[("a", 3), ("a", -1)])).await.unwrap_err(),
+            writer
+                .write(batch(&[("a", 3), ("a", -1)]))
+                .await
+                .unwrap_err(),
             writer.merge("b", too_large).unwrap_err(),
         ] {
             assert_eq!(error.kind(), ErrorKind::DataInvalid);
