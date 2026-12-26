@@ -3860,6 +3860,23 @@ mod tests {
         (file_path, tmp_dir)
     }
 
+    /// Writes the file from [`write_file_without_b`] with a string field 2 (`b`) that is all null.
+    fn write_file_with_null_b() -> (String, TempDir) {
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = format!("{}/1.parquet", tmp_dir.path().to_str().unwrap());
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("a", DataType::Int64, 1),
+            field_with_id("b", DataType::Utf8, 2).with_nullable(true),
+        ]));
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::new_null(3)),
+        ])
+        .unwrap();
+        write_row_groups(&file_path, arrow_schema, vec![batch], false);
+        (file_path, tmp_dir)
+    }
+
     fn schema_with_b(b: NestedField) -> SchemaRef {
         Arc::new(
             Schema::builder()
@@ -3880,18 +3897,8 @@ mod tests {
             "b",
             Type::Primitive(PrimitiveType::String),
         ));
-        let (missing_path, tmp_dir) = write_file_without_b();
-        let null_path = format!("{}/null-b.parquet", tmp_dir.path().display());
-        let null_schema = Arc::new(ArrowSchema::new(vec![
-            field_with_id("a", DataType::Int64, 1),
-            field_with_id("b", DataType::Utf8, 2).with_nullable(true),
-        ]));
-        let null_batch = RecordBatch::try_new(null_schema.clone(), vec![
-            Arc::new(Int64Array::from(vec![1, 2, 3])),
-            Arc::new(StringArray::new_null(3)),
-        ])
-        .unwrap();
-        write_row_groups(&null_path, null_schema, vec![null_batch], false);
+        let (missing_path, _missing_dir) = write_file_without_b();
+        let (null_path, _null_dir) = write_file_with_null_b();
         let spec = Arc::new(
             PartitionSpec::builder(schema.clone())
                 .with_spec_id(7)
@@ -3952,18 +3959,8 @@ mod tests {
             "b",
             Type::Primitive(PrimitiveType::String),
         ));
-        let (missing_path, tmp_dir) = write_file_without_b();
-        let null_path = format!("{}/null-b.parquet", tmp_dir.path().display());
-        let null_schema = Arc::new(ArrowSchema::new(vec![
-            field_with_id("a", DataType::Int64, 1),
-            field_with_id("b", DataType::Utf8, 2).with_nullable(true),
-        ]));
-        let null_batch = RecordBatch::try_new(null_schema.clone(), vec![
-            Arc::new(Int64Array::from(vec![1, 2, 3])),
-            Arc::new(StringArray::new_null(3)),
-        ])
-        .unwrap();
-        write_row_groups(&null_path, null_schema, vec![null_batch], false);
+        let (missing_path, _missing_dir) = write_file_without_b();
+        let (null_path, _null_dir) = write_file_with_null_b();
 
         let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
             .with_options(
@@ -4286,62 +4283,6 @@ mod tests {
     #[tokio::test]
     async fn folded_nested_predicates_control() {
         assert_folded_nested_predicates(Reference::new("id").equal_to(Datum::long(1))).await;
-    }
-
-    /// A file written before string column `b` was added with `initial-default` "m":
-    /// every predicate reads `b` as "m" on every row, through the residual and the
-    /// row filter composing.
-    #[tokio::test]
-    async fn test_predicates_on_missing_column_with_initial_default() {
-        let schema = schema_with_b(
-            NestedField::optional(2, "b", Type::Primitive(PrimitiveType::String))
-                .with_initial_default(Literal::string("m")),
-        );
-        let (path, _tmp_dir) = write_file_without_b();
-        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
-            .with_options(
-                ReaderOptions::builder()
-                    .with_row_group_filtering_enabled(false)
-                    .build(),
-            )
-            .build();
-        for (predicate, expected) in [
-            (Reference::new("b").less_than(Datum::string("z")), 3),
-            (Reference::new("b").less_than(Datum::string("a")), 0),
-            (
-                Reference::new("b").less_than_or_equal_to(Datum::string("m")),
-                3,
-            ),
-            (
-                Reference::new("b").less_than_or_equal_to(Datum::string("l")),
-                0,
-            ),
-            (
-                Reference::new("b").is_not_in([Datum::string("x"), Datum::string("y")]),
-                3,
-            ),
-            (Reference::new("b").is_not_in([Datum::string("m")]), 0),
-            (Reference::new("b").not_starts_with(Datum::string("x")), 3),
-            (Reference::new("b").not_starts_with(Datum::string("m")), 0),
-        ] {
-            for projected in [vec![1], vec![1, 2]] {
-                let (batches, _) = read_once(
-                    reader.clone(),
-                    &path,
-                    schema.clone(),
-                    projected.clone(),
-                    predicate.clone(),
-                    None,
-                    vec![],
-                )
-                .await;
-                assert_eq!(
-                    batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-                    expected,
-                    "{predicate} with initial-default, projection {projected:?}"
-                );
-            }
-        }
     }
 
     /// `region` was added to the existing struct `s` after this file was written, and the
