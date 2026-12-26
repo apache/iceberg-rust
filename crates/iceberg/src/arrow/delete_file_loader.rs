@@ -36,7 +36,9 @@ use crate::error::invalid_data;
 use crate::io::FileIO;
 use crate::metadata_columns::{delete_file_path_field, delete_file_pos_field};
 use crate::scan::{ArrowRecordBatchStream, FileScanTaskDeleteFile};
-use crate::spec::{DataContentType, DataFileFormat, NestedFieldRef, Schema, SchemaRef, prune_columns};
+use crate::spec::{
+    DataContentType, DataFileFormat, NestedFieldRef, Schema, SchemaRef, prune_columns,
+};
 use crate::{Error, ErrorKind, Result};
 
 /// Delete File Loader
@@ -695,9 +697,9 @@ mod tests {
     const DATA_FILE: &str = "data.parquet";
 
     fn column(name: &str, field_id: i32, values: ArrayRef) -> (FieldRef, ArrayRef) {
-        let field = arrow_schema::Field::new(name, values.data_type().clone(), true).with_metadata(HashMap::from([
-            (PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string()),
-        ]));
+        let field = arrow_schema::Field::new(name, values.data_type().clone(), true).with_metadata(
+            HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string())]),
+        );
         (Arc::new(field), values)
     }
 
@@ -757,11 +759,19 @@ mod tests {
             RESERVED_FIELD_ID_DELETE_FILE_PATH - 2,
             Arc::new(StructArray::from(vec![
                 (
-                    Arc::new(arrow_schema::Field::new("a", arrow_schema::DataType::Int64, true)),
+                    Arc::new(arrow_schema::Field::new(
+                        "a",
+                        arrow_schema::DataType::Int64,
+                        true,
+                    )),
                     Arc::new(Int64Array::from(vec![1])) as ArrayRef,
                 ),
                 (
-                    Arc::new(arrow_schema::Field::new("b", arrow_schema::DataType::Utf8, true)),
+                    Arc::new(arrow_schema::Field::new(
+                        "b",
+                        arrow_schema::DataType::Utf8,
+                        true,
+                    )),
                     Arc::new(StringArray::from(vec!["b"])) as ArrayRef,
                 ),
             ])),
@@ -777,7 +787,10 @@ mod tests {
         for data_type in [
             arrow_schema::DataType::LargeUtf8,
             arrow_schema::DataType::Utf8View,
-            arrow_schema::DataType::Dictionary(Box::new(arrow_schema::DataType::Int32), Box::new(arrow_schema::DataType::Utf8)),
+            arrow_schema::DataType::Dictionary(
+                Box::new(arrow_schema::DataType::Int32),
+                Box::new(arrow_schema::DataType::Utf8),
+            ),
         ] {
             let values = arrow_cast::cast(&paths(&[Some(DATA_FILE)]).1, &data_type).unwrap();
             let path = column("file_path", RESERVED_FIELD_ID_DELETE_FILE_PATH, values);
@@ -837,7 +850,10 @@ mod tests {
         for (case, columns) in [
             ("no path column", vec![pos()]),
             ("no position column", vec![path()]),
-            ("other field ids", vec![unrelated(path().1), unrelated(pos().1)]),
+            ("other field ids", vec![
+                unrelated(path().1),
+                unrelated(pos().1),
+            ]),
             ("wrong type", vec![
                 path(),
                 column(
