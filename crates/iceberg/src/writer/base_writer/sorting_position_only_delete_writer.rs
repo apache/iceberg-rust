@@ -1,0 +1,339 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! This module provides `SortingPositionOnlyDeleteWriter`.
+//!
+//! Like Java's class of the same name, it accepts position deletes in any order. It does not split
+//! its output by data file: for `write.delete.granularity=file`, use one writer per data file.
+
+use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
+
+use crate::delete_vector::DeleteVector;
+use crate::error::invalid_data;
+use crate::spec::{DataFile, PartitionKey};
+use crate::writer::base_writer::position_delete_input::PositionDeletes;
+use crate::writer::base_writer::position_delete_writer::{
+    PositionDeleteFileWriter, PositionDeleteFileWriterBuilder, validate_position_delete_batch,
+};
+use crate::writer::file_writer::FileWriterBuilder;
+use crate::writer::file_writer::location_generator::{FileNameGenerator, LocationGenerator};
+use crate::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+use crate::writer::{IcebergWriter, IcebergWriterBuilder};
+use crate::{Error, ErrorKind, Result};
+
+/// Rows per batch handed to the rolling writer, which checks the target file size once per batch.
+/// Java checks every 1000 rows.
+const ROWS_PER_BATCH: usize = 1000;
+
+/// Builder for [`SortingPositionOnlyDeleteWriter`].
+#[derive(Debug)]
+pub struct SortingPositionOnlyDeleteWriterBuilder<
+    B: FileWriterBuilder,
+    L: LocationGenerator,
+    F: FileNameGenerator,
+> {
+    inner: PositionDeleteFileWriterBuilder<B, L, F>,
+}
+
+impl<B, L, F> SortingPositionOnlyDeleteWriterBuilder<B, L, F>
+where
+    B: FileWriterBuilder,
+    L: LocationGenerator,
+    F: FileNameGenerator,
+{
+    /// Creates a builder from a `RollingFileWriterBuilder` configured as
+    /// [`PositionDeleteFileWriterBuilder::new`] requires.
+    pub fn new(inner: RollingFileWriterBuilder<B, L, F>) -> Self {
+        Self {
+            inner: PositionDeleteFileWriterBuilder::new(inner),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl<B, L, F> IcebergWriterBuilder for SortingPositionOnlyDeleteWriterBuilder<B, L, F>
+where
+    B: FileWriterBuilder,
+    L: LocationGenerator,
+    F: FileNameGenerator,
+{
+    type R = SortingPositionOnlyDeleteWriter<B, L, F>;
+
+    async fn build(&self, partition_key: Option<PartitionKey>) -> Result<Self::R> {
+        Ok(SortingPositionOnlyDeleteWriter {
+            inner: Some(self.inner.build(partition_key).await?),
+            deletes: PositionDeletes::new(),
+        })
+    }
+}
+
+/// Writes unordered position deletes of one spec/partition as sorted, de-duplicated files.
+///
+/// Deletes stay in memory, and no file is opened, until [`close`](IcebergWriter::close).
+#[derive(Debug)]
+pub struct SortingPositionOnlyDeleteWriter<
+    B: FileWriterBuilder,
+    L: LocationGenerator,
+    F: FileNameGenerator,
+> {
+    inner: Option<PositionDeleteFileWriter<B, L, F>>,
+    deletes: PositionDeletes,
+}
+
+impl<B, L, F> SortingPositionOnlyDeleteWriter<B, L, F>
+where
+    B: FileWriterBuilder,
+    L: LocationGenerator,
+    F: FileNameGenerator,
+{
+    /// Adds `positions` of the data file `file_path`, such as those of a delete file this writer's
+    /// output replaces.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Unexpected`] if the writer is closed.
+    pub fn merge(&mut self, file_path: &str, positions: DeleteVector) -> Result<()> {
+        self.ensure_open()?;
+        self.deletes.merge(file_path, positions);
+        Ok(())
+    }
+
+    fn ensure_open(&self) -> Result<()> {
+        if self.inner.is_none() {
+            return Err(closed_error());
+        }
+        Ok(())
+    }
+}
+
+fn closed_error() -> Error {
+    Error::new(
+        ErrorKind::Unexpected,
+        "Sorting position-only delete writer is already closed.",
+    )
+}
+
+#[async_trait::async_trait]
+impl<B, L, F> IcebergWriter for SortingPositionOnlyDeleteWriter<B, L, F>
+where
+    B: FileWriterBuilder,
+    L: LocationGenerator,
+    F: FileNameGenerator,
+{
+    /// Buffers a batch of `(file_path, pos)` records, in any order. The batch has the shape
+    /// [`PositionDeleteFileWriter`] requires. A rejected batch leaves the writer unchanged.
+    async fn write(&mut self, batch: RecordBatch) -> Result<()> {
+        self.ensure_open()?;
+        validate_position_delete_batch(&batch)?;
+        let paths = batch.column(0).as_string::<i32>();
+        let positions = batch.column(1).as_primitive::<Int64Type>().values();
+        if let Some(position) = positions.iter().find(|position| **position < 0) {
+            return Err(invalid_data!(
+                "Position delete has a negative position: {position}"
+            ));
+        }
+
+        let mut start = 0;
+        while start < batch.num_rows() {
+            let path = paths.value(start);
+            let end = (start + 1..batch.num_rows())
+                .find(|row| paths.value(*row) != path)
+                .unwrap_or(batch.num_rows());
+            let mut run = DeleteVector::default();
+            for position in &positions[start..end] {
+                run.insert(*position as u64);
+            }
+            self.deletes.merge(path, run);
+            start = end;
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<Vec<DataFile>> {
+        let mut inner = self.inner.take().ok_or_else(closed_error)?;
+        let deletes = std::mem::take(&mut self.deletes);
+        for batch in deletes.to_record_batches(ROWS_PER_BATCH) {
+            inner.write(batch?).await?;
+        }
+        inner.close().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, StringArray};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::properties::WriterProperties;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::io::FileIO;
+    use crate::spec::{DataContentType, DataFileFormat};
+    use crate::writer::base_writer::position_delete_writer::{
+        position_delete_arrow_schema, position_delete_schema,
+    };
+    use crate::writer::file_writer::ParquetWriterBuilder;
+    use crate::writer::file_writer::location_generator::{
+        DefaultFileNameGenerator, DefaultLocationGenerator,
+    };
+
+    type TestWriter = SortingPositionOnlyDeleteWriter<
+        ParquetWriterBuilder,
+        DefaultLocationGenerator,
+        DefaultFileNameGenerator,
+    >;
+
+    async fn writer(temp_dir: &TempDir, target_file_size: usize) -> TestWriter {
+        let rolling_writer = RollingFileWriterBuilder::new(
+            ParquetWriterBuilder::new(
+                WriterProperties::builder().build(),
+                position_delete_schema(),
+            ),
+            target_file_size,
+            FileIO::new_with_fs(),
+            DefaultLocationGenerator::with_data_location(
+                temp_dir.path().to_str().unwrap().to_string(),
+            ),
+            DefaultFileNameGenerator::new("deletes".to_string(), None, DataFileFormat::Parquet),
+        );
+        SortingPositionOnlyDeleteWriterBuilder::new(rolling_writer)
+            .build(None)
+            .await
+            .unwrap()
+    }
+
+    fn batch(rows: &[(&str, i64)]) -> RecordBatch {
+        RecordBatch::try_new(position_delete_arrow_schema(), vec![
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+        ])
+        .unwrap()
+    }
+
+    fn read_rows(file: &DataFile) -> Vec<(String, i64)> {
+        assert_eq!(file.content_type(), DataContentType::PositionDeletes);
+        let file = std::fs::File::open(file.file_path()).unwrap();
+        ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap()
+            .flat_map(|batch| {
+                let batch = batch.unwrap();
+                let paths = batch.column(0).as_string::<i32>();
+                let positions = batch.column(1).as_primitive::<Int64Type>();
+                (0..batch.num_rows())
+                    .map(|i| (paths.value(i).to_string(), positions.value(i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn rows(rows: &[(&str, i64)]) -> Vec<(String, i64)> {
+        rows.iter().map(|(p, pos)| (p.to_string(), *pos)).collect()
+    }
+
+    #[tokio::test]
+    async fn test_sorts_and_deduplicates_across_batches_and_merged_positions() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = writer(&temp_dir, usize::MAX).await;
+        writer
+            .write(batch(&[("b", 8), ("a", 9), ("b", 1), ("b", 8)]))
+            .await
+            .unwrap();
+        let mut previous = DeleteVector::default();
+        previous.insert_positions(&[2, 9, i64::MAX as u64]).unwrap();
+        writer.merge("a", previous).unwrap();
+        writer.write(batch(&[("a", 2), ("a", 0)])).await.unwrap();
+
+        let files = writer.close().await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            read_rows(&files[0]),
+            rows(&[
+                ("a", 0),
+                ("a", 2),
+                ("a", 9),
+                ("a", i64::MAX),
+                ("b", 1),
+                ("b", 8)
+            ])
+        );
+    }
+
+    /// Java's `Comparators.charSequences` orders a supplementary character after the whole BMP.
+    #[tokio::test]
+    async fn test_orders_supplementary_characters_like_java() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = writer(&temp_dir, usize::MAX).await;
+        writer
+            .write(batch(&[("\u{10000}", 1), ("\u{e000}", 1)]))
+            .await
+            .unwrap();
+        let files = writer.close().await.unwrap();
+        assert_eq!(
+            read_rows(&files[0]),
+            rows(&[("\u{e000}", 1), ("\u{10000}", 1)])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rolls_to_new_files_at_the_target_size() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = writer(&temp_dir, 1).await;
+        let input: Vec<_> = (0..2500).rev().map(|position| ("a", position)).collect();
+        writer.write(batch(&input)).await.unwrap();
+        let files = writer.close().await.unwrap();
+        let counts: Vec<_> = files.iter().map(DataFile::record_count).collect();
+        assert_eq!(counts, vec![1000, 1000, 500]);
+        let written: Vec<_> = files.iter().flat_map(read_rows).collect();
+        assert_eq!(
+            written,
+            rows(&(0..2500).map(|position| ("a", position)).collect::<Vec<_>>())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rejected_batch_leaves_the_writer_unchanged() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = writer(&temp_dir, usize::MAX).await;
+        let error = writer
+            .write(batch(&[("a", 1), ("a", -1)]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert_eq!(writer.close().await.unwrap(), vec![]);
+        assert_eq!(std::fs::read_dir(temp_dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_closed_writer_rejects_every_call() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = writer(&temp_dir, usize::MAX).await;
+        writer.close().await.unwrap();
+        for error in [
+            writer.write(batch(&[("a", 1)])).await.unwrap_err(),
+            writer.merge("a", DeleteVector::default()).unwrap_err(),
+            writer.close().await.unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::Unexpected);
+        }
+    }
+}

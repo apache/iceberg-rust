@@ -30,7 +30,7 @@
 //! new position delete files, so a format-version gate must be applied at the
 //! transaction/commit layer before routing v3 writes here.
 
-// Nothing wires `PositionDeletes` into a writer yet; the write-path plumbing lands in a follow-up.
+// Some accessors are only used by tests.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -38,19 +38,19 @@ use std::sync::Arc;
 
 use arrow_array::builder::{Int64Builder, StringBuilder};
 use arrow_array::{ArrayRef, RecordBatch};
-use roaring::RoaringTreemap;
 
+use crate::delete_vector::DeleteVector;
 use crate::{Error, ErrorKind, Result};
 
 /// Accumulates `(file_path, pos)` position delete rows.
 ///
-/// Keying paths in a [`BTreeMap`] and positions in a [`RoaringTreemap`] deduplicates repeated
+/// Keying paths in a [`BTreeMap`] and positions in a [`DeleteVector`] deduplicates repeated
 /// `(file_path, pos)` pairs and, when iterated, yields the spec-required ascending
 /// `(file_path, pos)` order for free, so callers may [`insert`](Self::insert) rows in any
 /// order.
 #[derive(Debug, Default)]
 pub(crate) struct PositionDeletes {
-    rows: BTreeMap<String, RoaringTreemap>,
+    rows: BTreeMap<String, DeleteVector>,
 }
 
 impl PositionDeletes {
@@ -66,7 +66,7 @@ impl PositionDeletes {
     /// caught by [`debug_assert!`] in debug builds so it surfaces early in debug/CI (a
     /// position delete file must not list the same `(file_path, pos)` twice, and the `pos`
     /// column is `Int64`). In release those assertions compile out and the old behavior
-    /// stands: the backing [`RoaringTreemap`] silently collapses a duplicate pair, and an
+    /// stands: the backing [`DeleteVector`] silently collapses a duplicate pair, and an
     /// oversized position is still rejected as [`ErrorKind::DataInvalid`] when the batch is
     /// built.
     pub(crate) fn insert(&mut self, path: impl Into<String>, pos: u64) {
@@ -76,6 +76,19 @@ impl PositionDeletes {
             inserted,
             "duplicate position delete: the same (file_path, pos) was inserted twice"
         );
+    }
+
+    /// Records `positions` of `path` as deleted, in addition to those already recorded.
+    pub(crate) fn merge(&mut self, path: &str, positions: DeleteVector) {
+        if positions.is_empty() {
+            return;
+        }
+        match self.rows.get_mut(path) {
+            Some(existing) => *existing |= positions,
+            None => {
+                self.rows.insert(path.to_string(), positions);
+            }
+        }
     }
 
     /// Returns whether no positions have been recorded. `insert` never leaves an empty
@@ -151,7 +164,7 @@ impl PositionDeletes {
 
     /// Flattens the accumulator into its rows in ascending `(file_path, pos)` order.
     ///
-    /// The `BTreeMap` iterates paths ascending and each `RoaringTreemap` iterates positions
+    /// The `BTreeMap` iterates paths ascending and each `DeleteVector` iterates positions
     /// ascending, so the stream is sorted by `(file_path, pos)` and already deduplicated.
     fn stream(&self) -> impl Iterator<Item = (&str, u64)> + '_ {
         self.rows
