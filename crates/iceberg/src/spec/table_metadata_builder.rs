@@ -55,6 +55,8 @@ pub struct TableMetadataBuilder {
     last_added_order_id: Option<i64>,
     // None if this is a new table (from_metadata) method not used
     previous_history_entry: Option<MetadataLog>,
+    // `last-updated-ms` of the new metadata. The first `set_ref` on `main`, or else `build`, sets
+    // it to the current time if it is unset.
     last_updated_ms: Option<i64>,
 }
 
@@ -161,6 +163,25 @@ impl TableMetadataBuilder {
             last_added_spec_id: None,
             last_added_order_id: None,
             last_updated_ms: None,
+        }
+    }
+
+    /// Creates a builder like [`Self::new_from_metadata`] that sets `last-updated-ms` of the new
+    /// metadata to `last_updated_ms`, for example a catalog's commit time.
+    ///
+    /// [`Self::build`] fails if `last_updated_ms` is more than a minute before the last snapshot
+    /// log entry or the last metadata log entry. A snapshot this builder adds to `main` is logged
+    /// at its own timestamp. If `current_file_location` is set, the previous metadata file is
+    /// logged at the previous `last-updated-ms`.
+    #[must_use]
+    pub fn new_from_metadata_with_last_updated_ms(
+        previous: TableMetadata,
+        current_file_location: Option<String>,
+        last_updated_ms: i64,
+    ) -> Self {
+        Self {
+            last_updated_ms: Some(last_updated_ms),
+            ..Self::new_from_metadata(previous, current_file_location)
         }
     }
 
@@ -404,6 +425,7 @@ impl TableMetadataBuilder {
     /// # Errors
     /// - Snapshot id already exists.
     /// - For format version > 1: the snapshot has a parent and its sequence number is not above the last sequence number.
+    /// - The snapshot's timestamp is more than a minute before the last snapshot log entry.
     /// - For format version >= 3: the first-row-id of the snapshot is lower than the next-row-id of the table.
     /// - For format version >= 3: added-rows is null or first-row-id is null.
     /// - For format version >= 3: next-row-id plus added-rows is above `i64::MAX`.
@@ -445,18 +467,6 @@ impl TableMetadataBuilder {
             }
         }
 
-        let max_last_updated = self
-            .last_updated_ms
-            .unwrap_or_default()
-            .max(self.metadata.last_updated_ms);
-        if snapshot.timestamp_ms() - max_last_updated < -ONE_MINUTE_MS {
-            return Err(invalid_data!(
-                "Invalid snapshot timestamp {}: before last updated timestamp {}",
-                snapshot.timestamp_ms(),
-                max_last_updated
-            ));
-        }
-
         let mut added_rows = None;
         if self.metadata.format_version >= MIN_FORMAT_VERSION_ROW_LINEAGE {
             if let Some((first_row_id, added_rows_count)) = snapshot.row_range() {
@@ -495,7 +505,6 @@ impl TableMetadataBuilder {
             snapshot: snapshot.clone(),
         });
 
-        self.last_updated_ms = Some(snapshot.timestamp_ms());
         self.metadata.last_sequence_number = snapshot.sequence_number();
         self.metadata
             .snapshots
@@ -580,6 +589,9 @@ impl TableMetadataBuilder {
 
     /// Set a reference to a snapshot.
     ///
+    /// Setting `main` adds an entry to the snapshot log: at the snapshot's timestamp if this
+    /// builder added the snapshot, otherwise at the `last-updated-ms` of the new metadata.
+    ///
     /// # Errors
     /// - The snapshot id is unknown.
     pub fn set_ref(mut self, ref_name: &str, reference: SnapshotReference) -> Result<Self> {
@@ -599,22 +611,18 @@ impl TableMetadataBuilder {
             ));
         };
 
-        // Update last_updated_ms to the exact timestamp of the snapshot if it was added in this commit
-        let is_added_snapshot = self.changes.iter().any(|update| {
-            matches!(update, TableUpdate::AddSnapshot { snapshot: snap } if snap.snapshot_id() == snapshot.snapshot_id())
-        });
-        if is_added_snapshot {
-            self.last_updated_ms = Some(snapshot.timestamp_ms());
-        }
-
         // Current snapshot id is set only for the main branch
         if ref_name == MAIN_BRANCH {
             self.metadata.current_snapshot_id = Some(snapshot.snapshot_id());
-            let timestamp_ms = if let Some(last_updated_ms) = self.last_updated_ms {
-                last_updated_ms
+            let last_updated_ms = *self
+                .last_updated_ms
+                .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
+            let is_added_snapshot = self.changes.iter().any(|update| {
+                matches!(update, TableUpdate::AddSnapshot { snapshot: snap } if snap.snapshot_id() == snapshot.snapshot_id())
+            });
+            let timestamp_ms = if is_added_snapshot {
+                snapshot.timestamp_ms()
             } else {
-                let last_updated_ms = chrono::Utc::now().timestamp_millis();
-                self.last_updated_ms = Some(last_updated_ms);
                 last_updated_ms
             };
 
@@ -1191,6 +1199,9 @@ impl TableMetadataBuilder {
     }
 
     /// Build the table metadata.
+    ///
+    /// `last-updated-ms` is the time given to [`Self::new_from_metadata_with_last_updated_ms`], or
+    /// else the current time.
     pub fn build(mut self) -> Result<TableMetadataBuildResult> {
         self.metadata.last_updated_ms = self
             .last_updated_ms
@@ -1650,7 +1661,7 @@ mod tests {
             .build()
     }
 
-    fn builder_without_changes(format_version: FormatVersion) -> TableMetadataBuilder {
+    fn metadata_without_changes(format_version: FormatVersion) -> TableMetadata {
         TableMetadataBuilder::new(
             schema(),
             partition_spec(),
@@ -1663,7 +1674,10 @@ mod tests {
         .build()
         .unwrap()
         .metadata
-        .into_builder(Some(
+    }
+
+    fn builder_without_changes(format_version: FormatVersion) -> TableMetadataBuilder {
+        metadata_without_changes(format_version).into_builder(Some(
             "s3://bucket/test/location/metadata/metadata1.json".to_string(),
         ))
     }
@@ -2921,13 +2935,14 @@ mod tests {
             }],
             expired_metadata_logs: vec![],
         };
-        let mut builder = metadata.into_builder(None);
-        builder.last_updated_ms = Some(expected.metadata.last_updated_ms);
-
-        let result = builder
-            .remove_snapshots(&[third_id, 0, first_id, third_id, 0, first_id])
-            .build()
-            .unwrap();
+        let result = TableMetadataBuilder::new_from_metadata_with_last_updated_ms(
+            metadata,
+            None,
+            expected.metadata.last_updated_ms,
+        )
+        .remove_snapshots(&[third_id, 0, first_id, third_id, 0, first_id])
+        .build()
+        .unwrap();
 
         assert_eq!(result, expected);
     }
@@ -3071,66 +3086,184 @@ mod tests {
         assert_eq!(metadata.default_partition_spec().as_ref(), &expected);
     }
 
-    /// Adds a branch snapshot from a writer whose clock is `skew_ms` ahead, then changes a
-    /// property, which takes the current time. Returns the snapshot time and the second build.
-    fn build_after_fast_branch_snapshot(skew_ms: i64) -> (i64, Result<TableMetadataBuildResult>) {
-        let builder = builder_without_changes(FormatVersion::V2);
-        let fast = builder.metadata.last_updated_ms + skew_ms;
-        let snapshot = Snapshot::builder()
-            .with_snapshot_id(2)
-            .with_timestamp_ms(fast)
+    /// A snapshot without parent, taken at `timestamp_ms`.
+    fn snapshot_at(snapshot_id: i64, timestamp_ms: i64) -> Snapshot {
+        Snapshot::builder()
+            .with_snapshot_id(snapshot_id)
+            .with_timestamp_ms(timestamp_ms)
             .with_sequence_number(1)
             .with_schema_id(0)
-            .with_manifest_list("/snap-2.avro")
+            .with_manifest_list(format!("/snap-{snapshot_id}.avro"))
             .with_summary(Summary {
                 operation: Operation::Append,
                 additional_properties: HashMap::new(),
             })
-            .build();
-        let on_branch = builder
-            .set_branch_snapshot(snapshot, "b")
+            .build()
+    }
+
+    #[test]
+    fn test_fast_branch_snapshot_does_not_move_last_updated_ms() {
+        // A writer whose clock is two hours ahead adds a snapshot to a branch.
+        let metadata = metadata_without_changes(FormatVersion::V2);
+        let commit_ms = metadata.last_updated_ms + 1_000;
+        let metadata =
+            TableMetadataBuilder::new_from_metadata_with_last_updated_ms(metadata, None, commit_ms)
+                .set_branch_snapshot(snapshot_at(2, commit_ms + 2 * 60 * 60_000), "b")
+                .unwrap()
+                .build()
+                .unwrap()
+                .metadata;
+
+        assert_eq!(metadata.last_updated_ms, commit_ms);
+    }
+
+    #[test]
+    fn test_snapshot_added_to_main_is_logged_at_its_timestamp() {
+        let metadata = metadata_without_changes(FormatVersion::V2);
+        let snapshot_ms = metadata.last_updated_ms + 1;
+        let commit_ms = snapshot_ms + 1_000;
+        let metadata =
+            TableMetadataBuilder::new_from_metadata_with_last_updated_ms(metadata, None, commit_ms)
+                .set_branch_snapshot(snapshot_at(1, snapshot_ms), MAIN_BRANCH)
+                .unwrap()
+                .build()
+                .unwrap()
+                .metadata;
+
+        assert_eq!(metadata.last_updated_ms, commit_ms);
+        assert_eq!(metadata.snapshot_log, vec![SnapshotLog {
+            snapshot_id: 1,
+            timestamp_ms: snapshot_ms,
+        }]);
+    }
+
+    #[test]
+    fn test_main_set_to_existing_snapshot_is_logged_at_last_updated_ms() {
+        let metadata = metadata_with_snapshots_and_refs(&[1, 2], &[(MAIN_BRANCH, branch_ref(2))]);
+        let snapshot_2_ms = metadata.snapshot_by_id(2).unwrap().timestamp_ms();
+        let commit_ms = metadata.last_updated_ms + 1_000;
+        let metadata = TableMetadataBuilder::new_from_metadata_with_last_updated_ms(
+            metadata,
+            Some("s3://bucket/test/location/metadata/metadata2.json".to_string()),
+            commit_ms,
+        )
+        .set_ref(MAIN_BRANCH, branch_ref(1))
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+
+        assert_eq!(metadata.last_updated_ms, commit_ms);
+        assert_eq!(metadata.snapshot_log, vec![
+            SnapshotLog {
+                snapshot_id: 2,
+                timestamp_ms: snapshot_2_ms,
+            },
+            SnapshotLog {
+                snapshot_id: 1,
+                timestamp_ms: commit_ms,
+            },
+        ]);
+    }
+
+    /// Builds `metadata` with `last-updated-ms` at `previous_ms`, then returns a builder that
+    /// changes a property of the result at `commit_ms`.
+    fn property_change_after(
+        metadata: TableMetadata,
+        previous_ms: i64,
+        commit_ms: i64,
+    ) -> TableMetadataBuilder {
+        let previous = TableMetadataBuilder::new_from_metadata_with_last_updated_ms(
+            metadata,
+            Some("s3://bucket/test/location/metadata/metadata1.json".to_string()),
+            previous_ms,
+        )
+        .build()
+        .unwrap()
+        .metadata;
+        TableMetadataBuilder::new_from_metadata_with_last_updated_ms(
+            previous,
+            Some("s3://bucket/test/location/metadata/metadata2.json".to_string()),
+            commit_ms,
+        )
+        .set_properties(HashMap::from([("k".to_string(), "v".to_string())]))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_last_updated_ms_two_hours_before_previous_metadata_is_refused_in_build() {
+        let metadata = metadata_without_changes(FormatVersion::V2);
+        let commit_ms = metadata.last_updated_ms + 1_000;
+        let previous_ms = commit_ms + 2 * 60 * 60_000;
+        let builder = property_change_after(metadata, previous_ms, commit_ms);
+
+        assert_eq!(
+            build_error(builder),
+            (
+                ErrorKind::DataInvalid,
+                format!(
+                    "Invalid update timestamp {commit_ms}: before last metadata log entry at {previous_ms}"
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn test_last_updated_ms_30_seconds_before_previous_metadata_builds() {
+        // 30 seconds of clock skew is within the one-minute tolerance.
+        let metadata = metadata_without_changes(FormatVersion::V2);
+        let commit_ms = metadata.last_updated_ms + 1_000;
+        let previous_ms = commit_ms + 30_000;
+        let metadata = property_change_after(metadata, previous_ms, commit_ms)
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_eq!(metadata.last_updated_ms, commit_ms);
+        assert_eq!(
+            metadata.metadata_log.last(),
+            Some(&MetadataLog {
+                metadata_file: "s3://bucket/test/location/metadata/metadata2.json".to_string(),
+                timestamp_ms: previous_ms,
+            })
+        );
+    }
+
+    #[test]
+    fn test_snapshot_on_main_two_hours_after_last_updated_ms_is_refused_in_build() {
+        // A writer whose clock is two hours ahead adds a snapshot to main.
+        let metadata = metadata_without_changes(FormatVersion::V2);
+        let commit_ms = metadata.last_updated_ms + 1_000;
+        let fast_ms = commit_ms + 2 * 60 * 60_000;
+        let builder =
+            TableMetadataBuilder::new_from_metadata_with_last_updated_ms(metadata, None, commit_ms)
+                .set_branch_snapshot(snapshot_at(1, fast_ms), MAIN_BRANCH)
+                .unwrap();
+
+        assert_eq!(
+            build_error(builder),
+            (
+                ErrorKind::DataInvalid,
+                format!(
+                    "Invalid update timestamp {commit_ms}: before last snapshot log entry at {fast_ms}"
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn test_snapshot_older_than_last_updated_ms_is_accepted() {
+        // A writer whose clock is two hours behind adds a snapshot.
+        let builder = builder_without_changes(FormatVersion::V2);
+        let snapshot = snapshot_at(1, builder.metadata.last_updated_ms - 2 * 60 * 60_000);
+        let metadata = builder
+            .add_snapshot(snapshot.clone())
             .unwrap()
             .build()
             .unwrap()
             .metadata;
-        assert_eq!(on_branch.last_updated_ms, fast);
 
-        let result = on_branch
-            .into_builder(Some(
-                "s3://bucket/test/location/metadata/metadata2.json".to_string(),
-            ))
-            .set_properties(HashMap::from([("k".to_string(), "v".to_string())]))
-            .unwrap()
-            .build();
-        (fast, result)
-    }
-
-    #[test]
-    fn test_metadata_change_after_a_fast_branch_snapshot_is_refused_in_build() {
-        // The change is two hours before the entry for the previous file. No reader could load
-        // the result, so the build fails.
-        let (fast, result) = build_after_fast_branch_snapshot(2 * 60 * 60_000);
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(
-            err.message()
-                .ends_with(&format!(": before last metadata log entry at {fast}")),
-            "{}",
-            err.message()
-        );
-    }
-
-    #[test]
-    fn test_metadata_change_after_a_slightly_fast_branch_snapshot_builds() {
-        // 30 seconds of clock skew is within the one-minute tolerance.
-        let (fast, result) = build_after_fast_branch_snapshot(30_000);
-        assert_eq!(
-            result.unwrap().metadata.metadata_log.last(),
-            Some(&MetadataLog {
-                metadata_file: "s3://bucket/test/location/metadata/metadata2.json".to_string(),
-                timestamp_ms: fast,
-            })
-        );
+        assert_eq!(metadata.snapshot_by_id(1), Some(&Arc::new(snapshot)));
     }
 
     #[test]
