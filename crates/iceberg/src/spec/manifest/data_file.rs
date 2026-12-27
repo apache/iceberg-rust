@@ -262,35 +262,40 @@ impl DataFile {
     /// bounds that compare against predicates bound to `current` without a separate
     /// promotion.
     ///
-    /// # Errors
-    /// Returns `DataInvalid` if a `date` bound is outside the range of the timestamp
-    /// type it is promoted to.
-    pub(crate) fn promoted_bounds(&self, current: &Schema) -> Result<Option<ColumnBounds>> {
-        fn project(
-            bounds: &HashMap<i32, Datum>,
-            current: &Schema,
-        ) -> Result<(HashMap<i32, Datum>, bool)> {
-            let mut changed = false;
-            let mut out = HashMap::with_capacity(bounds.len());
+    /// A `date` bound outside the range of the timestamp type it would be promoted to
+    /// cannot be projected and is left as written: a scan that never reads that bound is
+    /// unaffected, and the evaluator rejects it when a predicate needs that bound,
+    /// instead of comparing values of different types. Nothing is allocated or copied
+    /// unless a bound is actually promoted.
+    pub(crate) fn promoted_bounds(&self, current: &Schema) -> Option<ColumnBounds> {
+        fn project(bounds: &HashMap<i32, Datum>, current: &Schema) -> Option<HashMap<i32, Datum>> {
+            let mut projected: Option<HashMap<i32, Datum>> = None;
             for (field_id, bound) in bounds {
-                let promoted = match current.field_by_id(*field_id) {
-                    Some(field) => match field.field_type.as_primitive_type() {
-                        Some(target) => bound
-                            .promote_to(target)
-                            .map_err(|err| err.with_context("field", field.name.clone()))?,
-                        None => None,
-                    },
-                    None => None,
+                let Some(target) = current
+                    .field_by_id(*field_id)
+                    .and_then(|field| field.field_type.as_primitive_type())
+                else {
+                    continue;
                 };
-                changed |= promoted.is_some();
-                out.insert(*field_id, promoted.unwrap_or_else(|| bound.clone()));
+                if let Ok(Some(promoted)) = bound.promote_to(target) {
+                    projected
+                        .get_or_insert_with(|| bounds.clone())
+                        .insert(*field_id, promoted);
+                }
             }
-            Ok((out, changed))
+            projected
         }
 
-        let (lower, lower_changed) = project(&self.lower_bounds, current)?;
-        let (upper, upper_changed) = project(&self.upper_bounds, current)?;
-        Ok((lower_changed || upper_changed).then_some((lower, upper)))
+        match (
+            project(&self.lower_bounds, current),
+            project(&self.upper_bounds, current),
+        ) {
+            (None, None) => None,
+            (lower, upper) => Some((
+                lower.unwrap_or_else(|| self.lower_bounds.clone()),
+                upper.unwrap_or_else(|| self.upper_bounds.clone()),
+            )),
+        }
     }
 
     /// Get the content type of the data file (data, equality deletes, or position deletes)
@@ -525,10 +530,12 @@ impl std::fmt::Display for DataFileFormat {
 
 #[cfg(test)]
 mod test {
+    use std::collections::HashMap;
+
     use crate::ErrorKind;
     use crate::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, Literal, NestedField, PrimitiveType,
-        Struct, StructType, Type,
+        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, Literal, NestedField,
+        PrimitiveType, Schema, Struct, StructType, Type,
     };
 
     #[test]
@@ -695,6 +702,85 @@ mod test {
                 .unwrap_err()
                 .kind(),
             ErrorKind::DataInvalid
+        );
+    }
+
+    fn bounds_file(lower: HashMap<i32, Datum>, upper: HashMap<i32, Datum>) -> DataFile {
+        DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("x.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .partition(Struct::from_iter([Some(Literal::long(7))]))
+            .lower_bounds(lower)
+            .upper_bounds(upper)
+            .record_count(1)
+            .file_size_in_bytes(1)
+            .partition_spec_id(0)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn promoted_bounds_widens_only_promoted_bounds() {
+        let current = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "a", PrimitiveType::Long).into(),
+                NestedField::required(2, "b", PrimitiveType::String).into(),
+            ])
+            .build()
+            .unwrap();
+        let data_file = bounds_file(
+            HashMap::from([(1, Datum::int(5)), (2, Datum::string("a"))]),
+            HashMap::from([(1, Datum::int(7)), (2, Datum::string("z"))]),
+        );
+
+        assert_eq!(
+            data_file.promoted_bounds(&current),
+            Some((
+                HashMap::from([(1, Datum::long(5)), (2, Datum::string("a")),]),
+                HashMap::from([(1, Datum::long(7)), (2, Datum::string("z")),]),
+            ))
+        );
+    }
+
+    #[test]
+    fn promoted_bounds_copies_nothing_when_no_bound_is_promoted() {
+        let current = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "a", PrimitiveType::Long).into(),
+                NestedField::required(2, "b", PrimitiveType::String).into(),
+            ])
+            .build()
+            .unwrap();
+        let data_file = bounds_file(
+            HashMap::from([(1, Datum::long(5)), (2, Datum::string("a"))]),
+            HashMap::from([(1, Datum::long(7)), (2, Datum::string("z"))]),
+        );
+
+        assert_eq!(data_file.promoted_bounds(&current), None);
+    }
+
+    #[test]
+    fn promoted_bounds_leaves_an_out_of_range_date_bound_as_written() {
+        // A date with no timestamp value cannot be projected; it is left as written
+        // rather than failing, so a scan that does not read the column goes on.
+        let current = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "d", PrimitiveType::Timestamp).into(),
+            ])
+            .build()
+            .unwrap();
+        let data_file = bounds_file(
+            HashMap::from([(1, Datum::date(19_723))]),
+            HashMap::from([(1, Datum::date(200_000_000))]),
+        );
+
+        assert_eq!(
+            data_file.promoted_bounds(&current),
+            Some((
+                HashMap::from([(1, Datum::timestamp_micros(19_723 * 86_400_000_000))]),
+                HashMap::from([(1, Datum::date(200_000_000))]),
+            ))
         );
     }
 }

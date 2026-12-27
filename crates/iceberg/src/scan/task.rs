@@ -1493,6 +1493,12 @@ mod tests {
             (decimal_datum(38, 2), decimal(18, 2), None),
             (Datum::long(6), PrimitiveType::Int, None),
             (Datum::string("a"), PrimitiveType::Long, None),
+            (
+                Datum::date(19_723),
+                PrimitiveType::Timestamp,
+                Some(Datum::timestamp_micros(19_723 * 86_400_000_000)),
+            ),
+            (Datum::date(200_000_000), PrimitiveType::Timestamp, None),
         ];
 
         for (bound, column_type, expected) in cases {

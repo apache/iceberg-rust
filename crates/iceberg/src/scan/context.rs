@@ -153,11 +153,10 @@ impl ManifestFileContext {
             // The bounds are projected to the current schema here, in the same per-entry
             // pass as the partition tuple, so a file's bounds compare against predicates
             // bound to the current schema without the evaluator promoting them on demand.
-            // `None` when nothing widens, so the common case is not copied.
-            let manifest_entry = match partition_entry
-                .data_file
-                .promoted_bounds(&snapshot_schema)?
-            {
+            // `None` when nothing widens, so the common case is not copied. A `date` bound
+            // outside the timestamp range is left as written: a predicate that needs it
+            // fails in the evaluator, while scans that do not read it go on.
+            let manifest_entry = match partition_entry.data_file.promoted_bounds(&snapshot_schema) {
                 Some((lower_bounds, upper_bounds)) => {
                     let mut entry = partition_entry.as_ref().clone();
                     entry.data_file.lower_bounds = lower_bounds;

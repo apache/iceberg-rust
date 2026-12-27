@@ -20,7 +20,7 @@ use fnv::FnvHashSet;
 use super::scalar_bound;
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::{BoundPredicate, BoundReference};
-use crate::spec::{DataFile, Datum, PrimitiveLiteral};
+use crate::spec::{DataFile, Datum, PrimitiveLiteral, PrimitiveType};
 use crate::{Error, ErrorKind};
 
 const IN_PREDICATE_LIMIT: usize = 200;
@@ -65,12 +65,63 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
         self.data_file.value_counts.get(&field_id)
     }
 
-    fn lower_bound(&self, field_id: i32) -> Option<&Datum> {
-        scalar_bound(self.data_file.lower_bounds.get(&field_id))
+    fn lower_bound(&self, reference: &BoundReference) -> crate::Result<Option<&Datum>> {
+        self.bound(
+            self.data_file.lower_bounds.get(&reference.field().id),
+            reference,
+        )
     }
 
-    fn upper_bound(&self, field_id: i32) -> Option<&Datum> {
-        scalar_bound(self.data_file.upper_bounds.get(&field_id))
+    fn upper_bound(&self, reference: &BoundReference) -> crate::Result<Option<&Datum>> {
+        self.bound(
+            self.data_file.upper_bounds.get(&reference.field().id),
+            reference,
+        )
+    }
+
+    /// Returns `bound` when it is typed as the reference's field.
+    ///
+    /// The scan reader projects every bound to the scan schema, except a `date` bound
+    /// outside the range of the timestamp type the column was promoted to, which it
+    /// leaves as written. Comparing such a bound with the column's type would compare
+    /// values of different types, so a predicate that needs it fails here, as it did
+    /// when the evaluator promoted bounds on demand; a scan that does not read the
+    /// bound is unaffected.
+    fn bound<'b>(
+        &self,
+        bound: Option<&'b Datum>,
+        reference: &BoundReference,
+    ) -> crate::Result<Option<&'b Datum>> {
+        let Some(bound) = scalar_bound(bound) else {
+            return Ok(None);
+        };
+        let field = reference.field();
+        let comparable = match field.field_type.as_primitive_type() {
+            Some(field_type) => {
+                bound.data_type() == field_type
+                    // Decimals compare across precisions: `Datum` scales both sides.
+                    || matches!(
+                        (bound.data_type(), field_type),
+                        (
+                            PrimitiveType::Decimal { .. },
+                            PrimitiveType::Decimal { .. }
+                        )
+                    )
+            }
+            None => false,
+        };
+        if comparable {
+            return Ok(Some(bound));
+        }
+        Err(Error::new(
+            ErrorKind::DataInvalid,
+            format!(
+                "Bound of column '{}' has type {} and cannot be compared with the column type {}",
+                field.name,
+                bound.data_type(),
+                field.field_type
+            ),
+        ))
     }
 
     fn contains_nans_only(&self, field_id: i32) -> bool {
@@ -115,9 +166,9 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
         }
 
         let bound = if use_lower_bound {
-            self.lower_bound(field_id)
+            self.lower_bound(reference)?
         } else {
-            self.upper_bound(field_id)
+            self.upper_bound(reference)?
         };
 
         if let Some(bound) = bound {
@@ -259,7 +310,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             return ROWS_CANNOT_MATCH;
         }
 
-        if let Some(lower_bound) = self.lower_bound(field_id) {
+        if let Some(lower_bound) = self.lower_bound(reference)? {
             if lower_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -269,7 +320,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             }
         }
 
-        if let Some(upper_bound) = self.upper_bound(field_id) {
+        if let Some(upper_bound) = self.upper_bound(reference)? {
             if upper_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -313,7 +364,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             ));
         };
 
-        if let Some(lower_bound) = self.lower_bound(field_id) {
+        if let Some(lower_bound) = self.lower_bound(reference)? {
             let PrimitiveLiteral::String(lower_bound) = lower_bound.literal() else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -331,7 +382,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             }
         }
 
-        if let Some(upper_bound) = self.upper_bound(field_id) {
+        if let Some(upper_bound) = self.upper_bound(reference)? {
             let PrimitiveLiteral::String(upper_bound) = upper_bound.literal() else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -374,7 +425,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             ));
         };
 
-        let Some(lower_bound) = self.lower_bound(field_id) else {
+        let Some(lower_bound) = self.lower_bound(reference)? else {
             return ROWS_MIGHT_MATCH;
         };
 
@@ -395,7 +446,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
         if lower_bound_str.chars().take(prefix_len).collect::<String>() == *prefix {
             // lower bound matches the prefix
 
-            let Some(upper_bound) = self.upper_bound(field_id) else {
+            let Some(upper_bound) = self.upper_bound(reference)? else {
                 return ROWS_MIGHT_MATCH;
             };
 
@@ -438,8 +489,8 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             return ROWS_MIGHT_MATCH;
         }
 
-        let lower_bound = self.lower_bound(field_id);
-        let upper_bound = self.upper_bound(field_id);
+        let lower_bound = self.lower_bound(reference)?;
+        let upper_bound = self.upper_bound(reference)?;
 
         // A NaN bound is unreliable on that side only. Drop it to unbounded
         // so a valid bound can still prune.
@@ -532,7 +583,7 @@ mod test {
             upper_bounds: HashMap::from([(1, upper)]),
             ..create_test_data_file()
         };
-        match data_file.promoted_bounds(schema).unwrap() {
+        match data_file.promoted_bounds(schema) {
             Some((lower_bounds, upper_bounds)) => DataFile {
                 lower_bounds,
                 upper_bounds,
@@ -712,29 +763,7 @@ mod test {
         // A date in year 3000 has no `timestamp_ns` value; evaluating must fail rather
         // than compare a wrapped bound.
         let schema = promotion_schema(PrimitiveType::TimestampNs);
-        let raw = DataFile {
-            lower_bounds: HashMap::from([(1, Datum::date(19_723))]),
-            upper_bounds: HashMap::from([(1, Datum::date(376_200))]),
-            ..create_test_data_file()
-        };
-        // Projecting the bounds, as the scan reader does, must fail rather than wrap.
-        let err = raw.promoted_bounds(&schema).unwrap_err();
-        assert_eq!(err.kind(), crate::ErrorKind::DataInvalid);
-
-        // The in-range lower bound alone projects fine.
-        let data_file = DataFile {
-            lower_bounds: HashMap::from([(1, Datum::date(19_723))]),
-            upper_bounds: HashMap::from([(1, Datum::date(19_723))]),
-            ..create_test_data_file()
-        };
-        let data_file = match data_file.promoted_bounds(&schema).unwrap() {
-            Some((lower_bounds, upper_bounds)) => DataFile {
-                lower_bounds,
-                upper_bounds,
-                ..data_file
-            },
-            None => data_file,
-        };
+        let data_file = data_file_with_bounds(&schema, Datum::date(19_723), Datum::date(376_200));
         let predicate = Predicate::Binary(BinaryExpression::new(
             LessThan,
             Reference::new("a"),
@@ -742,7 +771,18 @@ mod test {
         ))
         .bind(schema.clone(), true)
         .unwrap();
+        // `<` only reads the lower bound, which is in range.
         assert!(InclusiveMetricsEvaluator::eval(&predicate, &data_file, true).unwrap());
+
+        let predicate = Predicate::Binary(BinaryExpression::new(
+            GreaterThan,
+            Reference::new("a"),
+            Datum::timestamp_nanos(19_725 * NANOS_PER_DAY),
+        ))
+        .bind(schema, true)
+        .unwrap();
+        let err = InclusiveMetricsEvaluator::eval(&predicate, &data_file, true).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::DataInvalid);
     }
 
     #[test]
