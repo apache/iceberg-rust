@@ -56,6 +56,7 @@ pub use action::*;
 mod append;
 mod expire_snapshots;
 mod manage_snapshots;
+mod replace_table;
 pub(crate) mod snapshot;
 mod sort_order;
 mod update_location;
@@ -76,6 +77,7 @@ use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::manage_snapshots::{ManageSnapshotsAction, SnapshotTarget};
+pub use crate::transaction::replace_table::ReplaceTableAction;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
@@ -93,6 +95,12 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// Starts a transaction that replaces the table `replace` was created from, keeping its
+    /// history.
+    pub fn replace(replace: ReplaceTableAction) -> Self {
+        replace.into_transaction()
+    }
+
     /// Creates a new transaction.
     pub fn new(table: &Table) -> Self {
         Self {

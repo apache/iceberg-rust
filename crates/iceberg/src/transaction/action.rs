@@ -139,7 +139,7 @@ pub(crate) struct ActionEntry<A: TransactionAction> {
 }
 
 impl<A: TransactionAction> ActionEntry<A> {
-    fn new(action: A) -> Self {
+    pub(crate) fn new(action: A) -> Self {
         let state = action.new_state();
         Self { action, state }
     }
