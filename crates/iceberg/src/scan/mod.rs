@@ -2318,56 +2318,13 @@ mod tests {
                 .unwrap(),
         );
 
-        let current_snapshot = fixture.table.metadata().current_snapshot().unwrap();
-        let partition_spec = fixture.table.metadata().default_partition_spec();
-        let mut writer = ManifestWriterBuilder::new(
-            fixture.next_manifest_file(),
-            Some(current_snapshot.snapshot_id()),
-            written_schema,
-            partition_spec.as_ref().clone(),
-        )
-        .build_v2_data();
-        writer
-            .add_entry(
-                ManifestEntry::builder()
-                    .status(ManifestStatus::Added)
-                    .data_file(
-                        DataFileBuilder::default()
-                            .partition_spec_id(partition_spec.spec_id())
-                            .content(DataContentType::Data)
-                            .file_path(format!("{}/d.parquet", &fixture.table_location))
-                            .file_format(DataFileFormat::Parquet)
-                            .file_size_in_bytes(100)
-                            .record_count(1)
-                            .partition(Struct::from_iter([Some(Literal::long(100))]))
-                            .lower_bounds(HashMap::from([(9, Datum::date(19_723))]))
-                            .upper_bounds(HashMap::from([(9, Datum::date(200_000_000))]))
-                            .build()
-                            .unwrap(),
-                    )
-                    .build(),
-            )
-            .unwrap();
-        let data_manifest = writer.write_manifest_file().await.unwrap();
-
-        let manifest_list_writer = fixture
-            .table
-            .file_io()
-            .new_output(current_snapshot.manifest_list())
-            .unwrap()
-            .writer()
-            .await
-            .unwrap();
-        let mut manifest_list_write = ManifestListWriter::v2(
-            manifest_list_writer,
-            current_snapshot.snapshot_id(),
-            current_snapshot.parent_snapshot_id(),
-            current_snapshot.sequence_number(),
-        );
-        manifest_list_write
-            .add_manifests(vec![data_manifest].into_iter())
-            .unwrap();
-        manifest_list_write.close().await.unwrap();
+        let bounds = FileScanTaskColumnStats::builder()
+            .with_lower_bounds(HashMap::from([(9, Datum::date(19_723))]))
+            .with_upper_bounds(HashMap::from([(9, Datum::date(200_000_000))]))
+            .build();
+        fixture
+            .setup_manifest_files_with_column_stats(&[(Some(written_schema), vec![bounds])])
+            .await;
 
         // A scan that does not read `d` still plans the file.
         let tasks = fixture
