@@ -1272,13 +1272,16 @@ impl Datum {
     /// Returns `DataInvalid` if a date is outside the range of the target timestamp
     /// type.
     pub(crate) fn promote_to(&self, target: &PrimitiveType) -> Result<Option<Datum>> {
-        match (self.data_type(), target) {
-            (PrimitiveType::Int, PrimitiveType::Long)
-            | (PrimitiveType::Float, PrimitiveType::Double) => Ok(self
+        let source = self.data_type();
+        if !promotes_to(source, target) {
+            return Ok(None);
+        }
+        match target {
+            PrimitiveType::Long | PrimitiveType::Double => Ok(self
                 .literal
                 .widen()
                 .map(|literal| Datum::new(target.clone(), literal))),
-            (PrimitiveType::Date, PrimitiveType::Timestamp | PrimitiveType::TimestampNs) => {
+            PrimitiveType::Timestamp | PrimitiveType::TimestampNs => {
                 let PrimitiveLiteral::Int(days) = self.literal else {
                     return Ok(None);
                 };
@@ -1366,6 +1369,22 @@ fn human_float<T: Float + LowerExp + FromStr>(value: T) -> String {
         let fraction = if digits.len() > 1 { &digits[1..] } else { "0" };
         format!("{sign}{}.{fraction}E{exponent}", &digits[..1])
     }
+}
+
+/// Returns whether a datum of type `source` is widened to `target` by
+/// [`Datum::promote_to`]: `int` -> `long`, `float` -> `double`, and `date` ->
+/// `timestamp` / `timestamp_ns`. The scan reader's manifest gate uses the same
+/// classifier so the two cannot disagree on which pairs are promoted.
+pub(crate) fn promotes_to(source: &PrimitiveType, target: &PrimitiveType) -> bool {
+    matches!(
+        (source, target),
+        (PrimitiveType::Int, PrimitiveType::Long)
+            | (PrimitiveType::Float, PrimitiveType::Double)
+            | (
+                PrimitiveType::Date,
+                PrimitiveType::Timestamp | PrimitiveType::TimestampNs
+            )
+    )
 }
 
 /// Converts `days` since the epoch to a `timestamp` (microseconds) or `timestamp_ns`

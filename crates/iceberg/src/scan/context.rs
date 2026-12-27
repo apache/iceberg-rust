@@ -31,7 +31,7 @@ use crate::scan::{
 use crate::spec::{
     DataFile, ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList,
     ManifestListReader, ManifestReader, NameMapping, PartitionSpecRef, PrimitiveType, Schema,
-    SchemaRef, SnapshotRef, SortOrderRef, StructType, TableMetadataRef,
+    SchemaRef, SnapshotRef, SortOrderRef, StructType, TableMetadataRef, promotes_to,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -89,18 +89,13 @@ fn bound_types_promote(current: &Schema, written: &Schema) -> bool {
             let Some(current_field) = current.field_by_id(*field_id) else {
                 return false;
             };
-            matches!(
-                (
-                    written_field.field_type.as_primitive_type(),
-                    current_field.field_type.as_primitive_type()
-                ),
-                (Some(PrimitiveType::Int), Some(PrimitiveType::Long))
-                    | (Some(PrimitiveType::Float), Some(PrimitiveType::Double))
-                    | (
-                        Some(PrimitiveType::Date),
-                        Some(PrimitiveType::Timestamp | PrimitiveType::TimestampNs)
-                    )
-            )
+            match (
+                written_field.field_type.as_primitive_type(),
+                current_field.field_type.as_primitive_type(),
+            ) {
+                (Some(from), Some(to)) => promotes_to(from, to),
+                _ => false,
+            }
         })
 }
 
