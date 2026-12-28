@@ -260,6 +260,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_empty_overwrite_action() {
+        let table = make_v2_minimal_table();
+        let action = Transaction::new(&table).overwrite();
+        let err = commit_with_fresh_state(action, &table).await.err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+    }
+
+    #[tokio::test]
     async fn test_overwrite_rejects_deleting_a_file_the_table_does_not_have() {
         let catalog = new_memory_catalog().await;
         let table = make_v3_minimal_table_in_catalog(&catalog).await;
@@ -285,12 +293,14 @@ mod tests {
         let file = data_file(&table, "test/a.parquet", 1);
         let table = append(&catalog, &table, vec![file.clone()]).await;
 
-        for (deleted, check_duplicate) in [(vec![], true), (vec![file.clone()], false)] {
-            let action = Transaction::new(&table)
-                .overwrite()
-                .with_check_duplicate(check_duplicate)
-                .delete_data_files(deleted)
-                .add_data_files([file.clone()]);
+        let add = Transaction::new(&table)
+            .overwrite()
+            .add_data_files([file.clone()]);
+        let delete_and_add = add
+            .clone()
+            .with_check_duplicate(false)
+            .delete_data_files([file]);
+        for action in [add, delete_and_add] {
             let err = commit_with_fresh_state(action, &table).await.err().unwrap();
             assert_eq!(err.kind(), ErrorKind::DataInvalid);
             assert!(err.message().contains("test/a.parquet"), "{err}");
