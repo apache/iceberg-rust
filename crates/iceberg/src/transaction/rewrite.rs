@@ -197,9 +197,8 @@ impl TransactionAction for RewriteFilesAction {
         state.apply(table).await
     }
 
-    async fn cleanup(self, _state: MergingSnapshotProducer, _table: &Table, _status: CommitStatus) {
-        // TODO(#3417): remove the producer's uncommitted artifacts once terminal
-        // cleanup is wired up.
+    async fn cleanup(self, state: MergingSnapshotProducer, table: &Table, status: CommitStatus) {
+        state.cleanup(table, status).await
     }
 }
 
