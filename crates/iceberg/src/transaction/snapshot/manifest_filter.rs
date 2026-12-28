@@ -153,14 +153,6 @@ pub(crate) struct Filtered {
 }
 
 impl Filtered {
-    pub(crate) fn manifests(&self) -> &[ManifestFile] {
-        &self.manifests
-    }
-
-    pub(crate) fn removed_files(&self) -> &[DataFile] {
-        &self.removed_files
-    }
-
     /// Splits into the manifests and the removed files, so the manifests can
     /// feed the next filter while the removed files are kept for the summary.
     pub(crate) fn into_parts(self) -> (Vec<ManifestFile>, Vec<DataFile>) {
@@ -212,12 +204,11 @@ impl ManifestFilterManager {
         let mut out = Vec::with_capacity(manifests.len());
         let mut removed_files: Vec<DataFile> = Vec::new();
 
-        // TODO: every manifest of this content type is read, one at a time.
-        // Skip manifests with no live files and prune by partition summary
-        // before reading, as Java's ManifestFilterManager does, and read the
-        // rest concurrently as `validate_files_not_live` does.
+        // TODO: prune by partition summary and read the remaining manifests concurrently.
         for source in manifests {
-            if source.content != self.content {
+            if source.content != self.content
+                || (!source.has_added_files() && !source.has_existing_files())
+            {
                 out.push(source);
                 continue;
             }
