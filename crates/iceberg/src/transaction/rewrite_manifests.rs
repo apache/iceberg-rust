@@ -29,7 +29,8 @@ use crate::spec::{
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
 use crate::transaction::snapshot::{
-    SnapshotCommitInput, generate_snapshot_id, manifest_list_path, write_snapshot_commit,
+    OwnedArtifacts, SnapshotCommitInput, generate_snapshot_id, manifest_list_path,
+    write_snapshot_commit,
 };
 use crate::transaction::{ActionCommit, TransactionAction};
 
@@ -152,8 +153,7 @@ pub(crate) struct RewriteManifestsState {
     attempt: u64,
     /// Manifest lists written by every attempt. The replacement manifests belong to
     /// the caller and are not part of it.
-    // TODO(#3417): consumed by terminal cleanup once it is wired up.
-    owned_artifacts: HashSet<String>,
+    owned_artifacts: OwnedArtifacts,
 }
 
 #[async_trait]
@@ -165,7 +165,7 @@ impl TransactionAction for RewriteManifestsAction {
             commit_uuid: self.commit_uuid.unwrap_or_else(Uuid::now_v7),
             snapshot_id: None,
             attempt: 0,
-            owned_artifacts: HashSet::new(),
+            owned_artifacts: OwnedArtifacts::default(),
         }
     }
 
@@ -258,7 +258,9 @@ impl TransactionAction for RewriteManifestsAction {
         let manifest_list_path =
             manifest_list_path(table, snapshot_id, state.attempt, state.commit_uuid)?;
         state.attempt += 1;
-        state.owned_artifacts.insert(manifest_list_path.clone());
+        state
+            .owned_artifacts
+            .record_manifest_list(manifest_list_path.clone(), &manifests);
 
         write_snapshot_commit(table, SnapshotCommitInput {
             snapshot_id,
@@ -274,7 +276,12 @@ impl TransactionAction for RewriteManifestsAction {
         .await
     }
 
-    async fn cleanup(self, _state: RewriteManifestsState, _table: &Table, _status: CommitStatus) {}
+    async fn cleanup(self, state: RewriteManifestsState, table: &Table, status: CommitStatus) {
+        state
+            .owned_artifacts
+            .cleanup(table, state.snapshot_id, status)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -619,17 +626,76 @@ mod tests {
         let second = added_snapshot(&updates);
         assert_eq!(second.snapshot_id(), first.snapshot_id());
         assert_ne!(second.manifest_list(), first.manifest_list());
-        assert_eq!(
-            state.owned_artifacts,
-            HashSet::from([
-                first.manifest_list().to_string(),
-                second.manifest_list().to_string()
-            ])
-        );
 
         let s2 = Transaction::update_table_metadata(s1, &updates).unwrap();
         let rewritten = current_manifests(&s2).await;
         assert_eq!(rewritten[0].manifest_path, replacement.manifest_path);
         assert_eq!(rewritten[1..], kept);
+    }
+
+    async fn existing(table: &Table, paths: &[&str]) -> Vec<bool> {
+        let mut existing = vec![];
+        for path in paths {
+            existing.push(table.file_io().exists(path).await.unwrap());
+        }
+        existing
+    }
+
+    /// A table with one manifest, an action that replaces it, and the replacement.
+    async fn rewrite_of_single_manifest() -> (Table, RewriteManifestsAction, ManifestFile) {
+        let table = make_v2_minimal_table();
+        let table = append_to(&table, vec![data_file(&table, "test/0.parquet", 1)]).await;
+        let manifests = current_manifests(&table).await;
+        let replacement = write_replacement(&table, &manifests, "replacement-m0.avro").await;
+        let action = Transaction::new(&table)
+            .rewrite_manifests()
+            .delete_manifest(manifests[0].clone())
+            .add_manifest(replacement.clone());
+        (table, action, replacement)
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_manifests_cleanup_after_commit_deletes_uncommitted_manifest_list() {
+        let (table, action, replacement) = rewrite_of_single_manifest().await;
+        let mut state = action.new_state();
+        let mut first = action.commit(&mut state, &table).await.unwrap();
+        let first = added_snapshot(&first.take_updates());
+        let mut retry = action.commit(&mut state, &table).await.unwrap();
+        let updates = retry.take_updates();
+        let second = added_snapshot(&updates);
+        let committed = Transaction::update_table_metadata(table.clone(), &updates).unwrap();
+
+        action
+            .cleanup(state, &committed, CommitStatus::Committed)
+            .await;
+
+        assert_eq!(
+            existing(&table, &[
+                first.manifest_list(),
+                second.manifest_list(),
+                &replacement.manifest_path
+            ])
+            .await,
+            vec![false, true, true]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_manifests_cleanup_after_failure_keeps_replacement_manifest() {
+        let (table, action, replacement) = rewrite_of_single_manifest().await;
+        let mut state = action.new_state();
+        let mut attempt = action.commit(&mut state, &table).await.unwrap();
+        let snapshot = added_snapshot(&attempt.take_updates());
+
+        action.cleanup(state, &table, CommitStatus::Failed).await;
+
+        assert_eq!(
+            existing(&table, &[
+                snapshot.manifest_list(),
+                &replacement.manifest_path
+            ])
+            .await,
+            vec![false, true]
+        );
     }
 }

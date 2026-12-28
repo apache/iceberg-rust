@@ -242,7 +242,7 @@ impl OwnedArtifacts {
 
     /// Records a manifest list the producer is about to write, together with
     /// the owned manifests among `manifests`, the entries it will hold.
-    fn record_manifest_list(&mut self, path: String, manifests: &[ManifestFile]) {
+    pub(crate) fn record_manifest_list(&mut self, path: String, manifests: &[ManifestFile]) {
         let owned = manifests
             .iter()
             .filter(|manifest| self.paths.contains(&manifest.manifest_path))
@@ -265,7 +265,12 @@ impl OwnedArtifacts {
     ///
     /// Best effort: files that cannot be deleted are logged and left for
     /// orphan file cleanup.
-    async fn cleanup(self, table: &Table, snapshot_id: Option<i64>, status: CommitStatus) {
+    pub(crate) async fn cleanup(
+        self,
+        table: &Table,
+        snapshot_id: Option<i64>,
+        status: CommitStatus,
+    ) {
         let retained = match status {
             CommitStatus::Failed => HashSet::new(),
             CommitStatus::Committed => match self.referenced_paths(table, snapshot_id) {
