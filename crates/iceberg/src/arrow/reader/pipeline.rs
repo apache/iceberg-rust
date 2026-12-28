@@ -165,7 +165,7 @@ impl FileScanTaskReader {
 
         let delete_filter_rx = self
             .delete_file_loader
-            .load_deletes(task.deletes(), task.equality_delete_schema().clone());
+            .load_deletes(task.deletes(), task.schema_for_equality_deletes().clone());
 
         // `try_flatten_unordered` stops polling the buffered opens once it holds
         // `concurrency_limit_data_files` streams, so spawn the open (#3276).
@@ -638,7 +638,7 @@ impl FileScanTaskReader {
                 record_batch_stream_builder.parquet_schema(),
                 record_batch_stream_builder.schema(),
                 use_position_fallback,
-                task.equality_delete_schema(),
+                task.schema_for_equality_deletes(),
                 task.partition_spec().map(Arc::as_ref),
                 task.partition(),
             )?);
@@ -720,6 +720,8 @@ impl FileScanTaskReader {
         // including the emitted batches, sees `List` or `LargeList`.
         let coerced_lists = coerce_list_layouts(arrow_metadata.schema());
         let file_schema = coerced_lists.as_ref().unwrap_or(arrow_metadata.schema());
+        // Equality deletes may read columns that the scan schema no longer has.
+        let iceberg_schema = task.schema_for_equality_deletes();
         let arrow_schema = if missing_field_ids {
             let schema = if let Some(name_mapping) = task.name_mapping() {
                 apply_name_mapping_to_arrow_schema(Arc::clone(file_schema), name_mapping)?
@@ -729,10 +731,10 @@ impl FileScanTaskReader {
             // Coerce INT96 timestamp columns before building the stream reader to avoid
             // i64 overflow in arrow-rs. Apply this after assigning any missing field IDs
             // so the final schema contains both changes.
-            coerce_int96_timestamps(&schema, task.schema(), arrow_metadata.parquet_schema())?
+            coerce_int96_timestamps(&schema, iceberg_schema, arrow_metadata.parquet_schema())?
                 .unwrap_or(schema)
         } else if let Some(coerced) =
-            coerce_int96_timestamps(file_schema, task.schema(), arrow_metadata.parquet_schema())?
+            coerce_int96_timestamps(file_schema, iceberg_schema, arrow_metadata.parquet_schema())?
         {
             coerced
         } else if coerced_lists.is_some() || install_row_number {
@@ -924,7 +926,9 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::cast::AsArray;
-    use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
+    use arrow_array::{
+        Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
+    };
     use arrow_cast::cast;
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
@@ -943,8 +947,8 @@ mod tests {
     };
     use crate::scan::{FileScanTask, FileScanTaskDeleteFile, FileScanTaskStream};
     use crate::spec::{
-        DataFileFormat, MappedField, NameMapping, NestedField, PrimitiveType, Schema, SchemaRef,
-        Type,
+        DataContentType, DataFileFormat, MappedField, NameMapping, NestedField, PrimitiveType,
+        Schema, SchemaRef, Type,
     };
 
     fn record_count_task(path: &str, file_size: u64, record_count: Option<u64>) -> FileScanTask {
@@ -1216,6 +1220,112 @@ mod tests {
         writer.close().unwrap();
 
         (file_path, expected_micros)
+    }
+
+    #[tokio::test]
+    async fn test_eq_delete_on_dropped_int96_column_keeps_nanoseconds() {
+        use parquet::data_type::{Int32Type, Int96, Int96Type};
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+
+        let tmp_dir = TempDir::new().unwrap();
+        let dir = tmp_dir.path().to_str().unwrap();
+
+        // Rows 1 and 2 are 1 ns and 2 ns after the epoch.
+        let data_path = format!("{dir}/data.parquet");
+        let parquet_schema =
+            parse_message_type("message m { required int96 ts = 1; required int32 id = 2; }")
+                .unwrap();
+        let mut writer = SerializedFileWriter::new(
+            File::create(&data_path).unwrap(),
+            Arc::new(parquet_schema),
+            Default::default(),
+        )
+        .unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        let timestamps = [1, 2].map(|nanos| {
+            let mut value = Int96::new();
+            value.set_data(nanos, 0, UNIX_EPOCH_JULIAN as u32);
+            value
+        });
+        column
+            .typed::<Int96Type>()
+            .write_batch(&timestamps, None, None)
+            .unwrap();
+        column.close().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int32Type>()
+            .write_batch(&[1, 2], None, None)
+            .unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        let delete_path = format!("{dir}/eq-del.parquet");
+        let keys = Arc::new(TimestampNanosecondArray::from(vec![1])) as ArrayRef;
+        let field = Field::new("ts", keys.data_type().clone(), false).with_metadata(HashMap::from(
+            [(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())],
+        ));
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![keys]);
+        let batch = batch.unwrap();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&delete_path).unwrap(), batch.schema(), None)
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let id = NestedField::required(2, "id", Type::Primitive(PrimitiveType::Int));
+        let ts = NestedField::required(1, "ts", Type::Primitive(PrimitiveType::TimestampNs));
+        let schema_of = |fields: Vec<NestedField>| {
+            let fields = fields.into_iter().map(Arc::new);
+            Arc::new(Schema::builder().with_fields(fields).build().unwrap())
+        };
+        let delete = FileScanTaskDeleteFile::builder()
+            .with_file_path(delete_path.clone())
+            .with_file_size_in_bytes(std::fs::metadata(&delete_path).unwrap().len())
+            .with_file_type(DataContentType::EqualityDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .with_equality_ids(Some(vec![1]))
+            .build()
+            .unwrap();
+        let file_size = std::fs::metadata(&data_path).unwrap().len();
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(file_size)
+            .with_start(0)
+            .with_length(file_size)
+            .with_data_file_path(data_path)
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema_of(vec![id.clone()]))
+            .with_equality_delete_schema(Some(schema_of(vec![id, ts])))
+            .with_project_field_ids(vec![2])
+            .with_deletes(vec![delete])
+            .with_case_sensitive(true)
+            .build()
+            .unwrap();
+
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        let batches: Vec<RecordBatch> =
+            ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .build()
+                .read(tasks)
+                .unwrap()
+                .stream()
+                .try_collect()
+                .await
+                .unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch["id"]
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![2]);
     }
 
     /// Writes a single-column Parquet file encrypted with `encryption_key`, then reads it

@@ -459,7 +459,10 @@ impl<'a> TableScanBuilder<'a> {
                 .collect::<HashMap<i64, SortOrderRef>>(),
         );
 
-        let dropped_fields = Arc::new(dropped_fields(self.table.metadata(), &schema));
+        let equality_delete_schemas = Arc::new(EqualityDeleteSchemas::new(
+            schema.clone(),
+            self.table.metadata().schemas_iter(),
+        ));
 
         let plan_context = PlanContext {
             manifest_list_reader: self.table.manifest_list_reader(&snapshot),
@@ -477,7 +480,7 @@ impl<'a> TableScanBuilder<'a> {
             expression_evaluator_cache: Arc::new(ExpressionEvaluatorCache::new()),
             unified_partition_type,
             sort_orders,
-            dropped_fields,
+            equality_delete_schemas,
             column_stats_columns,
             ignore_delete_file_sizes: self.ignore_delete_file_sizes,
         };
@@ -2275,16 +2278,8 @@ mod tests {
         assert_eq!(tasks[0].deletes().len(), 1);
     }
 
-    #[tokio::test]
-    async fn test_scan_applies_eq_delete_on_dropped_column() {
-        let mut fixture = TableTestFixture::new();
-        fixture
-            .setup_multi_row_group_manifest_with_eq_delete(1, &[1005, 1150])
-            .await;
-        fixture.drop_partition_source(1);
-
-        let batches: Vec<RecordBatch> = fixture
-            .table
+    async fn scan_y(table: &Table) -> Vec<i64> {
+        let batches: Vec<RecordBatch> = table
             .scan()
             .select(["y"])
             .build()
@@ -2295,9 +2290,7 @@ mod tests {
             .try_collect()
             .await
             .unwrap();
-
-        // The data file stores 1000..1300 in both `x` (id 1) and `y`.
-        let values: Vec<i64> = batches
+        batches
             .iter()
             .flat_map(|batch| {
                 batch["y"]
@@ -2305,7 +2298,52 @@ mod tests {
                     .values()
                     .to_vec()
             })
-            .collect();
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_scan_applies_eq_delete_on_dropped_int_partition_column() {
+        // Planning widens the `int` partition value of a dropped source to `long`. The key comes
+        // from that value if the data file does not store `x`, and from the file if it does.
+        let stored = Arc::new(Int32Array::from(vec![7, 7, 7])) as ArrayRef;
+        for (x, deleted, expected) in [
+            (None, 7, vec![]),
+            (None, 8, vec![1, 2, 3]),
+            (Some(stored.clone()), 7, vec![]),
+            (Some(stored), 8, vec![1, 2, 3]),
+        ] {
+            let case = format!("stored: {}, deleted: {deleted}", x.is_some());
+            let mut fixture = TableTestFixture::new();
+            fixture.make_partition_source_int();
+            fixture
+                .setup_manifest_with_eq_delete(
+                    fixture.write_data_file_with_partition_source(x),
+                    Literal::int(7),
+                    1,
+                    Arc::new(Int32Array::from(vec![deleted])),
+                )
+                .await;
+            fixture.drop_partition_source(1);
+
+            assert_eq!(scan_y(&fixture.table).await, expected, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scan_applies_eq_delete_on_dropped_column() {
+        let mut fixture = TableTestFixture::new();
+        fixture
+            .setup_manifest_with_eq_delete(
+                fixture.write_multi_row_group_data_file(),
+                Literal::long(1000),
+                1,
+                Arc::new(Int64Array::from(vec![1005, 1150])),
+            )
+            .await;
+        fixture.drop_partition_source(1);
+
+        // The data file stores 1000..1300 in both `x` (id 1) and `y`.
+        let values = scan_y(&fixture.table).await;
         let expected: Vec<i64> = (1000..1300)
             .filter(|value| ![1005, 1150].contains(value))
             .collect();

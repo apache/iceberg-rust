@@ -219,8 +219,15 @@ impl FileScanTask {
         self.schema.clone()
     }
 
-    /// Returns the schema to apply this task's equality deletes with.
-    pub(crate) fn equality_delete_schema(&self) -> &SchemaRef {
+    /// Returns the schema to apply this task's equality deletes with, if it is not
+    /// [`Self::schema`]: that schema plus the equality fields that were since dropped from the
+    /// table. A task rebuilt from another one has to keep it.
+    pub fn equality_delete_schema(&self) -> Option<&SchemaRef> {
+        self.equality_delete_schema.as_ref()
+    }
+
+    /// Returns [`Self::equality_delete_schema`], or [`Self::schema`] if there is none.
+    pub(crate) fn schema_for_equality_deletes(&self) -> &SchemaRef {
         self.equality_delete_schema.as_ref().unwrap_or(&self.schema)
     }
 
