@@ -1485,6 +1485,115 @@ impl TableTestFixture {
         manifest_list_write.close().await.unwrap();
     }
 
+    /// Writes the data file of [`Self::setup_multi_row_group_manifest`] under the parent snapshot,
+    /// and an equality delete of `values` in the `long` column `field_id` under the current one.
+    pub(crate) async fn setup_multi_row_group_manifest_with_eq_delete(
+        &mut self,
+        field_id: i32,
+        values: &[i64],
+    ) {
+        let metadata = self.table.metadata();
+        let snapshot = metadata.current_snapshot().unwrap();
+        let parent_snapshot = snapshot.parent_snapshot(metadata).unwrap();
+        let schema = snapshot.schema(metadata).unwrap();
+        let partition_spec = metadata.default_partition_spec();
+        let partition = Struct::from_iter([Some(Literal::long(1000))]);
+
+        let (data_file_path, data_file_size) = self.write_multi_row_group_data_file();
+        let delete_file_path = format!("{}/eq-del.parquet", &self.table_location);
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("key", arrow_schema::DataType::Int64, false)
+                    .with_metadata(HashMap::from([(
+                        PARQUET_FIELD_ID_META_KEY.to_string(),
+                        field_id.to_string(),
+                    )])),
+            ])),
+            vec![Arc::new(Int64Array::from(values.to_vec())) as ArrayRef],
+        )
+        .unwrap();
+        let file = File::create(&delete_file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let manifest_writer = || {
+            ManifestWriterBuilder::new(
+                self.next_manifest_file(),
+                Some(snapshot.snapshot_id()),
+                schema.clone(),
+                partition_spec.as_ref().clone(),
+            )
+        };
+        let mut data_writer = manifest_writer().build_v2_data();
+        data_writer
+            .add_existing_entry(
+                ManifestEntry::builder()
+                    .status(ManifestStatus::Existing)
+                    .snapshot_id(parent_snapshot.snapshot_id())
+                    .sequence_number(parent_snapshot.sequence_number())
+                    .file_sequence_number(parent_snapshot.sequence_number())
+                    .data_file(
+                        DataFileBuilder::default()
+                            .partition_spec_id(0)
+                            .content(DataContentType::Data)
+                            .file_path(data_file_path)
+                            .file_format(DataFileFormat::Parquet)
+                            .file_size_in_bytes(data_file_size)
+                            .record_count(300)
+                            .partition(partition.clone())
+                            .build()
+                            .unwrap(),
+                    )
+                    .build(),
+            )
+            .unwrap();
+        let mut delete_writer = manifest_writer().build_v2_deletes();
+        delete_writer
+            .add_entry(
+                ManifestEntry::builder()
+                    .status(ManifestStatus::Added)
+                    .data_file(
+                        DataFileBuilder::default()
+                            .partition_spec_id(0)
+                            .content(DataContentType::EqualityDeletes)
+                            .equality_ids(Some(vec![field_id]))
+                            .file_size_in_bytes(fs::metadata(&delete_file_path).unwrap().len())
+                            .file_path(delete_file_path)
+                            .file_format(DataFileFormat::Parquet)
+                            .record_count(values.len() as u64)
+                            .partition(partition)
+                            .build()
+                            .unwrap(),
+                    )
+                    .build(),
+            )
+            .unwrap();
+        let manifests = vec![
+            data_writer.write_manifest_file().await.unwrap(),
+            delete_writer.write_manifest_file().await.unwrap(),
+        ];
+
+        let manifest_list_writer = self
+            .table
+            .file_io()
+            .new_output(snapshot.manifest_list())
+            .unwrap()
+            .writer()
+            .await
+            .unwrap();
+        let mut manifest_list_write = ManifestListWriter::v2(
+            manifest_list_writer,
+            snapshot.snapshot_id(),
+            snapshot.parent_snapshot_id(),
+            snapshot.sequence_number(),
+        );
+        manifest_list_write
+            .add_manifests(manifests.into_iter())
+            .unwrap();
+        manifest_list_write.close().await.unwrap();
+    }
+
     /// Writes a manifest with three live "Added" data-file entries (partitioned on `x`
     /// = 100, 200, 300), each with the given `sort_order_id` set on its `DataFile`
     /// (`None` leaves the field unset). Used to test how `sort_order_id` resolution

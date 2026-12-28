@@ -304,7 +304,7 @@ impl DeleteFilter {
                     ),
                 ));
             };
-            let set = set.convert_to_schema(file_scan_task.schema())?;
+            let set = set.convert_to_schema(file_scan_task.equality_delete_schema())?;
 
             let layout = set.fields.iter().map(|(_, id, _)| *id).collect();
             groups.entry(layout).or_default().push(set);

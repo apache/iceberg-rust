@@ -165,7 +165,7 @@ impl FileScanTaskReader {
 
         let delete_filter_rx = self
             .delete_file_loader
-            .load_deletes(task.deletes(), task.schema_ref());
+            .load_deletes(task.deletes(), task.equality_delete_schema().clone());
 
         // `try_flatten_unordered` stops polling the buffered opens once it holds
         // `concurrency_limit_data_files` streams, so spawn the open (#3276).
@@ -638,7 +638,7 @@ impl FileScanTaskReader {
                 record_batch_stream_builder.parquet_schema(),
                 record_batch_stream_builder.schema(),
                 use_position_fallback,
-                task.schema(),
+                task.equality_delete_schema(),
                 task.partition_spec().map(Arc::as_ref),
                 task.partition(),
             )?);

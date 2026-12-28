@@ -459,6 +459,8 @@ impl<'a> TableScanBuilder<'a> {
                 .collect::<HashMap<i64, SortOrderRef>>(),
         );
 
+        let dropped_fields = Arc::new(dropped_fields(self.table.metadata(), &schema));
+
         let plan_context = PlanContext {
             manifest_list_reader: self.table.manifest_list_reader(&snapshot),
             snapshot,
@@ -475,6 +477,7 @@ impl<'a> TableScanBuilder<'a> {
             expression_evaluator_cache: Arc::new(ExpressionEvaluatorCache::new()),
             unified_partition_type,
             sort_orders,
+            dropped_fields,
             column_stats_columns,
             ignore_delete_file_sizes: self.ignore_delete_file_sizes,
         };
@@ -2270,6 +2273,43 @@ mod tests {
             .unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].deletes().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_scan_applies_eq_delete_on_dropped_column() {
+        let mut fixture = TableTestFixture::new();
+        fixture
+            .setup_multi_row_group_manifest_with_eq_delete(1, &[1005, 1150])
+            .await;
+        fixture.drop_partition_source(1);
+
+        let batches: Vec<RecordBatch> = fixture
+            .table
+            .scan()
+            .select(["y"])
+            .build()
+            .unwrap()
+            .to_arrow(ArrowReaderOptions::default())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        // The data file stores 1000..1300 in both `x` (id 1) and `y`.
+        let values: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch["y"]
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        let expected: Vec<i64> = (1000..1300)
+            .filter(|value| ![1005, 1150].contains(value))
+            .collect();
+        assert_eq!(values, expected);
     }
 
     #[tokio::test]

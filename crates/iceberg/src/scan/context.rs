@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use futures::channel::mpsc::Sender;
@@ -25,13 +25,14 @@ use crate::delete_file_index::DeleteFileIndex;
 use crate::expr::{Bind, BoundPredicate, Predicate};
 use crate::scan::{
     BoundPredicates, ColumnStatsColumns, ExpressionEvaluatorCache, FileScanTask,
-    FileScanTaskColumnStats, ManifestEvaluatorCache, PartitionFilterCache,
+    FileScanTaskColumnStats, FileScanTaskDeleteFile, ManifestEvaluatorCache, PartitionFilterCache,
     split_offsets_are_well_defined,
 };
 use crate::spec::{
     DataFile, ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList,
-    ManifestListReader, ManifestReader, NameMapping, PartitionSpecRef, PrimitiveType, SchemaRef,
-    SnapshotRef, SortOrderRef, StructType, TableMetadataRef,
+    ManifestListReader, ManifestReader, NameMapping, NestedFieldRef, PartitionSpecRef,
+    PrimitiveType, Schema, SchemaRef, SnapshotRef, SortOrderRef, StructType, TableMetadata,
+    TableMetadataRef,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -53,6 +54,7 @@ pub(crate) struct ManifestFileContext {
     partition_spec: Option<PartitionSpecRef>,
     unified_partition_type: Option<Arc<StructType>>,
     sort_orders: Arc<HashMap<i64, SortOrderRef>>,
+    dropped_fields: Arc<HashMap<i32, NestedFieldRef>>,
     column_stats_columns: Option<ColumnStatsColumns>,
 }
 
@@ -73,6 +75,7 @@ pub(crate) struct ManifestEntryContext {
     pub unified_partition_type: Option<Arc<StructType>>,
     pub sort_order_id: Option<i32>,
     pub sort_order: Option<SortOrderRef>,
+    pub dropped_fields: Arc<HashMap<i32, NestedFieldRef>>,
     pub column_stats_columns: Option<ColumnStatsColumns>,
 }
 
@@ -115,6 +118,7 @@ impl ManifestFileContext {
             partition_spec,
             unified_partition_type,
             sort_orders,
+            dropped_fields,
             column_stats_columns,
         } = self;
 
@@ -176,6 +180,7 @@ impl ManifestFileContext {
                 unified_partition_type: unified_partition_type.clone(),
                 sort_order_id,
                 sort_order,
+                dropped_fields: dropped_fields.clone(),
                 column_stats_columns: column_stats_columns.clone(),
             };
 
@@ -200,6 +205,8 @@ impl ManifestEntryContext {
                 self.manifest_entry.sequence_number(),
             )
             .await?;
+        let equality_delete_schema =
+            equality_delete_schema(&self.snapshot_schema, &deletes, &self.dropped_fields)?;
 
         FileScanTask::builder()
             .with_file_size_in_bytes(self.manifest_entry.file_size_in_bytes())
@@ -211,6 +218,7 @@ impl ManifestEntryContext {
             .with_data_file_path(self.manifest_entry.file_path().to_string())
             .with_data_file_format(self.manifest_entry.file_format())
             .with_schema(self.snapshot_schema)
+            .with_equality_delete_schema(equality_delete_schema)
             .with_project_field_ids(self.field_ids.to_vec())
             .with_predicate(
                 self.bound_predicates
@@ -252,6 +260,58 @@ impl ManifestEntryContext {
     }
 }
 
+/// Returns the top-level fields of the table's schemas that `schema` does not have, keyed by
+/// field id. A field in several schemas is taken from the one with the highest id, so that it has
+/// its widest type.
+pub(crate) fn dropped_fields(
+    metadata: &TableMetadata,
+    schema: &Schema,
+) -> HashMap<i32, NestedFieldRef> {
+    let mut schemas: Vec<_> = metadata.schemas_iter().collect();
+    schemas.sort_unstable_by_key(|schema| schema.schema_id());
+    schemas
+        .into_iter()
+        .flat_map(|schema| schema.as_struct().fields())
+        .filter(|field| schema.field_by_id(field.id).is_none())
+        .map(|field| (field.id, field.clone()))
+        .collect()
+}
+
+/// Returns `schema` plus the equality fields of `deletes` that are only in `dropped_fields`, or
+/// `None` if there are none. The spec still applies an equality delete whose column was dropped.
+fn equality_delete_schema(
+    schema: &Schema,
+    deletes: &[FileScanTaskDeleteFile],
+    dropped_fields: &HashMap<i32, NestedFieldRef>,
+) -> Result<Option<SchemaRef>> {
+    let dropped: BTreeMap<i32, &NestedFieldRef> = deletes
+        .iter()
+        .filter_map(FileScanTaskDeleteFile::equality_ids)
+        .flatten()
+        .filter_map(|id| Some((*id, dropped_fields.get(id)?)))
+        .collect();
+    if dropped.is_empty() {
+        return Ok(None);
+    }
+
+    let mut fields = schema.as_struct().fields().to_vec();
+    for (id, field) in dropped {
+        let mut field = field.as_ref().clone();
+        // A column added after the drop can have the same name. Fields are resolved by id, so
+        // the dropped one can take any free name.
+        while fields.iter().any(|other| other.name == field.name) {
+            field.name = format!("{}_{id}", field.name);
+        }
+        fields.push(field.into());
+    }
+    Ok(Some(Arc::new(
+        Schema::builder()
+            .with_schema_id(schema.schema_id())
+            .with_fields(fields)
+            .build()?,
+    )))
+}
+
 /// Returns the data file's split offsets, or `None` if they are absent or not well defined.
 fn split_offsets_if_well_defined(data_file: &DataFile) -> Option<Vec<u64>> {
     let offsets: Vec<u64> = data_file
@@ -291,6 +351,10 @@ pub(crate) struct PlanContext {
     /// [`ManifestFileContext`] carries only this narrow map rather than the full table
     /// metadata. Mirrors how `unified_partition_type` carries a precomputed value.
     pub sort_orders: Arc<HashMap<i64, SortOrderRef>>,
+
+    /// The fields of the table's other schemas that `snapshot_schema` does not have, keyed by
+    /// field id. Equality deletes may still use them.
+    pub dropped_fields: Arc<HashMap<i32, NestedFieldRef>>,
 
     /// Field ids whose column statistics each [`FileScanTask`] retains, or `None` to retain none.
     pub column_stats_columns: Option<ColumnStatsColumns>,
@@ -434,7 +498,67 @@ impl PlanContext {
                 .cloned(),
             unified_partition_type: self.unified_partition_type.clone(),
             sort_orders: self.sort_orders.clone(),
+            dropped_fields: self.dropped_fields.clone(),
             column_stats_columns: self.column_stats_columns.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::{DataContentType, DataFileFormat, NestedField, Type};
+
+    #[test]
+    fn test_equality_delete_schema_adds_dropped_fields() {
+        let field = |id, name: &str, ty| NestedFieldRef::from(NestedField::optional(id, name, ty));
+        let schema_of = |fields: Vec<NestedFieldRef>| {
+            Schema::builder()
+                .with_schema_id(3)
+                .with_fields(fields)
+                .build()
+                .unwrap()
+        };
+        let deletes_on = |ids: Vec<i32>| {
+            vec![
+                FileScanTaskDeleteFile::builder()
+                    .with_file_path("eq-del.parquet".to_string())
+                    .with_file_type(DataContentType::EqualityDeletes)
+                    .with_file_format(DataFileFormat::Parquet)
+                    .with_partition_spec_id(0)
+                    .with_file_size_in_bytes(100)
+                    .with_equality_ids(Some(ids))
+                    .build()
+                    .unwrap(),
+            ]
+        };
+        let id = field(1, "id", Type::Primitive(PrimitiveType::Long));
+        let new_a = field(4, "a", Type::Primitive(PrimitiveType::String));
+        let dropped_a = field(2, "a", Type::Primitive(PrimitiveType::Int));
+        let dropped_b = field(3, "b", Type::Primitive(PrimitiveType::Int));
+        let schema = schema_of(vec![id.clone(), new_a.clone()]);
+        let dropped_fields = HashMap::from([(2, dropped_a), (3, dropped_b.clone())]);
+
+        assert_eq!(
+            equality_delete_schema(&schema, &deletes_on(vec![1]), &dropped_fields).unwrap(),
+            None
+        );
+        assert_eq!(
+            equality_delete_schema(&schema, &deletes_on(vec![1, 3]), &dropped_fields).unwrap(),
+            Some(Arc::new(schema_of(vec![
+                id.clone(),
+                new_a.clone(),
+                dropped_b
+            ])))
+        );
+        assert_eq!(
+            equality_delete_schema(&schema, &deletes_on(vec![2]), &dropped_fields).unwrap(),
+            Some(Arc::new(schema_of(vec![
+                id,
+                new_a,
+                field(2, "a_2", Type::Primitive(PrimitiveType::Int))
+            ]))),
+            "a dropped field whose name was reused is renamed"
+        );
     }
 }
