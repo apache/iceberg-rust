@@ -96,7 +96,8 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
             return Ok(None);
         };
         let field = reference.field();
-        let comparable = match field.field_type.as_primitive_type() {
+        let field_type = field.field_type.as_primitive_type();
+        let comparable = match field_type {
             Some(field_type) => {
                 bound.data_type() == field_type
                     // Decimals compare across precisions: `Datum` scales both sides.
@@ -113,15 +114,27 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
         if comparable {
             return Ok(Some(bound));
         }
-        Err(Error::new(
-            ErrorKind::DataInvalid,
+        let date_out_of_range = matches!(
+            (bound.data_type(), field_type),
+            (
+                PrimitiveType::Date,
+                Some(PrimitiveType::Timestamp | PrimitiveType::TimestampNs)
+            )
+        );
+        let message = if date_out_of_range {
+            format!(
+                "Bound of column '{}' is a date ({}) outside the range of {}",
+                field.name, bound, field.field_type
+            )
+        } else {
             format!(
                 "Bound of column '{}' has type {} and cannot be compared with the column type {}",
                 field.name,
                 bound.data_type(),
                 field.field_type
-            ),
-        ))
+            )
+        };
+        Err(Error::new(ErrorKind::DataInvalid, message))
     }
 
     fn contains_nans_only(&self, field_id: i32) -> bool {
@@ -783,6 +796,12 @@ mod test {
         .unwrap();
         let err = InclusiveMetricsEvaluator::eval(&predicate, &data_file, true).unwrap_err();
         assert_eq!(err.kind(), crate::ErrorKind::DataInvalid);
+        assert!(
+            err.to_string().contains(
+                "Bound of column 'a' is a date (3000-01-01) outside the range of timestamp_ns"
+            ),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
