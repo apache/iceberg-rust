@@ -15,10 +15,30 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Shared Iceberg verification fixtures.
+//!
+//! This harness expects `apache/iceberg-verification` at commit
+//! `1ef6b840ed5a967718b79f3c8e38403471d9da06`, the revision pinned by the
+//! "Check out Iceberg verification fixtures" step in `.github/workflows/ci.yml`.
+//! That repository publishes no tags, so the pin is a commit SHA.
+//!
+//! To run locally:
+//!
+//! ```text
+//! git clone https://github.com/apache/iceberg-verification.git
+//! git -C iceberg-verification checkout 1ef6b840ed5a967718b79f3c8e38403471d9da06
+//! ICEBERG_VERIFICATION_DIR="$PWD/iceberg-verification" \
+//!   cargo test --package iceberg --test iceberg_verification
+//! ```
+//!
+//! Without `ICEBERG_VERIFICATION_DIR` the fixture test skips, unless `CI` is
+//! set, in which case a missing fixture directory is an error.
+
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::Path;
 
-use iceberg::spec::Type;
+use iceberg::spec::{PrimitiveType, Type};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -136,10 +156,82 @@ fn run_surface(
     recorder.finish()
 }
 
+/// Maps a parsed [`Type`] to the fixture's `decoded` JSON shape.
+///
+/// The fixtures decode every type as an object, including primitives that
+/// Iceberg serializes as a bare string, and spell out the parameters of
+/// `decimal`, `fixed`, `geometry`, and `geography`.
+fn type_to_decoded_json(ty: &Type) -> Value {
+    match ty {
+        Type::Primitive(primitive) => match primitive {
+            PrimitiveType::Decimal { precision, scale } => {
+                json!({"type": "decimal", "precision": precision, "scale": scale})
+            }
+            PrimitiveType::Fixed(length) => json!({"type": "fixed", "length": length}),
+            PrimitiveType::Geometry(geometry) => {
+                json!({"type": "geometry", "crs": geometry.crs()})
+            }
+            PrimitiveType::Geography(geography) => json!({
+                "type": "geography",
+                "crs": geography.crs(),
+                "algorithm": geography.algorithm(),
+            }),
+            other => json!({"type": other.to_string()}),
+        },
+        Type::Struct(strukt) => json!({
+            "type": "struct",
+            "fields": strukt
+                .fields()
+                .iter()
+                .map(|field| json!({
+                    "id": field.id,
+                    "name": field.name,
+                    "required": field.required,
+                    "type": type_to_decoded_json(&field.field_type),
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        Type::List(list) => json!({
+            "type": "list",
+            "element-id": list.element_field.id,
+            "element-required": list.element_field.required,
+            "element": type_to_decoded_json(&list.element_field.field_type),
+        }),
+        Type::Map(map) => json!({
+            "type": "map",
+            "key-id": map.key_field.id,
+            "key": type_to_decoded_json(&map.key_field.field_type),
+            "value-id": map.value_field.id,
+            "value-required": map.value_field.required,
+            "value": type_to_decoded_json(&map.value_field.field_type),
+        }),
+        Type::Variant(_) => json!({"type": "variant"}),
+    }
+}
+
+/// Resolves the fixture directory, or decides whether a missing one is a skip.
+///
+/// Locally a missing `ICEBERG_VERIFICATION_DIR` skips the fixture test. In CI
+/// (`CI` set) the public fixture repository is always checked out, so a missing
+/// directory means the workflow is misconfigured and the test fails instead.
+fn fixture_root(dir: Option<&OsStr>, in_ci: bool) -> Result<Option<&Path>, String> {
+    match dir {
+        Some(dir) => Ok(Some(Path::new(dir))),
+        None if in_ci => Err(
+            "ICEBERG_VERIFICATION_DIR is unset in CI; the verification fixtures must be checked out"
+                .into(),
+        ),
+        None => {
+            println!("skip: ICEBERG_VERIFICATION_DIR is unset");
+            Ok(None)
+        }
+    }
+}
+
 #[test]
 fn verifies_shared_boolean_type_fixture() -> Result<(), String> {
-    let Some(root) = std::env::var_os("ICEBERG_VERIFICATION_DIR") else {
-        println!("skip: ICEBERG_VERIFICATION_DIR is unset");
+    let dir = std::env::var_os("ICEBERG_VERIFICATION_DIR");
+    let Some(root) = fixture_root(dir.as_deref(), std::env::var_os("CI").is_some())? else {
         return Ok(());
     };
     run_surface(
@@ -151,17 +243,17 @@ fn verifies_shared_boolean_type_fixture() -> Result<(), String> {
         |case| match serde_json::from_value::<Type>(case.input.clone()) {
             Ok(parsed) if case.valid => {
                 let mut differences = Vec::new();
-                let serialized = serde_json::to_value(parsed).expect("serialize parsed type");
+                let serialized = serde_json::to_value(&parsed).expect("serialize parsed type");
                 if let Some(canonical) = &case.canonical
                     && serialized.as_str() != Some(canonical)
                 {
                     differences.push(format!("canonical: expected {canonical}, got {serialized}"));
                 }
-                let decoded = json!({ "type": serialized });
+                let decoded = type_to_decoded_json(&parsed);
                 if case.decoded.as_ref() != Some(&decoded) {
                     differences.push(format!(
-                        "decoded type: expected {:?}, got {decoded}",
-                        case.decoded
+                        "decoded type: expected {}, got {decoded}",
+                        json!(case.decoded)
                     ));
                 }
                 differences
@@ -222,6 +314,18 @@ fn reports_differences_and_rejects_stale_skips() -> Result<(), Box<dyn std::erro
         ),
         Err("core/must: now passes; remove it from the skip list".into()),
     );
+    let blank_skips = BTreeMap::from([("core/must", "")]);
+    assert_eq!(
+        run_surface(
+            temp.path(),
+            surface,
+            &[subdir],
+            |_| true,
+            &blank_skips,
+            mismatches
+        ),
+        Err("core/must: skip entry must explain the difference".into()),
+    );
     Ok(())
 }
 
@@ -280,4 +384,104 @@ fn case_recorder_tracks_skips_and_unused_entries() {
         recorder.finish(),
         Err("table-b/missing: skip entry did not match a case".into()),
     );
+}
+
+#[test]
+fn missing_fixture_dir_fails_in_ci_and_skips_locally() {
+    assert_eq!(
+        fixture_root(Some(OsStr::new("/fixtures")), true),
+        Ok(Some(Path::new("/fixtures")))
+    );
+    assert_eq!(
+        fixture_root(Some(OsStr::new("/fixtures")), false),
+        Ok(Some(Path::new("/fixtures")))
+    );
+    assert_eq!(fixture_root(None, false), Ok(None));
+    assert_eq!(
+        fixture_root(None, true),
+        Err(
+            "ICEBERG_VERIFICATION_DIR is unset in CI; the verification fixtures must be checked out"
+                .into()
+        ),
+    );
+}
+
+#[test]
+fn decoded_json_matches_fixture_shapes() -> Result<(), Box<dyn std::error::Error>> {
+    let cases: Vec<(&str, Value)> = vec![
+        ("boolean", json!({"type": "boolean"})),
+        ("timestamp_ns", json!({"type": "timestamp_ns"})),
+        ("unknown", json!({"type": "unknown"})),
+        ("fixed[16]", json!({"type": "fixed", "length": 16})),
+        (
+            "decimal(9, 2)",
+            json!({"type": "decimal", "precision": 9, "scale": 2}),
+        ),
+        (
+            "geometry(srid:4326)",
+            json!({"type": "geometry", "crs": "srid:4326"}),
+        ),
+        (
+            "geography(OGC:CRS84, vincenty)",
+            json!({"type": "geography", "crs": "OGC:CRS84", "algorithm": "vincenty"}),
+        ),
+        ("variant", json!({"type": "variant"})),
+    ];
+    for (input, expected) in cases {
+        let parsed: Type = serde_json::from_value(json!(input))?;
+        assert_eq!(type_to_decoded_json(&parsed), expected, "{input}");
+    }
+
+    let nested: Type = serde_json::from_value(json!({
+        "type": "struct",
+        "fields": [{
+            "id": 1,
+            "name": "tags",
+            "required": true,
+            "type": {
+                "type": "list",
+                "element-id": 2,
+                "element-required": true,
+                "element": "decimal(9, 2)"
+            }
+        }]
+    }))?;
+    assert_eq!(
+        type_to_decoded_json(&nested),
+        json!({
+            "type": "struct",
+            "fields": [{
+                "id": 1,
+                "name": "tags",
+                "required": true,
+                "type": {
+                    "type": "list",
+                    "element-id": 2,
+                    "element-required": true,
+                    "element": {"type": "decimal", "precision": 9, "scale": 2}
+                }
+            }]
+        })
+    );
+
+    let map: Type = serde_json::from_value(json!({
+        "type": "map",
+        "key-id": 3,
+        "key": "string",
+        "value-id": 4,
+        "value-required": false,
+        "value": "fixed[4]"
+    }))?;
+    assert_eq!(
+        type_to_decoded_json(&map),
+        json!({
+            "type": "map",
+            "key-id": 3,
+            "key": {"type": "string"},
+            "value-id": 4,
+            "value-required": false,
+            "value": {"type": "fixed", "length": 4}
+        })
+    );
+    Ok(())
 }

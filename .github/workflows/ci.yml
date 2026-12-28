@@ -239,6 +239,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: apache/iceberg-verification
+          # Pinned by commit SHA because apache/iceberg-verification publishes no tags.
+          # Keep in sync with the revision documented in crates/iceberg/tests/iceberg_verification.rs.
           ref: 1ef6b840ed5a967718b79f3c8e38403471d9da06
           path: iceberg-verification
           persist-credentials: false
