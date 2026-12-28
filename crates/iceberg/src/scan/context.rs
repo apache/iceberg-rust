@@ -354,7 +354,7 @@ fn widen_dropped_field(field: &NestedFieldRef) -> NestedFieldRef {
         return field.clone();
     };
     let widen = |default: &Option<Literal>| match default {
-        Some(Literal::Primitive(value)) => value.widen().map(Literal::Primitive),
+        Some(Literal::Primitive(value)) => value.promote_to(&target).map(Literal::Primitive),
         _ => None,
     };
     let mut widened = field.as_ref().clone();

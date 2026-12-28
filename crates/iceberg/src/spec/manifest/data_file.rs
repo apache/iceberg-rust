@@ -203,7 +203,7 @@ fn promote_partition_value(
                     .field_type
                     .as_primitive_type()
                     .and_then(PrimitiveType::widen)
-                    .and_then(|_| primitive.widen()),
+                    .and_then(|target| primitive.promote_to(&target)),
                 Some(target) => primitive.promote_to(target),
                 None => None,
             };
