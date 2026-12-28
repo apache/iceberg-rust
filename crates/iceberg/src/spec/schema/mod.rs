@@ -439,6 +439,7 @@ impl Schema {
         self.field_id_to_accessor.get(&field_id).cloned()
     }
 
+    /// Returns true if every ancestor of `field_id` (struct, list or map parent) is required.
     pub(crate) fn all_ancestors_required(&self, field_id: i32) -> bool {
         let mut cur_id = field_id;
         while let Some(&parent_id) = self.id_to_parent.get(&cur_id) {
