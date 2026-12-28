@@ -2321,8 +2321,7 @@ mod tests {
                     .setup_manifest_with_eq_delete(
                         fixture.write_data_file_with_partition_source(x.clone()),
                         partition.clone(),
-                        1,
-                        keys.clone(),
+                        &[(1, keys.clone())],
                     )
                     .await;
                 fixture.drop_partition_source(1);
@@ -2363,8 +2362,7 @@ mod tests {
             .setup_manifest_with_eq_delete(
                 fixture.write_multi_row_group_data_file(),
                 Literal::long(1000),
-                1,
-                Arc::new(Int64Array::from(vec![1005, 1150])),
+                &[(1, Arc::new(Int64Array::from(vec![1005, 1150])))],
             )
             .await;
         fixture.drop_partition_source(1);
@@ -2398,6 +2396,25 @@ mod tests {
             .unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].deletes().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_scan_applies_eq_delete_on_dropped_column_whose_name_is_reused() {
+        let long = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+        let mut fixture = TableTestFixture::new();
+        // The rows are (x, y) = (2, 1), (1, 2), (3, 3), and the delete is of (1, 2). The delete
+        // schema is (y, x_1), so reading the file by position would delete (2, 1) instead.
+        fixture
+            .setup_manifest_with_eq_delete(
+                fixture.write_data_file_with_partition_source(Some(long(vec![2, 1, 3]))),
+                Literal::long(1),
+                &[(1, long(vec![1])), (2, long(vec![2]))],
+            )
+            .await;
+        fixture.drop_partition_source(1);
+        fixture.add_long_column("x");
+
+        assert_eq!(scan_y(&fixture.table).await, [1, 3]);
     }
 
     #[tokio::test]

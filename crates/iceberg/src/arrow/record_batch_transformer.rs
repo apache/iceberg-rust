@@ -1043,7 +1043,7 @@ impl RecordBatchTransformer {
 
         let target_schema = Arc::new(ArrowSchema::new(fields?));
 
-        match Self::compare_schemas(source_schema, &target_schema) {
+        match Self::compare_schemas(source_schema, &target_schema)? {
             SchemaComparison::Equivalent => Ok(
                 match Self::with_variant_extensions(source_schema, &target_schema) {
                     Some(target_schema) => BatchTransform::ModifySchema { target_schema },
@@ -1069,22 +1069,25 @@ impl RecordBatchTransformer {
     /// transform must do. The checks are applied in this order:
     ///  1. If the schemas have different numbers of fields, they are
     ///     `Different`: we must rebuild both the schema AND the columns.
-    ///  2. If every field matches positionally in name, data type, and
+    ///  2. If a source field has another field id than the target field in its position,
+    ///     they are `Different`: the columns must be rebuilt in the target order,
+    ///     whatever their names are.
+    ///  3. If every field matches positionally in name, data type, and
     ///     nullability, they are `Equivalent`: the original RecordBatch can be
     ///     passed through unmodified.
-    ///  3. If they contain the same set of fields but in a different order
+    ///  4. If they contain the same set of fields but in a different order
     ///     (detected via set-equality, since field names are unique), they are
     ///     `Different`: the columns must be rebuilt in the target order.
-    ///  4. Otherwise, the fields align positionally: if any differs in data
+    ///  5. Otherwise, the fields align positionally: if any differs in data
     ///     type or nullability the schemas are `Different` (rebuild schema AND
     ///     columns); if they differ only in names, it is `NameChangesOnly` and
     ///     we can relabel the schema BUT keep the original column data.
     fn compare_schemas(
         source_schema: &ArrowSchemaRef,
         target_schema: &ArrowSchemaRef,
-    ) -> SchemaComparison {
+    ) -> Result<SchemaComparison> {
         if source_schema.fields().len() != target_schema.fields().len() {
-            return SchemaComparison::Different;
+            return Ok(SchemaComparison::Different);
         }
 
         let field_eq = |a: &FieldRef, b: &FieldRef| {
@@ -1095,9 +1098,16 @@ impl RecordBatchTransformer {
 
         let positional = || source_schema.fields().iter().zip(target_schema.fields());
 
+        for (s, t) in positional() {
+            let source_id = try_get_field_id_from_metadata(s)?;
+            if source_id.is_some() && source_id != try_get_field_id_from_metadata(t)? {
+                return Ok(SchemaComparison::Different);
+            }
+        }
+
         // Field-by-field identical: nothing to do.
         if positional().all(|(s, t)| field_eq(s, t)) {
-            return SchemaComparison::Equivalent;
+            return Ok(SchemaComparison::Equivalent);
         }
 
         // Same set of fields but reordered: rebuild in target (selection) order.
@@ -1107,7 +1117,7 @@ impl RecordBatchTransformer {
             .iter()
             .all(|t| source_schema.fields().iter().any(|s| field_eq(s, t)));
         if reordered {
-            return SchemaComparison::Different;
+            return Ok(SchemaComparison::Different);
         }
 
         // Not a reordering: any type/nullability difference needs a full
@@ -1115,9 +1125,9 @@ impl RecordBatchTransformer {
         if positional()
             .any(|(s, t)| s.data_type() != t.data_type() || s.is_nullable() != t.is_nullable())
         {
-            SchemaComparison::Different
+            Ok(SchemaComparison::Different)
         } else {
-            SchemaComparison::NameChangesOnly
+            Ok(SchemaComparison::NameChangesOnly)
         }
     }
 
@@ -1606,7 +1616,7 @@ mod test {
     use std::sync::Arc;
 
     use arrow_array::cast::AsArray;
-    use arrow_array::types::Int32Type;
+    use arrow_array::types::{Int32Type, Int64Type};
     use arrow_array::{
         Array, ArrayRef, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array,
         LargeListArray, ListArray, MapArray, RecordBatch, StringArray, StructArray, new_null_array,
@@ -4071,6 +4081,39 @@ mod test {
 
         assert_eq!(id_col.len(), 3);
         assert_eq!(id_col.values(), &[100, 200, 300]);
+    }
+
+    /// Same types, so without the field ids the columns would be relabelled in file order.
+    #[test]
+    fn reorder_renamed_columns_of_identical_type() {
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let snapshot_schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(3, "b", long()).into(),
+                    NestedField::required(2, "a_2", long()).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let parquet_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("a", DataType::Int64, false, 2),
+            field_with_id("b", DataType::Int64, false, 3),
+        ]));
+        let parquet_batch = RecordBatch::try_new(parquet_schema, vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![10, 20])),
+        ])
+        .unwrap();
+
+        let result = RecordBatchTransformerBuilder::new(snapshot_schema, &[3, 2])
+            .build()
+            .process_record_batch(parquet_batch)
+            .unwrap();
+
+        let values = |name: &str| result[name].as_primitive::<Int64Type>().values().to_vec();
+        assert_eq!(values("b"), [10, 20]);
+        assert_eq!(values("a_2"), [1, 2]);
     }
 
     #[test]

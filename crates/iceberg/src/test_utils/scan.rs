@@ -1068,6 +1068,34 @@ impl TableTestFixture {
             .unwrap();
     }
 
+    /// Adds an optional `long` column to the current schema.
+    pub(crate) fn add_long_column(&mut self, name: &str) {
+        let metadata = self.table.metadata();
+        let id = metadata.last_column_id() + 1;
+        let field = NestedField::optional(id, name, Type::Primitive(PrimitiveType::Long));
+        let schema = metadata
+            .current_schema()
+            .as_ref()
+            .clone()
+            .into_builder()
+            .with_fields([field.into()])
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new_from_metadata(metadata.clone(), None)
+            .add_current_schema(schema)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        self.table = self
+            .table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
+    }
+
     /// Writes identical Parquet data files (1.parquet, 2.parquet, 3.parquet)
     /// and returns the file size in bytes.
     fn write_parquet_data_files(&self) -> u64 {
@@ -1509,13 +1537,12 @@ impl TableTestFixture {
     }
 
     /// Adds the data file `(path, file_size_in_bytes)` under the parent snapshot, and an equality
-    /// delete of `keys` in the column `field_id` under the current one, both in `partition`.
+    /// delete of `keys`, by field id, under the current one, both in `partition`.
     pub(crate) async fn setup_manifest_with_eq_delete(
         &self,
         (data_file_path, data_file_size): (String, u64),
         partition: Literal,
-        field_id: i32,
-        keys: ArrayRef,
+        keys: &[(i32, ArrayRef)],
     ) {
         let metadata = self.table.metadata();
         let snapshot = metadata.current_snapshot().unwrap();
@@ -1526,12 +1553,22 @@ impl TableTestFixture {
 
         let delete_file_path = format!("{}/eq-del.parquet", &self.table_location);
         let batch = RecordBatch::try_new(
-            Arc::new(arrow_schema::Schema::new(vec![
-                arrow_schema::Field::new("key", keys.data_type().clone(), false).with_metadata(
-                    HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string())]),
-                ),
-            ])),
-            vec![keys.clone()],
+            Arc::new(arrow_schema::Schema::new(
+                keys.iter()
+                    .map(|(id, column)| {
+                        arrow_schema::Field::new(
+                            format!("key_{id}"),
+                            column.data_type().clone(),
+                            false,
+                        )
+                        .with_metadata(HashMap::from([(
+                            PARQUET_FIELD_ID_META_KEY.to_string(),
+                            id.to_string(),
+                        )]))
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+            keys.iter().map(|(_, column)| column.clone()).collect(),
         )
         .unwrap();
         let file = File::create(&delete_file_path).unwrap();
@@ -1579,11 +1616,11 @@ impl TableTestFixture {
                         DataFileBuilder::default()
                             .partition_spec_id(0)
                             .content(DataContentType::EqualityDeletes)
-                            .equality_ids(Some(vec![field_id]))
+                            .equality_ids(Some(keys.iter().map(|(id, _)| *id).collect()))
                             .file_size_in_bytes(fs::metadata(&delete_file_path).unwrap().len())
                             .file_path(delete_file_path)
                             .file_format(DataFileFormat::Parquet)
-                            .record_count(keys.len() as u64)
+                            .record_count(batch.num_rows() as u64)
                             .partition(partition)
                             .build()
                             .unwrap(),
