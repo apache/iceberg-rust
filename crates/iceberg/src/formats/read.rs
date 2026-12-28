@@ -1,0 +1,115 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use futures::Stream;
+
+use crate::Result;
+use crate::encryption::SensitiveBytes;
+use crate::expr::BoundPredicate;
+use crate::io::InputFile;
+use crate::spec::{Literal, NameMapping, SchemaRef};
+
+/// Stream of records or batches decoded from one file.
+pub trait FileReader: Stream<Item = Result<Self::Data>> + Send + 'static {
+    /// In-memory record or batch yielded by the stream.
+    type Data: Send + 'static;
+    /// Engine schema of the decoded data.
+    type Schema: Send + Sync + 'static;
+
+    /// Returns the output schema before any records are read, including for empty files.
+    fn schema(&self) -> &Self::Schema;
+}
+
+/// Input file and options for one read.
+#[non_exhaustive]
+pub struct ReaderBuilderContext<S> {
+    /// File to read.
+    pub input_file: InputFile,
+    /// Size of the entire input file in bytes, when known.
+    pub file_size_in_bytes: Option<u64>,
+    /// Half-open byte range to read, or `None` for the entire file.
+    pub split: Option<Range<u64>>,
+    /// Iceberg projection, or the full file schema when omitted.
+    pub projected_schema: Option<SchemaRef>,
+    /// Optional engine representation of the projected data.
+    pub engine_projection: Option<S>,
+    /// Whether field matching and predicate binding are case-sensitive.
+    pub case_sensitive: bool,
+    /// Best-effort pushdown predicate. Callers apply residuals for exact filtering.
+    pub filter: Option<BoundPredicate>,
+    /// Format-specific reader properties.
+    pub properties: HashMap<String, String>,
+    /// Target number of records per batch.
+    pub batch_size: Option<usize>,
+    /// Metadata-derived constant values keyed by Iceberg field ID.
+    pub id_to_constant: HashMap<i32, Literal>,
+    /// Field ID mapping for files without embedded IDs.
+    pub name_mapping: Option<Arc<NameMapping>>,
+    /// Encoded [`StandardKeyMetadata`](crate::encryption::StandardKeyMetadata) for decryption.
+    pub key_metadata: Option<SensitiveBytes>,
+}
+
+impl<S> ReaderBuilderContext<S> {
+    /// Creates a context for reading the full file with default options.
+    pub fn new(input_file: InputFile) -> Self {
+        Self {
+            input_file,
+            file_size_in_bytes: None,
+            split: None,
+            projected_schema: None,
+            engine_projection: None,
+            case_sensitive: true,
+            filter: None,
+            properties: HashMap::new(),
+            batch_size: None,
+            id_to_constant: HashMap::new(),
+            name_mapping: None,
+            key_metadata: None,
+        }
+    }
+}
+
+/// Opens a typed reader for one input file.
+pub trait FileReaderBuilder: Send + Sync + 'static {
+    /// In-memory record or batch type.
+    type Data: Send + 'static;
+    /// Engine schema for the in-memory data.
+    type Schema: Send + Sync + 'static;
+    /// Stream returned by this builder.
+    type Reader: FileReader<Data = Self::Data, Schema = Self::Schema>;
+
+    /// Opens the input file using the supplied options.
+    ///
+    /// Readers decode both data and delete files. The scan applies deletes.
+    /// When projected, `_pos` must preserve zero-based positions in the original
+    /// file across splits and pruning. Report unsupported projections as
+    /// [`crate::ErrorKind::FeatureUnsupported`].
+    ///
+    /// Position delete files expose `file_path` (string) and `pos` (long) with
+    /// their reserved Iceberg field IDs. For equality deletes, preserve the
+    /// file schema and field IDs so the scan can project and evolve keys by
+    /// `equality_ids`. Arrow readers carry IDs in `PARQUET:field_id` metadata
+    /// for every file format.
+    fn build(
+        &self,
+        context: ReaderBuilderContext<Self::Schema>,
+    ) -> impl Future<Output = Result<Self::Reader>> + Send;
+}
