@@ -3101,7 +3101,6 @@ pub fn iceberg::spec::TableMetadataBuilder::build(self) -> iceberg::Result<icebe
 pub fn iceberg::spec::TableMetadataBuilder::from_table_creation(table_creation: iceberg::TableCreation) -> iceberg::Result<Self>
 pub fn iceberg::spec::TableMetadataBuilder::new(schema: iceberg::spec::Schema, spec: impl core::convert::Into<iceberg::spec::UnboundPartitionSpec>, sort_order: iceberg::spec::SortOrder, location: alloc::string::String, format_version: iceberg::spec::FormatVersion, properties: std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>) -> iceberg::Result<Self>
 pub fn iceberg::spec::TableMetadataBuilder::new_from_metadata(previous: iceberg::spec::TableMetadata, current_file_location: core::option::Option<alloc::string::String>) -> Self
-pub fn iceberg::spec::TableMetadataBuilder::new_from_metadata_with_last_updated_ms(previous: iceberg::spec::TableMetadata, current_file_location: core::option::Option<alloc::string::String>, last_updated_ms: i64) -> Self
 pub fn iceberg::spec::TableMetadataBuilder::remove_encryption_key(self, key_id: &str) -> Self
 pub fn iceberg::spec::TableMetadataBuilder::remove_partition_specs(self, spec_ids: &[i32]) -> iceberg::Result<Self>
 pub fn iceberg::spec::TableMetadataBuilder::remove_partition_statistics(self, snapshot_id: i64) -> Self
@@ -3114,6 +3113,7 @@ pub fn iceberg::spec::TableMetadataBuilder::set_branch_snapshot(self, snapshot: 
 pub fn iceberg::spec::TableMetadataBuilder::set_current_schema(self, schema_id: iceberg::spec::SchemaId) -> iceberg::Result<Self>
 pub fn iceberg::spec::TableMetadataBuilder::set_default_partition_spec(self, spec_id: i32) -> iceberg::Result<Self>
 pub fn iceberg::spec::TableMetadataBuilder::set_default_sort_order(self, sort_order_id: i64) -> iceberg::Result<Self>
+pub fn iceberg::spec::TableMetadataBuilder::set_last_updated_ms(self, last_updated_ms: i64) -> Self
 pub fn iceberg::spec::TableMetadataBuilder::set_location(self, location: alloc::string::String) -> Self
 pub fn iceberg::spec::TableMetadataBuilder::set_partition_statistics(self, partition_statistics_file: iceberg::spec::PartitionStatisticsFile) -> Self
 pub fn iceberg::spec::TableMetadataBuilder::set_properties(self, properties: std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>) -> iceberg::Result<Self>
