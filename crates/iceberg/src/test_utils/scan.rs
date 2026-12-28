@@ -1009,13 +1009,17 @@ impl TableTestFixture {
         self.drop_partition_source(9);
     }
 
-    /// Makes the partition source `x` (field id `1`) an `int` in all the table's schemas.
-    pub(crate) fn make_partition_source_int(&mut self) {
+    /// Makes the partition source `x` (field id `1`) a `field_type` in all the table's schemas, and
+    /// no longer an identifier field, which can't be a `float`.
+    pub(crate) fn set_partition_source_type(&mut self, field_type: &str) {
         let mut metadata = serde_json::to_value(self.table.metadata()).unwrap();
         for schema in metadata["schemas"].as_array_mut().unwrap() {
+            if let Some(ids) = schema["identifier-field-ids"].as_array_mut() {
+                ids.retain(|id| id != 1);
+            }
             for field in schema["fields"].as_array_mut().unwrap() {
                 if field["id"] == 1 {
-                    field["type"] = "int".into();
+                    field["type"] = field_type.into();
                 }
             }
         }

@@ -826,8 +826,8 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
     use arrow_array::{
-        Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, RunArray,
-        StringArray,
+        Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
+        RecordBatch, RunArray, StringArray,
     };
     use futures::{StreamExt, TryStreamExt, stream};
     use parquet::arrow::ArrowWriter;
@@ -2301,32 +2301,59 @@ mod tests {
             .collect()
     }
 
+    /// Drops the partition source `x`, a `field_type` with the value `partition`, and checks that
+    /// an equality delete of `matching` removes all the rows and one of `other` none.
+    async fn check_eq_delete_on_dropped_partition_column(
+        field_type: &str,
+        partition: Literal,
+        stored: ArrayRef,
+        matching: ArrayRef,
+        other: ArrayRef,
+    ) {
+        // Planning widens the partition value of a dropped source. The key comes from that value
+        // if the data file does not store `x`, and from the file if it does.
+        for x in [None, Some(stored)] {
+            for (keys, expected) in [(&matching, vec![]), (&other, vec![1, 2, 3])] {
+                let case = format!("{field_type}, stored: {}, deleted: {keys:?}", x.is_some());
+                let mut fixture = TableTestFixture::new();
+                fixture.set_partition_source_type(field_type);
+                fixture
+                    .setup_manifest_with_eq_delete(
+                        fixture.write_data_file_with_partition_source(x.clone()),
+                        partition.clone(),
+                        1,
+                        keys.clone(),
+                    )
+                    .await;
+                fixture.drop_partition_source(1);
+
+                assert_eq!(scan_y(&fixture.table).await, expected, "{case}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_scan_applies_eq_delete_on_dropped_int_partition_column() {
-        // Planning widens the `int` partition value of a dropped source to `long`. The key comes
-        // from that value if the data file does not store `x`, and from the file if it does.
-        let stored = Arc::new(Int32Array::from(vec![7, 7, 7])) as ArrayRef;
-        for (x, deleted, expected) in [
-            (None, 7, vec![]),
-            (None, 8, vec![1, 2, 3]),
-            (Some(stored.clone()), 7, vec![]),
-            (Some(stored), 8, vec![1, 2, 3]),
-        ] {
-            let case = format!("stored: {}, deleted: {deleted}", x.is_some());
-            let mut fixture = TableTestFixture::new();
-            fixture.make_partition_source_int();
-            fixture
-                .setup_manifest_with_eq_delete(
-                    fixture.write_data_file_with_partition_source(x),
-                    Literal::int(7),
-                    1,
-                    Arc::new(Int32Array::from(vec![deleted])),
-                )
-                .await;
-            fixture.drop_partition_source(1);
+        check_eq_delete_on_dropped_partition_column(
+            "int",
+            Literal::int(7),
+            Arc::new(Int32Array::from(vec![7, 7, 7])),
+            Arc::new(Int32Array::from(vec![7])),
+            Arc::new(Int32Array::from(vec![8])),
+        )
+        .await;
+    }
 
-            assert_eq!(scan_y(&fixture.table).await, expected, "{case}");
-        }
+    #[tokio::test]
+    async fn test_scan_applies_eq_delete_on_dropped_float_partition_column() {
+        check_eq_delete_on_dropped_partition_column(
+            "float",
+            Literal::float(7.1_f32),
+            Arc::new(Float32Array::from(vec![7.1, 7.1, 7.1])),
+            Arc::new(Float32Array::from(vec![7.1])),
+            Arc::new(Float32Array::from(vec![8.1])),
+        )
+        .await;
     }
 
     #[tokio::test]

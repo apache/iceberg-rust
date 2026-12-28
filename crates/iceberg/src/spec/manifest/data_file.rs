@@ -199,12 +199,11 @@ fn promote_partition_value(
                 // Widen a numeric to its promotion ceiling so this value and its deletes
                 // normalize the same way; keep every other type (e.g. a `date`, stored as
                 // an `int`) at its written type so deletes that skip normalization match.
-                Some(PrimitiveType::Unknown) => {
-                    match written_field.field_type.as_primitive_type() {
-                        Some(PrimitiveType::Int | PrimitiveType::Float) => primitive.widen(),
-                        _ => None,
-                    }
-                }
+                Some(PrimitiveType::Unknown) => written_field
+                    .field_type
+                    .as_primitive_type()
+                    .and_then(PrimitiveType::widen)
+                    .and_then(|_| primitive.widen()),
                 Some(target) => primitive.promote_to(target),
                 None => None,
             };

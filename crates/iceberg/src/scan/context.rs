@@ -343,16 +343,18 @@ impl EqualityDeleteSchemas {
     }
 }
 
-/// Widens a dropped `int` or `float` field and its defaults to `long` or `double`, as
+/// Widens a dropped field and its defaults by [`PrimitiveType::widen`], as
 /// [`DataFile::promoted_partition`] does with the partition values of a dropped source column.
 fn widen_dropped_field(field: &NestedFieldRef) -> NestedFieldRef {
-    let target = match field.field_type.as_primitive_type() {
-        Some(PrimitiveType::Int) => PrimitiveType::Long,
-        Some(PrimitiveType::Float) => PrimitiveType::Double,
-        _ => return field.clone(),
+    let Some(target) = field
+        .field_type
+        .as_primitive_type()
+        .and_then(PrimitiveType::widen)
+    else {
+        return field.clone();
     };
     let widen = |default: &Option<Literal>| match default {
-        Some(Literal::Primitive(value)) => value.promote_to(&target).map(Literal::Primitive),
+        Some(Literal::Primitive(value)) => value.widen().map(Literal::Primitive),
         _ => None,
     };
     let mut widened = field.as_ref().clone();

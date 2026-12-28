@@ -106,6 +106,19 @@ fn float_cmp<T: FloatCore>(a: &OrderedFloat<T>, b: &OrderedFloat<T>) -> Ordering
     })
 }
 
+impl PrimitiveType {
+    /// Returns the promotion ceiling of a dropped column's type (`int` -> `long`, `float` ->
+    /// `double`), or `None` for a type that keeps its written form. Values of such a column are
+    /// widened with [`PrimitiveLiteral::widen`].
+    pub(crate) fn widen(&self) -> Option<PrimitiveType> {
+        match self {
+            PrimitiveType::Int => Some(PrimitiveType::Long),
+            PrimitiveType::Float => Some(PrimitiveType::Double),
+            _ => None,
+        }
+    }
+}
+
 impl PrimitiveLiteral {
     /// Widens this literal to its promotion ceiling (`int` -> `long`, `float` ->
     /// `double`), returning `None` for any other literal. Used when the target type
