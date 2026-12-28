@@ -59,14 +59,13 @@ covers all three.
   over the Arrow readers, and remove the serde readers.
 - Share the reader that restores Iceberg field IDs from Avro files with the File
   Format API RFC ([#3958](https://github.com/apache/iceberg-rust/issues/3958)).
+- Write manifests and manifest lists through `arrow-avro` too, so one Avro
+  library reads and writes them.
 
 ### 1.3 Non-Goals
 
 - Changing the Iceberg spec. The readers decode manifests as the spec defines
   them, and every change in this RFC is internal to iceberg-rust.
-- Writing manifests through Arrow. The writers stay on `apache-avro` until
-  `arrow-avro` writes custom header metadata
-  ([apache/arrow-rs#12743](https://github.com/apache/arrow-rs/issues/12743)).
 - Reading v4 manifests. The design keeps planning independent of the manifest
   format, but iceberg-rust doesn't read v4 metadata yet.
 
@@ -196,32 +195,40 @@ counts the batches' Arrow memory.
 - A manifest that misses the cache is looked up, decoded, and inserted in
   separate steps, so concurrent plans that miss the same manifest each decode
   it. The struct cache coalesces those misses today, and the design keeps that.
+- The proof of concept reads partition fields without field IDs as null, and
+  reads a manifest list without a `format-version` header as v1. Section 3.3
+  keeps the serde readers' behavior for both.
+- The public batch readers in section 4 aren't in the proof of concept, which
+  keeps its batch cache crate-internal.
 - The reader is the existing `ProjectingReader`. Sharing it with the File Format
   API RFC is not done.
 
-### 3.3 Shims and Behavior Changes
+### 3.3 Shims and Behavior
 
-`Manifest::parse_avro` and `ManifestList::parse_with_version` stay public and
-convert batches. `parse_avro` gets no `ManifestFile`, so it reads without
-inheritance, as it does today. `parse_with_version` would read the format
-version from the list's `format-version` header, as `read_manifest_list` does,
-and ignore its `version` argument. A list without the header reads as v1. The
-Arrow reader matches fields by ID, so the shims resolve
-[#3650](https://github.com/apache/iceberg-rust/issues/3650), and the fix in
+`ManifestReader`, `ManifestListReader`, `Manifest::parse_avro`, and
+`ManifestList::parse_with_version` keep their signatures and their behavior: for
+every file the serde readers read correctly, they return the same structs. The
+Arrow path keeps two behaviors of the serde readers to meet that. Partition
+fields written without field IDs match by name, as
+[#3566](https://github.com/apache/iceberg-rust/pull/3566) kept on purpose. A
+manifest list without a `format-version` header, which the spec doesn't require
+of manifest lists, reads with the format version the caller gives. `parse_avro`
+gets no `ManifestFile`, so it reads without inheritance, as it does today.
+
+The differences that remain fix files the serde readers misread. The Arrow
+reader matches entry fields by ID, which resolves
+[#3650](https://github.com/apache/iceberg-rust/issues/3650), so the fix in
 [#3872](https://github.com/apache/iceberg-rust/issues/3872) for v1 lists written
-with other field names matters only while the serde readers remain. Partition
-fields written without field IDs read as null, as Java reads them, where the
-serde reader matches them by name
-([#3566](https://github.com/apache/iceberg-rust/pull/3566)).
+with other field names matters only while the serde readers remain. Tests that
+read the same files through both readers (step 3 of the adoption plan) check
+that nothing else differs.
 
 Once the serde readers are gone, `ManifestReader::read` converts the cached
 batches to structs with every statistic on each call, because transactions need
 the whole entry. That cost is part of what step 5 of the adoption plan measures.
 
-The pull requests that flip the default and that remove the serde readers are
-marked as breaking changes, with `!` in their titles, so the changelog lists
-them. Each lists the behavior changes above in its description, and the shims'
-rustdoc states them.
+The pull request that removes the serde readers and `with_arrow_manifests` is
+marked as a breaking change, with `!` in its title, so the changelog lists it.
 
 ### 3.4 Caching
 
@@ -284,7 +291,36 @@ was tagged on 2026-11-13.
 
 ## 4. API Changes
 
-The only new public item is the transition switch:
+The batch readers become public, so callers can read manifests as Arrow through
+the table's cache without converting them to structs. They return whole decoded
+manifests rather than a stream, because the cache holds whole manifests, and
+they give the schema the way the File Format API RFC's `FileReader` does:
+
+```rust
+/// The decoded batches of one manifest or manifest list.
+pub struct ManifestBatches { /* private */ }
+
+impl ManifestBatches {
+    /// The schema of every batch, with Iceberg field IDs in field metadata.
+    pub fn schema(&self) -> &SchemaRef;
+    pub fn batches(&self) -> &[RecordBatch];
+}
+
+impl ManifestReader {
+    /// Every entry of the manifest, including deleted ones, with inherited
+    /// values filled in. Served from the table's cache when it holds them.
+    pub async fn read_batches(&self, manifest_file: &ManifestFile) -> Result<Arc<ManifestBatches>>;
+}
+
+impl ManifestListReader {
+    /// Every manifest in the snapshot's manifest list. Served from the
+    /// table's cache when it holds them.
+    pub async fn load_batches(&self) -> Result<Arc<ManifestBatches>>;
+}
+```
+
+The schemas are the ones `read_manifest_entries` and `read_manifest_list` return
+today. Planning also gets a transition switch:
 
 ```rust
 impl TableScanBuilder<'_> {
@@ -293,12 +329,11 @@ impl TableScanBuilder<'_> {
 }
 ```
 
-Removing it with the serde readers is a breaking change, so it is deprecated in
-the release that flips the default and removed in the next.
+Removing the switch with the serde readers is a breaking change, so it is
+deprecated in the release that flips the default and removed in the next.
 `ManifestReader::read`, `ManifestListReader::load`, `read_manifest_entries`, and
-`read_manifest_list` keep their signatures. The batch cache and the conversion
-module are crate-internal. The conversion module is the part that callers inside
-the crate use:
+`read_manifest_list` keep their signatures. The conversion module stays
+crate-internal. It is the part that callers inside the crate use:
 
 ```rust
 /// The fields whose bounds a conversion decodes.
@@ -336,10 +371,12 @@ The File Format API RFC
 ([#3958](https://github.com/apache/iceberg-rust/issues/3958)) keeps format
 integrations out of the core crate and lists "Changing the encoding of
 manifests" as a non-goal. Planning runs in the core crate, which already depends
-on `arrow-avro` for the manifest readers. This RFC proposes that the Avro reader
-of layer 2 live in the core crate, with `AvroFormatModel` wrapping it, so the
-two RFCs share one implementation. The core crate still doesn't depend on the
-integration crate. @blackmwk [plans a separate
+on `arrow-avro` for the manifest readers. The Avro reader of layer 2 starts in
+the core crate, which already depends on `arrow-avro` for the manifest readers,
+and moves to `AvroFormatModel` later, as @blackmwk
+[suggested](https://github.com/apache/iceberg-rust/pull/3982#discussion_r5014344319).
+The two RFCs then share one implementation, and the core crate still doesn't
+depend on the integration crate. @blackmwk [plans a separate
 RFC](https://github.com/apache/iceberg-rust/pull/3958#discussion_r4958586911)
 for `iceberg-core` and `iceberg-api` crates. The shared reader would move with
 the rest of the core crate's format code under that RFC.
@@ -437,6 +474,11 @@ become objects.
 8. The splitting from
    [#3939](https://github.com/apache/iceberg-rust/issues/3939) in the shared
    Avro reader.
+9. Manifest and manifest list writers move to `arrow-avro` once it writes custom
+   header metadata
+   ([apache/arrow-rs#12743](https://github.com/apache/arrow-rs/issues/12743)).
+   This needs a conversion from `ManifestEntry` and `ManifestFile` to Arrow
+   batches, which v4's Parquet manifests need as well.
 
 Each step gets an issue under
 [#3936](https://github.com/apache/iceberg-rust/issues/3936) once this RFC is
@@ -444,13 +486,6 @@ accepted.
 
 ## 9. Open Questions
 
-- Should the Avro reader live in the core crate and back the File Format API
-  RFC's `AvroFormatModel`?
-- Should the batch readers become public, with `schema(&self) -> &SchemaRef` as
-  in the File Format API RFC's `FileReader`? No caller outside the crate needs
-  them yet.
-- Are the shims' behavior changes acceptable, or do callers need the serde
-  behavior for some release?
 - Is a warm regression of about 0.5 ms per 1,000 unpruned small manifests
   acceptable in exchange for removing the serde path?
 - Where should the server-CPU measurements run, given that iceberg-rust has no
