@@ -1821,25 +1821,46 @@ fn test_json_16_byte_array_converts_to_datum_16_binary() {
 }
 
 #[test]
-fn test_datum_date_convert_to_int() {
-    let datum_date = Datum::date(12345);
+fn test_datum_int_convert_to_long() {
+    let datum = Datum::int(12345);
 
-    let result = datum_date.to(&Primitive(PrimitiveType::Int)).unwrap();
+    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
 
-    let expected = Datum::int(12345);
+    let expected = Datum::long(12345);
 
     assert_eq!(result, expected);
 }
 
 #[test]
-fn test_datum_int_convert_to_date() {
-    let datum_int = Datum::int(12345);
+fn test_datum_date_convert_to_date() {
+    let datum = Datum::date(12345);
 
-    let result = datum_int.to(&Primitive(PrimitiveType::Date)).unwrap();
+    let result = datum.to(&Primitive(PrimitiveType::Date)).unwrap();
 
     let expected = Datum::date(12345);
 
     assert_eq!(result, expected);
+}
+
+#[test]
+fn test_datum_convert_between_integer_and_temporal_types_fails() {
+    for (datum, target) in [
+        (Datum::date(5), PrimitiveType::Int),
+        (Datum::date(5), PrimitiveType::Long),
+        (Datum::int(5), PrimitiveType::Date),
+        (Datum::time_micros(5).unwrap(), PrimitiveType::Int),
+        (Datum::timestamp_micros(5), PrimitiveType::Int),
+        (Datum::timestamptz_micros(5), PrimitiveType::Int),
+        (Datum::timestamp_nanos(5), PrimitiveType::Int),
+        (Datum::timestamptz_nanos(5), PrimitiveType::Int),
+    ] {
+        let source = datum.data_type().clone();
+        assert_eq!(
+            datum.to(&Primitive(target.clone())).unwrap_err().kind(),
+            ErrorKind::DataInvalid,
+            "{source} to {target}"
+        );
+    }
 }
 
 #[test]
@@ -1942,36 +1963,23 @@ fn test_datum_long_convert_to_timestamptz() {
 }
 
 #[test]
-fn test_datum_decimal_convert_to_long() {
-    let datum = Datum::decimal(decimal_new(12345, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::long(12345);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_decimal_convert_to_long_above_max() {
-    let datum = Datum::decimal(decimal_from_i128_with_scale(LONG_MAX as i128 + 1, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Long, PrimitiveLiteral::AboveMax);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_decimal_convert_to_long_below_min() {
-    let datum = Datum::decimal(decimal_from_i128_with_scale(LONG_MIN as i128 - 1, 0)).unwrap();
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::new(PrimitiveType::Long, PrimitiveLiteral::BelowMin);
-
-    assert_eq!(result, expected);
+fn test_datum_decimal_convert_to_long_fails() {
+    for decimal in [
+        decimal_new(12345, 0),
+        decimal_new(150, 2),
+        decimal_from_i128_with_scale(LONG_MAX as i128 + 1, 0),
+        decimal_from_i128_with_scale(LONG_MIN as i128 - 1, 0),
+    ] {
+        let datum = Datum::decimal(decimal).unwrap();
+        assert_eq!(
+            datum
+                .to(&Primitive(PrimitiveType::Long))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DataInvalid,
+            "{decimal}"
+        );
+    }
 }
 
 #[test]
@@ -2274,6 +2282,59 @@ fn test_decimal_from_json_rejects_non_finite_values() {
 }
 
 #[test]
+fn test_decimal_from_json_rejects_values_that_round_to_scale() {
+    for (input, decimal_type) in [
+        ("14.205", Type::decimal(9, 2).unwrap()),
+        ("-14.205", Type::decimal(9, 2).unwrap()),
+        ("14.2051", Type::decimal(9, 2).unwrap()),
+        ("0.001", Type::decimal(9, 2).unwrap()),
+        ("-0.001", Type::decimal(9, 2).unwrap()),
+        ("14.5", Type::decimal(9, 0).unwrap()),
+        ("1.4205E1", Type::decimal(9, 2).unwrap()),
+        ("1E-3", Type::decimal(9, 2).unwrap()),
+        (
+            "1234567890123456789012345678.12345678901",
+            Type::decimal(38, 10).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            Literal::try_from_json(JsonValue::String(input.to_string()), &decimal_type)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DataInvalid,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn test_decimal_from_json_rescales_without_changing_value() {
+    for (input, decimal_type, mantissa) in [
+        ("14.20", Type::decimal(9, 2).unwrap(), 1420),
+        ("14.2", Type::decimal(9, 2).unwrap(), 1420),
+        ("14", Type::decimal(9, 2).unwrap(), 1400),
+        ("14.2000", Type::decimal(9, 2).unwrap(), 1420),
+        ("-14.200", Type::decimal(9, 2).unwrap(), -1420),
+        ("-0", Type::decimal(9, 2).unwrap(), 0),
+        ("0.000", Type::decimal(9, 2).unwrap(), 0),
+        ("14.0", Type::decimal(9, 0).unwrap(), 14),
+        ("1.42E1", Type::decimal(9, 2).unwrap(), 1420),
+        ("2E+2", Type::decimal(9, 2).unwrap(), 20000),
+        (
+            "1234567890123456789012345678.1234567890",
+            Type::decimal(38, 10).unwrap(),
+            12345678901234567890123456781234567890,
+        ),
+    ] {
+        assert_eq!(
+            Literal::try_from_json(JsonValue::String(input.to_string()), &decimal_type).unwrap(),
+            Some(Literal::Primitive(PrimitiveLiteral::Int128(mantissa))),
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn test_decimal_constructors_accept_finite_values() {
     for (input, mantissa, scale) in [
         ("0", 0, 0),
@@ -2437,6 +2498,51 @@ fn test_datum_decimal_with_precision_accepts_value_that_fits_digit_precision() {
 }
 
 #[test]
+fn test_datum_decimal_from_mantissa_accepts_values_that_fit_the_precision() {
+    let max_38 = 10i128.pow(38) - 1;
+    for (mantissa, precision) in [(99_999, 5), (-99_999, 5), (max_38, 38), (-max_38, 38)] {
+        assert_eq!(
+            Datum::decimal_from_mantissa(mantissa, precision, 2).unwrap(),
+            Datum::new(
+                PrimitiveType::Decimal {
+                    precision,
+                    scale: 2
+                },
+                PrimitiveLiteral::Int128(mantissa),
+            )
+        );
+    }
+}
+
+#[test]
+fn test_datum_decimal_from_mantissa_rejects_values_too_large_for_the_precision() {
+    let errors = [100_000, -100_000].map(|mantissa| {
+        Datum::decimal_from_mantissa(mantissa, 5, 2)
+            .unwrap_err()
+            .to_string()
+    });
+
+    assert_eq!(errors, [
+        "DataInvalid => Decimal value 1000.00 is too large for precision 5",
+        "DataInvalid => Decimal value -1000.00 is too large for precision 5",
+    ]);
+}
+
+#[test]
+fn test_datum_decimal_from_mantissa_rejects_invalid_precisions() {
+    let errors = [0, 39].map(|precision| {
+        Datum::decimal_from_mantissa(1, precision, 2)
+            .unwrap_err()
+            .to_string()
+    });
+
+    assert_eq!(errors, [
+        "DataInvalid => Decimal precision must be greater than zero",
+        "DataInvalid => Decimals with precision larger than 38 are not supported: 39",
+    ]);
+}
+
+#[test]
 fn test_datum_to_decimal_rejects_scale_change() {
     let target_type = Primitive(PrimitiveType::Decimal {
         precision: 9,
@@ -2545,4 +2651,82 @@ fn test_datum_to_human_string_float_matches_java() {
     assert_eq!(float(f32::from_bits(1)), "1.4E-45");
     // 2097152.25, halfway between 2097152.2 and 2097152.3.
     assert_eq!(float(f32::from_bits(0x4a00_0001)), "2097152.2");
+}
+
+#[test]
+fn test_datum_promote_date() {
+    // 2024-01-02 is 19_724 days after the epoch. Day 106_751 fits in timestamp_ns;
+    // 106_752 overflows (~292 years from the epoch).
+    let ok_cases = [
+        (
+            19_724,
+            PrimitiveType::Timestamp,
+            Some(Datum::timestamp_micros(19_724 * 86_400_000_000)),
+        ),
+        (
+            19_724,
+            PrimitiveType::TimestampNs,
+            Some(Datum::timestamp_nanos(19_724 * 86_400_000_000_000)),
+        ),
+        (
+            -1,
+            PrimitiveType::Timestamp,
+            Some(Datum::timestamp_micros(-86_400_000_000)),
+        ),
+        // Timestamps with a zone are not a valid promotion target for a date.
+        (19_724, PrimitiveType::Timestamptz, None),
+        (
+            106_751,
+            PrimitiveType::TimestampNs,
+            Some(Datum::timestamp_nanos(106_751 * 86_400_000_000_000)),
+        ),
+        (
+            376_200,
+            PrimitiveType::Timestamp,
+            Some(Datum::timestamp_micros(376_200 * 86_400_000_000)),
+        ),
+    ];
+    for (days, target, want) in ok_cases {
+        assert_eq!(
+            Datum::date(days).promote_to(&target).unwrap(),
+            want,
+            "date({days}) -> {target:?}"
+        );
+    }
+
+    for (days, target) in [
+        (106_752, PrimitiveType::TimestampNs),
+        (376_200, PrimitiveType::TimestampNs),
+        (i32::MAX, PrimitiveType::Timestamp),
+    ] {
+        assert_eq!(
+            Datum::date(days).promote_to(&target).unwrap_err().kind(),
+            ErrorKind::DataInvalid,
+            "date({days}) -> {target:?}"
+        );
+    }
+
+    assert_eq!(
+        Datum::int(5).promote_to(&PrimitiveType::Timestamp).unwrap(),
+        None,
+        "int must not promote as a date"
+    );
+}
+
+#[test]
+fn avro_bytes_timestamp_from_date() {
+    // Under a timestamp / timestamp_ns schema, a 4-byte bound is a date (days from
+    // the epoch) and must decode to midnight of that day.
+    let days = 19_723_i32;
+    let bytes = days.to_le_bytes().to_vec();
+    check_avro_bytes_serde(
+        bytes.clone(),
+        Datum::timestamp_micros(i64::from(days) * 86_400_000_000),
+        &PrimitiveType::Timestamp,
+    );
+    check_avro_bytes_serde(
+        bytes,
+        Datum::timestamp_nanos(i64::from(days) * 86_400_000_000_000),
+        &PrimitiveType::TimestampNs,
+    );
 }

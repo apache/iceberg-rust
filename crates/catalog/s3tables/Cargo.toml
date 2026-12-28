@@ -35,6 +35,7 @@ async-trait = { workspace = true }
 aws-config = { workspace = true }
 aws-sdk-s3tables = { workspace = true }
 iceberg = { workspace = true }
+iceberg-property-macro = { workspace = true }
 iceberg-storage-opendal = { workspace = true, features = ["opendal-s3"] }
 
 [dev-dependencies]
@@ -43,7 +44,9 @@ arrow-schema = { workspace = true }
 futures = { workspace = true }
 iceberg_test_utils = { path = "../../test_utils", features = ["tests"] }
 itertools = { workspace = true }
+mockito = { workspace = true }
 parquet = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 

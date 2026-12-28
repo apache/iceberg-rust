@@ -40,7 +40,7 @@ install-cargo-nextest:
 	cargo install --locked cargo-nextest
 
 nextest: install-cargo-nextest
-	cargo nextest run --all-targets --all-features --workspace
+	cargo nextest run --lib --bins --tests --examples --all-features --workspace
 
 # Keep version in sync with the CI lint install step in .github/workflows/ci.yml.
 install-taplo-cli:
