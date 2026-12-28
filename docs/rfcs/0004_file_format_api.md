@@ -49,7 +49,7 @@ tables requires a spec change agreed on the
 
 ```text
 FormatModel
-├── read_builder()     → FileReaderBuilder   → FileReader
+├── reader_builder()   → FileReaderBuilder   → FileReader
 └── appender_builder() → FileAppenderBuilder → FileAppender
 ```
 
@@ -122,11 +122,11 @@ The Iceberg schema describes the table or file.
 pub trait FormatModel: Debug + Send + Sync + 'static {
     type Data: Send + 'static;
     type Schema: Send + Sync + 'static;
-    type ReadBuilder: FileReaderBuilder<Data = Self::Data, Schema = Self::Schema>;
+    type ReaderBuilder: FileReaderBuilder<Data = Self::Data, Schema = Self::Schema>;
     type AppenderBuilder: FileAppenderBuilder<Data = Self::Data, Schema = Self::Schema>;
 
     fn format(&self) -> DataFileFormat;
-    fn read_builder(&self) -> Self::ReadBuilder;
+    fn reader_builder(&self) -> Self::ReaderBuilder;
     fn appender_builder(&self) -> Self::AppenderBuilder;
 }
 ```
@@ -135,7 +135,7 @@ pub trait FormatModel: Debug + Send + Sync + 'static {
 
 | Context | What the caller supplies |
 | --- | --- |
-| `ReaderBuilderContext<S>` | An `InputFile` and read options, including projection, splits, and deletes |
+| `ReaderBuilderContext<S>` | An `InputFile` and read options, including projection, splits, and filters |
 | `AppenderBuilderContext<S>` | `FileIO`, an output path, and options for creating the file |
 
 Each call to `build` borrows the builder and consumes the context. Both
@@ -167,9 +167,9 @@ pub trait FileReader: Stream<Item = Result<Self::Data>> + Send + 'static {
 ```
 
 A reader exposes its output schema before the first batch, even for an
-empty file. It must apply all supplied position and equality deletes or
-return `FeatureUnsupported`. Row positions stay relative to the original
-file across splits and pruning. Predicate pushdown is optional.
+empty file. Readers project the fields needed by the scan from data and
+delete files. Row positions stay relative to the original file across
+splits and pruning. Predicate pushdown is optional.
 
 ### 3.5 File Appenders and Their Builders
 
@@ -193,6 +193,7 @@ pub trait FileAppender: Send {
     fn current_row_num(&self) -> usize;
     fn current_written_size(&self) -> usize;
     fn close(self) -> impl Future<Output = Result<Self::Output>> + Send;
+    fn abort(self) -> impl Future<Output = Result<()>> + Send;
 }
 ```
 
@@ -200,6 +201,17 @@ A physical appender closes one file and returns a `DataFileBuilder` with
 its metadata and statistics. `current_written_size()` measures encoded
 bytes. A format may estimate the size of unfinished work such as an open
 Parquet row group. The final file size is the actual stored length.
+
+At every layer, `close` returns the completed output. To abandon a write,
+including after a write error, call `abort`. It propagates to all active
+writers and discards partial files or multipart uploads where supported.
+If `close` fails, it must attempt cleanup before returning the error.
+Dropping a writer cannot guarantee asynchronous cleanup.
+
+Files closed during rolling or partition changes belong to the write
+attempt. Track them independently of `close`, for example with a unique
+path prefix per attempt, so the caller can remove its uncommitted files
+if the attempt fails.
 
 ### 3.6 Single Files and Content Writers
 
@@ -228,6 +240,7 @@ pub trait ContentWriter: Send {
 
     fn write<'a>(&'a mut self, data: &'a Self::Data) -> impl Future<Output = Result<()>> + Send;
     fn close(self) -> impl Future<Output = Result<Vec<DataFile>>> + Send;
+    fn abort(self) -> impl Future<Output = Result<()>> + Send;
 }
 ```
 
@@ -244,13 +257,13 @@ return an `ArrowBatchReader`.
 
 ### 4.1 `ParquetFormatModel`
 
-`ParquetReadBuilder` and `ParquetAppenderBuilder` map supported properties
-to `ParquetReadOptions` and `WriterProperties`. The reader combines position
-deletes with page selection and checks top-level equality keys during decoding.
+`ParquetReaderBuilder` and `ParquetAppenderBuilder` map supported properties
+to `ParquetReadOptions` and `WriterProperties`. The reader supports
+row-group pruning, page selection, and predicate pushdown.
 
 ### 4.2 `AvroFormatModel`
 
-`AvroReadBuilder` selects container blocks and preserves file-relative
+`AvroReaderBuilder` selects container blocks and preserves file-relative
 positions. `AvroAppenderBuilder` creates an `AvroFileAppender` that counts
 the encoded bytes emitted by the Avro container writer.
 
@@ -273,11 +286,14 @@ and all direct registry reads and writes require a matching model.
 
 ### 5.3 Filtering, Deletes, and Row Lineage
 
-The scan passes deleted positions (`DeleteVector`) and equality keys
-(`EqualityDeleteSet`) to the data reader through `ReaderBuilderContext`.
-The scan evaluates residual predicates, handles row lineage, and returns
-the requested columns. Sharing delete loading with engine-managed scans
-is a separate [design for #3902](https://github.com/apache/iceberg-rust/issues/3902).
+The scan determines which deletes apply and projects any extra equality
+keys and row positions it needs. It applies position deletes (including
+deletion vectors) and equality deletes, evaluates residual predicates,
+handles row lineage, and returns only the requested columns.
+
+A separate [scan RFC for #3902](https://github.com/apache/iceberg-rust/issues/3902)
+will cover a memory-format-independent `DeleteLoader` that returns a
+`DeleteFilter`, built-in Arrow support, and optional delete pushdown.
 
 ### 5.4 Rolling Files Within a Partition
 
@@ -301,6 +317,7 @@ pub trait PartitionedWriter: Send {
     ) -> impl Future<Output = Result<()>> + Send;
 
     fn close(self) -> impl Future<Output = Result<Vec<DataFile>>> + Send;
+    fn abort(self) -> impl Future<Output = Result<()>> + Send;
 }
 ```
 
