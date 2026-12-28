@@ -26,8 +26,8 @@ use iceberg::io::{FileIO, FileIOBuilder, StorageFactory};
 use iceberg::spec::{TableMetadata, TableMetadataBuilder};
 use iceberg::table::Table;
 use iceberg::{
-    Catalog, CatalogBuilder, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, Result,
-    Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
+    Catalog, CatalogBuilder, CommitErrorKind, Error, ErrorKind, MetadataLocation, Namespace,
+    NamespaceIdent, Result, Runtime, TableCommit, TableCreation, TableIdent, UpdateTableResult,
     delete_removed_metadata_files,
 };
 use iceberg_property_macro::Properties;
@@ -601,7 +601,7 @@ impl SqlCatalog {
 
         if result.rows_affected() == 0 {
             return Err(Error::new(
-                ErrorKind::CatalogCommitConflicts,
+                ErrorKind::Commit(CommitErrorKind::Conflict),
                 format!(
                     "Cannot unregister table {table_ident}: metadata location changed or table was dropped"
                 ),
@@ -1312,7 +1312,7 @@ impl Catalog for SqlCatalog {
 
         if update_result.rows_affected() == 0 {
             return Err(Error::new(
-                ErrorKind::CatalogCommitConflicts,
+                ErrorKind::Commit(CommitErrorKind::Conflict),
                 format!("Commit conflicted for table: {table_ident}"),
             )
             .with_retryable(true));
@@ -1342,7 +1342,8 @@ mod tests {
     use iceberg::spec::{NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder, Type};
     use iceberg::table::Table;
     use iceberg::{
-        Catalog, CatalogBuilder, ErrorKind, Namespace, NamespaceIdent, TableCreation, TableIdent,
+        Catalog, CatalogBuilder, CommitErrorKind, ErrorKind, Namespace, NamespaceIdent,
+        TableCreation, TableIdent,
     };
     use itertools::Itertools;
     use regex::Regex;
@@ -1649,7 +1650,7 @@ mod tests {
             .remove_table_at_location(&table_ident, &stale_location)
             .await
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
         assert!(err.retryable());
         assert!(catalog.table_exists(&table_ident).await.unwrap());
     }

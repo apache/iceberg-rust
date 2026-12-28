@@ -56,6 +56,8 @@ pub(crate) static INITIAL_SEQUENCE_NUMBER: i64 = 0;
 
 /// Initial row id for row lineage for new v3 tables and older tables upgrading to v3.
 pub const INITIAL_ROW_ID: u64 = 0;
+/// Largest next-row-id a table can hold. The spec stores row ids as a `long`.
+pub(crate) const MAX_NEXT_ROW_ID: u64 = i64::MAX as u64;
 /// Minimum format version that supports row lineage (v3).
 pub const MIN_FORMAT_VERSION_ROW_LINEAGE: FormatVersion = FormatVersion::V3;
 /// Reference to [`TableMetadata`].

@@ -55,6 +55,8 @@ mod action;
 pub use action::*;
 mod append;
 mod expire_snapshots;
+mod manage_snapshots;
+mod replace_table;
 mod rewrite;
 pub(crate) mod snapshot;
 mod sort_order;
@@ -75,6 +77,8 @@ use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
+pub use crate::transaction::manage_snapshots::{ManageSnapshotsAction, SnapshotTarget};
+pub use crate::transaction::replace_table::ReplaceTableAction;
 pub use crate::transaction::rewrite::RewriteFilesAction;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
@@ -82,7 +86,9 @@ pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
-use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate};
+use crate::{
+    Catalog, CommitErrorKind, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate,
+};
 
 /// Table transaction.
 pub struct Transaction {
@@ -91,6 +97,12 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// Starts a transaction that replaces the table `replace` was created from, keeping its
+    /// history.
+    pub fn replace(replace: ReplaceTableAction) -> Self {
+        replace.into_transaction()
+    }
+
     /// Creates a new transaction.
     pub fn new(table: &Table) -> Self {
         Self {
@@ -208,10 +220,28 @@ impl Transaction {
         ExpireSnapshotsAction::new()
     }
 
+    /// Creates a manage snapshots action, for changing tags and ref retention.
+    pub fn manage_snapshots(&self) -> ManageSnapshotsAction {
+        ManageSnapshotsAction::new()
+    }
+
     /// Commit transaction.
     ///
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
+    ///
+    /// An attempt is retried when its error is retryable. Once the commit has
+    /// succeeded, or has failed and will not be retried, the metadata files
+    /// the actions wrote that the result does not need are deleted on a
+    /// best-effort basis. Files are deleted after a failure only when the
+    /// returned error is [`CommitErrorKind::Conflict`]; after any other error
+    /// the commit may have been applied, and nothing is deleted.
+    ///
+    /// Cleanup is best effort and awaited before `commit` returns. Deletes
+    /// that fail are logged and left for orphan file cleanup. A caller that
+    /// drops the `commit` future, for example with `tokio::time::timeout`,
+    /// after the catalog applied the commit loses the `Ok` and may leave
+    /// files behind.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -231,7 +261,7 @@ impl Transaction {
         let backoff = Self::build_backoff(table_props)?;
         let tx = self;
 
-        (|mut tx: Transaction| async {
+        let (tx, result) = (|mut tx: Transaction| async {
             let result = tx.do_commit(catalog).await;
             (tx, result)
         })
@@ -239,8 +269,26 @@ impl Transaction {
         .sleep(tokio::time::sleep)
         .context(tx)
         .when(|e| e.retryable())
-        .await
-        .1
+        .await;
+
+        let (status, table) = match &result {
+            Ok(committed) => (CommitStatus::Committed, committed.clone()),
+            Err(e) if e.kind() == ErrorKind::Commit(CommitErrorKind::Conflict) => {
+                (CommitStatus::Failed, tx.table)
+            }
+            Err(_) => (CommitStatus::Unknown, tx.table),
+        };
+        if status != CommitStatus::Unknown {
+            let io = table.runtime().io().clone();
+            futures::future::join_all(tx.actions.into_iter().map(|entry| {
+                let table = table.clone();
+                io.spawn(async move { entry.cleanup(&table, status).await })
+                    .abort_on_drop()
+            }))
+            .await;
+        }
+
+        result
     }
 
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
@@ -317,7 +365,10 @@ mod tests {
     use crate::table::{StaticTable, Table};
     use crate::test_utils::{make_encrypted_table, test_runtime};
     use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
-    use crate::{Catalog, Error, ErrorKind, Labels, TableCreation, TableIdent, TableRequirement};
+    use crate::{
+        Catalog, CommitErrorKind, Error, ErrorKind, Labels, TableCreation, TableIdent,
+        TableRequirement,
+    };
 
     /// Create a test data file with the given path, record count, and file size.
     pub(crate) fn make_data_file(table: &Table, path: &str, records: u64, size: u64) -> DataFile {
@@ -584,10 +635,11 @@ mod tests {
                     attempts.fetch_add(1, Ordering::SeqCst);
                     if attempts.load(Ordering::SeqCst) <= success_after_attempts {
                         Box::pin(async move {
-                            Err(
-                                Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict")
-                                    .with_retryable(true),
+                            Err(Error::new(
+                                ErrorKind::Commit(CommitErrorKind::Conflict),
+                                "Commit conflict",
                             )
+                            .with_retryable(true))
                         })
                     } else {
                         Box::pin(async move { UpdateTableResult::from_table(&make_v2_table()) })
@@ -595,10 +647,11 @@ mod tests {
                 } else {
                     // Always fail with retryable error
                     Box::pin(async move {
-                        Err(
-                            Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict")
-                                .with_retryable(true),
+                        Err(Error::new(
+                            ErrorKind::Commit(CommitErrorKind::Conflict),
+                            "Commit conflict",
                         )
+                        .with_retryable(true))
                     })
                 }
             });
@@ -685,7 +738,7 @@ mod tests {
         // Verify the result
         assert!(result.is_err(), "Transaction should fail after max retries");
         if let Err(err) = result {
-            assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+            assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
             assert_eq!(err.message(), "Commit conflict");
             assert!(err.retryable(), "Error should be retryable");
         }
