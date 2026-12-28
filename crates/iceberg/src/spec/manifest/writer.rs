@@ -17,7 +17,6 @@
 
 use std::cmp::min;
 
-use apache_avro::to_value;
 use bytes::Bytes;
 use itertools::Itertools;
 use serde_json::to_vec;
@@ -474,22 +473,14 @@ impl ManifestWriter {
         let partition_summary = self.construct_partition_summaries(&partition_type)?;
         // Write manifest entries
         for entry in std::mem::take(&mut self.manifest_entries) {
-            let value = match self.metadata.format_version {
-                FormatVersion::V1 => {
-                    to_value(ManifestEntryV1::try_from(entry, &partition_struct_type)?)?
-                        .resolve(&avro_schema)?
-                }
-                FormatVersion::V2 => {
-                    to_value(ManifestEntryV2::try_from(entry, &partition_struct_type)?)?
-                        .resolve(&avro_schema)?
-                }
-                FormatVersion::V3 => {
-                    to_value(ManifestEntryV3::try_from(entry, &partition_struct_type)?)?
-                        .resolve(&avro_schema)?
-                }
+            match self.metadata.format_version {
+                FormatVersion::V1 => avro_writer
+                    .append_ser(ManifestEntryV1::try_from(entry, &partition_struct_type)?)?,
+                FormatVersion::V2 => avro_writer
+                    .append_ser(ManifestEntryV2::try_from(entry, &partition_struct_type)?)?,
+                FormatVersion::V3 => avro_writer
+                    .append_ser(ManifestEntryV3::try_from(entry, &partition_struct_type)?)?,
             };
-
-            avro_writer.append_value(value)?;
         }
 
         let content = avro_writer.into_inner()?;
