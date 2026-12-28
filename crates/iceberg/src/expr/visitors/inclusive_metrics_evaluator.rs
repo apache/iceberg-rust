@@ -122,9 +122,13 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
             )
         );
         let message = if date_out_of_range {
+            let days = match bound.literal() {
+                PrimitiveLiteral::Int(days) => *days,
+                _ => unreachable!("date bounds must contain an int literal"),
+            };
             format!(
-                "Bound of column '{}' is a date ({}) outside the range of {}",
-                field.name, bound, field.field_type
+                "Bound of column '{}' is a date ({} days from epoch) outside the range of {}",
+                field.name, days, field.field_type
             )
         } else {
             format!(
@@ -798,7 +802,7 @@ mod test {
         assert_eq!(err.kind(), crate::ErrorKind::DataInvalid);
         assert!(
             err.to_string().contains(
-                "Bound of column 'a' is a date (3000-01-01) outside the range of timestamp_ns"
+                "Bound of column 'a' is a date (376200 days from epoch) outside the range of timestamp_ns"
             ),
             "unexpected error: {err}"
         );
