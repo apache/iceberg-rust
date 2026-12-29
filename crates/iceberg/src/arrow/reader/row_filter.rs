@@ -111,8 +111,8 @@ impl ArrowReader {
     /// in that set. A row is deleted when it matches any set (the predicates are AND-ed by the `RowFilter`).
     ///
     /// A key column the data file does not store reads as the value projection gives it (see
-    /// [`missing_field_values`]), the same for every row of the file. A nested key column that
-    /// [`reject_nested_constants`] rejects errors.
+    /// [`missing_field_values`]), the same for every row of the file. Errors if
+    /// [`reject_nested_constants`] rejects a nested key column.
     pub(super) fn build_equality_delete_predicates(
         sets: &[Arc<EqDeleteSet>],
         parquet_schema: &SchemaDescriptor,
