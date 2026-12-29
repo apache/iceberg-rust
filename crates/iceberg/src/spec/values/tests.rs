@@ -353,6 +353,7 @@ fn json_temporal_outside_value_range_is_an_error() {
         ("-5877641-06-22", PrimitiveType::Date),
         ("+294247-02-30", PrimitiveType::Date),
         ("+294247-1-10", PrimitiveType::Date),
+        ("+294247-01-+1", PrimitiveType::Date),
         // One microsecond past `i64::MAX`, and one before `i64::MIN`.
         ("+294247-01-10T04:00:54.775808", PrimitiveType::Timestamp),
         ("-290308-12-21T19:59:05.224191", PrimitiveType::Timestamp),
@@ -450,12 +451,17 @@ fn iso_strings_round_trip() {
         assert_eq!(date::days_to_iso_string(days), s);
     }
     assert_eq!(date::iso_string_to_days("+400100-02-29"), None);
+    // chrono reads short years before the fallback runs, so only a direct call
+    // reaches the four-digit minimum.
+    assert_eq!(date::iso_string_to_days("+123-01-01"), None);
 }
 
 /// The formatters that cover every value agree with chrono wherever chrono has
 /// an answer, so JSON for values in its range is unchanged.
 #[test]
 fn iso_strings_match_chrono_inside_its_range() {
+    use chrono::DateTime;
+
     use super::temporal::{date, timestamp};
 
     // Odd steps, to land on varied months, days and times of day.
@@ -470,7 +476,8 @@ fn iso_strings_match_chrono_inside_its_range() {
     {
         assert_eq!(
             timestamp::microseconds_to_iso_string(micros),
-            timestamp::microseconds_to_datetime(micros)
+            DateTime::from_timestamp_micros(micros)
+                .unwrap()
                 .format("%Y-%m-%dT%H:%M:%S%.f")
                 .to_string()
         );

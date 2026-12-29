@@ -83,10 +83,7 @@ pub(crate) mod date {
         fn year(s: &str) -> Option<i64> {
             let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
             let signed = digits.len() < s.len();
-            if digits.len() < 4
-                || (!signed && digits.len() > 4)
-                || !digits.bytes().all(|b| b.is_ascii_digit())
-            {
+            if digits.len() < 4 || (!signed && digits.len() > 4) {
                 return None;
             }
             s.parse().ok()
