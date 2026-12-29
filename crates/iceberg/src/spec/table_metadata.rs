@@ -56,6 +56,8 @@ pub(crate) static INITIAL_SEQUENCE_NUMBER: i64 = 0;
 
 /// Initial row id for row lineage for new v3 tables and older tables upgrading to v3.
 pub const INITIAL_ROW_ID: u64 = 0;
+/// Largest next-row-id a table can hold. The spec stores row ids as a `long`.
+pub(crate) const MAX_NEXT_ROW_ID: u64 = i64::MAX as u64;
 /// Minimum format version that supports row lineage (v3).
 pub const MIN_FORMAT_VERSION_ROW_LINEAGE: FormatVersion = FormatVersion::V3;
 /// Reference to [`TableMetadata`].
@@ -336,6 +338,12 @@ impl TableMetadata {
             self.snapshot_by_id(r.snapshot_id)
                 .unwrap_or_else(|| panic!("Snapshot id of ref {ref_name} doesn't exist"))
         })
+    }
+
+    /// Returns all snapshot references (branches and tags) of the table.
+    #[inline]
+    pub fn refs(&self) -> &HashMap<String, SnapshotReference> {
+        &self.refs
     }
 
     /// Return all sort orders.
@@ -1406,10 +1414,10 @@ pub(super) mod _serde {
 
     /// The values of a map sorted by their keys.
     ///
-    /// Table metadata keeps schemas, partition specs, sort orders, statistics and
-    /// encryption keys in hash maps keyed by id. Writing them in the maps' iteration order
-    /// would produce a different metadata file for the same table on every write.
-    fn sorted_by_key<K: Ord, V>(map: HashMap<K, V>) -> Vec<V> {
+    /// Table and view metadata keep id-keyed collections such as schemas in hash maps.
+    /// Writing them in the maps' iteration order would produce a different metadata file
+    /// on every write.
+    pub(crate) fn sorted_by_key<K: Ord, V>(map: HashMap<K, V>) -> Vec<V> {
         let mut entries: Vec<(K, V)> = map.into_iter().collect();
         entries.sort_by(|(left, _), (right, _)| left.cmp(right));
         entries.into_iter().map(|(_, value)| value).collect()

@@ -100,6 +100,8 @@ mod response;
 pub use response::HttpResponse;
 mod endpoint;
 mod properties;
+#[cfg(test)]
+mod test_utils;
 mod types;
 
 pub use auth::*;
