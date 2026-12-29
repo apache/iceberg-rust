@@ -2204,7 +2204,10 @@ mod test {
                 ))
             };
             for wrap in [&list as &dyn Fn(StructArray) -> ArrayRef, &map] {
-                let (values, expected_values) = structs(vec![1, 2, 3], None);
+                let (values, expected_values) = structs(
+                    vec![1, 2, 3],
+                    Some(NullBuffer::from(vec![true, false, true])),
+                );
                 let expected = wrap(expected_values);
                 let out = promote(&wrap(values), expected.data_type(), &schema).unwrap();
                 assert_eq!(&out, &expected, "required={required}");

@@ -1555,35 +1555,31 @@ message schema {
             ProjectionMask::leaves(&parquet_schema, vec![0, 1, 2])
         );
 
-        // With a defaulted child, the projected variant still shows where `parent` is present.
-        let defaulted = Schema::builder()
-            .with_fields(vec![
-                NestedField::required(
-                    1,
-                    "parent",
-                    Type::Struct(StructType::new(vec![
-                        NestedField::required(3, "v", Type::Variant(VariantType)).into(),
-                        NestedField::optional(4, "y", Type::Primitive(PrimitiveType::Int))
-                            .with_initial_default(Literal::int(0))
-                            .into(),
-                    ])),
-                )
-                .into(),
-            ])
-            .build()
+        // The projected variant shows where `parent` is present, so `c2` stays unread.
+        let variant = NestedField::required(3, "v", Type::Variant(VariantType));
+        let y = NestedField::optional(4, "y", Type::Primitive(PrimitiveType::Int))
+            .with_initial_default(Literal::int(0));
+        for children in [vec![variant.clone().into()], vec![variant.into(), y.into()]] {
+            let pruned = Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "parent", Type::Struct(StructType::new(children)))
+                        .into(),
+                ])
+                .build()
+                .unwrap();
+            let mask_pruned = ArrowReader::get_arrow_projection_mask(
+                &[1],
+                &pruned,
+                &parquet_schema,
+                &arrow_schema,
+                false,
+            )
             .unwrap();
-        let mask_defaulted = ArrowReader::get_arrow_projection_mask(
-            &[1],
-            &defaulted,
-            &parquet_schema,
-            &arrow_schema,
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            mask_defaulted,
-            ProjectionMask::leaves(&parquet_schema, vec![1, 2])
-        );
+            assert_eq!(
+                mask_pruned,
+                ProjectionMask::leaves(&parquet_schema, vec![1, 2])
+            );
+        }
     }
 
     /// `map<string, variant>`: the map's key leaf and the variant value's metadata/value
@@ -4805,7 +4801,8 @@ message schema {
 
         use crate::arrow::{schema_to_arrow_schema, strip_metadata_from_schema};
         use crate::expr::BoundPredicate;
-        use crate::spec::NestedFieldRef;
+        use crate::scan::FileScanTaskDeleteFile;
+        use crate::spec::{DataContentType, NestedFieldRef};
 
         fn int(id: i32, name: &str) -> NestedField {
             NestedField::optional(id, name, Type::Primitive(PrimitiveType::Int))
@@ -4831,6 +4828,7 @@ message schema {
             name_mapping: Option<Arc<NameMapping>>,
             project_field_ids: Vec<i32>,
             predicate: Option<BoundPredicate>,
+            deletes: Vec<FileScanTaskDeleteFile>,
         ) -> crate::Result<Vec<RecordBatch>> {
             let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
             let tasks = Box::pin(futures::stream::iter(vec![Ok(FileScanTask::builder()
@@ -4843,6 +4841,7 @@ message schema {
                 .with_project_field_ids(project_field_ids)
                 .with_name_mapping(name_mapping)
                 .with_predicate(predicate)
+                .with_deletes(deletes)
                 .with_case_sensitive(false)
                 .build()
                 .unwrap())])) as FileScanTaskStream;
@@ -4911,6 +4910,29 @@ message schema {
             ("position", &without_ids, None),
         ];
 
+        let delete_path = format!("{}/delete.parquet", tmp_dir.path().to_str().unwrap());
+        let delete_batch = to_batch(
+            schema_to_arrow_schema(&schema(vec![y()])).unwrap().fields(),
+            json!([{"id": 0, "point": {"y": 0}}]),
+        );
+        let mut writer = ArrowWriter::try_new(
+            File::create(&delete_path).unwrap(),
+            delete_batch.schema(),
+            None,
+        )
+        .unwrap();
+        writer.write(&delete_batch).unwrap();
+        writer.close().unwrap();
+        let delete = FileScanTaskDeleteFile::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&delete_path).unwrap().len())
+            .with_file_path(delete_path)
+            .with_file_type(DataContentType::EqualityDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_equality_ids(Some(vec![4]))
+            .with_partition_spec_id(0)
+            .build()
+            .unwrap();
+
         for (mode, path, mapping) in modes {
             for (point, rows, rows_by_position) in &cases {
                 let table = schema(point.clone());
@@ -4923,21 +4945,41 @@ message schema {
                     schema_to_arrow_schema(&table).unwrap().fields(),
                     rows.clone(),
                 );
-                let result = read(path, table.clone(), mapping.clone(), vec![1, 2], None)
-                    .await
-                    .unwrap();
+                let result = read(
+                    path,
+                    table.clone(),
+                    mapping.clone(),
+                    vec![1, 2],
+                    None,
+                    vec![],
+                )
+                .await
+                .unwrap();
                 let case = format!("{mode}, point={point:?}");
                 assert_eq!(result, vec![expected], "{case}");
 
-                // A filter on `point.y` that treated it as null would drop the rows where it is 0.
+                // A filter or equality delete that treated `point.y` as null would miss the rows
+                // where it is 0.
                 let predicate = Reference::new("point.y")
                     .equal_to(Datum::int(0))
                     .bind(table.clone(), true)
                     .unwrap();
-                let err = read(path, table, mapping.clone(), vec![1], Some(predicate))
+                for (predicate, deletes) in
+                    [(Some(predicate), vec![]), (None, vec![delete.clone()])]
+                {
+                    let err = read(
+                        path,
+                        table.clone(),
+                        mapping.clone(),
+                        vec![1],
+                        predicate,
+                        deletes,
+                    )
                     .await
                     .unwrap_err();
-                assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{case}");
+                    assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{case}");
+                    assert!(err.message().contains("`point.y`"), "{case}: {err}");
+                }
             }
         }
     }
