@@ -80,7 +80,7 @@ pub(crate) mod date {
 
         // Four digits, or more with a sign, as Java's `ISO_LOCAL_DATE` reads it.
         // An unsigned year past 9999 is rejected, like chrono does.
-        fn year(s: &str) -> Option<i64> {
+        fn year(s: &str) -> Option<i32> {
             let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
             let signed = digits.len() < s.len();
             if digits.len() < 4 || (!signed && digits.len() > 4) {
@@ -94,11 +94,10 @@ pub(crate) mod date {
         let month = two_digits(parts.next()?)?;
         let year = year(parts.next()?)?;
         // The same day in the cycle starting at 2000, which has the same leap years.
-        let date = NaiveDate::from_ymd_opt(2000 + year.rem_euclid(400) as i32, month, day)?;
-        let cycles = year.div_euclid(400) - 5;
-        let days = cycles
-            .checked_mul(DAYS_PER_400_YEARS)?
-            .checked_add(i64::from(date_to_days(&date)))?;
+        let date = NaiveDate::from_ymd_opt(2000 + year.rem_euclid(400), month, day)?;
+        let cycles = i64::from(year.div_euclid(400)) - 5;
+        // An `i32` year is too small to overflow this.
+        let days = cycles * DAYS_PER_400_YEARS + i64::from(date_to_days(&date));
         i32::try_from(days).ok()
     }
 

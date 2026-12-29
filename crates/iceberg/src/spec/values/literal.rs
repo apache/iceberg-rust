@@ -474,7 +474,7 @@ impl Literal {
                         Ok(datetime) => timestamp::datetime_to_microseconds(&datetime),
                         Err(err) => timestamp::iso_string_to_microseconds(&s).ok_or_else(|| {
                             invalid_data!(
-                                "Can't parse {s:?} as timestamp: not an ISO-8601 timestamp, or outside the i64 microseconds from 1970-01-01T00:00:00"
+                                "Can't parse {s:?} as timestamp: not an ISO-8601 timestamp without a zone offset, or outside the i64 microseconds from 1970-01-01T00:00:00"
                             )
                             .with_source(err)
                         })?,

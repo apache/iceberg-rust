@@ -354,6 +354,7 @@ fn json_temporal_outside_value_range_is_an_error() {
         ("+294247-02-30", PrimitiveType::Date),
         ("+294247-1-10", PrimitiveType::Date),
         ("+294247-01-+1", PrimitiveType::Date),
+        ("+9223372036854775807-01-01", PrimitiveType::Date),
         // One microsecond past `i64::MAX`, and one before `i64::MIN`.
         ("+294247-01-10T04:00:54.775808", PrimitiveType::Timestamp),
         ("-290308-12-21T19:59:05.224191", PrimitiveType::Timestamp),
@@ -377,7 +378,7 @@ fn json_temporal_outside_value_range_is_an_error() {
 
 #[test]
 fn json_temporal_parse_error_names_type_and_range() {
-    for (json, primitive, range) in [
+    for (json, primitive, expected) in [
         ("+5881580-07-12", PrimitiveType::Date, "i32 days"),
         (
             "+294247-01-10T04:00:54.775808",
@@ -389,6 +390,11 @@ fn json_temporal_parse_error_names_type_and_range() {
             PrimitiveType::Timestamptz,
             "i64 microseconds",
         ),
+        (
+            "2017-11-16T22:31:08+00:00",
+            PrimitiveType::Timestamp,
+            "without a zone offset",
+        ),
     ] {
         let err = Literal::try_from_json(
             JsonValue::String(json.to_string()),
@@ -398,7 +404,7 @@ fn json_temporal_parse_error_names_type_and_range() {
         let message = err.message();
         assert!(message.contains(json), "{message}");
         assert!(message.contains(&format!("as {primitive}:")), "{message}");
-        assert!(message.contains(range), "{message}");
+        assert!(message.contains(expected), "{message}");
     }
 }
 
@@ -465,7 +471,11 @@ fn iso_strings_match_chrono_inside_its_range() {
     use super::temporal::{date, timestamp};
 
     // Odd steps, to land on varied months, days and times of day.
-    for days in (-96_465_292..=95_026_236).step_by(10_007) {
+    for days in (-96_465_292..=95_026_236)
+        .step_by(10_007)
+        // The last day of year -1, the first of 0, the last of 9999 and the first of 10000.
+        .chain([-719_529, -719_528, 2_932_896, 2_932_897])
+    {
         assert_eq!(
             date::days_to_iso_string(days),
             date::days_to_date(days).to_string()
