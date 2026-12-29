@@ -29,7 +29,9 @@ use crate::expr::visitors::{finite_bound, scalar_bound};
 use crate::metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH;
 use crate::runtime::Runtime;
 use crate::scan::{DeleteFileContext, FileScanTaskDeleteFile};
-use crate::spec::{DataContentType, DataFile, DataFileFormat, PrimitiveLiteral, Struct};
+use crate::spec::{
+    DataContentType, DataFile, DataFileFormat, Datum, PrimitiveLiteral, PrimitiveType, Struct,
+};
 use crate::{Error, Result};
 
 /// Index of delete files
@@ -102,7 +104,9 @@ fn referenced_data_file(data_file: &DataFile) -> Option<String> {
 ///
 /// Returns `false` only when the statistics rule a match out: for some
 /// equality field, one file holds only nulls and the other none, or the value
-/// ranges do not overlap. Missing statistics, and bounds that cannot be
+/// ranges do not overlap. Bounds leave NaN out and NaN matches NaN, so the
+/// ranges of a float or double field rule a match out only when the NaN count
+/// of one file is zero. Missing statistics, and bounds that cannot be
 /// compared, keep the delete file.
 ///
 /// The index has no schema, so every field is treated as optional. That can
@@ -138,6 +142,15 @@ fn can_contain_eq_deletes_for_file(data_file: &DataFile, delete_file: &DataFile)
         ) else {
             continue;
         };
+        let may_contain_nan = |file: &DataFile, bound: &Datum| {
+            matches!(
+                bound.data_type(),
+                PrimitiveType::Float | PrimitiveType::Double
+            ) && file.nan_value_counts().get(id).is_none_or(|nans| *nans > 0)
+        };
+        if may_contain_nan(data_file, data_lower) && may_contain_nan(delete_file, delete_lower) {
+            continue;
+        }
         if data_lower.partial_cmp(delete_upper) == Some(Ordering::Greater)
             || delete_lower.partial_cmp(data_upper) == Some(Ordering::Greater)
         {
@@ -1533,18 +1546,22 @@ mod tests {
         }
     }
 
-    /// Sets the statistics of field 1, the equality field of the test delete files.
-    fn with_stats(
-        mut file: DataFile,
-        null_count: Option<u64>,
-        value_count: Option<u64>,
-        bounds: Option<(Datum, Datum)>,
-    ) -> DataFile {
-        file.null_value_counts.extend(null_count.map(|n| (1, n)));
-        file.value_counts.extend(value_count.map(|n| (1, n)));
+    /// The null count, value count, NaN count and bounds of one field.
+    type Stats = (
+        Option<u64>,
+        Option<u64>,
+        Option<u64>,
+        Option<(Datum, Datum)>,
+    );
+
+    fn with_stats(mut file: DataFile, id: i32, stats: Stats) -> DataFile {
+        let (null_count, value_count, nan_count, bounds) = stats;
+        file.null_value_counts.extend(null_count.map(|n| (id, n)));
+        file.value_counts.extend(value_count.map(|n| (id, n)));
+        file.nan_value_counts.extend(nan_count.map(|n| (id, n)));
         if let Some((lower, upper)) = bounds {
-            file.lower_bounds.insert(1, lower);
-            file.upper_bounds.insert(1, upper);
+            file.lower_bounds.insert(id, lower);
+            file.upper_bounds.insert(id, upper);
         }
         file
     }
@@ -1553,53 +1570,132 @@ mod tests {
         Some((Datum::long(lower), Datum::long(upper)))
     }
 
-    type Stats = (Option<u64>, Option<u64>, Option<(Datum, Datum)>);
+    fn doubles(lower: f64, upper: f64) -> Option<(Datum, Datum)> {
+        Some((Datum::double(lower), Datum::double(upper)))
+    }
 
+    fn floats(lower: f32, upper: f32) -> Option<(Datum, Datum)> {
+        Some((Datum::float(lower), Datum::float(upper)))
+    }
+
+    // Each file lists the statistics of its fields, starting at field 1. The delete file's
+    // equality fields are the fields it lists.
     #[rstest]
-    #[case::ranges_touch((Some(0), Some(100), longs(1, 10)), (Some(0), Some(1), longs(10, 20)), true)]
-    #[case::deletes_above_data((Some(0), Some(100), longs(1, 10)), (Some(0), Some(1), longs(11, 20)), false)]
-    #[case::deletes_below_data((Some(0), Some(100), longs(1, 10)), (Some(0), Some(1), longs(-5, 0)), false)]
-    #[case::both_hold_nulls((Some(1), Some(100), longs(1, 10)), (Some(1), Some(2), longs(11, 20)), true)]
-    #[case::data_all_null((Some(100), Some(100), None), (Some(0), Some(1), longs(5, 5)), false)]
-    #[case::deletes_all_null((Some(0), Some(100), longs(1, 10)), (Some(1), Some(1), None), false)]
-    #[case::data_without_stats((None, None, None), (Some(0), Some(1), longs(11, 20)), true)]
+    #[case::ranges_touch(
+        vec![(Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(0), Some(1), None, longs(10, 20))],
+        true
+    )]
+    #[case::deletes_above_data(
+        vec![(Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(0), Some(1), None, longs(11, 20))],
+        false
+    )]
+    #[case::deletes_below_data(
+        vec![(Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(0), Some(1), None, longs(-5, 0))],
+        false
+    )]
+    #[case::both_hold_nulls(
+        vec![(Some(1), Some(100), None, longs(1, 10))],
+        vec![(Some(1), Some(2), None, longs(11, 20))],
+        true
+    )]
+    #[case::data_all_null(
+        vec![(Some(100), Some(100), None, None)],
+        vec![(Some(0), Some(1), None, longs(5, 5))],
+        false
+    )]
+    #[case::deletes_all_null(
+        vec![(Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(1), Some(1), None, None)],
+        false
+    )]
+    #[case::data_without_stats(
+        vec![(None, None, None, None)],
+        vec![(Some(0), Some(1), None, longs(11, 20))],
+        true
+    )]
+    #[case::data_null_count_without_value_count(
+        vec![(Some(100), None, None, None)],
+        vec![(Some(0), Some(1), None, longs(5, 5))],
+        true
+    )]
+    #[case::deletes_null_count_without_value_count(
+        vec![(Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(1), None, None, None)],
+        true
+    )]
     #[case::bounds_of_different_types(
-        (Some(0), Some(100), Some((Datum::int(1), Datum::int(10)))),
-        (Some(0), Some(1), longs(11, 20)),
+        vec![(Some(0), Some(100), None, Some((Datum::int(1), Datum::int(10))))],
+        vec![(Some(0), Some(1), None, longs(11, 20))],
         true
     )]
     #[case::data_lower_nan(
-        (Some(0), Some(100), Some((Datum::double(f64::NAN), Datum::double(10.0)))),
-        (Some(0), Some(1), Some((Datum::double(11.0), Datum::double(20.0)))),
+        vec![(Some(0), Some(100), None, doubles(f64::NAN, 10.0))],
+        vec![(Some(0), Some(1), Some(0), doubles(11.0, 20.0))],
         true
     )]
     #[case::data_upper_negative_nan(
-        (Some(0), Some(100), Some((Datum::float(1.0_f32), Datum::float(-f32::NAN)))),
-        (Some(0), Some(1), Some((Datum::float(5.0_f32), Datum::float(6.0_f32)))),
+        vec![(Some(0), Some(100), None, floats(1.0, -f32::NAN))],
+        vec![(Some(0), Some(1), Some(0), floats(5.0, 6.0))],
         true
     )]
     #[case::deletes_lower_nan(
-        (Some(0), Some(100), Some((Datum::float(1.0_f32), Datum::float(10.0_f32)))),
-        (Some(0), Some(1), Some((Datum::float(f32::NAN), Datum::float(20.0_f32)))),
+        vec![(Some(0), Some(100), Some(0), floats(1.0, 10.0))],
+        vec![(Some(0), Some(1), None, floats(f32::NAN, 20.0))],
         true
     )]
     #[case::deletes_upper_negative_nan(
-        (Some(0), Some(100), Some((Datum::double(1.0), Datum::double(10.0)))),
-        (Some(0), Some(1), Some((Datum::double(5.0), Datum::double(-f64::NAN)))),
+        vec![(Some(0), Some(100), Some(0), doubles(1.0, 10.0))],
+        vec![(Some(0), Some(1), None, doubles(5.0, -f64::NAN))],
         true
     )]
+    #[case::nans_outside_the_bounds_of_both_files(
+        vec![(Some(0), Some(100), Some(1), doubles(1.0, 10.0))],
+        vec![(Some(0), Some(2), Some(1), doubles(20.0, 20.0))],
+        true
+    )]
+    #[case::nan_counts_missing(
+        vec![(Some(0), Some(100), None, floats(1.0, 10.0))],
+        vec![(Some(0), Some(2), None, floats(20.0, 20.0))],
+        true
+    )]
+    #[case::data_without_nans(
+        vec![(Some(0), Some(100), Some(0), doubles(1.0, 10.0))],
+        vec![(Some(0), Some(2), Some(1), doubles(20.0, 20.0))],
+        false
+    )]
+    #[case::deletes_without_nans(
+        vec![(Some(0), Some(100), Some(1), floats(1.0, 10.0))],
+        vec![(Some(0), Some(2), Some(0), floats(20.0, 20.0))],
+        false
+    )]
+    #[case::second_field_rules_out(
+        vec![(Some(0), Some(100), None, longs(1, 10)), (Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(0), Some(1), None, longs(5, 5)), (Some(0), Some(1), None, longs(11, 20))],
+        false
+    )]
+    #[case::first_field_rules_out(
+        vec![(Some(0), Some(100), None, longs(1, 10)), (Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(0), Some(1), None, longs(11, 20)), (Some(0), Some(1), None, longs(5, 5))],
+        false
+    )]
     fn test_can_contain_eq_deletes_for_file(
-        #[case] data: Stats,
-        #[case] delete: Stats,
+        #[case] data: Vec<Stats>,
+        #[case] delete: Vec<Stats>,
         #[case] expected: bool,
     ) {
-        let data_file = with_stats(build_unpartitioned_data_file(), data.0, data.1, data.2);
-        let delete_file = with_stats(
-            build_unpartitioned_eq_delete(),
-            delete.0,
-            delete.1,
-            delete.2,
-        );
+        let data_file = (1..)
+            .zip(data)
+            .fold(build_unpartitioned_data_file(), |file, (id, stats)| {
+                with_stats(file, id, stats)
+            });
+        let mut delete_file = build_unpartitioned_eq_delete();
+        delete_file.equality_ids = Some((1..).take(delete.len()).collect());
+        let delete_file = (1..)
+            .zip(delete)
+            .fold(delete_file, |file, (id, stats)| with_stats(file, id, stats));
 
         assert_eq!(
             can_contain_eq_deletes_for_file(&data_file, &delete_file),
@@ -1610,14 +1706,13 @@ mod tests {
     #[test]
     fn test_equality_deletes_outside_data_file_bounds_are_skipped() {
         let partition = Struct::from_iter([Some(Literal::long(100))]);
-        let out_of_range = |file| with_stats(file, Some(0), Some(1), longs(11, 20));
+        let out_of_range = |file| with_stats(file, 1, (Some(0), Some(1), None, longs(11, 20)));
         let global = out_of_range(build_unpartitioned_eq_delete());
         let partitioned = out_of_range(build_partitioned_eq_delete(&partition, 1));
         let in_range = with_stats(
             build_partitioned_eq_delete(&partition, 1),
-            Some(0),
-            Some(1),
-            longs(5, 6),
+            1,
+            (Some(0), Some(1), None, longs(5, 6)),
         );
         let context = |file: &DataFile, spec: Option<Arc<PartitionSpec>>| DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, file).into(),
@@ -1633,9 +1728,8 @@ mod tests {
 
         let data_file = with_stats(
             build_partitioned_data_file(&partition, 1),
-            Some(0),
-            Some(100),
-            longs(1, 10),
+            1,
+            (Some(0), Some(100), None, longs(1, 10)),
         );
         let deletes = index
             .get_deletes_for_data_file(&data_file, Some(1))
