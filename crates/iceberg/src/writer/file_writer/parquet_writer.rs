@@ -17,13 +17,16 @@
 
 //! The module contains the file writer for parquet file format.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, SchemaRef as ArrowSchemaRef};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, ListArray, MapArray, StructArray};
+use arrow_schema::{
+    DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+};
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use itertools::Itertools;
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::async_writer::AsyncFileWriter as ArrowAsyncFileWriter;
@@ -34,7 +37,7 @@ use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::properties::{CdcOptions, WriterProperties};
 use parquet::file::statistics::Statistics;
 use parquet::geospatial::bounding_box::BoundingBox;
-use parquet::schema::types::{SchemaDescriptor, Type as ParquetType, TypePtr};
+use parquet::schema::types::{GroupTypeBuilder, SchemaDescriptor, Type as ParquetType, TypePtr};
 use parquet_geospatial::interval::{Interval, IntervalTrait, WraparoundInterval};
 
 use super::{FileWriter, FileWriterBuilder};
@@ -177,6 +180,7 @@ impl FileWriterBuilder for ParquetWriterBuilder {
         Ok(ParquetWriter {
             schema: self.schema.clone(),
             inner_writer: None,
+            variant_schema: None,
             writer_properties,
             current_row_num: 0,
             output_file,
@@ -186,16 +190,25 @@ impl FileWriterBuilder for ParquetWriterBuilder {
     }
 }
 
-/// A mapping from Parquet column path names to internal field id
+/// What the data file metrics take from one Parquet leaf column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParquetLeaf {
+    /// The id of the Iceberg field that the leaf belongs to.
+    field_id: i32,
+    /// The leaf adds to the column size of its field and to nothing else. This is the `value`
+    /// leaf of a variant: the value and null counts of a variant come from its `metadata`
+    /// leaf, which is set in every non-null row.
+    size_only: bool,
+}
+
+/// A mapping from Parquet column paths to the Iceberg field of each leaf.
+///
+/// A key holds the names of a path one by one, as a Parquet `ColumnPath` does. Names joined
+/// with a dot would mix up the `value` leaf of a variant `v` and a column named `v.value`.
 struct IndexByParquetPathName {
-    name_to_id: HashMap<String, i32>,
+    leaves: HashMap<Vec<String>, ParquetLeaf>,
 
-    /// Parquet paths of the `value` leaves of variant columns. Such a leaf adds to the column
-    /// size of its variant and to nothing else: the value and null counts of a variant come
-    /// from its `metadata` leaf, which is set in every non-null row.
-    variant_value_paths: HashSet<String>,
-
-    field_names: Vec<String>,
+    path: Vec<String>,
 
     field_id: i32,
 }
@@ -204,32 +217,38 @@ impl IndexByParquetPathName {
     /// Creates a new, empty `IndexByParquetPathName`
     pub fn new() -> Self {
         Self {
-            name_to_id: HashMap::new(),
-            variant_value_paths: HashSet::new(),
-            field_names: Vec::new(),
+            leaves: HashMap::new(),
+            path: Vec::new(),
             field_id: 0,
         }
     }
 
-    /// Retrieves the internal field ID
-    pub fn get(&self, name: &str) -> Option<&i32> {
-        self.name_to_id.get(name)
+    /// Retrieves the leaf at `path`
+    pub fn get(&self, path: &[String]) -> Option<&ParquetLeaf> {
+        self.leaves.get(path)
     }
 
-    /// Whether `name` is the `value` leaf of a variant column.
-    pub fn is_variant_value(&self, name: &str) -> bool {
-        self.variant_value_paths.contains(name)
-    }
-
-    fn insert_leaf(&mut self, full_name: String) -> Result<()> {
+    fn insert_leaf(&mut self, path: Vec<String>, size_only: bool) -> Result<()> {
         let field_id = self.field_id;
-        if let Some(existing_field_id) = self.name_to_id.get(full_name.as_str()) {
+        if let Some(existing) = self.leaves.get(&path) {
             return Err(invalid_data!(
-                "Invalid schema: multiple fields for name {full_name}: {field_id} and {existing_field_id}"
+                "Invalid schema: multiple fields for name {}: {field_id} and {}",
+                path.join("."),
+                existing.field_id
             ));
         }
-        self.name_to_id.insert(full_name, field_id);
+        self.leaves.insert(path, ParquetLeaf {
+            field_id,
+            size_only,
+        });
         Ok(())
+    }
+
+    /// The path of the leaf `name` below the current field.
+    fn child_path(&self, name: &str) -> Vec<String> {
+        let mut path = self.path.clone();
+        path.push(name.to_string());
+        path
     }
 }
 
@@ -243,48 +262,49 @@ impl SchemaVisitor for IndexByParquetPathName {
     type T = ();
 
     fn before_struct_field(&mut self, field: &NestedFieldRef) -> Result<()> {
-        self.field_names.push(field.name.to_string());
+        self.path.push(field.name.to_string());
         self.field_id = field.id;
         Ok(())
     }
 
     fn after_struct_field(&mut self, _field: &NestedFieldRef) -> Result<()> {
-        self.field_names.pop();
+        self.path.pop();
         Ok(())
     }
 
     fn before_list_element(&mut self, field: &NestedFieldRef) -> Result<()> {
-        self.field_names.push(format!("list.{}", field.name));
+        self.path
+            .extend(["list".to_string(), field.name.to_string()]);
         self.field_id = field.id;
         Ok(())
     }
 
     fn after_list_element(&mut self, _field: &NestedFieldRef) -> Result<()> {
-        self.field_names.pop();
+        self.path.truncate(self.path.len() - 2);
         Ok(())
     }
 
     fn before_map_key(&mut self, field: &NestedFieldRef) -> Result<()> {
-        self.field_names
-            .push(format!("{DEFAULT_MAP_FIELD_NAME}.key"));
+        self.path
+            .extend([DEFAULT_MAP_FIELD_NAME.to_string(), "key".to_string()]);
         self.field_id = field.id;
         Ok(())
     }
 
     fn after_map_key(&mut self, _field: &NestedFieldRef) -> Result<()> {
-        self.field_names.pop();
+        self.path.truncate(self.path.len() - 2);
         Ok(())
     }
 
     fn before_map_value(&mut self, field: &NestedFieldRef) -> Result<()> {
-        self.field_names
-            .push(format!("{DEFAULT_MAP_FIELD_NAME}.value"));
+        self.path
+            .extend([DEFAULT_MAP_FIELD_NAME.to_string(), "value".to_string()]);
         self.field_id = field.id;
         Ok(())
     }
 
     fn after_map_value(&mut self, _field: &NestedFieldRef) -> Result<()> {
-        self.field_names.pop();
+        self.path.truncate(self.path.len() - 2);
         Ok(())
     }
 
@@ -309,20 +329,28 @@ impl SchemaVisitor for IndexByParquetPathName {
     }
 
     fn primitive(&mut self, _p: &PrimitiveType) -> Result<Self::T> {
-        let full_name = self.field_names.iter().map(String::as_str).join(".");
-        self.insert_leaf(full_name)
+        self.insert_leaf(self.path.clone(), false)
     }
 
     fn variant(&mut self, _v: &VariantType) -> Result<Self::T> {
         // An unshredded variant is a group of a `metadata` and a `value` leaf. The leaves have
         // no field ids of their own, so both map to the id of the variant field.
-        let group_name = self.field_names.iter().map(String::as_str).join(".");
-        self.insert_leaf(format!("{group_name}.metadata"))?;
-        let value_name = format!("{group_name}.value");
-        self.insert_leaf(value_name.clone())?;
-        self.variant_value_paths.insert(value_name);
-        Ok(())
+        //
+        // TODO: a file that was written shredded also has `typed_value` leaves. Such a file can
+        // be added with `parquet_files_to_data_files`, and the column size of its variant then
+        // leaves these leaves out. To be done with shredded writes, see
+        // https://github.com/apache/iceberg-rust/issues/3685
+        self.insert_leaf(self.child_path("metadata"), false)?;
+        self.insert_leaf(self.child_path("value"), true)
     }
+}
+
+fn parquet_schema_error(err: parquet::errors::ParquetError) -> Error {
+    Error::new(ErrorKind::Unexpected, "Failed to build parquet schema.").with_source(err)
+}
+
+fn build_group(builder: GroupTypeBuilder<'_>) -> Result<TypePtr> {
+    builder.build().map(Arc::new).map_err(parquet_schema_error)
 }
 
 /// Builds the Parquet schema for `arrow_schema` as the Arrow writer would, then annotates
@@ -338,9 +366,7 @@ fn variant_parquet_schema(
     let schema = ArrowSchemaConverter::new()
         .with_coerce_types(props.coerce_types())
         .convert(arrow_schema)
-        .map_err(|err| {
-            Error::new(ErrorKind::Unexpected, "Failed to build parquet schema.").with_source(err)
-        })?;
+        .map_err(parquet_schema_error)?;
     let root = schema.root_schema();
     let fields = arrow_schema
         .fields()
@@ -348,40 +374,34 @@ fn variant_parquet_schema(
         .zip(root.get_fields())
         .map(|(field, parquet_field)| annotate_variant_groups(field, parquet_field))
         .collect::<Result<Vec<_>>>()?;
-    let root = ParquetType::group_type_builder(root.name())
-        .with_fields(fields)
-        .build()
-        .map_err(|err| {
-            Error::new(ErrorKind::Unexpected, "Failed to build parquet schema.").with_source(err)
-        })?;
-    Ok(SchemaDescriptor::new(Arc::new(root)))
+    let root = build_group(ParquetType::group_type_builder(root.name()).with_fields(fields))?;
+    Ok(SchemaDescriptor::new(root))
 }
 
 /// Returns `parquet_type`, the conversion of `field`, with the `VARIANT` logical type on every
 /// group that `field` marks as a variant. Other nodes are returned as they are.
 fn annotate_variant_groups(field: &Field, parquet_type: &TypePtr) -> Result<TypePtr> {
-    let rebuild = |logical_type: Option<LogicalType>, fields: Vec<TypePtr>| {
-        let info = parquet_type.get_basic_info();
-        ParquetType::group_type_builder(parquet_type.name())
-            .with_repetition(info.repetition())
-            .with_id(info.has_id().then(|| info.id()))
-            .with_logical_type(logical_type)
-            .with_fields(fields)
-            .build()
-            .map(Arc::new)
-            .map_err(|err| {
-                Error::new(ErrorKind::Unexpected, "Failed to build parquet schema.")
-                    .with_source(err)
-            })
+    // Builds `group` again with `fields` and `logical_type`.
+    let rebuild = |group: &TypePtr, logical_type: Option<LogicalType>, fields: Vec<TypePtr>| {
+        let info = group.get_basic_info();
+        build_group(
+            ParquetType::group_type_builder(group.name())
+                .with_repetition(info.repetition())
+                .with_id(info.has_id().then(|| info.id()))
+                .with_logical_type(logical_type)
+                .with_fields(fields),
+        )
     };
-    let unchanged = |fields: Vec<TypePtr>| {
+    let with_fields = |group: &TypePtr, fields: Vec<TypePtr>| {
         rebuild(
-            parquet_type.get_basic_info().logical_type_ref().cloned(),
+            group,
+            group.get_basic_info().logical_type_ref().cloned(),
             fields,
         )
     };
     if is_variant_field(field) {
         return rebuild(
+            parquet_type,
             Some(LogicalType::variant(Some(1))),
             parquet_type.get_fields().to_vec(),
         );
@@ -393,7 +413,7 @@ fn annotate_variant_groups(field: &Field, parquet_type: &TypePtr) -> Result<Type
                 .zip(parquet_type.get_fields())
                 .map(|(field, parquet_field)| annotate_variant_groups(field, parquet_field))
                 .collect::<Result<Vec<_>>>()?;
-            unchanged(fields)
+            with_fields(parquet_type, fields)
         }
         DataType::List(element)
         | DataType::LargeList(element)
@@ -403,16 +423,7 @@ fn annotate_variant_groups(field: &Field, parquet_type: &TypePtr) -> Result<Type
             // `group name (LIST) { repeated group list { element } }`
             let list = &parquet_type.get_fields()[0];
             let element = annotate_variant_groups(element, &list.get_fields()[0])?;
-            let list = ParquetType::group_type_builder(list.name())
-                .with_repetition(list.get_basic_info().repetition())
-                .with_fields(vec![element])
-                .build()
-                .map(Arc::new)
-                .map_err(|err| {
-                    Error::new(ErrorKind::Unexpected, "Failed to build parquet schema.")
-                        .with_source(err)
-                })?;
-            unchanged(vec![list])
+            with_fields(parquet_type, vec![with_fields(list, vec![element])?])
         }
         DataType::Map(entries, _) => {
             // `group name (MAP) { repeated group key_value { key; value } }`
@@ -425,19 +436,195 @@ fn annotate_variant_groups(field: &Field, parquet_type: &TypePtr) -> Result<Type
                 .zip(key_value.get_fields())
                 .map(|(field, parquet_field)| annotate_variant_groups(field, parquet_field))
                 .collect::<Result<Vec<_>>>()?;
-            let key_value = ParquetType::group_type_builder(key_value.name())
-                .with_repetition(key_value.get_basic_info().repetition())
-                .with_fields(fields)
-                .build()
-                .map(Arc::new)
-                .map_err(|err| {
-                    Error::new(ErrorKind::Unexpected, "Failed to build parquet schema.")
-                        .with_source(err)
-                })?;
-            unchanged(vec![key_value])
+            with_fields(parquet_type, vec![with_fields(key_value, fields)?])
         }
         _ => Ok(Arc::clone(parquet_type)),
     }
+}
+
+/// Whether `field` is a variant or has a variant below it. The Arrow schema of a table nests
+/// with structs, lists and maps only.
+fn contains_variant(field: &Field) -> bool {
+    is_variant_field(field)
+        || match field.data_type() {
+            DataType::Struct(children) => children.iter().any(|child| contains_variant(child)),
+            DataType::List(child) | DataType::Map(child, _) => contains_variant(child),
+            _ => false,
+        }
+}
+
+/// Returns `schema`, the Arrow schema of the table, with a required `value` in every variant.
+///
+/// The table type has a nullable `value`, because a shredded variant can leave it out. This
+/// writer only writes unshredded variants, and Parquet requires the `value` of those.
+fn unshredded_variant_schema(schema: &ArrowSchema) -> ArrowSchemaRef {
+    let fields = schema
+        .fields()
+        .iter()
+        .map(with_required_variant_values)
+        .collect::<Fields>();
+    Arc::new(ArrowSchema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
+}
+
+fn with_required_variant_values(field: &FieldRef) -> FieldRef {
+    let data_type = match field.data_type() {
+        DataType::Struct(children) if is_variant_field(field) => DataType::Struct(
+            children
+                .iter()
+                .map(|child| match child.name().as_str() {
+                    "value" => Arc::new(child.as_ref().clone().with_nullable(false)),
+                    _ => Arc::clone(child),
+                })
+                .collect(),
+        ),
+        DataType::Struct(children) => {
+            DataType::Struct(children.iter().map(with_required_variant_values).collect())
+        }
+        DataType::List(element) => DataType::List(with_required_variant_values(element)),
+        DataType::Map(entries, sorted) => {
+            DataType::Map(with_required_variant_values(entries), *sorted)
+        }
+        _ => return Arc::clone(field),
+    };
+    Arc::new(field.as_ref().clone().with_data_type(data_type))
+}
+
+/// Returns `batch` with the children of every variant in the order `metadata`, `value`.
+///
+/// Arrow lets the two children come in any order, but the Arrow writer matches the children
+/// of a struct to the Parquet leaves by position. `schema` is the schema of the inner writer.
+fn variants_by_name(
+    batch: &arrow_array::RecordBatch,
+    schema: &ArrowSchema,
+) -> Result<arrow_array::RecordBatch> {
+    if batch.num_columns() != schema.fields().len() {
+        // The inner writer reports the mismatch.
+        return Ok(batch.clone());
+    }
+    let columns = schema
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .map(|(field, column)| {
+            if contains_variant(field) {
+                variant_children_by_name(column, field)
+            } else {
+                Ok(Arc::clone(column))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let batch_schema = batch.schema();
+    let fields = batch_schema
+        .fields()
+        .iter()
+        .zip(&columns)
+        .map(|(field, column)| with_type(field, column.data_type()))
+        .collect::<Fields>();
+    let schema = ArrowSchema::new_with_metadata(fields, batch_schema.metadata().clone());
+    Ok(arrow_array::RecordBatch::try_new(
+        Arc::new(schema),
+        columns,
+    )?)
+}
+
+/// Returns `array` with the children of every variant in the order `metadata`, `value`.
+/// `field` is the field of the inner writer for `array`. An array that does not have the shape
+/// of `field` is returned as it is, and the inner writer reports the mismatch.
+fn variant_children_by_name(array: &ArrayRef, field: &Field) -> Result<ArrayRef> {
+    match (field.data_type(), array.data_type()) {
+        (DataType::Struct(_), DataType::Struct(source_fields)) if is_variant_field(field) => {
+            let (Some((metadata, _)), Some((value, _)), 2) = (
+                source_fields.find("metadata"),
+                source_fields.find("value"),
+                source_fields.len(),
+            ) else {
+                if source_fields.find("typed_value").is_some() {
+                    return Err(Error::new(
+                        ErrorKind::FeatureUnsupported,
+                        format!(
+                            "Writing shredded variant column `{}` is not supported yet",
+                            field.name()
+                        ),
+                    ));
+                }
+                return Err(invalid_data!(
+                    "Variant column `{}` must have the fields `metadata` and `value` only",
+                    field.name()
+                ));
+            };
+            if metadata < value {
+                return Ok(Arc::clone(array));
+            }
+            let (fields, columns, nulls) = array.as_struct().clone().into_parts();
+            Ok(Arc::new(StructArray::try_new(
+                Fields::from(vec![fields[metadata].clone(), fields[value].clone()]),
+                vec![columns[metadata].clone(), columns[value].clone()],
+                nulls,
+            )?))
+        }
+        (DataType::Struct(fields), DataType::Struct(_)) => Ok(Arc::new(struct_variants_by_name(
+            array.as_struct(),
+            fields,
+        )?)),
+        (DataType::List(element), DataType::List(source_element)) => {
+            let source = array.as_list::<i32>();
+            let values = variant_children_by_name(source.values(), element)?;
+            Ok(Arc::new(ListArray::try_new(
+                with_type(source_element, values.data_type()),
+                source.offsets().clone(),
+                values,
+                source.nulls().cloned(),
+            )?))
+        }
+        (DataType::Map(entries, _), DataType::Map(source_entries, sorted)) => {
+            let DataType::Struct(entry_fields) = entries.data_type() else {
+                return Ok(Arc::clone(array));
+            };
+            let source = array.as_map();
+            let entries = struct_variants_by_name(source.entries(), entry_fields)?;
+            Ok(Arc::new(MapArray::try_new(
+                with_type(source_entries, entries.data_type()),
+                source.offsets().clone(),
+                entries,
+                source.nulls().cloned(),
+                *sorted,
+            )?))
+        }
+        _ => Ok(Arc::clone(array)),
+    }
+}
+
+fn struct_variants_by_name(source: &StructArray, fields: &Fields) -> Result<StructArray> {
+    if source.num_columns() != fields.len() {
+        return Ok(source.clone());
+    }
+    let columns = fields
+        .iter()
+        .zip(source.columns())
+        .map(|(field, column)| variant_children_by_name(column, field))
+        .collect::<Result<Vec<_>>>()?;
+    let fields = source
+        .fields()
+        .iter()
+        .zip(&columns)
+        .map(|(field, column)| with_type(field, column.data_type()))
+        .collect::<Fields>();
+    Ok(StructArray::try_new(
+        fields,
+        columns,
+        source.nulls().cloned(),
+    )?)
+}
+
+/// Returns `field` with the type `data_type`.
+fn with_type(field: &FieldRef, data_type: &DataType) -> FieldRef {
+    if field.data_type() == data_type {
+        return Arc::clone(field);
+    }
+    Arc::new(field.as_ref().clone().with_data_type(data_type.clone()))
 }
 
 /// `ParquetWriter`` is used to write arrow data into parquet file on storage.
@@ -445,6 +632,9 @@ pub struct ParquetWriter {
     schema: SchemaRef,
     output_file: OutputFile,
     inner_writer: Option<AsyncArrowWriter<AsyncFileWriter>>,
+    /// The Arrow schema of `inner_writer`, if the table schema has a variant field. Each batch
+    /// is then laid out as this schema before it is written.
+    variant_schema: Option<ArrowSchemaRef>,
     writer_properties: WriterProperties,
     current_row_num: usize,
     nan_value_count_visitor: NanValueCountVisitor,
@@ -728,15 +918,19 @@ impl ParquetWriter {
 
             for row_group in metadata.row_groups() {
                 for column_chunk_metadata in row_group.columns() {
-                    let parquet_path = column_chunk_metadata.column_descr().path().string();
+                    let parquet_path = column_chunk_metadata.column_descr().path().parts();
 
-                    let Some(&field_id) = index_by_parquet_path.get(&parquet_path) else {
+                    let Some(&ParquetLeaf {
+                        field_id,
+                        size_only,
+                    }) = index_by_parquet_path.get(parquet_path)
+                    else {
                         continue;
                     };
 
                     *per_col_size.entry(field_id).or_insert(0) +=
                         column_chunk_metadata.compressed_size() as u64;
-                    if index_by_parquet_path.is_variant_value(&parquet_path) {
+                    if size_only {
                         // Both leaves of a variant map to one field id. Only `metadata`
                         // counts the rows, as in iceberg-java; counting `value` too would
                         // double the counts.
@@ -894,20 +1088,51 @@ impl FileWriter for ParquetWriter {
             writer
         } else {
             let arrow_schema: ArrowSchemaRef = Arc::new(self.schema.as_ref().try_into()?);
-            let parquet_schema = variant_parquet_schema(&arrow_schema, &self.writer_properties)?;
+            // Only a schema with a variant needs the Parquet schema built here. Any other
+            // schema goes to the Arrow writer as before.
+            let variant_schemas = if arrow_schema
+                .fields()
+                .iter()
+                .any(|field| contains_variant(field))
+            {
+                let arrow_schema = unshredded_variant_schema(&arrow_schema);
+                let parquet_schema =
+                    variant_parquet_schema(&arrow_schema, &self.writer_properties)?;
+                Some((arrow_schema, parquet_schema))
+            } else {
+                None
+            };
             let inner_writer = self.output_file.writer().await?;
             let async_writer = AsyncFileWriter::new(inner_writer);
-            let options = ArrowWriterOptions::new()
-                .with_properties(self.writer_properties.clone())
-                .with_parquet_schema(parquet_schema);
-            let writer =
-                AsyncArrowWriter::try_new_with_options(async_writer, arrow_schema.clone(), options)
-                    .map_err(|err| {
-                        Error::new(ErrorKind::Unexpected, "Failed to build parquet writer.")
-                            .with_source(err)
-                    })?;
+            let writer = match variant_schemas {
+                Some((arrow_schema, parquet_schema)) => {
+                    self.variant_schema = Some(arrow_schema.clone());
+                    let options = ArrowWriterOptions::new()
+                        .with_properties(self.writer_properties.clone())
+                        .with_parquet_schema(parquet_schema);
+                    AsyncArrowWriter::try_new_with_options(async_writer, arrow_schema, options)
+                }
+                None => AsyncArrowWriter::try_new(
+                    async_writer,
+                    arrow_schema,
+                    Some(self.writer_properties.clone()),
+                ),
+            }
+            .map_err(|err| {
+                Error::new(ErrorKind::Unexpected, "Failed to build parquet writer.")
+                    .with_source(err)
+            })?;
             self.inner_writer = Some(writer);
             self.inner_writer.as_mut().unwrap()
+        };
+
+        let by_name;
+        let batch = match &self.variant_schema {
+            Some(schema) => {
+                by_name = variants_by_name(batch, schema)?;
+                &by_name
+            }
+            None => batch,
         };
 
         writer.write(batch).await.map_err(|err| {
@@ -1192,18 +1417,29 @@ mod tests {
     #[tokio::test]
     async fn test_index_by_parquet_path() {
         let expect = HashMap::from([
-            ("col0".to_string(), 0),
-            ("col1.col_1_5".to_string(), 5),
-            ("col1.col_1_6".to_string(), 6),
-            ("col2".to_string(), 2),
-            ("col3.list.element".to_string(), 7),
-            ("col4.col_4_8.col_4_8_9".to_string(), 9),
-            ("col5.key_value.key".to_string(), 11),
-            ("col5.key_value.value.list.item".to_string(), 13),
+            leaf(&["col0"], 0, false),
+            leaf(&["col1", "col_1_5"], 5, false),
+            leaf(&["col1", "col_1_6"], 6, false),
+            leaf(&["col2"], 2, false),
+            leaf(&["col3", "list", "element"], 7, false),
+            leaf(&["col4", "col_4_8", "col_4_8_9"], 9, false),
+            leaf(&["col5", "key_value", "key"], 11, false),
+            leaf(&["col5", "key_value", "value", "list", "item"], 13, false),
         ]);
         let mut visitor = IndexByParquetPathName::new();
         visit_schema(&nested_schema_for_test(), &mut visitor).unwrap();
-        assert_eq!(visitor.name_to_id, expect);
+        assert_eq!(visitor.leaves, expect);
+    }
+
+    /// An entry of [`IndexByParquetPathName`].
+    fn leaf(path: &[&str], field_id: i32, size_only: bool) -> (Vec<String>, ParquetLeaf) {
+        (
+            path.iter().map(|name| name.to_string()).collect(),
+            ParquetLeaf {
+                field_id,
+                size_only,
+            },
+        )
     }
 
     #[test]
@@ -1245,21 +1481,52 @@ mod tests {
         let mut visitor = IndexByParquetPathName::new();
         visit_schema(&schema, &mut visitor).unwrap();
         let expect = HashMap::from([
-            ("v.metadata".to_string(), 1),
-            ("v.value".to_string(), 1),
-            ("s.sv.metadata".to_string(), 3),
-            ("s.sv.value".to_string(), 3),
-            ("l.list.element.metadata".to_string(), 5),
-            ("l.list.element.value".to_string(), 5),
-            ("m.key_value.key".to_string(), 7),
-            ("m.key_value.value.metadata".to_string(), 8),
-            ("m.key_value.value.value".to_string(), 8),
+            leaf(&["v", "metadata"], 1, false),
+            leaf(&["v", "value"], 1, true),
+            leaf(&["s", "sv", "metadata"], 3, false),
+            leaf(&["s", "sv", "value"], 3, true),
+            leaf(&["l", "list", "element", "metadata"], 5, false),
+            leaf(&["l", "list", "element", "value"], 5, true),
+            leaf(&["m", "key_value", "key"], 7, false),
+            leaf(&["m", "key_value", "value", "metadata"], 8, false),
+            leaf(&["m", "key_value", "value", "value"], 8, true),
         ]);
-        assert_eq!(visitor.name_to_id, expect);
-        assert!(visitor.is_variant_value("v.value"));
-        assert!(visitor.is_variant_value("m.key_value.value.value"));
-        assert!(!visitor.is_variant_value("v.metadata"));
-        assert!(!visitor.is_variant_value("m.key_value.key"));
+        assert_eq!(visitor.leaves, expect);
+    }
+
+    /// A column named `v.value` is not the `value` leaf of the variant `v`.
+    #[test]
+    fn test_index_by_parquet_path_variant_and_dotted_name() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "v", Type::Variant(VariantType)).into(),
+                NestedField::required(2, "v.value", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        let mut visitor = IndexByParquetPathName::new();
+        visit_schema(&schema, &mut visitor).unwrap();
+        let expect = HashMap::from([
+            leaf(&["v", "metadata"], 1, false),
+            leaf(&["v", "value"], 1, true),
+            leaf(&["v.value"], 2, false),
+        ]);
+        assert_eq!(visitor.leaves, expect);
+    }
+
+    /// For a schema without variants, the Parquet schema that the writer builds for variants
+    /// is the schema of the Arrow writer.
+    #[test]
+    fn test_variant_parquet_schema_keeps_other_groups() {
+        let arrow_schema: ArrowSchemaRef =
+            Arc::new(schema_to_arrow_schema(&nested_schema_for_test()).unwrap());
+        let props = WriterProperties::builder().build();
+        let expect = ArrowSchemaConverter::new()
+            .with_coerce_types(props.coerce_types())
+            .convert(&arrow_schema)
+            .unwrap();
+        let schema = variant_parquet_schema(&arrow_schema, &props).unwrap();
+        assert_eq!(schema.root_schema(), expect.root_schema());
     }
 
     /// Makes one variant from each JSON row in the Arrow layout of the Iceberg table type.
@@ -1271,25 +1538,12 @@ mod tests {
         arrow_cast::cast(&variants, &table_type).unwrap()
     }
 
-    /// Renders every row of a variant column as JSON. A null row renders as `None`.
-    fn variants_to_json(column: &ArrayRef) -> Vec<Option<String>> {
-        let variants = parquet_variant_compute::VariantArray::try_new(column.as_ref()).unwrap();
-        let json = parquet_variant_compute::variant_to_json(&ArrayRef::from(variants)).unwrap();
-        (0..json.len())
-            .map(|i| (!json.is_null(i)).then(|| json.value(i).to_string()))
-            .collect()
-    }
-
-    /// Writes unshredded variant columns at the top level and inside a struct, a list and a
-    /// map, checks the Parquet schema and the data file metrics, and reads the rows back
-    /// through the Iceberg reader.
-    #[tokio::test]
-    async fn test_parquet_writer_variant_roundtrip() -> Result<()> {
-        use arrow_array::{ListArray, StringArray};
+    /// A schema with a variant at the top level (`v`) and inside a struct (`s`), a list (`l`)
+    /// and a map (`m`), and a batch of six rows for it.
+    fn variant_test_data() -> Result<(SchemaRef, RecordBatch)> {
+        use arrow_array::StringArray;
         use arrow_buffer::{NullBuffer, OffsetBuffer};
 
-        let temp_dir = TempDir::new().unwrap();
-        let file_io = FileIO::new_with_fs();
         let schema = Arc::new(
             Schema::builder()
                 .with_fields(vec![
@@ -1375,22 +1629,39 @@ mod tests {
             Some(NullBuffer::from(vec![true, true, true, true, false, true])),
             false,
         )) as ArrayRef;
-        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
+        let batch = RecordBatch::try_new(arrow_schema, vec![
             Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6])),
-            v.clone(),
+            v,
             s,
-            l.clone(),
-            m.clone(),
+            l,
+            m,
         ])?;
+        Ok((schema, batch))
+    }
 
+    struct VariantTestFile {
+        _temp_dir: TempDir,
+        file_io: FileIO,
+        data_file: DataFile,
+    }
+
+    /// Writes `batches` to one Parquet file with row groups of four rows.
+    async fn write_variant_test_file(
+        schema: SchemaRef,
+        batches: &[RecordBatch],
+    ) -> crate::Result<VariantTestFile> {
+        let temp_dir = TempDir::new().unwrap();
+        let file_io = FileIO::new_with_fs();
         let output = file_io.new_output(temp_dir.path().join("v.parquet").to_str().unwrap())?;
         let props = WriterProperties::builder()
             .set_max_row_group_row_count(Some(4))
             .build();
-        let mut writer = ParquetWriterBuilder::new(props, schema.clone())
+        let mut writer = ParquetWriterBuilder::new(props, schema)
             .build(output)
             .await?;
-        writer.write(&batch).await?;
+        for batch in batches {
+            writer.write(batch).await?;
+        }
         let data_file = writer
             .close()
             .await?
@@ -1402,6 +1673,75 @@ mod tests {
             .partition_spec_id(0)
             .build()
             .unwrap();
+        Ok(VariantTestFile {
+            _temp_dir: temp_dir,
+            file_io,
+            data_file,
+        })
+    }
+
+    /// Reads every column of `file` through the Iceberg reader.
+    async fn read_variant_test_file(file: &VariantTestFile, schema: SchemaRef) -> RecordBatch {
+        let field_ids = schema.as_struct().fields().iter().map(|f| f.id).collect();
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(file.data_file.file_size_in_bytes())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(file.data_file.file_path.clone())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema)
+            .with_project_field_ids(field_ids)
+            .with_case_sensitive(false)
+            .build()
+            .unwrap();
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        let reader = ArrowReaderBuilder::new(file.file_io.clone(), Runtime::current()).build();
+        let batches: Vec<RecordBatch> = reader
+            .read(tasks)
+            .unwrap()
+            .stream()
+            .try_collect()
+            .await
+            .unwrap();
+        concat_batches(batches[0].schema_ref(), &batches).unwrap()
+    }
+
+    /// `data_type` with the children of every variant in the order `value`, `metadata`.
+    fn value_first(data_type: &DataType) -> DataType {
+        let nested = |f: &FieldRef| {
+            Arc::new(
+                f.as_ref()
+                    .clone()
+                    .with_data_type(value_first(f.data_type())),
+            )
+        };
+        match data_type {
+            DataType::Struct(fields)
+                if fields.len() == 2
+                    && fields[0].name() == "metadata"
+                    && fields[1].name() == "value" =>
+            {
+                DataType::Struct(vec![fields[1].clone(), fields[0].clone()].into())
+            }
+            DataType::Struct(fields) => DataType::Struct(fields.iter().map(nested).collect()),
+            DataType::List(element) => DataType::List(nested(element)),
+            DataType::Map(entries, sorted) => DataType::Map(nested(entries), *sorted),
+            other => other.clone(),
+        }
+    }
+
+    /// Writes unshredded variant columns at the top level and inside a struct, a list and a
+    /// map, checks the Parquet schema and the data file metrics, and reads the rows back
+    /// through the Iceberg reader.
+    #[tokio::test]
+    async fn test_parquet_writer_variant_roundtrip() -> Result<()> {
+        use parquet::basic::{Repetition, Type as PhysicalType};
+
+        let (schema, batch) = variant_test_data()?;
+        let file = write_variant_test_file(schema.clone(), std::slice::from_ref(&batch)).await?;
+        let VariantTestFile {
+            file_io, data_file, ..
+        } = &file;
 
         // Metrics: the counts of a variant come from its `metadata` leaf and it has no bounds.
         // Under a list or a map, the counts are those of any Parquet leaf: an empty or null
@@ -1456,23 +1796,21 @@ mod tests {
                 Some(&LogicalType::variant(Some(1))),
                 "{path}"
             );
-            let leaves: Vec<_> = group
+            let leaves: HashMap<_, _> = group
                 .get_fields()
                 .iter()
                 .map(|leaf| {
+                    let info = leaf.get_basic_info();
                     (
                         leaf.name(),
-                        leaf.get_physical_type(),
-                        leaf.get_basic_info().has_id(),
+                        (leaf.get_physical_type(), info.repetition(), info.has_id()),
                     )
                 })
                 .collect();
+            let required_binary = (PhysicalType::BYTE_ARRAY, Repetition::REQUIRED, false);
             assert_eq!(
                 leaves,
-                vec![
-                    ("metadata", parquet::basic::Type::BYTE_ARRAY, false),
-                    ("value", parquet::basic::Type::BYTE_ARRAY, false),
-                ],
+                HashMap::from([("metadata", required_binary), ("value", required_binary)]),
                 "{path}"
             );
             let leaf_sizes: u64 = metadata
@@ -1490,45 +1828,127 @@ mod tests {
         }
 
         // Read back through the Iceberg reader.
-        let task = FileScanTask::builder()
-            .with_file_size_in_bytes(data_file.file_size_in_bytes())
-            .with_start(0)
-            .with_length(0)
-            .with_data_file_path(data_file.file_path.clone())
-            .with_data_file_format(DataFileFormat::Parquet)
-            .with_schema(schema)
-            .with_project_field_ids(vec![1, 2, 3, 5, 7])
-            .with_case_sensitive(false)
-            .build()?;
-        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
-        let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
-        let batches: Vec<RecordBatch> = reader.read(tasks)?.stream().try_collect().await?;
-        let read_back = concat_batches(batches[0].schema_ref(), &batches)?;
-        assert_eq!(read_back.num_rows(), 6);
-        assert_eq!(
-            read_back.schema().field(1).extension_type_name(),
-            Some("arrow.parquet.variant")
+        assert_eq!(read_variant_test_file(&file, schema).await, batch);
+        Ok(())
+    }
+
+    /// Arrow lets the children of a variant come in any order. The writer matches them to the
+    /// Parquet leaves by name, at every level.
+    #[tokio::test]
+    async fn test_parquet_writer_variant_children_in_any_order() -> Result<()> {
+        let (schema, batch) = variant_test_data()?;
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| arrow_cast::cast(column, &value_first(column.data_type())))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let fields = batch
+            .schema()
+            .fields()
+            .iter()
+            .zip(&columns)
+            .map(|(field, column)| with_type(field, column.data_type()))
+            .collect::<Fields>();
+        let input = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)?;
+        for column in 1..5 {
+            assert_ne!(
+                input.column(column).data_type(),
+                batch.column(column).data_type()
+            );
+        }
+
+        // The same file can get batches of both layouts.
+        let file = write_variant_test_file(schema.clone(), &[input, batch.clone()]).await?;
+        let expect = concat_batches(&batch.schema(), [&batch, &batch])?;
+        assert_eq!(read_variant_test_file(&file, schema).await, expect);
+        Ok(())
+    }
+
+    /// An unshredded variant has a `value` in every non-null row, and no other fields.
+    #[tokio::test]
+    async fn test_parquet_writer_variant_rejects_other_storage() -> Result<()> {
+        use arrow_array::{BinaryArray, Int64Array};
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "v", Type::Variant(VariantType)).into(),
+                ])
+                .build()?,
         );
-        assert_eq!(read_back.column(1).data_type(), v.data_type());
-        assert_eq!(
-            variants_to_json(read_back.column(1)),
-            rows.iter()
-                .map(|row| row.map(str::to_string))
-                .collect::<Vec<_>>()
-        );
-        let sv = read_back
-            .column(2)
-            .as_any()
-            .downcast_ref::<StructArray>()
+        let metadata = || Arc::new(BinaryArray::from(vec![b"\x01\x00\x00".as_ref()])) as ArrayRef;
+        let batch_of = |fields: Vec<Field>, columns: Vec<ArrayRef>| {
+            let v = StructArray::new(Fields::from(fields), columns, None);
+            let field = Field::new("v", v.data_type().clone(), true).with_metadata(HashMap::from(
+                [(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())],
+            ));
+            RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(vec![field])), vec![
+                Arc::new(v) as ArrayRef,
+            ])
             .unwrap()
-            .column(0)
-            .clone();
-        assert_eq!(
-            variants_to_json(&sv),
-            (1..=6).map(|i| Some(i.to_string())).collect::<Vec<_>>()
+        };
+
+        // A row that is not null and has no `value`.
+        let no_value = batch_of(
+            vec![
+                Field::new("metadata", DataType::Binary, false),
+                Field::new("value", DataType::Binary, true),
+            ],
+            vec![metadata(), Arc::new(BinaryArray::from(vec![None::<&[u8]>]))],
         );
-        assert_eq!(read_back.column(3), &l);
-        assert_eq!(read_back.column(4), &m);
+        let err = write_variant_test_file(schema.clone(), &[no_value])
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:?}").contains("required field 'value'"),
+            "{err:?}"
+        );
+
+        // A shredded variant.
+        let shredded = batch_of(
+            vec![
+                Field::new("metadata", DataType::Binary, false),
+                Field::new("value", DataType::Binary, true),
+                Field::new("typed_value", DataType::Int64, true),
+            ],
+            vec![
+                metadata(),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>])),
+                Arc::new(Int64Array::from(vec![5])),
+            ],
+        );
+        let err = write_variant_test_file(schema.clone(), &[shredded])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::FeatureUnsupported,
+                "Writing shredded variant column `v` is not supported yet"
+            )
+        );
+
+        // A struct that is not a variant.
+        let other = batch_of(
+            vec![
+                Field::new("metadata", DataType::Binary, false),
+                Field::new("data", DataType::Binary, true),
+            ],
+            vec![metadata(), metadata()],
+        );
+        let err = write_variant_test_file(schema, &[other])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::DataInvalid,
+                "Variant column `v` must have the fields `metadata` and `value` only"
+            )
+        );
         Ok(())
     }
 
