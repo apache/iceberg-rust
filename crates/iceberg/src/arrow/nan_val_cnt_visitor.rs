@@ -17,8 +17,8 @@
 
 //! The module contains the visitor for calculating NaN values in give arrow record batch.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Float32Array, Float64Array, RecordBatch, StructArray};
@@ -55,6 +55,9 @@ macro_rules! cast_and_update_cnt_map {
 
 macro_rules! count_float_nans {
     ($col:ident, $self:ident, $field_id:ident) => {
+        if $self.excluded_field_ids.contains(&$field_id) {
+            return Ok(());
+        }
         match $col.data_type() {
             DataType::Float32 => {
                 cast_and_update_cnt_map!(Float32Array, $col, $self, $field_id);
@@ -72,6 +75,7 @@ pub struct NanValueCountVisitor {
     /// Stores field ID to NaN value count mapping
     pub nan_value_counts: HashMap<i32, u64>,
     match_mode: FieldMatchMode,
+    excluded_field_ids: HashSet<i32>,
 }
 
 impl SchemaWithPartnerVisitor<ArrayRef> for NanValueCountVisitor {
@@ -162,7 +166,13 @@ impl NanValueCountVisitor {
         Self {
             nan_value_counts: HashMap::new(),
             match_mode,
+            excluded_field_ids: HashSet::new(),
         }
+    }
+
+    pub(crate) fn with_excluded_field_ids(mut self, field_ids: HashSet<i32>) -> Self {
+        self.excluded_field_ids = field_ids;
+        self
     }
 
     /// Compute nan value counts in given schema and record batch

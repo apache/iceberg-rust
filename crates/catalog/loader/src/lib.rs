@@ -201,7 +201,7 @@ mod tests {
     use iceberg::encryption::kms::{KmsClientFactory, MemoryKmsClientFactory};
     use iceberg::io::{LocalFsStorageFactory, StorageFactory};
     use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalog, MemoryCatalogBuilder};
-    use iceberg::{CatalogBuilder, Result, Runtime};
+    use iceberg::{CatalogBuilder, ErrorKind, Result, Runtime};
     use sqlx::migrate::MigrateDatabase;
     use tempfile::TempDir;
 
@@ -309,7 +309,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_catalog_loader_pattern_hms_catalog() {
-        use iceberg_catalog_hms::{HMS_CATALOG_PROP_URI, HMS_CATALOG_PROP_WAREHOUSE};
+        use iceberg_catalog_hms::{
+            HMS_CATALOG_PROP_ATTEMPT_TIMEOUT, HMS_CATALOG_PROP_CONNECT_TIMEOUT,
+            HMS_CATALOG_PROP_REQUEST_TIMEOUT, HMS_CATALOG_PROP_URI, HMS_CATALOG_PROP_WAREHOUSE,
+        };
 
         let catalog_loader = load("hms").unwrap();
         let catalog = catalog_loader
@@ -322,12 +325,57 @@ mod tests {
                         HMS_CATALOG_PROP_WAREHOUSE.to_string(),
                         "s3://warehouse".to_string(),
                     ),
+                    (
+                        HMS_CATALOG_PROP_CONNECT_TIMEOUT.to_string(),
+                        "5".to_string(),
+                    ),
+                    (
+                        HMS_CATALOG_PROP_ATTEMPT_TIMEOUT.to_string(),
+                        "20".to_string(),
+                    ),
+                    (
+                        HMS_CATALOG_PROP_REQUEST_TIMEOUT.to_string(),
+                        "45".to_string(),
+                    ),
                     ("key".to_string(), "value".to_string()),
                 ]),
             )
             .await;
 
         assert!(catalog.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_catalog_loader_rejects_invalid_hms_timeout() {
+        use iceberg_catalog_hms::{
+            HMS_CATALOG_PROP_CONNECT_TIMEOUT, HMS_CATALOG_PROP_URI, HMS_CATALOG_PROP_WAREHOUSE,
+        };
+
+        let catalog_loader = load("hms").unwrap();
+        let error = catalog_loader
+            .with_storage_factory(Arc::new(LocalFsStorageFactory))
+            .load(
+                "hms".to_string(),
+                HashMap::from([
+                    (HMS_CATALOG_PROP_URI.to_string(), "127.0.0.1:1".to_string()),
+                    (
+                        HMS_CATALOG_PROP_WAREHOUSE.to_string(),
+                        "s3://warehouse".to_string(),
+                    ),
+                    (
+                        HMS_CATALOG_PROP_CONNECT_TIMEOUT.to_string(),
+                        "0".to_string(),
+                    ),
+                ]),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert!(
+            error.to_string().contains("connect_timeout"),
+            "the error must name the invalid property: {error}"
+        );
     }
 
     fn temp_path() -> String {

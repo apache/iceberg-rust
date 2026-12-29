@@ -300,6 +300,12 @@ impl ManifestWriter {
     /// Add file as an added entry with a specific sequence number. The entry's snapshot ID will be this manifest's snapshot ID. The entry's data sequence
     /// number will be the provided data sequence number. The entry's file sequence number will be
     /// assigned at commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::DataInvalid`](crate::ErrorKind::DataInvalid) if the file's content
+    /// type does not match the manifest, or if the file has a `first_row_id`, which must be null
+    /// for added files.
     pub fn add_file(&mut self, data_file: DataFile, sequence_number: i64) -> Result<()> {
         self.check_data_file(&data_file)?;
         let entry = ManifestEntry {
@@ -382,6 +388,14 @@ impl ManifestWriter {
         {
             return Err(invalid_data!(
                 "Manifest entry with status Existing or Deleted should have sequence number"
+            ));
+        }
+        if entry.status == ManifestStatus::Added
+            && let Some(first_row_id) = entry.data_file.first_row_id
+        {
+            return Err(invalid_data!(
+                "Cannot add data file {} with first_row_id {first_row_id}: first_row_id must not be assigned for added files",
+                entry.data_file.file_path()
             ));
         }
 
@@ -578,13 +592,15 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::ErrorKind;
     use crate::avro::{assert_deflate_codec, define_named_types_repeatedly};
     use crate::io::FileIO;
     use crate::runtime::Runtime;
     use crate::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, Literal, Manifest, ManifestReader,
-        NestedField, PrimitiveType, Schema, Struct, Transform, Type,
+        DataContentType, DataFileBuilder, DataFileFormat, Literal, Manifest, NestedField,
+        PrimitiveType, Schema, Struct, Transform, Type,
     };
+    use crate::test_utils::uncached_manifest_reader;
 
     #[tokio::test]
     async fn test_add_delete_existing() {
@@ -1105,6 +1121,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_added_file_with_first_row_id_fails() {
+        let file = |content| {
+            DataFileBuilder::default()
+                .content(content)
+                .file_path("memory:///table/data/00000.parquet".to_string())
+                .file_format(DataFileFormat::Parquet)
+                .partition(Struct::empty())
+                .record_count(10)
+                .file_size_in_bytes(100)
+                .first_row_id(Some(3))
+                .build()
+                .unwrap()
+        };
+        let expected = (
+            ErrorKind::DataInvalid,
+            "Cannot add data file memory:///table/data/00000.parquet with first_row_id 3: first_row_id must not be assigned for added files",
+        );
+        type Build = fn(ManifestWriterBuilder) -> ManifestWriter;
+        let cases: [(Build, DataContentType); 5] = [
+            (ManifestWriterBuilder::build_v1, DataContentType::Data),
+            (ManifestWriterBuilder::build_v2_data, DataContentType::Data),
+            (ManifestWriterBuilder::build_v3_data, DataContentType::Data),
+            (
+                ManifestWriterBuilder::build_v2_deletes,
+                DataContentType::PositionDeletes,
+            ),
+            (
+                ManifestWriterBuilder::build_v3_deletes,
+                DataContentType::EqualityDeletes,
+            ),
+        ];
+        for (build, content) in cases {
+            let data_file = file(content);
+            let schema = Arc::new(Schema::builder().build().unwrap());
+            let partition_spec = PartitionSpec::builder(schema.clone())
+                .with_spec_id(0)
+                .build()
+                .unwrap();
+            let mut writer = build(ManifestWriterBuilder::new(
+                FileIO::new_with_memory()
+                    .new_output("memory:///table/metadata/manifest.avro")
+                    .unwrap(),
+                Some(1),
+                schema,
+                partition_spec,
+            ));
+
+            let err = writer.add_file(data_file.clone(), 1).unwrap_err();
+            assert_eq!((err.kind(), err.message()), expected);
+
+            let err = writer
+                .add_entry(
+                    ManifestEntry::builder()
+                        .status(ManifestStatus::Added)
+                        .data_file(data_file.clone())
+                        .build(),
+                )
+                .unwrap_err();
+            assert_eq!((err.kind(), err.message()), expected);
+        }
+    }
+
     /// Writes `data_file` to a manifest partitioned by identity on one column
     /// of `partition_field_type`, then reads it back with [`ManifestReader`].
     async fn write_and_read_data_file(
@@ -1137,7 +1216,7 @@ mod tests {
         writer.add_file(data_file, 1).unwrap();
         let manifest_file = writer.write_manifest_file().await.unwrap();
 
-        let manifest = ManifestReader::new(io, Runtime::current())
+        let manifest = uncached_manifest_reader(io, Runtime::current())
             .read(&manifest_file)
             .await
             .unwrap();
