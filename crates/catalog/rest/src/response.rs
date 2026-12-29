@@ -18,9 +18,12 @@
 //! The response type REST catalog requests come back as.
 
 use std::fmt::{Debug, Formatter};
+use std::io::Read;
 
+use flate2::read::GzDecoder;
+use http::header::{CONTENT_ENCODING, CONTENT_LENGTH};
 use http::{HeaderMap, StatusCode};
-use iceberg::Result;
+use iceberg::{Error, ErrorKind, Result};
 use reqwest::Response;
 
 use crate::client::format_headers_redacted;
@@ -54,21 +57,28 @@ impl Debug for HttpResponse {
 }
 
 impl HttpResponse {
-    /// Reads `response` into memory.
+    /// Reads `response` into memory, decompressing a `Content-Encoding: gzip`
+    /// body and removing its `Content-Encoding` and `Content-Length` headers,
+    /// as reqwest does when its `gzip` feature decodes the body first. Headers
+    /// therefore describe the returned body in every build.
     pub(crate) async fn read(response: Response) -> Result<Self> {
         let status = response.status();
-        let headers = response.headers().clone();
+        let mut headers = response.headers().clone();
         // `bytes()` builds its error without a URL, so keep the one the
         // response came from.
         let url = response.url().clone();
+        let bytes = response.bytes().await.map_err(|err| err.with_url(url))?;
+        let body = if is_gzip(&headers) && !bytes.is_empty() {
+            headers.remove(CONTENT_ENCODING);
+            headers.remove(CONTENT_LENGTH);
+            gunzip(&bytes)?
+        } else {
+            bytes.to_vec()
+        };
         Ok(Self {
             status,
             headers,
-            body: response
-                .bytes()
-                .await
-                .map_err(|err| err.with_url(url))?
-                .to_vec(),
+            body,
         })
     }
 
@@ -97,8 +107,35 @@ impl HttpResponse {
     }
 }
 
+fn is_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("gzip"))
+}
+
+fn gunzip(body: &[u8]) -> Result<Vec<u8>> {
+    let mut decompressed = Vec::new();
+    GzDecoder::new(body)
+        .read_to_end(&mut decompressed)
+        .map_err(|e| {
+            Error::new(
+                ErrorKind::Unexpected,
+                "Failed to decompress gzip response from rest catalog server",
+            )
+            .with_source(e)
+        })?;
+    Ok(decompressed)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use http::header::CONTENT_TYPE;
+
     use super::*;
 
     #[test]
@@ -135,5 +172,38 @@ mod tests {
             "application/json"
         );
         assert_eq!(response.body(), b"{}");
+    }
+
+    #[tokio::test]
+    async fn test_read_decompresses_gzip_body_and_removes_encoding_headers() {
+        let body = br#"{"namespaces": []}"#;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(body).unwrap();
+        let gzipped = encoder.finish().unwrap();
+        let response = http::Response::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_ENCODING, "gzip")
+            .header(CONTENT_LENGTH, gzipped.len())
+            .body(gzipped)
+            .unwrap();
+
+        let response = HttpResponse::read(response.into()).await.unwrap();
+
+        let mut expected_headers = HeaderMap::new();
+        expected_headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+        assert_eq!(response.headers(), &expected_headers);
+        assert_eq!(response.body(), body);
+    }
+
+    #[tokio::test]
+    async fn test_read_rejects_invalid_gzip_body() {
+        let response = http::Response::builder()
+            .header(CONTENT_ENCODING, "gzip")
+            .body(br#"{"namespaces": []}"#.to_vec())
+            .unwrap();
+
+        let err = HttpResponse::read(response.into()).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
     }
 }

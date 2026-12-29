@@ -151,6 +151,19 @@ impl ViewVersion {
     pub fn with_schema_id(self, schema_id: SchemaId) -> Self {
         Self { schema_id, ..self }
     }
+
+    /// Change the timestamp of this view version, in milliseconds since epoch.
+    ///
+    /// Call this before passing the version to `ViewMetadataBuilder::add_version`;
+    /// the builder validates and records the timestamp it receives. If the view already
+    /// has a version that differs only in id and timestamp, the builder reuses that
+    /// version and ignores this timestamp.
+    pub fn with_timestamp_ms(self, timestamp_ms: i64) -> Self {
+        Self {
+            timestamp_ms,
+            ..self
+        }
+    }
 }
 
 /// A list of view representations.
@@ -217,7 +230,7 @@ pub(super) mod _serde {
     /// [ViewVersionV1] are internal struct that are only used for serialization and deserialization.
     use serde::{Deserialize, Serialize};
 
-    use super::{ViewRepresentation, ViewRepresentations, ViewVersion};
+    use super::{SchemaId, ViewRepresentation, ViewRepresentations, ViewVersion};
     use crate::catalog::NamespaceIdent;
 
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -225,7 +238,7 @@ pub(super) mod _serde {
     /// Defines the structure of a v1 view version for serialization/deserialization
     pub(crate) struct ViewVersionV1 {
         pub version_id: i32,
-        pub schema_id: i32,
+        pub schema_id: SchemaId,
         pub timestamp_ms: i64,
         pub summary: std::collections::HashMap<String, String>,
         pub representations: Vec<ViewRepresentation>,
@@ -431,5 +444,33 @@ mod tests {
 
         assert!(view_version.behaves_identical_to(&identical_view_version));
         assert!(!view_version.behaves_identical_to(&different_view_version));
+    }
+
+    #[test]
+    fn test_with_timestamp_ms_changes_only_the_timestamp() {
+        let view_version = |timestamp_ms| {
+            ViewVersion::builder()
+                .with_version_id(2)
+                .with_schema_id(1)
+                .with_timestamp_ms(timestamp_ms)
+                .with_summary(std::collections::HashMap::from([(
+                    "engine-name".to_string(),
+                    "spark".to_string(),
+                )]))
+                .with_representations(ViewRepresentations(vec![super::ViewRepresentation::Sql(
+                    super::SqlViewRepresentation {
+                        sql: "SELECT 1".to_string(),
+                        dialect: "spark".to_string(),
+                    },
+                )]))
+                .with_default_catalog(Some("prod".to_string()))
+                .with_default_namespace(NamespaceIdent::new("default".to_string()))
+                .build()
+        };
+
+        assert_eq!(
+            view_version(1573518431292).with_timestamp_ms(1573518431293),
+            view_version(1573518431293)
+        );
     }
 }

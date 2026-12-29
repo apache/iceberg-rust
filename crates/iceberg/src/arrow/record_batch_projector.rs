@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, RecordBatch, StructArray, make_array};
+use arrow_array::{Array, ArrayRef, StructArray, make_array};
 use arrow_buffer::NullBuffer;
 use arrow_cast::cast;
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
@@ -145,13 +145,18 @@ impl RecordBatchProjector {
     }
 
     /// Return the reference of projected schema
+    #[cfg(test)]
     pub(crate) fn projected_schema_ref(&self) -> &SchemaRef {
         &self.projected_schema
     }
 
     /// Do projection with record batch
-    pub(crate) fn project_batch(&self, batch: RecordBatch) -> Result<RecordBatch> {
-        RecordBatch::try_new(
+    #[cfg(test)]
+    pub(crate) fn project_batch(
+        &self,
+        batch: arrow_array::RecordBatch,
+    ) -> Result<arrow_array::RecordBatch> {
+        arrow_array::RecordBatch::try_new(
             self.projected_schema.clone(),
             self.project_column(batch.columns())?,
         )

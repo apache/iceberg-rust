@@ -40,6 +40,8 @@ pub struct HttpClient {
     extra_headers: HeaderMap,
     /// Whether to disable header redaction in error logs (defaults to false for security).
     disable_header_redaction: bool,
+    /// Whether sessions sign requests.
+    signs_requests: bool,
 }
 
 impl Debug for HttpClient {
@@ -84,6 +86,7 @@ impl HttpClient {
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
+        accept_gzip(request.headers_mut());
 
         let response = self.client.execute(request.into_inner()).await?;
         HttpResponse::read(response).await
@@ -95,7 +98,14 @@ impl HttpClient {
             client,
             extra_headers: cfg.extra_headers().clone(),
             disable_header_redaction: cfg.disable_header_redaction(),
+            signs_requests: false,
         }
+    }
+
+    /// Sets whether sessions sign requests.
+    pub(crate) fn with_signed_requests(mut self, signs_requests: bool) -> Self {
+        self.signs_requests = signs_requests;
+        self
     }
 
     /// Applies resolved catalog settings to the shared HTTP transport.
@@ -104,6 +114,7 @@ impl HttpClient {
             client: self.client,
             extra_headers: cfg.extra_headers().clone(),
             disable_header_redaction: cfg.disable_header_redaction(),
+            signs_requests: self.signs_requests,
         }
     }
 
@@ -143,12 +154,13 @@ impl HttpClient {
         auth_session: &dyn AuthSession,
         mut request: HttpRequest,
     ) -> Result<HttpResponse> {
-        // Authenticate first, then apply extra headers, so a configured
-        // `header.authorization` keeps overriding a token (unchanged behavior).
+        // Configured headers are set in `request()`, before authentication.
         auth_session.authenticate(&mut request).await?;
-
         let mut request = request.into_inner();
-        request.headers_mut().extend(self.extra_headers.clone());
+        if !self.signs_requests {
+            request.headers_mut().extend(self.extra_headers.clone());
+        }
+        accept_gzip(request.headers_mut());
         HttpResponse::read(self.client.execute(request).await?).await
     }
 
@@ -158,22 +170,34 @@ impl HttpClient {
     }
 }
 
+/// Asks for a gzip-compressed response unless the caller already chose an encoding.
+fn accept_gzip(headers: &mut HeaderMap) {
+    headers
+        .entry(reqwest::header::ACCEPT_ENCODING)
+        .or_insert(reqwest::header::HeaderValue::from_static("gzip"));
+}
+
 /// Deserializes a catalog response into the given [`DeserializeOwned`] type.
 ///
 /// Returns an error if unable to parse the response bytes.
 pub(crate) fn deserialize_catalog_response<R: DeserializeOwned>(
     response: HttpResponse,
 ) -> Result<R> {
-    let bytes = response.body();
+    serde_json::from_slice::<R>(response.body()).map_err(response_parse_error)
+}
 
-    serde_json::from_slice::<R>(bytes).map_err(|e| {
-        Error::new(
-            ErrorKind::Unexpected,
-            "Failed to parse response from rest catalog server",
-        )
-        .with_context("json", String::from_utf8_lossy(bytes))
-        .with_source(e)
-    })
+/// Returns the error for a successful response whose body failed to parse.
+///
+/// The body is left out of the error because it may carry credentials, such
+/// as the storage credentials a `loadTable` response vends or the token a
+/// token endpoint issues, and redacting them by key name can't be made
+/// complete.
+pub(crate) fn response_parse_error(source: serde_json::Error) -> Error {
+    Error::new(
+        ErrorKind::Unexpected,
+        "Failed to parse response from rest catalog server; the body is omitted because it may contain credentials",
+    )
+    .with_source(source)
 }
 
 /// Returns true if the header may carry a secret (matched by substring, so
