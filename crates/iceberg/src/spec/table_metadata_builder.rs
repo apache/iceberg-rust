@@ -271,6 +271,9 @@ impl TableMetadataBuilder {
     }
 
     /// Sets `last-updated-ms` of the new metadata, for example to a catalog's commit time.
+    ///
+    /// [`Self::build`] fails if the commit leaves `main` on a snapshot it added whose
+    /// timestamp is more than a minute after this time.
     pub fn set_last_updated_ms(mut self, last_updated_ms: i64) -> Self {
         self.last_updated_ms = Some(last_updated_ms);
         self
