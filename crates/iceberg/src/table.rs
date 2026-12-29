@@ -26,6 +26,7 @@ use crate::error::invalid_data;
 use crate::inspect::MetadataTable;
 use crate::io::FileIO;
 use crate::io::object_cache::ObjectCache;
+use crate::metrics::MetricsReporter;
 use crate::runtime::Runtime;
 use crate::scan::TableScanBuilder;
 use crate::spec::{
@@ -46,6 +47,7 @@ pub struct TableBuilder {
     object_cache: Option<Arc<ObjectCache>>,
     runtime: Option<Runtime>,
     labels: Option<Labels>,
+    metrics_reporter: Option<Arc<dyn MetricsReporter>>,
 }
 
 impl TableBuilder {
@@ -62,7 +64,14 @@ impl TableBuilder {
             object_cache: None,
             runtime: None,
             labels: None,
+            metrics_reporter: None,
         }
+    }
+
+    /// Sets the reporter inherited by scans of the built table.
+    pub fn metrics_reporter(mut self, reporter: Arc<dyn MetricsReporter>) -> Self {
+        self.metrics_reporter = Some(reporter);
+        self
     }
 
     /// required - sets the necessary FileIO to use for the table
@@ -148,6 +157,7 @@ impl TableBuilder {
             object_cache,
             runtime,
             labels,
+            metrics_reporter,
         } = self;
 
         let Some(file_io) = file_io else {
@@ -197,6 +207,7 @@ impl TableBuilder {
             runtime,
             encryption_manager,
             labels,
+            metrics_reporter,
         })
     }
 }
@@ -213,6 +224,7 @@ pub struct Table {
     runtime: Runtime,
     encryption_manager: Option<Arc<EncryptionManager>>,
     labels: Option<Labels>,
+    metrics_reporter: Option<Arc<dyn MetricsReporter>>,
 }
 
 impl Table {
@@ -229,6 +241,19 @@ impl Table {
     pub fn with_runtime(mut self, runtime: Runtime) -> Self {
         self.runtime = runtime;
         self
+    }
+
+    /// Sets the reporter inherited by scans of this table instance.
+    ///
+    /// Reporting is disabled by default. Configuration is not persisted to the catalog.
+    pub fn with_metrics_reporter(mut self, reporter: Arc<dyn MetricsReporter>) -> Self {
+        self.metrics_reporter = Some(reporter);
+        self
+    }
+
+    /// Returns the reporter inherited by scans of this table instance.
+    pub fn metrics_reporter(&self) -> Option<Arc<dyn MetricsReporter>> {
+        self.metrics_reporter.clone()
     }
 
     /// Returns a TableBuilder to build a table
@@ -257,6 +282,7 @@ impl Table {
             object_cache: Some(self.object_cache),
             runtime: Some(self.runtime),
             labels: self.labels,
+            metrics_reporter: self.metrics_reporter,
         }
     }
 
