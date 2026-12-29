@@ -264,7 +264,8 @@ async fn take_parse_tasks(tasks: &Semaphore, parts: usize) -> Result<SemaphorePe
 /// Parses the manifest `bytes` in up to `parts` parts of its Avro blocks at once on
 /// `cpu` (see [`split`]), its entries kept in file order. If the parts don't parse to
 /// the entries their blocks hold, the whole file is parsed on the calling task, as it
-/// is when it doesn't split.
+/// is when it doesn't split. A manifest whose schema or metadata is invalid fails to
+/// parse in every part, then once more whole, before its error is returned.
 async fn parse(
     cpu: &RuntimeHandle,
     bytes: Bytes,
@@ -296,6 +297,9 @@ async fn parse(
                 return Ok((metadata, entries));
             }
         }
+        tracing::debug!("Manifest {path} could not be parsed in parts. Parsing the whole file.");
+    } else if parts > 1 {
+        tracing::debug!("Manifest {path} could not be split into parts. Parsing the whole file.");
     }
     Manifest::try_from_avro_bytes(&bytes, Some(path))
 }
@@ -319,6 +323,9 @@ fn parse_part(
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    use rand::rngs::StdRng;
+    use rand::{RngCore, SeedableRng};
 
     use super::*;
     use crate::ErrorKind;
@@ -574,14 +581,14 @@ mod tests {
 
     const BIG_PATH: &str = "memory:///table/metadata/big.avro";
 
-    /// A v2 data manifest of 3,000 entries, which spans several Avro blocks.
-    async fn big_manifest() -> Bytes {
+    /// Writes a v2 data manifest of `entries` entries at [`BIG_PATH`], each with
+    /// `padding` random bytes of key metadata.
+    async fn write_manifest(io: &FileIO, entries: u64, padding: usize) -> ManifestFile {
         let schema = test_schema();
         let partition_spec = PartitionSpec::builder(schema.clone())
             .with_spec_id(0)
             .build()
             .unwrap();
-        let io = FileIO::new_with_memory();
         let mut writer = ManifestWriterBuilder::new(
             io.new_output(BIG_PATH).unwrap(),
             Some(1),
@@ -589,14 +596,44 @@ mod tests {
             partition_spec,
         )
         .build_v2_data();
-        for i in 0..3000 {
+        let mut rng = StdRng::seed_from_u64(0);
+        for i in 0..entries {
             let mut entry = test_entry();
             entry.data_file.file_path = format!("memory:///table/data/{i:05}.parquet");
             entry.data_file.record_count = i;
+            if padding > 0 {
+                let mut bytes = vec![0; padding];
+                rng.fill_bytes(&mut bytes);
+                entry.data_file.key_metadata = Some(bytes);
+            }
             writer.add_entry(entry).unwrap();
         }
-        writer.write_manifest_file().await.unwrap();
+        writer.write_manifest_file().await.unwrap()
+    }
+
+    /// A v2 data manifest of 3,000 entries, which spans several Avro blocks.
+    async fn big_manifest() -> Bytes {
+        let io = FileIO::new_with_memory();
+        write_manifest(&io, 3000, 0).await;
         io.new_input(BIG_PATH).unwrap().read().await.unwrap()
+    }
+
+    /// `manifest` with the first block of its second part, when split into `parts`,
+    /// corrupted so that the part fails to parse.
+    fn corrupt_part(manifest: &[u8], parts: usize) -> Vec<u8> {
+        let mut bytes = manifest.to_vec();
+        // Skip the object count and size of the second part's first block, and give
+        // its deflate data the reserved block type.
+        let mut at = split(&bytes, parts).unwrap()[1].blocks.start;
+        for _ in 0..2 {
+            while bytes[at] & 0x80 != 0 {
+                at += 1;
+            }
+            at += 1;
+        }
+        bytes[at] |= 0b110;
+        assert!(split(&bytes, parts).is_some());
+        bytes
     }
 
     #[test]
@@ -726,21 +763,69 @@ mod tests {
         }
     }
 
+    /// A read through `read_among` returns its parse tasks when the manifest parses in
+    /// parts and when a part fails, and dropping a read stops its parse task.
+    #[test]
+    fn test_read_among_returns_parse_tasks() {
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .unwrap();
+        let io = FileIO::new_with_memory();
+        let reader =
+            uncached_manifest_reader(io.clone(), Runtime::new(&tokio)).with_max_parse_tasks(2);
+        let tasks = &reader.parse_tasks;
+
+        tokio.block_on(async {
+            // Large enough for `read_among` to split it, with few entries to decode.
+            let file = write_manifest(&io, 8, 160 << 10).await;
+            let bytes = io.new_input(BIG_PATH).unwrap().read().await.unwrap();
+            let total = manifests_length([&file]);
+            assert_eq!(parse_parts(bytes.len(), 2, total), 2);
+            assert_eq!(split(&bytes, 2).unwrap().len(), 2);
+
+            let manifest = reader.read_among(&file, total).await.unwrap();
+            assert_eq!(manifest.entries().len(), 8);
+            assert_eq!(tasks.available_permits(), 2);
+
+            let corrupt = Bytes::from(corrupt_part(&bytes, 2));
+            let mut corrupt_file = file.clone();
+            corrupt_file.manifest_path = "memory:///table/metadata/corrupt.avro".to_string();
+            io.new_output(&corrupt_file.manifest_path)
+                .unwrap()
+                .write(corrupt.clone())
+                .await
+                .unwrap();
+            let err = reader.read_among(&corrupt_file, total).await.unwrap_err();
+            let whole = Manifest::try_from_avro_bytes(&corrupt, Some(&corrupt_file.manifest_path))
+                .unwrap_err();
+            assert_eq!(err.to_string(), whole.to_string());
+            assert_eq!(tasks.available_permits(), 2);
+
+            // With every permit taken, the spawned parse task releases its handle on
+            // `parse_tasks` only if dropping the read aborts it.
+            let taken = tasks.acquire_many(2).await.unwrap();
+            let mut read = Box::pin(reader.read_among(&file, total));
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            assert_eq!(Arc::strong_count(tasks), 2);
+            drop(read);
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while Arc::strong_count(tasks) > 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            drop(taken);
+            assert_eq!(tasks.available_permits(), 2);
+        });
+    }
+
     /// A part that fails to parse fails the read with the whole file's parse error.
     #[tokio::test]
     async fn test_parse_returns_whole_file_error_when_a_part_fails() {
-        let mut bytes = big_manifest().await.to_vec();
-        // Skip the object count and size of the second part's first block, and give
-        // its deflate data the reserved block type.
-        let mut at = split(&bytes, 4).unwrap()[1].blocks.start;
-        for _ in 0..2 {
-            while bytes[at] & 0x80 != 0 {
-                at += 1;
-            }
-            at += 1;
-        }
-        bytes[at] |= 0b110;
-        assert!(split(&bytes, 4).is_some());
+        let bytes = corrupt_part(&big_manifest().await, 4);
 
         let err = parse(
             test_runtime().cpu(),
