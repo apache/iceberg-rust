@@ -1309,7 +1309,8 @@ impl Datum {
     /// Float and double literals are formatted like Java's `Float.toString` /
     /// `Double.toString` (JDK 19+).
     /// Timestamps are formatted like Java's `DateTimeUtil` ISO strings, and binary
-    /// and fixed literals are standard Base64 with padding, matching `BinaryUtil`.
+    /// and fixed literals are standard Base64 with padding, like Java's
+    /// `TransformUtil.base64encode`.
     /// These forms are used in partition paths, so they must match Java exactly.
     /// For all other literals, it falls back to [`to_string()`](ToString::to_string).
     pub fn to_human_string(&self) -> String {

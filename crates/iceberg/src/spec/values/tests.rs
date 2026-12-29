@@ -2653,8 +2653,8 @@ fn test_datum_to_human_string_float_matches_java() {
     assert_eq!(float(f32::from_bits(0x4a00_0001)), "2097152.2");
 }
 
-/// Expected values are the output of Java's `DateTimeUtil` ISO formatters and
-/// `BinaryUtil.toHumanString`, which partition paths use.
+/// Expected values are what iceberg-java 1.12.0 returns from
+/// `Transforms.identity().toHumanString`, which partition paths use.
 #[test]
 fn test_datum_to_human_string_temporal_and_binary_matches_java() {
     // 2017-11-16T22:31:08.123456 UTC, in micros and nanos.
@@ -2678,7 +2678,6 @@ fn test_datum_to_human_string_temporal_and_binary_matches_java() {
         "2017-11-16T22:31:08.123456789+00:00"
     );
 
-    // Trailing zeros are dropped, and a zero fraction has no decimal point.
     assert_eq!(
         Datum::timestamp_micros(1_510_871_460_120_000).to_human_string(),
         "2017-11-16T22:31:00.12"
@@ -2698,9 +2697,10 @@ fn test_datum_to_human_string_temporal_and_binary_matches_java() {
         "1960-01-01T00:00:00.5"
     );
 
-    // Binary and fixed use standard Base64 with padding.
     assert_eq!(Datum::binary([0x01, 0x02, 0xFF]).to_human_string(), "AQL/");
     assert_eq!(Datum::fixed([0x01, 0x02, 0xFF]).to_human_string(), "AQL/");
+    assert_eq!(Datum::fixed([0x01]).to_human_string(), "AQ==");
+    assert_eq!(Datum::fixed([]).to_human_string(), "");
     assert_eq!(Datum::binary([0x01]).to_human_string(), "AQ==");
     assert_eq!(Datum::binary([]).to_human_string(), "");
 }
