@@ -137,7 +137,7 @@ impl ManifestReader {
             .cpu()
             .spawn(async move {
                 let tasks = take_parse_tasks(&parse_tasks, parts).await?;
-                parse(&cpu, bytes, &path, tasks.num_permits()).await
+                parse(&cpu, bytes, &path, tasks).await
             })
             .abort_on_drop()
             .await
@@ -261,21 +261,32 @@ async fn take_parse_tasks(tasks: &Semaphore, parts: usize) -> Result<SemaphorePe
     Ok(held)
 }
 
-/// Parses the manifest `bytes` in up to `parts` parts of its Avro blocks at once on
-/// `cpu` (see [`split`]), its entries kept in file order. If the parts don't parse to
-/// the entries their blocks hold, the whole file is parsed on the calling task, as it
-/// is when it doesn't split. A manifest whose schema or metadata is invalid fails to
-/// parse in every part, then once more whole, before its error is returned.
+/// Hands back any permits in `tasks` beyond `keep`.
+fn keep_parse_tasks(tasks: &mut SemaphorePermit<'_>, keep: usize) {
+    if tasks.num_permits() > keep {
+        drop(tasks.split(tasks.num_permits() - keep));
+    }
+}
+
+/// Parses the manifest `bytes` in parts of its Avro blocks at once on `cpu` (see
+/// [`split`]), up to one part per permit in `tasks`, its entries kept in file order.
+/// Permits `split` doesn't use, and all but one on the whole-file parse, are handed
+/// back before parsing. If the parts don't parse to the entries their blocks hold, the
+/// whole file is parsed on the calling task, as it is when it doesn't split. A manifest
+/// whose schema or metadata is invalid fails to parse in every part, then once more
+/// whole, before its error is returned.
 async fn parse(
     cpu: &RuntimeHandle,
     bytes: Bytes,
     path: &str,
-    parts: usize,
+    mut tasks: SemaphorePermit<'_>,
 ) -> Result<(ManifestMetadata, Vec<ManifestEntry>)> {
     // A `JoinError` (the parse panicked, or the cpu runtime shut down) names no
     // manifest; a parse error already does.
     let named = |err: Error| err.with_context("manifest", path);
+    let parts = tasks.num_permits();
     if let Some(parts) = split(&bytes, parts) {
+        keep_parse_tasks(&mut tasks, parts.len());
         let parses = parts.into_iter().map(|part| {
             let (bytes, path) = (bytes.clone(), path.to_string());
             cpu.spawn(async move { parse_part(&bytes, &part, &path) })
@@ -301,6 +312,7 @@ async fn parse(
     } else if parts > 1 {
         tracing::debug!("Manifest {path} could not be split into parts. Parsing the whole file.");
     }
+    keep_parse_tasks(&mut tasks, 1);
     Manifest::try_from_avro_bytes(&bytes, Some(path))
 }
 
@@ -732,30 +744,36 @@ mod tests {
     async fn test_parse_in_parts_matches_whole_parse() {
         let testdata = |name| format!("{}/testdata/manifests/{name}", env!("CARGO_MANIFEST_DIR"));
         let pyiceberg = testdata("pyiceberg-v2-data.avro");
-        // One block, repeated so the file splits. Its header defines a named type twice.
+        // One block, repeated so the file splits.
+        let repeat_block = |path: &str| -> Bytes {
+            let one_block = std::fs::read(path).unwrap();
+            let sync = &one_block[one_block.len() - 16..];
+            let block = &one_block[one_block.windows(16).position(|w| w == sync).unwrap() + 16..];
+            [&one_block[..], block, block, block].concat().into()
+        };
+        // Its header defines a named type twice.
         let repeated = testdata("repeated-decimal-type-definitions.avro");
-        let one_block = std::fs::read(&repeated).unwrap();
-        let sync = &one_block[one_block.len() - 16..];
-        let block = &one_block[one_block.windows(16).position(|w| w == sync).unwrap() + 16..];
+        let java = testdata("java-v2-nested-bucket.avro");
         let manifests = [
             (BIG_PATH, big_manifest().await),
             (
                 pyiceberg.as_str(),
                 std::fs::read(&pyiceberg).unwrap().into(),
             ),
-            (
-                repeated.as_str(),
-                [&one_block[..], block, block, block].concat().into(),
-            ),
+            (repeated.as_str(), repeat_block(&repeated)),
+            (java.as_str(), repeat_block(&java)),
         ];
+        let tasks = Semaphore::new(4);
         for (path, bytes) in manifests {
             let parts = split(&bytes, 4).expect(path);
             for part in &parts {
                 assert!(parse_part(&bytes, part, path).is_some(), "{path}");
             }
-            let parsed = parse(test_runtime().cpu(), bytes.clone(), path, 4)
+            let permit = take_parse_tasks(&tasks, 4).await.unwrap();
+            let parsed = parse(test_runtime().cpu(), bytes.clone(), path, permit)
                 .await
                 .unwrap();
+            assert_eq!(tasks.available_permits(), 4, "{path}");
             assert_eq!(
                 parsed,
                 Manifest::try_from_avro_bytes(&bytes, Some(path)).unwrap()
@@ -826,15 +844,17 @@ mod tests {
     #[tokio::test]
     async fn test_parse_returns_whole_file_error_when_a_part_fails() {
         let bytes = corrupt_part(&big_manifest().await, 4);
+        let tasks = Semaphore::new(4);
 
         let err = parse(
             test_runtime().cpu(),
             Bytes::from(bytes.clone()),
             BIG_PATH,
-            4,
+            take_parse_tasks(&tasks, 4).await.unwrap(),
         )
         .await
         .unwrap_err();
+        assert_eq!(tasks.available_permits(), 4);
         let whole = Manifest::try_from_avro_bytes(&bytes, Some(BIG_PATH)).unwrap_err();
         assert_eq!(err.to_string(), whole.to_string());
     }
