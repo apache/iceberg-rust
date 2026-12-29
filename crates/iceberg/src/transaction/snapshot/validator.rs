@@ -20,7 +20,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use futures::future::try_join_all;
+use futures::{StreamExt, TryStreamExt, stream};
 use typed_builder::TypedBuilder;
 
 use crate::delete_file_index::PopulatedDeleteFileIndex;
@@ -31,6 +31,7 @@ use crate::spec::{
     ManifestContentType, ManifestFile, ManifestStatus, Operation, SnapshotRef,
 };
 use crate::table::Table;
+use crate::util::available_parallelism;
 use crate::util::snapshot::ancestors_between;
 use crate::{Error, ErrorKind};
 
@@ -87,7 +88,7 @@ impl CommitValidator<'_> {
         let Some(parent) = self.parent() else {
             return Ok(());
         };
-        if self.table.metadata().format_version() == FormatVersion::V1 {
+        if data_files.is_empty() || self.table.metadata().format_version() == FormatVersion::V1 {
             return Ok(());
         }
 
@@ -144,6 +145,9 @@ impl CommitValidator<'_> {
         let Some(parent) = self.parent() else {
             return Ok(());
         };
+        if required_data_files.is_empty() {
+            return Ok(());
+        }
 
         let operations = if skip_deletes {
             REMOVED_DATA_FILES_SKIP_DELETE_OPERATIONS
@@ -272,7 +276,7 @@ impl CommitValidator<'_> {
             )));
         }
 
-        try_join_all(matching.iter().map(|snapshot| async move {
+        stream::iter(matching.iter().map(|snapshot| async move {
             let snapshot_id = snapshot.snapshot_id();
             let manifest_list = self.table.manifest_list_reader(snapshot).load().await?;
             let manifests = manifest_list
@@ -283,6 +287,8 @@ impl CommitValidator<'_> {
                 .collect();
             Ok((snapshot_id, manifests))
         }))
+        .buffered(available_parallelism().get())
+        .try_collect()
         .await
     }
 
@@ -315,9 +321,13 @@ impl CommitValidator<'_> {
         PopulatedDeleteFileIndex::new(delete_files)
     }
 
+    /// Reads `manifests` and returns them in the same order.
     async fn read_manifests(&self, manifests: &[ManifestFile]) -> Result<Vec<Arc<Manifest>>> {
         let reader = self.table.manifest_reader();
-        try_join_all(manifests.iter().map(|manifest| reader.read(manifest))).await
+        stream::iter(manifests.iter().map(|manifest| reader.read(manifest)))
+            .buffered(available_parallelism().get())
+            .try_collect()
+            .await
     }
 }
 
@@ -344,15 +354,18 @@ mod tests {
     use std::collections::HashSet;
 
     use super::CommitValidator;
-    use crate::ErrorKind;
-    use crate::spec::Operation;
+    use crate::spec::{
+        DataFile, Datum, INITIAL_SEQUENCE_NUMBER, Literal, Operation, Struct, Transform,
+        UnboundPartitionField, UnboundPartitionSpec,
+    };
     use crate::table::Table;
     use crate::test_utils::{
-        append_to, data_file, delete_file, deletion_vector, equality_delete_file,
+        append_to, data_file, delete_file, deletion_vector, equality_delete_file, with_snapshot,
     };
     use crate::transaction::Transaction;
     use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
     use crate::transaction::tests::{make_v2_minimal_table, make_v3_minimal_table};
+    use crate::{ErrorKind, TableUpdate};
 
     async fn commit(table: &Table, intent: MergingIntent) -> Table {
         let updates = MergingSnapshotProducer::new(intent)
@@ -465,6 +478,92 @@ mod tests {
             (
                 ErrorKind::PreconditionFailed,
                 "Cannot commit, found new delete for replaced data file: test/a.parquet"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_equality_delete_ruled_out_by_column_stats_is_not_a_conflict() {
+        let base = make_v2_minimal_table();
+        let with_bounds = |mut file: DataFile, lower: i64, upper: i64| {
+            file.null_value_counts.insert(2, 0);
+            file.lower_bounds.insert(2, Datum::long(lower));
+            file.upper_bounds.insert(2, Datum::long(upper));
+            file
+        };
+        let a = with_bounds(data_file(&base, "test/a.parquet", 1), 1, 10);
+        let b = with_bounds(data_file(&base, "test/b.parquet", 1), 11, 20);
+        let started = append_to(&base, vec![a.clone(), b.clone()]).await;
+        let mut deletes = with_bounds(equality_delete_file(&base, "test/eq.parquet"), 15, 15);
+        deletes.equality_ids = Some(vec![2]);
+        let current = commit(
+            &started,
+            MergingIntent::builder()
+                .operation(Operation::Delete)
+                .added_delete_files(vec![deletes])
+                .build(),
+        )
+        .await;
+        let validator = validate_from(&current, &started);
+
+        validator.validate_no_new_deletes_for(&[a]).await.unwrap();
+        let err = validator
+            .validate_no_new_deletes_for(&[b])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::PreconditionFailed,
+                "Cannot commit, found new delete for replaced data file: test/b.parquet"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delete_file_keeps_the_partition_spec_of_its_manifest() {
+        let base =
+            Transaction::update_table_metadata(make_v2_minimal_table(), &[TableUpdate::AddSpec {
+                spec: UnboundPartitionSpec::builder()
+                    .with_spec_id(1)
+                    .add_partition_field(
+                        UnboundPartitionField::builder()
+                            .source_ids(vec![2])
+                            .name("y")
+                            .transform(Transform::Identity)
+                            .build()
+                            .unwrap(),
+                    )
+                    .unwrap()
+                    .build(),
+            }])
+            .unwrap();
+        let a = data_file(&base, "test/a.parquet", 1);
+        let started = append_to(&base, vec![a.clone()]).await;
+        let mut other_spec = delete_file(&base, "test/other-spec-deletes.parquet");
+        other_spec.partition_spec_id = 1;
+        other_spec.partition = Struct::from_iter([Some(Literal::long(400))]);
+        let current = commit(
+            &started,
+            MergingIntent::builder()
+                .operation(Operation::Delete)
+                .added_delete_files(vec![
+                    delete_file(&base, "test/a-deletes.parquet"),
+                    other_spec,
+                ])
+                .build(),
+        )
+        .await;
+
+        let err = validate_from(&current, &started)
+            .validate_no_new_position_deletes_for(&[a])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::PreconditionFailed,
+                "Cannot commit, found new position delete for replaced data file: test/a.parquet"
             )
         );
     }
@@ -637,7 +736,7 @@ mod tests {
             .table(&table)
             .starting_snapshot_id(Some(current_id + 1))
             .build()
-            .validate_data_files_exist(&HashSet::new(), false)
+            .validate_data_files_exist(&paths(&["test/a.parquet"]), false)
             .await
             .unwrap_err();
         assert_eq!(
@@ -650,5 +749,90 @@ mod tests {
                 )
             )
         );
+    }
+
+    #[tokio::test]
+    async fn test_starting_snapshot_off_the_current_lineage_fails() {
+        let base = make_v2_minimal_table();
+        let started = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;
+        let sibling = append_to(&base, vec![data_file(&base, "test/b.parquet", 1)]).await;
+        let current = with_snapshot(
+            &started,
+            sibling.metadata().current_snapshot().unwrap().clone(),
+        );
+        let started_id = started.metadata().current_snapshot_id().unwrap();
+        let current_id = current.metadata().current_snapshot_id().unwrap();
+
+        let err = validate_from(&current, &started)
+            .validate_data_files_exist(&paths(&["test/a.parquet"]), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.kind(), err.message().to_string()),
+            (
+                ErrorKind::PreconditionFailed,
+                format!(
+                    "Cannot determine history between starting snapshot {started_id} and the last known ancestor {current_id}"
+                )
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_expired_starting_snapshot_checks_from_the_initial_sequence_number() {
+        let base = make_v2_minimal_table();
+        let a = data_file(&base, "test/a.parquet", 1);
+        let started = append_to(&base, vec![a.clone()]).await;
+        let current = commit(
+            &started,
+            MergingIntent::builder()
+                .operation(Operation::Delete)
+                .added_delete_files(vec![delete_file(&base, "test/a-deletes.parquet")])
+                .build(),
+        )
+        .await;
+        let expired =
+            Transaction::update_table_metadata(current, &[TableUpdate::RemoveSnapshots {
+                snapshot_ids: vec![started.metadata().current_snapshot_id().unwrap()],
+            }])
+            .unwrap();
+        let validator = validate_from(&expired, &started);
+
+        assert_eq!(
+            validator.starting_sequence_number(),
+            INITIAL_SEQUENCE_NUMBER
+        );
+        let err = validator
+            .validate_no_new_deletes_for(&[a])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::PreconditionFailed,
+                "Cannot commit, found new delete for replaced data file: test/a.parquet"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_empty_input_passes_without_reading_the_history() {
+        let base = make_v2_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;
+        let current_id = table.metadata().current_snapshot_id().unwrap();
+        let validator = CommitValidator::builder()
+            .table(&table)
+            .starting_snapshot_id(Some(current_id + 1))
+            .build();
+
+        validator.validate_no_new_deletes_for(&[]).await.unwrap();
+        validator
+            .validate_data_files_exist(&HashSet::new(), false)
+            .await
+            .unwrap();
+        validator
+            .validate_no_new_dvs_for(&HashSet::new())
+            .await
+            .unwrap();
     }
 }
