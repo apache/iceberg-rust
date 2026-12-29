@@ -36,11 +36,11 @@ use apache_avro::{Reader as AvroReader, Schema as AvroSchema};
 pub use writer::*;
 
 use super::{
-    Datum, FormatVersion, ManifestContentType, PartitionSpec, PrimitiveType, Schema, Struct, Type,
-    UNASSIGNED_SEQUENCE_NUMBER,
+    Datum, FormatVersion, Literal, ManifestContentType, PartitionSpec, PrimitiveLiteral,
+    PrimitiveType, Schema, Struct, Type, UNASSIGNED_SEQUENCE_NUMBER,
 };
 use crate::avro::{FIELD_ID_PROP, Resolved, define_named_types_once};
-use crate::error::{Error, Result, invalid_data};
+use crate::error::{Error, ErrorKind, Result, invalid_data};
 
 /// Whether a manifest with repeated Avro named type definitions was logged at
 /// warn level. A table written by an affected release can have many of them.
@@ -238,11 +238,32 @@ fn with_writer_names(
 }
 
 /// Serialize a DataFile to a JSON string.
+///
+/// # Errors
+/// - A partition value is NaN or infinite, which JSON cannot represent.
 pub fn serialize_data_file_to_json(
     data_file: DataFile,
     partition_type: &super::StructType,
     format_version: FormatVersion,
 ) -> Result<String> {
+    // serde_json writes these as null, which would change the partition value.
+    for (value, field) in data_file.partition.iter().zip(partition_type.fields()) {
+        let is_finite = match value {
+            Some(Literal::Primitive(PrimitiveLiteral::Float(v))) => v.is_finite(),
+            Some(Literal::Primitive(PrimitiveLiteral::Double(v))) => v.is_finite(),
+            _ => true,
+        };
+        if !is_finite {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                format!(
+                    "Cannot serialize non-finite value of partition field '{}' to JSON",
+                    field.name
+                ),
+            ));
+        }
+    }
+
     let partition_struct_type = Type::Struct(partition_type.clone());
     let serde = _serde::DataFileSerde::try_from(data_file, &partition_struct_type, format_version)?;
     serde_json::to_string(&serde)
@@ -278,9 +299,8 @@ mod tests {
     use tracing::subscriber::with_default;
 
     use super::*;
-    use crate::ErrorKind;
     use crate::io::FileIO;
-    use crate::spec::{Literal, NestedField, PrimitiveType, Struct, Transform, Type};
+    use crate::spec::{Literal, NestedField, PrimitiveType, Struct, StructType, Transform, Type};
 
     #[tokio::test]
     async fn test_parse_manifest_v2_unpartition() {
@@ -1321,6 +1341,36 @@ mod tests {
         );
         assert!(!partitions[2].clone().contains_null);
         assert_eq!(partitions[2].clone().contains_nan, Some(false));
+    }
+
+    #[rstest]
+    #[case::float_nan(PrimitiveType::Float, Literal::float(f32::NAN))]
+    #[case::float_infinity(PrimitiveType::Float, Literal::float(f32::INFINITY))]
+    #[case::double_nan(PrimitiveType::Double, Literal::double(f64::NAN))]
+    #[case::double_negative_infinity(PrimitiveType::Double, Literal::double(f64::NEG_INFINITY))]
+    fn test_data_file_to_json_rejects_non_finite_partition_value(
+        #[case] primitive_type: PrimitiveType,
+        #[case] value: Literal,
+    ) {
+        let partition_type = StructType::new(vec![
+            NestedField::optional(1000, "ratio", Type::Primitive(primitive_type)).into(),
+        ]);
+        let data_file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_format(DataFileFormat::Parquet)
+            .file_path("path/to/file.parquet".to_string())
+            .file_size_in_bytes(1024)
+            .record_count(1)
+            .partition_spec_id(0)
+            .partition(Struct::from_iter([Some(value)]))
+            .build()
+            .unwrap();
+
+        let error =
+            serialize_data_file_to_json(data_file, &partition_type, FormatVersion::V2).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::FeatureUnsupported);
+        assert!(error.message().contains("ratio"), "{error}");
     }
 
     #[test]
