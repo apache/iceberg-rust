@@ -219,8 +219,6 @@ impl TableMetadataBuilder {
     /// - `schema` takes the name of a partition field in one of the table's specs without being
     ///   that field's source column.
     /// - `properties` contains a reserved property.
-    // TODO: Use for table replacement in https://github.com/apache/iceberg-rust/issues/3056.
-    #[allow(dead_code)]
     pub(crate) fn build_replacement(
         self,
         schema: Schema,
@@ -3910,6 +3908,45 @@ mod tests {
         assert_eq!(
             metadata.partition_spec_by_id(0).unwrap().fields()[0].name,
             "bucket_data"
+        );
+    }
+
+    #[test]
+    fn test_build_keeps_a_default_void_field_whose_source_is_dropped() {
+        // Written by Iceberg Java 1.12.0: a v1 table partitioned by identity(cat), then
+        // `updateSpec().removeField("cat")`, which leaves a void field on v1, then
+        // `updateSchema().deleteColumn("cat")`. Java keeps committing to this table.
+        let metadata: TableMetadata = serde_json::from_str(
+            &std::fs::read_to_string(
+                "testdata/table_metadata/TableMetadataV1VoidFieldDroppedSource.json",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let spec = metadata.default_partition_spec().clone();
+        assert_eq!(spec.fields()[0].transform, Transform::Void);
+        assert!(
+            metadata
+                .current_schema()
+                .field_by_id(spec.fields()[0].source_id)
+                .is_none()
+        );
+
+        let rebuilt = metadata
+            .into_builder(Some("/ns/t/metadata/00003.metadata.json".to_string()))
+            .set_properties(HashMap::from([("a".to_string(), "b".to_string())]))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_eq!(rebuilt.default_partition_spec(), &spec);
+        // Java reports `struct<1000: cat: optional unknown>` for this spec.
+        assert_eq!(
+            rebuilt.default_partition_type(),
+            &StructType::new(vec![
+                NestedField::optional(1000, "cat", PrimitiveType::Unknown).into()
+            ])
         );
     }
 

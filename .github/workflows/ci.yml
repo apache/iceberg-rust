@@ -226,7 +226,7 @@ jobs:
       max-parallel: 15
       matrix:
         test-suite:
-          - { name: "default", args: "--all-targets --all-features --workspace" }
+          - { name: "default", args: "--lib --bins --tests --examples --all-features --workspace" }
           - { name: "doc", args: "--doc --all-features --workspace" }
     name: Tests (${{ matrix.test-suite.name }})
     steps:
@@ -267,6 +267,10 @@ jobs:
           else
             cargo test --no-fail-fast ${{ matrix.test-suite.args }}
           fi
+
+      - name: Run benchmarks once
+        if: matrix.test-suite.name == 'default'
+        run: cargo test -p iceberg --all-features --bench manifest_decode
 
       - name: Stop Docker containers
         if: always() && matrix.test-suite.name == 'default'
