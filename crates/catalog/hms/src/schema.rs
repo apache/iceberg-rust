@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use hive_metastore::FieldSchema;
+use hive_metastore::model::FieldSchema;
 use iceberg::spec::{PrimitiveType, Schema, SchemaVisitor, VariantType, visit_schema};
 use iceberg::{Error, ErrorKind, Result};
 
@@ -76,11 +76,9 @@ impl SchemaVisitor for HiveSchemaBuilder {
             return Ok(format!("{}:{}", field.name, value));
         }
 
-        self.schema.push(FieldSchema {
-            name: Some(field.name.clone().into()),
-            r#type: Some(value.clone().into()),
-            comment: field.doc.clone().map(|doc| doc.into()),
-        });
+        let mut hive_field = FieldSchema::new(field.name.clone(), value.clone());
+        hive_field.comment = field.doc.clone();
+        self.schema.push(hive_field);
 
         Ok(value)
     }
@@ -187,11 +185,7 @@ mod tests {
 
         let result = HiveSchemaBuilder::from_iceberg(&schema)?.build();
 
-        let expected = vec![FieldSchema {
-            name: Some("quux".into()),
-            r#type: Some("map<string,map<string,int>>".into()),
-            comment: None,
-        }];
+        let expected = vec![FieldSchema::new("quux", "map<string,map<string,int>>")];
 
         assert_eq!(result, expected);
 
@@ -240,11 +234,10 @@ mod tests {
 
         let result = HiveSchemaBuilder::from_iceberg(&schema)?.build();
 
-        let expected = vec![FieldSchema {
-            name: Some("location".into()),
-            r#type: Some("array<struct<latitude:float, longitude:float>>".into()),
-            comment: None,
-        }];
+        let expected = vec![FieldSchema::new(
+            "location",
+            "array<struct<latitude:float, longitude:float>>",
+        )];
 
         assert_eq!(result, expected);
 
@@ -286,11 +279,7 @@ mod tests {
 
         let result = HiveSchemaBuilder::from_iceberg(&schema)?.build();
 
-        let expected = vec![FieldSchema {
-            name: Some("person".into()),
-            r#type: Some("struct<name:string, age:int>".into()),
-            comment: None,
-        }];
+        let expected = vec![FieldSchema::new("person", "struct<name:string, age:int>")];
 
         assert_eq!(result, expected);
 
@@ -389,71 +378,19 @@ mod tests {
         let result = HiveSchemaBuilder::from_iceberg(&schema)?.build();
 
         let expected = vec![
-            FieldSchema {
-                name: Some("c1".into()),
-                r#type: Some("boolean".into()),
-                comment: None,
-            },
-            FieldSchema {
-                name: Some("c2".into()),
-                r#type: Some("int".into()),
-                comment: None,
-            },
-            FieldSchema {
-                name: Some("c3".into()),
-                r#type: Some("bigint".into()),
-                comment: None,
-            },
-            FieldSchema {
-                name: Some("c4".into()),
-                r#type: Some("float".into()),
-                comment: None,
-            },
-            FieldSchema {
-                name: Some("c5".into()),
-                r#type: Some("double".into()),
-                comment: None,
-            },
-            FieldSchema {
-                name: Some("c6".into()),
-                r#type: Some("decimal(2,2)".into()),
-                comment: None,
-            },
-            FieldSchema {
-                name: Some("c7".into()),
-                r#type: Some("date".into()),
-                comment: None,
-            },
-            FieldSchema {
-                name: Some("c8".into()),
-                r#type: Some("string".into()),
-                comment: None,
-            },
-            FieldSchema {
-                name: Some("c9".into()),
-                r#type: Some("timestamp".into()),
-                comment: None,
-            },
-            FieldSchema {
-                name: Some("c10".into()),
-                r#type: Some("string".into()),
-                comment: None,
-            },
-            FieldSchema {
-                name: Some("c11".into()),
-                r#type: Some("string".into()),
-                comment: None,
-            },
-            FieldSchema {
-                name: Some("c12".into()),
-                r#type: Some("binary".into()),
-                comment: None,
-            },
-            FieldSchema {
-                name: Some("c13".into()),
-                r#type: Some("binary".into()),
-                comment: None,
-            },
+            FieldSchema::new("c1", "boolean"),
+            FieldSchema::new("c2", "int"),
+            FieldSchema::new("c3", "bigint"),
+            FieldSchema::new("c4", "float"),
+            FieldSchema::new("c5", "double"),
+            FieldSchema::new("c6", "decimal(2,2)"),
+            FieldSchema::new("c7", "date"),
+            FieldSchema::new("c8", "string"),
+            FieldSchema::new("c9", "timestamp"),
+            FieldSchema::new("c10", "string"),
+            FieldSchema::new("c11", "string"),
+            FieldSchema::new("c12", "binary"),
+            FieldSchema::new("c13", "binary"),
         ];
 
         assert_eq!(result, expected);
@@ -482,11 +419,7 @@ mod tests {
 
         let result = HiveSchemaBuilder::from_iceberg(&schema)?.build();
 
-        let expected = vec![FieldSchema {
-            name: Some("v".into()),
-            r#type: Some("unknown".into()),
-            comment: None,
-        }];
+        let expected = vec![FieldSchema::new("v", "unknown")];
 
         assert_eq!(result, expected);
 
