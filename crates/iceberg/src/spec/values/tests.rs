@@ -2706,6 +2706,49 @@ fn test_datum_to_human_string_temporal_and_binary_matches_java() {
 }
 
 #[test]
+fn test_datum_to_human_string_timestamp_full_range() {
+    // Values chrono cannot represent must still format, without panicking.
+    assert_eq!(
+        Datum::timestamp_micros(i64::MIN).to_human_string(),
+        "-290308-12-21T19:59:05.224192"
+    );
+    assert_eq!(
+        Datum::timestamp_micros(i64::MAX).to_human_string(),
+        "+294247-01-10T04:00:54.775807"
+    );
+    assert_eq!(
+        Datum::timestamptz_micros(i64::MAX).to_human_string(),
+        "+294247-01-10T04:00:54.775807+00:00"
+    );
+    assert_eq!(
+        Datum::timestamp_nanos(i64::MIN).to_human_string(),
+        "1677-09-21T00:12:43.145224192"
+    );
+    assert_eq!(
+        Datum::timestamp_nanos(i64::MAX).to_human_string(),
+        "2262-04-11T23:47:16.854775807"
+    );
+
+    // Years around zero and beyond 9999 follow the ISO formatter's sign rules.
+    assert_eq!(
+        Datum::timestamp_micros(-62_167_219_200_000_000).to_human_string(),
+        "0000-01-01T00:00:00"
+    );
+    assert_eq!(
+        Datum::timestamp_micros(-62_198_755_200_000_000).to_human_string(),
+        "-0001-01-01T00:00:00"
+    );
+    assert_eq!(
+        Datum::timestamp_micros(253_402_300_800_000_000).to_human_string(),
+        "+10000-01-01T00:00:00"
+    );
+    assert_eq!(
+        Datum::timestamp_micros(0).to_human_string(),
+        "1970-01-01T00:00:00"
+    );
+}
+
+#[test]
 fn test_datum_promote_date() {
     // 2024-01-02 is 19_724 days after the epoch. Day 106_751 fits in timestamp_ns;
     // 106_752 overflows (~292 years from the epoch).
