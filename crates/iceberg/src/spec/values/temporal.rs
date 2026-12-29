@@ -125,8 +125,9 @@ pub(crate) mod timestamptz {
     }
 
     pub(crate) fn microseconds_to_datetimetz(micros: i64) -> DateTime<Utc> {
-        try_microseconds_to_datetimetz(micros)
-            .expect("timestamp outside chrono's representable range")
+        try_microseconds_to_datetimetz(micros).expect(
+            "timestamp micros outside chrono's representable range (~year -262143..+262142)",
+        )
     }
 
     pub(crate) fn nanoseconds_to_datetimetz(nanos: i64) -> DateTime<Utc> {
