@@ -20,9 +20,12 @@
 //! each file was written. Older files drop out of the log once it exceeds
 //! `write.metadata.previous-versions-max`.
 //!
+//! Java's `properties` column is left out. Filling it means reading every
+//! logged metadata file, and `scan` has no projection to skip that work.
+//!
 //! References:
-//! - <https://github.com/apache/iceberg/blob/e31ea5f39b3e7d4a536cad3a4dbdc16dcf1e1553/core/src/main/java/org/apache/iceberg/MetadataLogEntriesTable.java>
-//! - <https://github.com/apache/iceberg/blob/e31ea5f39b3e7d4a536cad3a4dbdc16dcf1e1553/core/src/main/java/org/apache/iceberg/util/SnapshotUtil.java#L325-L337>
+//! - <https://github.com/apache/iceberg/blob/206375bc0f1b234bee70fab2ca8e4effbe51391b/core/src/main/java/org/apache/iceberg/MetadataLogEntriesTable.java>
+//! - <https://github.com/apache/iceberg/blob/206375bc0f1b234bee70fab2ca8e4effbe51391b/core/src/main/java/org/apache/iceberg/util/SnapshotUtil.java#L335-L347>
 
 use std::sync::Arc;
 
