@@ -121,11 +121,9 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
                 Some(PrimitiveType::Timestamp | PrimitiveType::TimestampNs)
             )
         );
-        let message = if date_out_of_range {
-            let days = match bound.literal() {
-                PrimitiveLiteral::Int(days) => *days,
-                _ => unreachable!("date bounds must contain an int literal"),
-            };
+        let message = if let (true, PrimitiveLiteral::Int(days)) =
+            (date_out_of_range, bound.literal())
+        {
             format!(
                 "Bound of column '{}' is a date ({} days from epoch) outside the range of {}",
                 field.name, days, field.field_type
@@ -658,6 +656,39 @@ mod test {
         .unwrap();
 
         assert!(!InclusiveMetricsEvaluator::eval(&predicate, &data_file, true).unwrap());
+    }
+
+    #[test]
+    fn eval_decimal_bounds_after_precision_increase() {
+        let schema = promotion_schema(PrimitiveType::Decimal {
+            precision: 18,
+            scale: 2,
+        });
+        let data_file = data_file_with_bounds(
+            &schema,
+            Datum::decimal_from_mantissa(600, 9, 2).unwrap(),
+            Datum::decimal_from_mantissa(1000, 9, 2).unwrap(),
+        );
+        for (value, may_match) in [
+            (599, false),
+            (600, true),
+            (825, true),
+            (1000, true),
+            (1001, false),
+        ] {
+            let predicate = Predicate::Binary(BinaryExpression::new(
+                Eq,
+                Reference::new("a"),
+                Datum::decimal_from_mantissa(value, 18, 2).unwrap(),
+            ))
+            .bind(schema.clone(), true)
+            .unwrap();
+            assert_eq!(
+                InclusiveMetricsEvaluator::eval(&predicate, &data_file, true).unwrap(),
+                may_match,
+                "unscaled value {value}"
+            );
+        }
     }
 
     #[test]
