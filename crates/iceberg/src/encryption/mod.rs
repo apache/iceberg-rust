@@ -31,7 +31,7 @@ pub use crypto::{AesGcmCipher, AesKeySize, SecureKey};
 pub use io::{EncryptedInputFile, EncryptedOutputFile};
 pub use key_metadata::StandardKeyMetadata;
 pub use kms::{GeneratedKey, KeyManagementClient};
-pub use manager::EncryptionManager;
+pub use manager::{EncryptionManager, EncryptionManagerRef};
 pub use stream::{AesGcmFileRead, AesGcmFileWrite};
 
 pub use crate::sensitive::SensitiveBytes;

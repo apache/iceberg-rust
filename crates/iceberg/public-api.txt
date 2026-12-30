@@ -518,6 +518,7 @@ pub fn T::generate_key<'life0, 'life1, 'async_trait>(&'life0 self, wrapping_key_
 pub fn T::supports_key_generation(&self) -> bool
 pub fn T::unwrap_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, wrapped_key: &'life1 [u8], wrapping_key_id: &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<iceberg::sensitive::SensitiveBytes>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub fn T::wrap_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, key: &'life1 [u8], wrapping_key_id: &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<alloc::vec::Vec<u8>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub type iceberg::encryption::EncryptionManagerRef = alloc::sync::Arc<iceberg::encryption::EncryptionManager>
 pub mod iceberg::expr
 pub enum iceberg::expr::BoundPredicate
 pub iceberg::expr::BoundPredicate::AlwaysFalse
@@ -769,6 +770,79 @@ pub type iceberg::expr::UnaryExpression<T>::Bound = iceberg::expr::UnaryExpressi
 pub fn iceberg::expr::UnaryExpression<T>::bind(&self, schema: iceberg::spec::SchemaRef, case_sensitive: bool) -> iceberg::Result<Self::Bound>
 pub type iceberg::expr::BoundTerm = iceberg::expr::BoundReference
 pub type iceberg::expr::Term = iceberg::expr::Reference
+pub mod iceberg::formats
+#[non_exhaustive] pub enum iceberg::formats::FileCreationMode
+pub iceberg::formats::FileCreationMode::FailIfExists
+pub iceberg::formats::FileCreationMode::Overwrite
+impl core::clone::Clone for iceberg::formats::FileCreationMode
+pub fn iceberg::formats::FileCreationMode::clone(&self) -> iceberg::formats::FileCreationMode
+impl core::cmp::Eq for iceberg::formats::FileCreationMode
+impl core::cmp::PartialEq for iceberg::formats::FileCreationMode
+pub fn iceberg::formats::FileCreationMode::eq(&self, other: &iceberg::formats::FileCreationMode) -> bool
+impl core::default::Default for iceberg::formats::FileCreationMode
+pub fn iceberg::formats::FileCreationMode::default() -> iceberg::formats::FileCreationMode
+impl core::fmt::Debug for iceberg::formats::FileCreationMode
+pub fn iceberg::formats::FileCreationMode::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for iceberg::formats::FileCreationMode
+impl core::marker::StructuralPartialEq for iceberg::formats::FileCreationMode
+#[non_exhaustive] pub struct iceberg::formats::AppenderBuilderContext<S>
+pub iceberg::formats::AppenderBuilderContext::content: iceberg::spec::DataContentType
+pub iceberg::formats::AppenderBuilderContext::creation_mode: iceberg::formats::FileCreationMode
+pub iceberg::formats::AppenderBuilderContext::encryption_manager: core::option::Option<iceberg::encryption::EncryptionManagerRef>
+pub iceberg::formats::AppenderBuilderContext::engine_schema: core::option::Option<S>
+pub iceberg::formats::AppenderBuilderContext::file_io: iceberg::io::FileIO
+pub iceberg::formats::AppenderBuilderContext::metadata: alloc::sync::Arc<std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>>
+pub iceberg::formats::AppenderBuilderContext::output_path: alloc::string::String
+pub iceberg::formats::AppenderBuilderContext::properties: alloc::sync::Arc<std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>>
+pub iceberg::formats::AppenderBuilderContext::schema: iceberg::spec::SchemaRef
+impl<S> iceberg::formats::AppenderBuilderContext<S>
+pub fn iceberg::formats::AppenderBuilderContext<S>::new(file_io: iceberg::io::FileIO, output_path: impl core::convert::Into<alloc::string::String>, schema: iceberg::spec::SchemaRef) -> Self
+impl<S: core::clone::Clone> core::clone::Clone for iceberg::formats::AppenderBuilderContext<S>
+pub fn iceberg::formats::AppenderBuilderContext<S>::clone(&self) -> iceberg::formats::AppenderBuilderContext<S>
+#[non_exhaustive] pub struct iceberg::formats::ReaderBuilderContext<S>
+pub iceberg::formats::ReaderBuilderContext::batch_size: core::option::Option<usize>
+pub iceberg::formats::ReaderBuilderContext::engine_projection: core::option::Option<S>
+pub iceberg::formats::ReaderBuilderContext::file_size_in_bytes: core::option::Option<u64>
+pub iceberg::formats::ReaderBuilderContext::filter: core::option::Option<iceberg::expr::BoundPredicate>
+pub iceberg::formats::ReaderBuilderContext::id_to_constant: std::collections::hash::map::HashMap<i32, core::option::Option<iceberg::spec::Datum>>
+pub iceberg::formats::ReaderBuilderContext::input_file: iceberg::io::InputFile
+pub iceberg::formats::ReaderBuilderContext::key_metadata: core::option::Option<iceberg::sensitive::SensitiveBytes>
+pub iceberg::formats::ReaderBuilderContext::name_mapping: core::option::Option<alloc::sync::Arc<iceberg::spec::NameMapping>>
+pub iceberg::formats::ReaderBuilderContext::projected_schema: iceberg::spec::SchemaRef
+pub iceberg::formats::ReaderBuilderContext::properties: alloc::sync::Arc<std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>>
+pub iceberg::formats::ReaderBuilderContext::split: core::option::Option<core::ops::range::Range<u64>>
+impl<S> iceberg::formats::ReaderBuilderContext<S>
+pub fn iceberg::formats::ReaderBuilderContext<S>::new(input_file: iceberg::io::InputFile, projected_schema: iceberg::spec::SchemaRef) -> Self
+pub trait iceberg::formats::FileAppender: core::marker::Send
+pub type iceberg::formats::FileAppender::Data: core::marker::Send + core::marker::Sync + 'static
+pub type iceberg::formats::FileAppender::Output: core::marker::Send
+pub fn iceberg::formats::FileAppender::abort(self) -> impl core::future::future::Future<Output = iceberg::Result<()>> + core::marker::Send
+pub fn iceberg::formats::FileAppender::close(self) -> impl core::future::future::Future<Output = iceberg::Result<Self::Output>> + core::marker::Send
+pub fn iceberg::formats::FileAppender::current_row_num(&self) -> u64
+pub fn iceberg::formats::FileAppender::current_written_size(&self) -> u64
+pub fn iceberg::formats::FileAppender::write<'a>(&'a mut self, data: &'a Self::Data) -> impl core::future::future::Future<Output = iceberg::Result<()>> + core::marker::Send
+pub trait iceberg::formats::FileAppenderBuilder: core::marker::Send + core::marker::Sync + 'static
+pub type iceberg::formats::FileAppenderBuilder::Appender: iceberg::formats::FileAppender<Data = Self::Data, Output = iceberg::spec::DataFileBuilder> + 'static
+pub type iceberg::formats::FileAppenderBuilder::Data: core::marker::Send + core::marker::Sync + 'static
+pub type iceberg::formats::FileAppenderBuilder::Schema: core::marker::Send + core::marker::Sync + 'static
+pub fn iceberg::formats::FileAppenderBuilder::build(&self, context: iceberg::formats::AppenderBuilderContext<Self::Schema>) -> impl core::future::future::Future<Output = iceberg::Result<Self::Appender>> + core::marker::Send
+pub trait iceberg::formats::FileReader: futures_core::stream::Stream<Item = iceberg::Result<Self::Data>> + core::marker::Send + 'static
+pub type iceberg::formats::FileReader::Data: core::marker::Send + 'static
+pub type iceberg::formats::FileReader::Schema: core::marker::Send + core::marker::Sync + 'static
+pub fn iceberg::formats::FileReader::schema(&self) -> &Self::Schema
+pub trait iceberg::formats::FileReaderBuilder: core::marker::Send + core::marker::Sync + 'static
+pub type iceberg::formats::FileReaderBuilder::Data: core::marker::Send + 'static
+pub type iceberg::formats::FileReaderBuilder::Reader: iceberg::formats::FileReader<Data = Self::Data, Schema = Self::Schema>
+pub type iceberg::formats::FileReaderBuilder::Schema: core::marker::Send + core::marker::Sync + 'static
+pub fn iceberg::formats::FileReaderBuilder::build(&self, context: iceberg::formats::ReaderBuilderContext<Self::Schema>) -> impl core::future::future::Future<Output = iceberg::Result<Self::Reader>> + core::marker::Send
+pub trait iceberg::formats::FormatModel: core::fmt::Debug + core::marker::Send + core::marker::Sync + 'static
+pub type iceberg::formats::FormatModel::AppenderBuilder: iceberg::formats::FileAppenderBuilder<Data = Self::Data, Schema = Self::Schema>
+pub type iceberg::formats::FormatModel::Data: core::marker::Send + core::marker::Sync + 'static
+pub type iceberg::formats::FormatModel::ReaderBuilder: iceberg::formats::FileReaderBuilder<Data = Self::Data, Schema = Self::Schema>
+pub type iceberg::formats::FormatModel::Schema: core::marker::Send + core::marker::Sync + 'static
+pub fn iceberg::formats::FormatModel::appender_builder(&self) -> Self::AppenderBuilder
+pub fn iceberg::formats::FormatModel::format(&self) -> iceberg::spec::DataFileFormat
+pub fn iceberg::formats::FormatModel::reader_builder(&self) -> Self::ReaderBuilder
 pub mod iceberg::inspect
 pub enum iceberg::inspect::MetadataTableType
 pub iceberg::inspect::MetadataTableType::History
