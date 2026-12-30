@@ -4021,10 +4021,10 @@ mod tests {
                 .try_collect::<Vec<RecordBatch>>()
                 .await
                 .unwrap_err();
-            assert_eq!(err.kind(), crate::ErrorKind::DataInvalid);
+            assert_eq!(err.kind(), crate::ErrorKind::DataInvalid, "{predicate}");
             assert!(
                 err.message().contains("isn't a root column"),
-                "unexpected error message: {}",
+                "{predicate}: unexpected error message: {}",
                 err.message()
             );
         }
