@@ -783,9 +783,23 @@ async fn dictionary_parquet_json_logical_type_decodes_as_utf8_dictionary() {
         ConvertedType::UTF8,
     );
 
+    let batch_options = ArrowReaderOptions::builder()
+        .with_batch_size(2)
+        .with_data_file_concurrency_limit(1)
+        .with_dictionary_field_ids([2])
+        .build();
     let expected = Arc::new(StringArray::from(json_values.to_vec())) as ArrayRef;
     for path in [json_path, embedded_dict_json_path, ext_path] {
-        let out = read(&[2], vec![task(&path, vec![2], None)]).await.unwrap();
+        let batches = read_batches(batch_options.clone(), vec![task(&path, vec![2], None)])
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 2);
+        let first_values = batches[0].column(0).as_dictionary::<Int32Type>().values();
+        let second_values = batches[1].column(0).as_dictionary::<Int32Type>().values();
+        assert_eq!(first_values.len(), 2);
+        assert!(Arc::ptr_eq(first_values, second_values));
+
+        let out = concat_batches(&batches[0].schema(), &batches).unwrap();
         let field = out.schema_ref().field(0);
         assert_eq!(field.data_type(), &dictionary_string_type());
         assert_eq!(out.column(0).data_type(), &dictionary_string_type());

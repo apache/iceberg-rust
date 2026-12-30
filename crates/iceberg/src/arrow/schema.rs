@@ -33,9 +33,7 @@ use arrow_schema::{
     ArrowError, DataType, Field, FieldRef, Fields, Schema as ArrowSchema, TimeUnit,
 };
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use parquet::basic::{ConvertedType, Type as PhysicalType};
 use parquet::file::statistics::Statistics;
-use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 use parquet_geospatial::{WkbEdges, WkbMetadata, WkbType, WkbTypeHint};
 use uuid::Uuid;
 
@@ -1047,62 +1045,37 @@ pub(crate) fn validate_dictionary_field_ids(
 /// schema, are normalized too (with `dict_is_ordered = false` and without incompatible
 /// extension metadata), so every file yields the same schema.
 ///
-/// When `parquet_schema` is provided, only `BYTE_ARRAY` columns with
-/// `ConvertedType::UTF8` are hinted as dictionaries; non-UTF8 columns such as
-/// `LogicalType::Json` cannot use `parquet`'s dictionary reader because it decodes
-/// non-UTF8 columns as `Dictionary(Int32, Binary)`. If such a column already carries an
-/// embedded Arrow dictionary type, it is rewritten to `Utf8` so `parquet` decodes strings
-/// and `RecordBatchTransformer` casts them to [`dictionary_string_type`].
-///
 /// Returns `Ok(None)` when no field changes.
 pub(crate) fn with_dictionary_fields(
     schema: &ArrowSchema,
     field_ids: &BTreeSet<i32>,
-    parquet_schema: Option<&SchemaDescriptor>,
 ) -> Result<Option<ArrowSchema>> {
     if field_ids.is_empty() {
         return Ok(None);
     }
 
-    let parquet_fields = parquet_schema.map(|s| s.root_schema().get_fields());
     let mut changed = false;
     let fields = schema
         .fields()
         .iter()
-        .enumerate()
-        .map(|(idx, field)| {
-            let (string_typed, already_dictionary) = match field.data_type() {
-                DataType::Dictionary(_, value_type) => (value_type.is_string(), true),
-                data_type => (data_type.is_string(), false),
-            };
-            let parquet_utf8 = match parquet_fields {
-                Some(pq_fields) => matches!(
-                    pq_fields.get(idx).map(Arc::as_ref),
-                    Some(ParquetType::PrimitiveType {
-                        physical_type: PhysicalType::BYTE_ARRAY,
-                        basic_info,
-                        ..
-                    }) if basic_info.converted_type() == ConvertedType::UTF8
-                ),
-                None => true,
+        .map(|field| {
+            let string_typed = match field.data_type() {
+                DataType::Dictionary(_, value_type) => value_type.is_string(),
+                data_type => data_type.is_string(),
             };
             let Some(id) = try_get_field_id_from_metadata(field)? else {
                 return Ok(Arc::clone(field));
             };
-            if !string_typed || !field_ids.contains(&id) || (!parquet_utf8 && !already_dictionary) {
+            if !string_typed || !field_ids.contains(&id) {
                 return Ok(Arc::clone(field));
             }
             changed = true;
-            let target_type = if parquet_utf8 {
-                dictionary_string_type()
-            } else {
-                DataType::Utf8
-            };
             let mut metadata = field.metadata().clone();
             metadata.remove(EXTENSION_TYPE_NAME_KEY);
             metadata.remove(EXTENSION_TYPE_METADATA_KEY);
             Ok(Arc::new(
-                Field::new(field.name(), target_type, field.is_nullable()).with_metadata(metadata),
+                Field::new(field.name(), dictionary_string_type(), field.is_nullable())
+                    .with_metadata(metadata),
             ))
         })
         .collect::<Result<Vec<FieldRef>>>()?;

@@ -960,7 +960,7 @@ impl RecordBatchTransformer {
     ) -> Result<BatchTransform> {
         let mapped_unprojected_arrow_schema = schema_to_arrow_schema(snapshot_schema)?;
         let mapped_unprojected_arrow_schema = Arc::new(
-            with_dictionary_fields(&mapped_unprojected_arrow_schema, dictionary_field_ids, None)?
+            with_dictionary_fields(&mapped_unprojected_arrow_schema, dictionary_field_ids)?
                 .unwrap_or(mapped_unprojected_arrow_schema),
         );
         let field_id_to_mapped_schema_map =

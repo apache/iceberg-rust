@@ -749,7 +749,6 @@ impl FileScanTaskReader {
                 .as_deref()
                 .unwrap_or_else(|| arrow_metadata.schema()),
             dictionary_field_ids,
-            Some(parquet_schema),
         )? {
             arrow_schema = Some(Arc::new(dict_schema));
         }
