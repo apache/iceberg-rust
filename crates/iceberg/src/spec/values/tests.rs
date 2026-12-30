@@ -2748,6 +2748,38 @@ fn test_datum_to_human_string_timestamp_full_range() {
     );
 }
 
+/// Expected values are what iceberg-java 1.12.0 returns from
+/// `Transforms.identity().toHumanString`.
+#[test]
+fn test_datum_to_human_string_timestamp_calendar_boundaries() {
+    for (micros, expected) in [
+        (951_782_400_000_000, "2000-02-29T00:00:00"),
+        (951_868_799_999_999, "2000-02-29T23:59:59.999999"),
+        (951_868_800_000_000, "2000-03-01T00:00:00"),
+        (-2_203_891_200_000_001, "1900-02-28T23:59:59.999999"),
+        (-2_203_891_200_000_000, "1900-03-01T00:00:00"),
+        (4_107_542_399_999_999, "2100-02-28T23:59:59.999999"),
+        (4_107_542_400_000_000, "2100-03-01T00:00:00"),
+        (946_684_799_999_999, "1999-12-31T23:59:59.999999"),
+        (946_684_800_000_000, "2000-01-01T00:00:00"),
+    ] {
+        assert_eq!(Datum::timestamp_micros(micros).to_human_string(), expected);
+    }
+
+    for (nanos, expected) in [
+        (-1, "1969-12-31T23:59:59.999999999"),
+        (-299_590_200_000_000_000, "1960-07-04T12:30:00"),
+        (-2_203_891_200_000_000_001, "1900-02-28T23:59:59.999999999"),
+    ] {
+        assert_eq!(Datum::timestamp_nanos(nanos).to_human_string(), expected);
+    }
+
+    assert_eq!(
+        Datum::timestamptz_nanos(-1).to_human_string(),
+        "1969-12-31T23:59:59.999999999+00:00"
+    );
+}
+
 #[test]
 fn test_datum_promote_date() {
     // 2024-01-02 is 19_724 days after the epoch. Day 106_751 fits in timestamp_ns;
