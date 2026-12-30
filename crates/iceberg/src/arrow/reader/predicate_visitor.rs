@@ -879,6 +879,12 @@ fn try_cast_literal(
     column_type: &DataType,
 ) -> std::result::Result<Arc<dyn ArrowDatum + Send + Sync>, ArrowError> {
     let literal_array = literal.get().0;
+    // The comparison kernels unwrap dictionary columns, so match the dictionary's value type
+    // instead of casting the literal to a dictionary for every batch.
+    let column_type = match column_type {
+        DataType::Dictionary(_, value_type) => value_type.as_ref(),
+        column_type => column_type,
+    };
 
     // No cast required
     if literal_array.data_type() == column_type {
@@ -899,13 +905,17 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
-    use arrow_array::{Array, ArrayRef, BooleanArray, Int32Array, RecordBatch};
+    use arrow_array::{
+        Array, ArrayRef, BooleanArray, Datum as ArrowDatum, Int32Array, RecordBatch, Scalar,
+        StringArray,
+    };
     use arrow_schema::{ArrowError, DataType, Field, Schema as ArrowSchema};
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
 
     use super::{
-        CollectFieldIdVisitor, PredicateConverter, constant_bool_array, residual_for_missing_fields,
+        CollectFieldIdVisitor, PredicateConverter, constant_bool_array,
+        residual_for_missing_fields, try_cast_literal,
     };
     use crate::arrow::reader::projection::build_field_id_map;
     use crate::expr::visitors::bound_predicate_visitor::visit;
@@ -1075,6 +1085,16 @@ mod tests {
             [true, false, true, true]
         );
         assert!(!result.is_null(2));
+    }
+
+    #[test]
+    fn test_dictionary_column_literal_keeps_value_type() {
+        let literal: Arc<dyn ArrowDatum + Send + Sync> =
+            Arc::new(Scalar::new(StringArray::from(vec!["a"])));
+        let dictionary_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let literal = try_cast_literal(&literal, &dictionary_type);
+        assert_eq!(literal.unwrap().get().0.data_type(), &DataType::Utf8);
     }
 
     /// Returns the residual of `predicate` for a data file that stores only field 1.
