@@ -31,7 +31,8 @@ use crate::scan::{
 use crate::spec::{
     DataFile, ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList,
     ManifestListReader, ManifestReader, NameMapping, PartitionSpecRef, PrimitiveType, Schema,
-    SchemaRef, SnapshotRef, SortOrderRef, StructType, TableMetadataRef, promotes_to,
+    SchemaRef, SnapshotRef, SortOrderRef, StructType, TableMetadataRef, manifests_length,
+    promotes_to,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -39,6 +40,8 @@ use crate::{Error, ErrorKind, Result};
 /// to process it in a thread-safe manner
 pub(crate) struct ManifestFileContext {
     manifest_file: ManifestFile,
+    /// The length of all the manifests the scan reads.
+    scan_bytes: u64,
 
     sender: Sender<ManifestEntryContext>,
 
@@ -127,6 +130,7 @@ impl ManifestFileContext {
         let ManifestFileContext {
             manifest_reader,
             manifest_file,
+            scan_bytes,
             bound_predicates,
             snapshot_schema,
             field_ids,
@@ -141,7 +145,9 @@ impl ManifestFileContext {
             column_stats_columns,
         } = self;
 
-        let manifest = manifest_reader.read(&manifest_file).await?;
+        let manifest = manifest_reader
+            .read_among(&manifest_file, scan_bytes)
+            .await?;
 
         // Bounds are read only by the metrics evaluator (`bound_predicates`) and by the
         // retained column statistics (`column_stats_columns`); a delete manifest's bounds
@@ -445,10 +451,14 @@ impl PlanContext {
                 delete_file_idx.clone(),
             );
 
-            filtered_mfcs.push(Ok(mfc));
+            filtered_mfcs.push(mfc);
         }
 
-        Ok(Box::new(filtered_mfcs.into_iter()))
+        let scan_bytes = manifests_length(filtered_mfcs.iter().map(|mfc| &mfc.manifest_file));
+        Ok(Box::new(filtered_mfcs.into_iter().map(move |mut mfc| {
+            mfc.scan_bytes = scan_bytes;
+            Ok(mfc)
+        })))
     }
 
     fn create_manifest_file_context(
@@ -472,6 +482,7 @@ impl PlanContext {
 
         ManifestFileContext {
             manifest_file: manifest_file.clone(),
+            scan_bytes: 0,
             bound_predicates,
             sender,
             manifest_reader: self.manifest_reader.clone(),

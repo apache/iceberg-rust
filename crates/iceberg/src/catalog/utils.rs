@@ -25,7 +25,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use crate::Result;
 use crate::io::FileIO;
 use crate::io::object_cache::ObjectCache;
-use crate::spec::{ManifestFile, ManifestListReader, ManifestReader, TableMetadata};
+use crate::spec::{
+    ManifestFile, ManifestListReader, ManifestReader, TableMetadata, manifests_length,
+};
 use crate::table::Table;
 
 const DELETE_CONCURRENCY: usize = 10;
@@ -176,9 +178,12 @@ async fn delete_data_files(
     manifest_reader: &ManifestReader,
     manifest_files: &HashMap<String, ManifestFile>,
 ) -> Result<()> {
+    let total_bytes = manifests_length(manifest_files.values());
     stream::iter(manifest_files.values().map(Ok))
         .try_for_each_concurrent(DELETE_CONCURRENCY, |manifest_file| async move {
-            let manifest = manifest_reader.read(manifest_file).await?;
+            let manifest = manifest_reader
+                .read_among(manifest_file, total_bytes)
+                .await?;
             let data_file_paths = manifest
                 .entries()
                 .iter()
