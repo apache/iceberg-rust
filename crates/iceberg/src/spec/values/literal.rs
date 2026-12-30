@@ -679,7 +679,7 @@ impl Literal {
                 }
                 (PrimitiveType::Time, PrimitiveLiteral::Long(val)) => {
                     // Outside one day there is no time of day to write.
-                    if !(0..date::MICROSECONDS_PER_DAY).contains(&val) {
+                    if !time::is_time_of_day(val) {
                         return Err(invalid_data!(
                             "Cannot write time {val} as JSON: it must be in 0..{} microseconds",
                             date::MICROSECONDS_PER_DAY

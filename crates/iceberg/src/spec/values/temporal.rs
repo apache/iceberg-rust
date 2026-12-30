@@ -139,6 +139,11 @@ pub(crate) mod time {
         .unwrap()
     }
 
+    /// Whether `micros` since midnight falls within one day, as a `time` value must.
+    pub(crate) fn is_time_of_day(micros: i64) -> bool {
+        (0..date::MICROSECONDS_PER_DAY).contains(&micros)
+    }
+
     pub(crate) fn microseconds_to_time(micros: i64) -> NaiveTime {
         let (secs, rem) = (micros / 1_000_000, micros % 1_000_000);
 

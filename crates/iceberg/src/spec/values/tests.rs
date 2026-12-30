@@ -353,6 +353,8 @@ fn json_time_outside_one_day_is_an_error() {
     // The first and last microseconds of a day.
     check_json_serde(r#""00:00:00""#, Literal::time(0), &time);
     check_json_serde(r#""23:59:59.999999""#, Literal::time(86_399_999_999), &time);
+    assert!(Datum::time_micros(0).is_ok());
+    assert!(Datum::time_micros(86_399_999_999).is_ok());
 
     for micros in [
         -1,
@@ -365,6 +367,7 @@ fn json_time_outside_one_day_is_an_error() {
         let err = Literal::time(micros).try_into_json(&time).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid, "{micros}");
         assert!(err.message().contains(&micros.to_string()), "{err}");
+        assert!(Datum::time_micros(micros).is_err(), "{micros}");
     }
 }
 
