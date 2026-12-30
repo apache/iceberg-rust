@@ -115,7 +115,7 @@ fn field_id(field: &Field) -> Result<i32> {
 /// Validates that a batch is a position delete file: the `file_path` (`Utf8`) and
 /// `pos` (`Int64`) columns, in order, with the two reserved field ids. Checking it
 /// here gives a clear error before the batch reaches the Parquet writer.
-fn validate_position_delete_batch(batch: &RecordBatch) -> Result<()> {
+pub(crate) fn validate_position_delete_batch(batch: &RecordBatch) -> Result<()> {
     let fields = batch.schema_ref().fields();
     if fields.len() != 2 {
         return Err(invalid_data!(
@@ -236,7 +236,8 @@ where
     ///
     /// The writer does not sort its input. Position delete files must be sorted by
     /// `file_path` then `pos`, so the caller must supply rows in that order across all
-    /// `write` calls; a sorting writer will remove this requirement.
+    /// `write` calls. For unsorted input, use
+    /// [`SortingPositionOnlyDeleteWriter`](super::sorting_position_only_delete_writer::SortingPositionOnlyDeleteWriter).
     async fn write(&mut self, batch: RecordBatch) -> Result<()> {
         // Reject a closed writer before validating the batch.
         let Some(writer) = self.inner.as_mut() else {
