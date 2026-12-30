@@ -516,7 +516,7 @@ mod test {
     };
     use crate::spec::{
         DataContentType, DataFile, DataFileFormat, Datum, NestedField, PartitionSpec,
-        PartitionSpecRef, PrimitiveType, Schema, SchemaRef, Struct, Transform, Type,
+        PartitionSpecRef, PrimitiveType, Schema, SchemaRef, Struct, StructType, Transform, Type,
         UnboundPartitionField,
     };
 
@@ -2562,5 +2562,146 @@ mod test {
             content_offset: None,
             content_size_in_bytes: None,
         }
+    }
+
+    fn get_nested_test_schema() -> SchemaRef {
+        Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    Arc::new(NestedField::required(
+                        100,
+                        "required_address",
+                        Type::Struct(StructType::new(vec![
+                            Arc::new(NestedField::required(
+                                102,
+                                "required_street1",
+                                Type::Primitive(PrimitiveType::String),
+                            )),
+                            Arc::new(NestedField::optional(
+                                103,
+                                "optional_street1",
+                                Type::Primitive(PrimitiveType::String),
+                            )),
+                        ])),
+                    )),
+                    Arc::new(NestedField::optional(
+                        101,
+                        "optional_address",
+                        Type::Struct(StructType::new(vec![
+                            Arc::new(NestedField::required(
+                                104,
+                                "required_street2",
+                                Type::Primitive(PrimitiveType::String),
+                            )),
+                            Arc::new(NestedField::optional(
+                                105,
+                                "optional_street2",
+                                Type::Primitive(PrimitiveType::String),
+                            )),
+                        ])),
+                    )),
+                ])
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn get_test_file_6() -> DataFile {
+        DataFile {
+            content: DataContentType::Data,
+            file_path: "file_6.avro".to_string(),
+            file_format: DataFileFormat::Parquet,
+            partition: Struct::empty(),
+            record_count: 10,
+            file_size_in_bytes: 10,
+            value_counts: HashMap::from([
+                (100, 5),
+                (101, 5),
+                (102, 5),
+                (103, 5),
+                (104, 5),
+                (105, 5),
+            ]),
+            null_value_counts: HashMap::from([(100, 0), (101, 5), (103, 5), (104, 5), (105, 5)]),
+            nan_value_counts: HashMap::default(),
+            lower_bounds: HashMap::default(),
+            upper_bounds: HashMap::default(),
+            column_sizes: Default::default(),
+            key_metadata: None,
+            split_offsets: None,
+            equality_ids: None,
+            sort_order_id: None,
+            partition_spec_id: 0,
+            first_row_id: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        }
+    }
+
+    #[test]
+    fn test_is_null_in_nested_struct() {
+        let schema = get_nested_test_schema();
+        let file = get_test_file_6();
+
+        let eval = |col: &str| {
+            let pred = Reference::new(col)
+                .is_null()
+                .bind(schema.clone(), true)
+                .unwrap();
+            InclusiveMetricsEvaluator::eval(&pred, &file, true).unwrap()
+        };
+
+        // Note: struct-level references ("required_address", "optional_address") do not have
+        // accessors in iceberg-rust, so only nested leaf fields are bound here.
+        assert!(
+            !eval("required_address.required_street1"),
+            "Should not read: required_address.required_street1 is required"
+        );
+        assert!(
+            eval("required_address.optional_street1"),
+            "Should read: required_address.optional_street1 is optional"
+        );
+
+        assert!(
+            eval("optional_address.required_street2"),
+            "Should read: optional_address is optional"
+        );
+        assert!(
+            eval("optional_address.optional_street2"),
+            "Should read: optional_address is optional"
+        );
+    }
+
+    #[test]
+    fn test_not_null_in_nested_struct() {
+        let schema = get_nested_test_schema();
+        let file = get_test_file_6();
+
+        let eval = |col: &str| {
+            let pred = Reference::new(col)
+                .is_not_null()
+                .bind(schema.clone(), true)
+                .unwrap();
+            InclusiveMetricsEvaluator::eval(&pred, &file, true).unwrap()
+        };
+
+        assert!(
+            eval("required_address.required_street1"),
+            "Should read: required_address.required_street1 is required"
+        );
+        assert!(
+            !eval("required_address.optional_street1"),
+            "Should not read: required_address.optional_street1 is optional"
+        );
+
+        assert!(
+            !eval("optional_address.required_street2"),
+            "Should not read: optional_address is optional"
+        );
+        assert!(
+            !eval("optional_address.optional_street2"),
+            "Should not read: optional_address is optional"
+        );
     }
 }
