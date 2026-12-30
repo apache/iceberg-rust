@@ -2209,6 +2209,185 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_scan_projects_old_column_bounds_so_pruning_matches() {
+        // `i64` (field 7) was still `int` when this data manifest was written, so its
+        // column bounds are int-typed. The current schema promotes it to `long`, while
+        // the manifest's partition type (`x`, unchanged) is not widened, so the reader
+        // projects the bounds to `long` without a partition promotion. A `long`
+        // predicate then prunes or keeps the file by its real range [6, 10] instead of
+        // failing open.
+        let mut fixture = TableTestFixture::new();
+        let mut fields = fixture
+            .table
+            .metadata()
+            .current_schema()
+            .as_struct()
+            .fields()
+            .to_vec();
+        let i64_field = fields.iter_mut().find(|field| field.id == 7).unwrap();
+        *i64_field = NestedField::required(7, "i64", PrimitiveType::Int).into();
+        let int_i64_schema = Arc::new(Schema::builder().with_fields(fields).build().unwrap());
+        let bounds = FileScanTaskColumnStats::builder()
+            .with_lower_bounds(HashMap::from([(7, Datum::int(6))]))
+            .with_upper_bounds(HashMap::from([(7, Datum::int(10))]))
+            .build();
+        fixture
+            .setup_manifest_files_with_column_stats(&[(Some(int_i64_schema), vec![bounds])])
+            .await;
+
+        let plan = |filter| {
+            let scan = fixture.table.scan().with_filter(filter).build().unwrap();
+            async move {
+                scan.plan_files()
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<FileScanTask>>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert_eq!(
+            plan(Reference::new("i64").greater_than(Datum::long(0)))
+                .await
+                .len(),
+            1,
+            "a long filter below the promoted int range must keep the file"
+        );
+        assert!(
+            plan(Reference::new("i64").greater_than(Datum::long(10)))
+                .await
+                .is_empty(),
+            "a long filter above the promoted int range must prune the file"
+        );
+        assert_eq!(
+            plan(Reference::new("i64").equal_to(Datum::long(7)))
+                .await
+                .len(),
+            1,
+            "a long filter inside the promoted int range must keep the file"
+        );
+        assert!(
+            plan(Reference::new("i64").equal_to(Datum::long(5)))
+                .await
+                .is_empty(),
+            "a long filter below the promoted int range must prune the file"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scan_ignores_unrepresentable_date_bound_of_unread_column() {
+        // A manifest written when `d` (field 9) was a `date` stores a date upper bound
+        // outside the `timestamp` range, which has no microsecond value even though the
+        // current schema promotes `d` to `timestamp`. A scan that does not read `d`
+        // must still plan the file; column statistics omit the bound they cannot
+        // promote; only a predicate on `d` that needs that bound fails.
+        const MICROS_PER_DAY: i64 = 86_400_000_000;
+        let mut fixture = TableTestFixture::new();
+        let mut fields = fixture
+            .table
+            .metadata()
+            .current_schema()
+            .as_struct()
+            .fields()
+            .to_vec();
+        fields.push(NestedField::required(9, "d", PrimitiveType::Timestamp).into());
+        let current_schema = Schema::builder()
+            .with_fields(fields.clone())
+            .build()
+            .unwrap();
+        let metadata =
+            TableMetadataBuilder::new_from_metadata(fixture.table.metadata().clone(), None)
+                .add_current_schema(current_schema)
+                .unwrap()
+                .build()
+                .unwrap()
+                .metadata;
+        fixture.table = fixture
+            .table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
+
+        let mut written_fields = fields;
+        let d_field = written_fields
+            .iter_mut()
+            .find(|field| field.id == 9)
+            .unwrap();
+        *d_field = NestedField::required(9, "d", PrimitiveType::Date).into();
+        let written_schema = Arc::new(
+            Schema::builder()
+                .with_fields(written_fields)
+                .build()
+                .unwrap(),
+        );
+
+        let bounds = FileScanTaskColumnStats::builder()
+            .with_lower_bounds(HashMap::from([(9, Datum::date(19_723))]))
+            .with_upper_bounds(HashMap::from([(9, Datum::date(200_000_000))]))
+            .build();
+        fixture
+            .setup_manifest_files_with_column_stats(&[(Some(written_schema), vec![bounds])])
+            .await;
+
+        // A scan that does not read `d` still plans the file.
+        let tasks = fixture
+            .table
+            .scan()
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect::<Vec<FileScanTask>>()
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+
+        // Column statistics keep the promoted lower bound and omit the upper bound
+        // that cannot be promoted to `timestamp`.
+        let tasks = fixture
+            .table
+            .scan()
+            .with_column_stats(["d"])
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect::<Vec<FileScanTask>>()
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+        let stats = tasks[0].column_stats().unwrap();
+        assert_eq!(
+            stats.lower_bounds().get(&9),
+            Some(&Datum::timestamp_micros(19_723 * MICROS_PER_DAY))
+        );
+        assert_eq!(stats.upper_bounds().get(&9), None);
+
+        // A predicate on `d` that needs the upper bound fails rather than comparing a
+        // date with a timestamp.
+        let err = fixture
+            .table
+            .scan()
+            .with_filter(
+                Reference::new("d").greater_than(Datum::timestamp_micros(19_725 * MICROS_PER_DAY)),
+            )
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect::<Vec<FileScanTask>>()
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[tokio::test]
     async fn test_scan_widens_old_partition_with_pre_promotion_delete() {
         // Data file and equality delete both written before the promotion (int
         // partition). They matched on main; after both sides widen to long they must

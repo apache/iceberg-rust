@@ -30,8 +30,9 @@ use crate::scan::{
 };
 use crate::spec::{
     DataFile, ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList,
-    ManifestListReader, ManifestReader, NameMapping, PartitionSpecRef, PrimitiveType, SchemaRef,
-    SnapshotRef, SortOrderRef, StructType, TableMetadataRef, manifests_length,
+    ManifestListReader, ManifestReader, NameMapping, PartitionSpecRef, PrimitiveType, Schema,
+    SchemaRef, SnapshotRef, SortOrderRef, StructType, TableMetadataRef, manifests_length,
+    promotes_to,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -76,6 +77,29 @@ pub(crate) struct ManifestEntryContext {
     pub sort_order_id: Option<i32>,
     pub sort_order: Option<SortOrderRef>,
     pub column_stats_columns: Option<ColumnStatsColumns>,
+}
+
+/// Returns whether any bound written under `written` would be widened in `current`
+/// (`int` -> `long`, `float` -> `double`, `date` -> `timestamp` / `timestamp_ns`), the
+/// same promotions [`Datum::promote_to`](crate::spec::Datum::promote_to) applies. The reader gates
+/// bound projection on this once per manifest, so a manifest whose schema needs no
+/// promotion pays nothing per entry.
+fn bound_types_promote(current: &Schema, written: &Schema) -> bool {
+    written
+        .field_id_to_fields()
+        .iter()
+        .any(|(field_id, written_field)| {
+            let Some(current_field) = current.field_by_id(*field_id) else {
+                return false;
+            };
+            match (
+                written_field.field_type.as_primitive_type(),
+                current_field.field_type.as_primitive_type(),
+            ) {
+                (Some(from), Some(to)) => promotes_to(from, to),
+                _ => false,
+            }
+        })
 }
 
 /// Returns whether any `int` or `float` field of `written` is widened in `current`, to
@@ -125,13 +149,21 @@ impl ManifestFileContext {
             .read_among(&manifest_file, scan_bytes)
             .await?;
 
-        // A manifest written under an older schema stores partition values in that
-        // schema's (narrower) types. When the current partition type widens the one the
-        // manifest was written with (e.g. an int source column promoted to long), widen
-        // each entry's partition tuple here so the pruning evaluator and the delete-file
-        // index compare like-typed values. The gate compares the partition types
-        // themselves, not schema ids, since v1 may omit them (defaulting to 0). Column
-        // bounds are widened lazily where the metrics evaluator compares them.
+        // Bounds are read only by the metrics evaluator (`bound_predicates`) and by the
+        // retained column statistics (`column_stats_columns`); a delete manifest's bounds
+        // are never evaluated, and its `file_path` bound is not promoted. Gate the pass
+        // once per manifest, as `promotion_target` does for partitions.
+        let project_bounds = manifest_file.content == ManifestContentType::Data
+            && (bound_predicates.is_some() || column_stats_columns.is_some())
+            && bound_types_promote(&snapshot_schema, manifest.metadata().schema());
+
+        // A manifest written under an older schema stores partition values and column
+        // bounds in that schema's (narrower) types. When the current schema widens one of
+        // them (e.g. an int source column promoted to long), normalize each entry's
+        // partition tuple and column bounds here so there is a single promotion point:
+        // the pruning evaluators and the delete-file index then compare like-typed values
+        // and do no promotion of their own. The partition gate compares the partition
+        // types themselves, not schema ids, since v1 may omit them (defaulting to 0).
         let promotion_target: Option<(StructType, StructType)> = match partition_spec.as_ref() {
             Some(spec) => {
                 let current = spec.partition_type(&snapshot_schema)?;
@@ -146,7 +178,7 @@ impl ManifestFileContext {
                 continue;
             }
 
-            let manifest_entry = match promotion_target.as_ref() {
+            let partition_entry = match promotion_target.as_ref() {
                 Some((current, written)) => {
                     let mut entry = manifest_entry.as_ref().clone();
                     entry.data_file.partition =
@@ -154,6 +186,28 @@ impl ManifestFileContext {
                     Arc::new(entry)
                 }
                 None => manifest_entry.clone(),
+            };
+            // The bounds are projected to the current schema here, in the same per-entry
+            // pass as the partition tuple, so a file's bounds compare against predicates
+            // bound to the current schema without the evaluator promoting them on demand.
+            // `project_bounds` skips the pass when nothing will read the bounds or the
+            // manifest's schema needs no promotion; `None` when no bound widens, so
+            // nothing is copied in the common case. A `date` bound outside the timestamp
+            // range is left as written: a predicate that needs it fails in the evaluator,
+            // while scans that do not read it go on.
+            let promoted_bounds = if project_bounds {
+                partition_entry.data_file.promoted_bounds(&snapshot_schema)
+            } else {
+                None
+            };
+            let manifest_entry = match promoted_bounds {
+                Some((lower_bounds, upper_bounds)) => {
+                    let mut entry = partition_entry.as_ref().clone();
+                    entry.data_file.lower_bounds = lower_bounds;
+                    entry.data_file.upper_bounds = upper_bounds;
+                    Arc::new(entry)
+                }
+                None => partition_entry,
             };
 
             // Carry the raw id through unresolved, then resolve it to an order for the
@@ -446,5 +500,34 @@ impl PlanContext {
             sort_orders: self.sort_orders.clone(),
             column_stats_columns: self.column_stats_columns.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::NestedField;
+
+    fn one_field(ty: PrimitiveType) -> Schema {
+        Schema::builder()
+            .with_fields(vec![NestedField::optional(1, "f", ty).into()])
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn bound_types_promote_matches_the_value_promotions() {
+        let promotes =
+            |current, written| bound_types_promote(&one_field(current), &one_field(written));
+        assert!(promotes(PrimitiveType::Long, PrimitiveType::Int));
+        assert!(promotes(PrimitiveType::Double, PrimitiveType::Float));
+        assert!(promotes(PrimitiveType::Timestamp, PrimitiveType::Date));
+        assert!(promotes(PrimitiveType::TimestampNs, PrimitiveType::Date));
+        assert!(!promotes(PrimitiveType::Long, PrimitiveType::Long));
+        assert!(!promotes(PrimitiveType::Long, PrimitiveType::Float));
+        assert!(!promotes(
+            PrimitiveType::Timestamp,
+            PrimitiveType::Timestamp
+        ));
     }
 }
