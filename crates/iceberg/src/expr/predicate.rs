@@ -699,7 +699,13 @@ impl Not for Predicate {
     }
 }
 
-/// Bound predicate expression after binding to a schema.
+/// A predicate whose references are resolved against the schema passed to [`Bind::bind`].
+///
+/// Table scans bind filters against the full logical scan schema before projection.
+/// Each [`BoundReference::accessor`] uses field positions in the binding schema.
+/// Never reuse it for a different layout. Resolve the field by its Iceberg ID
+/// and, when needed, obtain an accessor from the target schema with
+/// [`Schema::accessor_by_field_id`](crate::spec::Schema::accessor_by_field_id).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum BoundPredicate {
     /// An expression always evaluates to true.

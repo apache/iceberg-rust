@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use crate::Result;
-use crate::encryption::{SecureKey, StandardKeyMetadata};
+use crate::encryption::EncryptionManagerRef;
 use crate::io::FileIO;
 use crate::spec::{DataContentType, DataFileBuilder, SchemaRef};
 
@@ -38,7 +38,8 @@ pub enum FileCreationMode {
 /// Appends records or batches and returns their metadata on close.
 ///
 /// A physical file appender returns a [`DataFileBuilder`] with the file's
-/// statistics. A caller can then add partition and content metadata.
+/// statistics and the content type from [`AppenderBuilderContext::content`].
+/// The caller can then add partition metadata, equality IDs, and a sort order ID.
 pub trait FileAppender: Send {
     /// In-memory record or batch accepted by this appender.
     type Data: Send + 'static;
@@ -49,22 +50,29 @@ pub trait FileAppender: Send {
     fn write<'a>(&'a mut self, data: &'a Self::Data) -> impl Future<Output = Result<()>> + Send;
 
     /// Number of rows in the current file, or zero if no file is open.
-    fn current_row_num(&self) -> usize;
+    fn current_row_num(&self) -> u64;
 
     /// Encoded bytes in the current file, or zero if no file is open.
     ///
     /// For data still being encoded, include an estimate of its encoded size.
     /// Exclude the memory occupied by the input batches.
-    fn current_written_size(&self) -> usize;
+    fn current_written_size(&self) -> u64;
 
     /// Finishes writing and returns the metadata for the completed file or files.
-    /// On failure, attempt to abort active work before returning the error.
+    ///
+    /// On success, the caller takes responsibility for the returned files.
+    /// On failure, attempt the same cleanup as [`Self::abort`] before returning
+    /// the error.
     fn close(self) -> impl Future<Output = Result<Self::Output>> + Send;
 
-    /// Abandons active output without finalizing it. Call this explicitly when
-    /// abandoning a write, including after a write error. Drop cannot await cleanup.
-    /// Cancel uploads and discard partial files where the storage backend permits.
-    /// The caller remains responsible for completed files from earlier rolls.
+    /// Abandons the write without finalizing the active file.
+    ///
+    /// Make a best effort to cancel pending uploads and delete all partial
+    /// and completed files owned by this appender, including earlier rolls.
+    /// Callers must not rely on cleanup, even when this method succeeds.
+    ///
+    /// Call this explicitly when abandoning a write, including after a write
+    /// error. Dropping the appender cannot await cleanup.
     fn abort(self) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -88,12 +96,9 @@ pub struct AppenderBuilderContext<S> {
     pub metadata: HashMap<String, String>,
     /// How to handle an existing file at the output path.
     pub creation_mode: FileCreationMode,
-    /// Key metadata for encrypting the file.
-    pub key_metadata: Option<StandardKeyMetadata>,
-    /// File encryption key, overriding the key in `key_metadata` when set.
-    pub encryption_key: Option<SecureKey>,
-    /// Additional authenticated data prefix, overriding the prefix in `key_metadata`.
-    pub aad_prefix: Option<Box<[u8]>>,
+    /// When set, the appender builder must use this manager to generate fresh
+    /// key metadata for each physical file and encrypt the file.
+    pub encryption_manager: Option<EncryptionManagerRef>,
 }
 
 impl<S> AppenderBuilderContext<S> {
@@ -108,9 +113,7 @@ impl<S> AppenderBuilderContext<S> {
             properties: HashMap::new(),
             metadata: HashMap::new(),
             creation_mode: FileCreationMode::default(),
-            key_metadata: None,
-            encryption_key: None,
-            aad_prefix: None,
+            encryption_manager: None,
         }
     }
 }

@@ -25,7 +25,7 @@ use crate::Result;
 use crate::encryption::SensitiveBytes;
 use crate::expr::BoundPredicate;
 use crate::io::InputFile;
-use crate::spec::{Literal, NameMapping, SchemaRef};
+use crate::spec::{Datum, NameMapping, SchemaRef};
 
 /// Stream of records or batches decoded from one file.
 pub trait FileReader: Stream<Item = Result<Self::Data>> + Send + 'static {
@@ -46,21 +46,40 @@ pub struct ReaderBuilderContext<S> {
     /// Size of the entire input file in bytes, when known.
     pub file_size_in_bytes: Option<u64>,
     /// Half-open byte range to read, or `None` for the entire file.
+    ///
+    /// Each format determines which rows belong to a given range. When adjacent
+    /// ranges partition the file, each row must belong to exactly one range
+    /// before filtering. An empty range selects no rows.
     pub split: Option<Range<u64>>,
     /// Iceberg projection, or the full file schema when omitted.
     pub projected_schema: Option<SchemaRef>,
     /// Optional engine representation of the projected data.
     pub engine_projection: Option<S>,
-    /// Whether field matching and predicate binding are case-sensitive.
-    pub case_sensitive: bool,
-    /// Best-effort pushdown predicate. Callers apply residuals for exact filtering.
+    /// Best-effort pushdown predicate bound to the logical scan schema.
+    ///
+    /// Resolve references by field ID because the binding schema may differ
+    /// from both [`Self::projected_schema`] and the physical file schema.
+    /// For missing fields, use the same values as projection, including
+    /// constants and initial defaults.
+    ///
+    /// Readers may return extra rows but must never discard matching rows.
+    /// Callers apply residual predicates for exact filtering.
     pub filter: Option<BoundPredicate>,
     /// Format-specific reader properties.
     pub properties: HashMap<String, String>,
     /// Target number of records per batch.
     pub batch_size: Option<usize>,
-    /// Metadata-derived constant values keyed by Iceberg field ID.
-    pub id_to_constant: HashMap<i32, Literal>,
+    /// Metadata-derived constants keyed by Iceberg field ID.
+    ///
+    /// A present entry with `None` means an explicit null. An absent entry
+    /// means no constant was supplied.
+    ///
+    /// A file column with a matching embedded field ID takes precedence.
+    /// For files without field IDs, use the identity partition value, including
+    /// an explicit null, before consulting [`Self::name_mapping`]. If neither
+    /// supplies a value, use the field's `initial-default` or null.
+    /// The scan resolves row lineage columns separately.
+    pub id_to_constant: HashMap<i32, Option<Datum>>,
     /// Field ID mapping for files without embedded IDs.
     pub name_mapping: Option<Arc<NameMapping>>,
     /// Encoded [`StandardKeyMetadata`](crate::encryption::StandardKeyMetadata) for decryption.
@@ -76,7 +95,6 @@ impl<S> ReaderBuilderContext<S> {
             split: None,
             projected_schema: None,
             engine_projection: None,
-            case_sensitive: true,
             filter: None,
             properties: HashMap::new(),
             batch_size: None,
