@@ -3936,5 +3936,98 @@
 <a href=#3936 id=3936 data-nosnippet>3936</a>    </span><span class="kw">async fn </span>folded_nested_predicates_control() {
 <a href=#3937 id=3937 data-nosnippet>3937</a>        assert_folded_nested_predicates(Reference::new(<span class="string">"id"</span>).equal_to(Datum::long(<span class="number">1</span>))).<span class="kw">await</span>;
 <a href=#3938 id=3938 data-nosnippet>3938</a>    }
-<a href=#3939 id=3939 data-nosnippet>3939</a>}
+<a href=#3939 id=3939 data-nosnippet>3939</a>
+<a href=#3940 id=3940 data-nosnippet>3940</a>    <span class="doccomment">/// `IS NULL` / `IS NOT NULL` on a required leaf inside an optional struct is not folded at
+<a href=#3941 id=3941 data-nosnippet>3941</a>    /// bind time, so the Arrow reader's row filter rejects the nested column reference with
+<a href=#3942 id=3942 data-nosnippet>3942</a>    /// `ErrorKind::DataInvalid` (matching other nested predicates) rather than silently folding
+<a href=#3943 id=3943 data-nosnippet>3943</a>    /// it to `AlwaysFalse` / `AlwaysTrue`.
+<a href=#3944 id=3944 data-nosnippet>3944</a>    </span><span class="attr">#[tokio::test]
+<a href=#3945 id=3945 data-nosnippet>3945</a>    </span><span class="kw">async fn </span>test_nested_required_null_predicate_under_optional_struct_returns_data_invalid() {
+<a href=#3946 id=3946 data-nosnippet>3946</a>        <span class="kw">use </span>arrow_array::StructArray;
+<a href=#3947 id=3947 data-nosnippet>3947</a>        <span class="kw">use </span>arrow_buffer::NullBuffer;
+<a href=#3948 id=3948 data-nosnippet>3948</a>        <span class="kw">use </span>arrow_schema::Fields;
+<a href=#3949 id=3949 data-nosnippet>3949</a>
+<a href=#3950 id=3950 data-nosnippet>3950</a>        <span class="kw">let </span>req_leaf =
+<a href=#3951 id=3951 data-nosnippet>3951</a>            NestedField::required(<span class="number">3</span>, <span class="string">"req_leaf"</span>, Type::Primitive(PrimitiveType::Int)).into();
+<a href=#3952 id=3952 data-nosnippet>3952</a>        <span class="kw">let </span>opt_struct = NestedField::optional(
+<a href=#3953 id=3953 data-nosnippet>3953</a>            <span class="number">2</span>,
+<a href=#3954 id=3954 data-nosnippet>3954</a>            <span class="string">"opt_struct"</span>,
+<a href=#3955 id=3955 data-nosnippet>3955</a>            Type::Struct(StructType::new(<span class="macro">vec!</span>[req_leaf])),
+<a href=#3956 id=3956 data-nosnippet>3956</a>        )
+<a href=#3957 id=3957 data-nosnippet>3957</a>        .into();
+<a href=#3958 id=3958 data-nosnippet>3958</a>        <span class="kw">let </span>schema = Arc::new(
+<a href=#3959 id=3959 data-nosnippet>3959</a>            Schema::builder()
+<a href=#3960 id=3960 data-nosnippet>3960</a>                .with_schema_id(<span class="number">1</span>)
+<a href=#3961 id=3961 data-nosnippet>3961</a>                .with_fields(<span class="macro">vec!</span>[
+<a href=#3962 id=3962 data-nosnippet>3962</a>                    NestedField::required(<span class="number">1</span>, <span class="string">"id"</span>, Type::Primitive(PrimitiveType::Int)).into(),
+<a href=#3963 id=3963 data-nosnippet>3963</a>                    opt_struct,
+<a href=#3964 id=3964 data-nosnippet>3964</a>                ])
+<a href=#3965 id=3965 data-nosnippet>3965</a>                .build()
+<a href=#3966 id=3966 data-nosnippet>3966</a>                .unwrap(),
+<a href=#3967 id=3967 data-nosnippet>3967</a>        );
+<a href=#3968 id=3968 data-nosnippet>3968</a>
+<a href=#3969 id=3969 data-nosnippet>3969</a>        <span class="kw">let </span>tmp_dir = TempDir::new().unwrap();
+<a href=#3970 id=3970 data-nosnippet>3970</a>        <span class="kw">let </span>file_path = tmp_dir
+<a href=#3971 id=3971 data-nosnippet>3971</a>            .path()
+<a href=#3972 id=3972 data-nosnippet>3972</a>            .join(<span class="string">"nested_opt_struct.parquet"</span>)
+<a href=#3973 id=3973 data-nosnippet>3973</a>            .to_str()
+<a href=#3974 id=3974 data-nosnippet>3974</a>            .unwrap()
+<a href=#3975 id=3975 data-nosnippet>3975</a>            .to_string();
+<a href=#3976 id=3976 data-nosnippet>3976</a>
+<a href=#3977 id=3977 data-nosnippet>3977</a>        <span class="kw">let </span>req_leaf_field = Arc::new(field_with_id(<span class="string">"req_leaf"</span>, DataType::Int32, <span class="number">3</span>));
+<a href=#3978 id=3978 data-nosnippet>3978</a>        <span class="kw">let </span>struct_fields = Fields::from(<span class="macro">vec!</span>[req_leaf_field]);
+<a href=#3979 id=3979 data-nosnippet>3979</a>        <span class="kw">let </span>id_field = field_with_id(<span class="string">"id"</span>, DataType::Int32, <span class="number">1</span>);
+<a href=#3980 id=3980 data-nosnippet>3980</a>        <span class="kw">let </span>opt_struct_field =
+<a href=#3981 id=3981 data-nosnippet>3981</a>            field_with_id(<span class="string">"opt_struct"</span>, DataType::Struct(struct_fields.clone()), <span class="number">2</span>)
+<a href=#3982 id=3982 data-nosnippet>3982</a>                .with_nullable(<span class="bool-val">true</span>);
+<a href=#3983 id=3983 data-nosnippet>3983</a>        <span class="kw">let </span>arrow_schema = Arc::new(ArrowSchema::new(<span class="macro">vec!</span>[id_field, opt_struct_field]));
+<a href=#3984 id=3984 data-nosnippet>3984</a>
+<a href=#3985 id=3985 data-nosnippet>3985</a>        <span class="kw">let </span>id_col = Arc::new(Int32Array::from(<span class="macro">vec!</span>[<span class="number">1</span>, <span class="number">2</span>])) <span class="kw">as </span>ArrayRef;
+<a href=#3986 id=3986 data-nosnippet>3986</a>        <span class="kw">let </span>leaf_col = Arc::new(Int32Array::from(<span class="macro">vec!</span>[<span class="number">10</span>, <span class="number">20</span>])) <span class="kw">as </span>ArrayRef;
+<a href=#3987 id=3987 data-nosnippet>3987</a>        <span class="kw">let </span>nulls = <span class="prelude-val">Some</span>(NullBuffer::from(<span class="macro">vec!</span>[<span class="bool-val">true</span>, <span class="bool-val">false</span>]));
+<a href=#3988 id=3988 data-nosnippet>3988</a>        <span class="kw">let </span>opt_struct_col =
+<a href=#3989 id=3989 data-nosnippet>3989</a>            Arc::new(StructArray::new(struct_fields, <span class="macro">vec!</span>[leaf_col], nulls)) <span class="kw">as </span>ArrayRef;
+<a href=#3990 id=3990 data-nosnippet>3990</a>        <span class="kw">let </span>batch =
+<a href=#3991 id=3991 data-nosnippet>3991</a>            RecordBatch::try_new(arrow_schema.clone(), <span class="macro">vec!</span>[id_col, opt_struct_col]).unwrap();
+<a href=#3992 id=3992 data-nosnippet>3992</a>        write_row_groups(<span class="kw-2">&amp;</span>file_path, arrow_schema, <span class="macro">vec!</span>[batch], <span class="bool-val">false</span>);
+<a href=#3993 id=3993 data-nosnippet>3993</a>
+<a href=#3994 id=3994 data-nosnippet>3994</a>        <span class="kw">let </span>file_size = std::fs::metadata(<span class="kw-2">&amp;</span>file_path).unwrap().len();
+<a href=#3995 id=3995 data-nosnippet>3995</a>        <span class="kw">let </span>reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+<a href=#3996 id=3996 data-nosnippet>3996</a>
+<a href=#3997 id=3997 data-nosnippet>3997</a>        <span class="kw">for </span>predicate <span class="kw">in </span>[
+<a href=#3998 id=3998 data-nosnippet>3998</a>            Reference::new(<span class="string">"opt_struct.req_leaf"</span>).is_null(),
+<a href=#3999 id=3999 data-nosnippet>3999</a>            Reference::new(<span class="string">"opt_struct.req_leaf"</span>).is_not_null(),
+<a href=#4000 id=4000 data-nosnippet>4000</a>        ] {
+<a href=#4001 id=4001 data-nosnippet>4001</a>            <span class="kw">let </span>bound = predicate.bind(schema.clone(), <span class="bool-val">true</span>).unwrap();
+<a href=#4002 id=4002 data-nosnippet>4002</a>            <span class="kw">let </span>task = FileScanTask::builder()
+<a href=#4003 id=4003 data-nosnippet>4003</a>                .with_file_size_in_bytes(file_size)
+<a href=#4004 id=4004 data-nosnippet>4004</a>                .with_start(<span class="number">0</span>)
+<a href=#4005 id=4005 data-nosnippet>4005</a>                .with_length(<span class="number">0</span>)
+<a href=#4006 id=4006 data-nosnippet>4006</a>                .with_data_file_path(file_path.clone())
+<a href=#4007 id=4007 data-nosnippet>4007</a>                .with_data_file_format(DataFileFormat::Parquet)
+<a href=#4008 id=4008 data-nosnippet>4008</a>                .with_schema(schema.clone())
+<a href=#4009 id=4009 data-nosnippet>4009</a>                .with_project_field_ids(<span class="macro">vec!</span>[<span class="number">1</span>])
+<a href=#4010 id=4010 data-nosnippet>4010</a>                .with_predicate(<span class="prelude-val">Some</span>(bound))
+<a href=#4011 id=4011 data-nosnippet>4011</a>                .with_case_sensitive(<span class="bool-val">true</span>)
+<a href=#4012 id=4012 data-nosnippet>4012</a>                .build()
+<a href=#4013 id=4013 data-nosnippet>4013</a>                .unwrap();
+<a href=#4014 id=4014 data-nosnippet>4014</a>            <span class="kw">let </span>tasks = Box::pin(futures::stream::iter(<span class="macro">vec!</span>[<span class="prelude-val">Ok</span>(task)])) <span class="kw">as </span>FileScanTaskStream;
+<a href=#4015 id=4015 data-nosnippet>4015</a>
+<a href=#4016 id=4016 data-nosnippet>4016</a>            <span class="kw">let </span>err = reader
+<a href=#4017 id=4017 data-nosnippet>4017</a>                .clone()
+<a href=#4018 id=4018 data-nosnippet>4018</a>                .read(tasks)
+<a href=#4019 id=4019 data-nosnippet>4019</a>                .unwrap()
+<a href=#4020 id=4020 data-nosnippet>4020</a>                .stream()
+<a href=#4021 id=4021 data-nosnippet>4021</a>                .try_collect::&lt;Vec&lt;RecordBatch&gt;&gt;()
+<a href=#4022 id=4022 data-nosnippet>4022</a>                .<span class="kw">await
+<a href=#4023 id=4023 data-nosnippet>4023</a>                </span>.unwrap_err();
+<a href=#4024 id=4024 data-nosnippet>4024</a>            <span class="macro">assert_eq!</span>(err.kind(), <span class="kw">crate</span>::ErrorKind::DataInvalid, <span class="string">"{predicate}"</span>);
+<a href=#4025 id=4025 data-nosnippet>4025</a>            <span class="macro">assert!</span>(
+<a href=#4026 id=4026 data-nosnippet>4026</a>                err.message().contains(<span class="string">"isn't a root column"</span>),
+<a href=#4027 id=4027 data-nosnippet>4027</a>                <span class="string">"{predicate}: unexpected error message: {}"</span>,
+<a href=#4028 id=4028 data-nosnippet>4028</a>                err.message()
+<a href=#4029 id=4029 data-nosnippet>4029</a>            );
+<a href=#4030 id=4030 data-nosnippet>4030</a>        }
+<a href=#4031 id=4031 data-nosnippet>4031</a>    }
+<a href=#4032 id=4032 data-nosnippet>4032</a>}
 </code></pre></div></section></main></body></html>
