@@ -20,7 +20,7 @@
 use arrow_array::RecordBatch;
 
 use crate::error::invalid_data;
-use crate::spec::{DataContentType, DataFile, PartitionKey};
+use crate::spec::{DataContentType, DataFile, PartitionKey, SortOrder};
 use crate::writer::file_writer::FileWriterBuilder;
 use crate::writer::file_writer::location_generator::{FileNameGenerator, LocationGenerator};
 use crate::writer::file_writer::rolling_writer::{RollingFileWriter, RollingFileWriterBuilder};
@@ -31,6 +31,7 @@ use crate::{Error, ErrorKind, Result};
 #[derive(Debug)]
 pub struct DataFileWriterBuilder<B: FileWriterBuilder, L: LocationGenerator, F: FileNameGenerator> {
     inner: RollingFileWriterBuilder<B, L, F>,
+    sort_order_id: Option<i32>,
 }
 
 impl<B, L, F> DataFileWriterBuilder<B, L, F>
@@ -41,7 +42,32 @@ where
 {
     /// Create a new `DataFileWriterBuilder` using a `RollingFileWriterBuilder`.
     pub fn new(inner: RollingFileWriterBuilder<B, L, F>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            sort_order_id: None,
+        }
+    }
+
+    /// Set the sort order to record on written data files.
+    ///
+    /// The writer records the sort order's id on each returned [`DataFile`]
+    /// without sorting rows; the caller is responsible for writing rows in that
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::DataInvalid`] if `sort_order.order_id` does not fit
+    /// in an `i32`.
+    pub fn with_sort_order(mut self, sort_order: &SortOrder) -> Result<Self> {
+        let sort_order_id = i32::try_from(sort_order.order_id).map_err(|e| {
+            invalid_data!(
+                "Sort order id {} does not fit in an i32.",
+                sort_order.order_id
+            )
+            .with_source(e)
+        })?;
+        self.sort_order_id = Some(sort_order_id);
+        Ok(self)
     }
 }
 
@@ -58,6 +84,7 @@ where
         Ok(DataFileWriter {
             inner: Some(self.inner.build()),
             partition_key,
+            sort_order_id: self.sort_order_id,
         })
     }
 }
@@ -67,6 +94,7 @@ where
 pub struct DataFileWriter<B: FileWriterBuilder, L: LocationGenerator, F: FileNameGenerator> {
     inner: Option<RollingFileWriter<B, L, F>>,
     partition_key: Option<PartitionKey>,
+    sort_order_id: Option<i32>,
 }
 
 #[async_trait::async_trait]
@@ -98,6 +126,9 @@ where
                     if let Some(pk) = self.partition_key.as_ref() {
                         res.partition(pk.data().clone());
                         res.partition_spec_id(pk.spec().spec_id());
+                    }
+                    if let Some(sort_order_id) = self.sort_order_id {
+                        res.sort_order_id(sort_order_id);
                     }
                     res.build()
                         .map_err(|e| invalid_data!("Failed to build data file: {e}"))
@@ -143,11 +174,11 @@ mod test {
     use parquet::file::properties::WriterProperties;
     use tempfile::TempDir;
 
-    use crate::Result;
     use crate::io::FileIO;
     use crate::spec::{
-        DataContentType, DataFileFormat, Literal, NestedField, PartitionKey, PartitionSpec,
-        PrimitiveType, Schema, Struct, Type,
+        DataContentType, DataFileFormat, Literal, NestedField, NullOrder, PartitionKey,
+        PartitionSpec, PrimitiveType, Schema, SortDirection, SortField, SortOrder, SortOrderRef,
+        Struct, Transform, Type,
     };
     use crate::writer::base_writer::data_file_writer::DataFileWriterBuilder;
     use crate::writer::file_writer::ParquetWriterBuilder;
@@ -156,6 +187,7 @@ mod test {
     };
     use crate::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
     use crate::writer::{IcebergWriter, IcebergWriterBuilder, RecordBatch};
+    use crate::{ErrorKind, Result};
 
     #[tokio::test]
     async fn test_parquet_writer() -> Result<()> {
@@ -212,6 +244,7 @@ mod test {
         assert_eq!(data_file.file_format, DataFileFormat::Parquet);
         assert_eq!(data_file.content, DataContentType::Data);
         assert_eq!(data_file.partition, Struct::empty());
+        assert_eq!(data_file.sort_order_id(), None);
 
         let input_file = file_io.new_input(data_file.file_path.clone())?;
         let input_content = input_file.read().await?;
@@ -319,6 +352,172 @@ mod test {
             .map(|col| col.name())
             .collect();
         assert_eq!(field_names, vec!["id", "name"]);
+
+        Ok(())
+    }
+
+    fn sort_test_schema() -> Result<Schema> {
+        Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::required(2, "name", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+    }
+
+    fn sort_test_rolling_builder(
+        temp_dir: &TempDir,
+        schema: Arc<Schema>,
+        target_file_size: usize,
+    ) -> RollingFileWriterBuilder<
+        ParquetWriterBuilder,
+        DefaultLocationGenerator,
+        DefaultFileNameGenerator,
+    > {
+        let file_io = FileIO::new_with_fs();
+        let location_gen = DefaultLocationGenerator::with_data_location(
+            temp_dir.path().to_str().unwrap().to_string(),
+        );
+        let file_name_gen =
+            DefaultFileNameGenerator::new("test_sorted".to_string(), None, DataFileFormat::Parquet);
+        let parquet_writer_builder =
+            ParquetWriterBuilder::new(WriterProperties::builder().build(), schema);
+        RollingFileWriterBuilder::new(
+            parquet_writer_builder,
+            target_file_size,
+            file_io,
+            location_gen,
+            file_name_gen,
+        )
+    }
+
+    fn sort_test_batch(ids: Vec<i32>, names: Vec<&str>) -> Result<RecordBatch> {
+        let arrow_schema = arrow_schema::Schema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                1.to_string(),
+            )])),
+            Field::new("name", DataType::Utf8, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                2.to_string(),
+            )])),
+        ]);
+        Ok(RecordBatch::try_new(Arc::new(arrow_schema), vec![
+            Arc::new(Int32Array::from(ids)),
+            Arc::new(StringArray::from(names)),
+        ])?)
+    }
+
+    fn sort_order_with_id(schema: &Schema, order_id: i64) -> Result<SortOrder> {
+        SortOrder::builder()
+            .with_order_id(order_id)
+            .with_sort_field(
+                SortField::builder()
+                    .source_id(1)
+                    .transform(Transform::Identity)
+                    .direction(SortDirection::Ascending)
+                    .null_order(NullOrder::First)
+                    .build(),
+            )
+            .build(schema)
+    }
+
+    #[tokio::test]
+    async fn test_data_file_writer_with_sort_order() -> Result<()> {
+        let temp_dir = TempDir::new().unwrap();
+        let schema = Arc::new(sort_test_schema()?);
+        let sort_order: SortOrderRef = Arc::new(sort_order_with_id(&schema, 3)?);
+
+        let builder =
+            DataFileWriterBuilder::new(sort_test_rolling_builder(&temp_dir, schema.clone(), 1))
+                .with_sort_order(&sort_order)?;
+
+        let mut writer = builder.build(None).await?;
+        writer
+            .write(sort_test_batch(vec![1, 2], vec!["Alice", "Bob"])?)
+            .await?;
+        writer
+            .write(sort_test_batch(vec![3, 4], vec!["Charlie", "Dave"])?)
+            .await?;
+
+        let data_files = writer.close().await?;
+        assert_eq!(data_files.len(), 2);
+        assert!(
+            data_files
+                .iter()
+                .all(|file| file.sort_order_id() == Some(3))
+        );
+
+        let mut second_writer = builder.build(None).await?;
+        second_writer
+            .write(sort_test_batch(vec![5], vec!["Eve"])?)
+            .await?;
+        let second_files = second_writer.close().await?;
+        assert_eq!(second_files.len(), 1);
+        assert_eq!(second_files[0].sort_order_id(), Some(3));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_data_file_writer_with_unsorted_and_boundary_sort_order_ids() -> Result<()> {
+        let schema = Arc::new(sort_test_schema()?);
+        let cases = [
+            (SortOrder::unsorted_order(), 0),
+            (sort_order_with_id(&schema, i64::from(i32::MAX))?, i32::MAX),
+            (sort_order_with_id(&schema, i64::from(i32::MIN))?, i32::MIN),
+        ];
+
+        for (sort_order, expected_id) in cases {
+            let temp_dir = TempDir::new().unwrap();
+            let mut writer = DataFileWriterBuilder::new(sort_test_rolling_builder(
+                &temp_dir,
+                schema.clone(),
+                1024 * 1024,
+            ))
+            .with_sort_order(&sort_order)?
+            .build(None)
+            .await?;
+
+            writer
+                .write(sort_test_batch(vec![1], vec!["Alice"])?)
+                .await?;
+            let data_files = writer.close().await?;
+            assert_eq!(data_files.len(), 1);
+            assert_eq!(data_files[0].sort_order_id(), Some(expected_id));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_data_file_writer_rejects_sort_order_id_out_of_i32_range() -> Result<()> {
+        let schema = Arc::new(sort_test_schema()?);
+        let out_of_range_ids = [
+            i64::from(i32::MAX) + 1,
+            i64::from(i32::MIN) - 1,
+            i64::MAX,
+            i64::MIN,
+        ];
+
+        for order_id in out_of_range_ids {
+            let temp_dir = TempDir::new().unwrap();
+            let sort_order = sort_order_with_id(&schema, order_id)?;
+            let err = DataFileWriterBuilder::new(sort_test_rolling_builder(
+                &temp_dir,
+                schema.clone(),
+                1024 * 1024,
+            ))
+            .with_sort_order(&sort_order)
+            .unwrap_err();
+
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+            assert!(
+                err.message().contains(&order_id.to_string()),
+                "unexpected error message: {err}"
+            );
+        }
 
         Ok(())
     }
