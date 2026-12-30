@@ -56,6 +56,7 @@ pub use action::*;
 mod append;
 mod expire_snapshots;
 mod manage_snapshots;
+mod overwrite;
 mod replace_table;
 pub(crate) mod snapshot;
 mod sort_order;
@@ -77,6 +78,7 @@ use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::manage_snapshots::{ManageSnapshotsAction, SnapshotTarget};
+pub use crate::transaction::overwrite::OverwriteAction;
 pub use crate::transaction::replace_table::ReplaceTableAction;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
@@ -187,6 +189,11 @@ impl Transaction {
     /// Creates a fast append action.
     pub fn fast_append(&self) -> FastAppendAction {
         FastAppendAction::new()
+    }
+
+    /// Creates an overwrite action.
+    pub fn overwrite(&self) -> OverwriteAction {
+        OverwriteAction::new()
     }
 
     /// Creates replace sort order action.
