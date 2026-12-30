@@ -1319,16 +1319,20 @@ impl Datum {
             (_, PrimitiveLiteral::Float(val)) => human_float(val.0),
             (_, PrimitiveLiteral::Double(val)) => human_float(val.0),
             (PrimitiveType::Timestamp, PrimitiveLiteral::Long(micros)) => {
-                human_timestamp(*micros, MICROS_PER_SECOND, 6)
+                trim_fraction(&timestamp::microseconds_to_iso_string(*micros)).to_string()
             }
             (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(micros)) => {
-                format!("{}+00:00", human_timestamp(*micros, MICROS_PER_SECOND, 6))
+                let iso = timestamp::microseconds_to_iso_string(*micros);
+                format!("{}+00:00", trim_fraction(&iso))
             }
             (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(nanos)) => {
-                human_timestamp(*nanos, NANOS_PER_SECOND, 9)
+                trim_fraction(&nanoseconds_to_iso_string(*nanos)).to_string()
             }
             (PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(nanos)) => {
-                format!("{}+00:00", human_timestamp(*nanos, NANOS_PER_SECOND, 9))
+                format!(
+                    "{}+00:00",
+                    trim_fraction(&nanoseconds_to_iso_string(*nanos))
+                )
             }
             (_, PrimitiveLiteral::Binary(bytes)) => BASE64_STANDARD.encode(bytes),
             _ => self.to_string(),
@@ -1336,78 +1340,20 @@ impl Datum {
     }
 }
 
-const MICROS_PER_SECOND: i64 = 1_000_000;
-const NANOS_PER_SECOND: i64 = 1_000_000_000;
-
-/// Formats a timestamp like Java's `DateTimeUtil` ISO formatters: `yyyy-MM-ddTHH:mm:ss`,
-/// followed by up to `fraction_digits` fractional digits with trailing zeros removed.
-///
-/// `value` counts `units_per_second` units since the Unix epoch. Every `i64` value
-/// formats, unlike chrono, which has no value for timestamps far from the epoch.
-fn human_timestamp(value: i64, units_per_second: i64, fraction_digits: usize) -> String {
-    const SECONDS_PER_DAY: i64 = 86_400;
-    let units_per_day = units_per_second * SECONDS_PER_DAY;
-    let (year, month, day) = civil_from_days(value.div_euclid(units_per_day));
-    let unit_of_day = value.rem_euclid(units_per_day);
-
-    let seconds_of_day = unit_of_day / units_per_second;
-    let (hour, minute, second) = (
-        seconds_of_day / 3_600,
-        seconds_of_day % 3_600 / 60,
-        seconds_of_day % 60,
-    );
-    // `human_fraction` takes nanoseconds, so scale the sub-second units up to them.
-    let nanos = (unit_of_day % units_per_second) * (NANOS_PER_SECOND / units_per_second);
-    let fraction = human_fraction(nanos as u32, fraction_digits);
-    format!(
-        "{}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{fraction}",
-        human_year(year)
-    )
+/// Formats `nanos` since the epoch like `%Y-%m-%dT%H:%M:%S%.f`. Every `i64` nanosecond
+/// is inside chrono's range.
+fn nanoseconds_to_iso_string(nanos: i64) -> String {
+    timestamp::nanoseconds_to_datetime(nanos)
+        .format("%Y-%m-%dT%H:%M:%S%.f")
+        .to_string()
 }
 
-/// Converts days since 1970-01-01 to a proleptic Gregorian `(year, month, day)`.
-///
-/// This is Howard Hinnant's `civil_from_days`, which is exact for every `i64` day count.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    // Shift the epoch to 0000-03-01 so leap days fall at the end of each 400-year era.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
+/// Removes the zeros chrono's `%.f` pads a fraction with, which Java doesn't write.
+fn trim_fraction(iso: &str) -> &str {
+    if iso.contains('.') {
+        iso.trim_end_matches('0')
     } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
-}
-
-/// Formats a year like Java's `ISO_LOCAL_DATE`: at least four digits, a `+` above 9999,
-/// and a `-` for negative years.
-fn human_year(year: i64) -> String {
-    if year > 9_999 {
-        format!("+{year}")
-    } else if year < 0 {
-        format!("-{:04}", -year)
-    } else {
-        format!("{year:04}")
-    }
-}
-
-/// Returns the first `digits` digits of `nanos` as a fraction of a second, with trailing
-/// zeros removed. A zero fraction is empty, so no decimal point is written.
-fn human_fraction(nanos: u32, digits: usize) -> String {
-    let all_digits = format!("{nanos:09}");
-    let trimmed = all_digits[..digits].trim_end_matches('0');
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!(".{trimmed}")
+        iso
     }
 }
 
