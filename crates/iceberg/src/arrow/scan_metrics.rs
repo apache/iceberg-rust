@@ -53,12 +53,16 @@ impl<F: FileRead> FileRead for CountingFileRead<F> {
 #[derive(Clone, Debug)]
 pub struct ScanMetrics {
     bytes_read: Arc<AtomicU64>,
+    row_groups_pruned_minmax: Arc<AtomicU64>,
+    rows_pruned_page_index: Arc<AtomicU64>,
 }
 
 impl ScanMetrics {
     pub(crate) fn new() -> Self {
         Self {
             bytes_read: Arc::new(AtomicU64::new(0)),
+            row_groups_pruned_minmax: Arc::new(AtomicU64::new(0)),
+            rows_pruned_page_index: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -69,6 +73,25 @@ impl ScanMetrics {
     /// Total bytes read from storage during this scan, including data files and delete files.
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn row_groups_pruned_minmax_counter(&self) -> &Arc<AtomicU64> {
+        &self.row_groups_pruned_minmax
+    }
+
+    /// Total row groups pruned during this scan by Parquet min/max statistics.
+    pub fn row_groups_pruned_minmax(&self) -> u64 {
+        self.row_groups_pruned_minmax.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn rows_pruned_page_index_counter(&self) -> &Arc<AtomicU64> {
+        &self.rows_pruned_page_index
+    }
+
+    /// Total rows skipped inside surviving row groups by Parquet page-index
+    /// (column/offset index) evaluation.
+    pub fn rows_pruned_page_index(&self) -> u64 {
+        self.rows_pruned_page_index.load(Ordering::Relaxed)
     }
 }
 
