@@ -508,9 +508,10 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use arrow_array::{
-        ArrayRef, Date32Array, Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array,
-        Int16Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
-        TimestampMicrosecondArray,
+        Array, ArrayRef, Date32Array, Decimal128Array, FixedSizeBinaryArray, Float32Array,
+        Float64Array, Int16Array, Int32Array, Int64Array, LargeStringArray, RecordBatch,
+        StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+        TimestampNanosecondArray,
     };
     use arrow_schema::extension::Uuid as UuidExtensionType;
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
@@ -535,7 +536,8 @@ mod tests {
     use crate::scan::{FileScanTask, FileScanTaskDeleteFile, FileScanTaskStream};
     use crate::spec::{
         DataContentType, DataFileFormat, Datum, Literal, NestedField, NestedFieldRef,
-        PartitionSpec, PrimitiveType, Schema, SchemaRef, Struct, StructType, Transform, Type,
+        PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema, SchemaRef, Struct, StructType,
+        Transform, Type,
     };
 
     async fn test_perform_read(
@@ -3683,6 +3685,247 @@ mod tests {
         )
         .await;
         assert_eq!(rows(&on), 1);
+    }
+
+    type IdTsRow = (i32, Option<i64>);
+
+    async fn read_id_and_ts(
+        reader: ArrowReader,
+        path: &str,
+        schema: SchemaRef,
+        predicate: &Predicate,
+        project_ts: bool,
+    ) -> Vec<IdTsRow> {
+        let project_field_ids = if project_ts { vec![1, 2] } else { vec![1] };
+        let (batches, _) = read_once(
+            reader,
+            path,
+            schema,
+            project_field_ids,
+            predicate.clone(),
+            None,
+            vec![],
+        )
+        .await;
+
+        let mut rows = vec![];
+        for batch in &batches {
+            let ids = batch
+                .column(0)
+                .as_primitive::<arrow_array::types::Int32Type>();
+            let ts = project_ts.then(|| {
+                batch
+                    .column(1)
+                    .as_primitive::<arrow_array::types::TimestampMicrosecondType>()
+            });
+            for row in 0..batch.num_rows() {
+                rows.push((ids.value(row), ts.map(|ts| ts.value(row))));
+            }
+        }
+        rows
+    }
+
+    async fn assert_timestamp_column_in_every_pruning_mode(
+        path: &str,
+        primitive_type: PrimitiveType,
+        ts_array: ArrayRef,
+        cases: &[(Predicate, Vec<IdTsRow>)],
+        project_ts_values: &[bool],
+        label: &str,
+    ) {
+        let ids: Vec<i32> = (0..ts_array.len() as i32).collect();
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("id", DataType::Int32, 1),
+            field_with_id("ts", ts_array.data_type().clone(), 2),
+        ]));
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
+            Arc::new(Int32Array::from(ids)),
+            ts_array,
+        ])
+        .unwrap();
+        write_row_groups(path, arrow_schema, vec![batch], true);
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::required(2, "ts", Type::Primitive(primitive_type)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        for (mode, row_group_filtering, row_selection, bloom_filter) in [
+            ("default", true, false, false),
+            ("page index only", false, true, false),
+            ("bloom filter only", false, false, true),
+            ("all off", false, false, false),
+        ] {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_row_group_filtering_enabled(row_group_filtering)
+                        .with_row_selection_enabled(row_selection)
+                        .with_bloom_filter_enabled(bloom_filter)
+                        .build(),
+                )
+                .build();
+            for (predicate, expected) in cases {
+                for &project_ts in project_ts_values {
+                    let rows =
+                        read_id_and_ts(reader.clone(), path, schema.clone(), predicate, project_ts)
+                            .await;
+                    let expected: Vec<_> = expected
+                        .iter()
+                        .map(|&(id, ts)| (id, if project_ts { ts } else { None }))
+                        .collect();
+                    assert_eq!(
+                        rows, expected,
+                        "{label} {mode} {predicate} project_ts={project_ts}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_millisecond_timestamp_column_in_every_pruning_mode() {
+        let tmp = TempDir::new().unwrap();
+        let path = format!("{}/ts_millis.parquet", tmp.path().to_str().unwrap());
+
+        for (primitive_type, tz) in [
+            (PrimitiveType::Timestamp, None),
+            (PrimitiveType::Timestamptz, Some("UTC")),
+        ] {
+            let ts = Arc::new(
+                TimestampMillisecondArray::from(vec![-1_500, 1_000, 2_000]).with_timezone_opt(tz),
+            ) as ArrayRef;
+            let micros = |v| Datum::new(primitive_type.clone(), PrimitiveLiteral::Long(v));
+            let cases = [
+                (Reference::new("ts").equal_to(micros(2_000_000)), vec![(
+                    2,
+                    Some(2_000_000),
+                )]),
+                (Reference::new("ts").less_than(micros(1_000_500)), vec![
+                    (0, Some(-1_500_000)),
+                    (1, Some(1_000_000)),
+                ]),
+                (Reference::new("ts").equal_to(micros(1_000_500)), vec![]),
+            ];
+            let label = primitive_type.to_string();
+            assert_timestamp_column_in_every_pruning_mode(
+                &path,
+                primitive_type,
+                ts,
+                &cases,
+                &[false, true],
+                &label,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_timestamp_ns_column_from_coarser_parquet_unit_in_every_pruning_mode() {
+        let tmp = TempDir::new().unwrap();
+
+        for (primitive_type, tz) in [
+            (PrimitiveType::TimestampNs, None),
+            (PrimitiveType::TimestamptzNs, Some("UTC")),
+        ] {
+            for (unit_name, factor, ts_array) in [
+                (
+                    "millis",
+                    1_000_000_i64,
+                    Arc::new(
+                        TimestampMillisecondArray::from(vec![-1_500, 1_000, 2_000])
+                            .with_timezone_opt(tz),
+                    ) as ArrayRef,
+                ),
+                (
+                    "micros",
+                    1_000_i64,
+                    Arc::new(
+                        TimestampMicrosecondArray::from(vec![-1_500, 1_000, 2_000])
+                            .with_timezone_opt(tz),
+                    ) as ArrayRef,
+                ),
+            ] {
+                let path = format!(
+                    "{}/ts_{}_{}.parquet",
+                    tmp.path().to_str().unwrap(),
+                    primitive_type,
+                    unit_name
+                );
+                let ns = |v| Datum::new(primitive_type.clone(), PrimitiveLiteral::Long(v));
+                let cases = [
+                    (Reference::new("ts").equal_to(ns(2_000 * factor)), vec![(
+                        2, None,
+                    )]),
+                    (Reference::new("ts").equal_to(ns(-1_500 * factor)), vec![(
+                        0, None,
+                    )]),
+                    (
+                        Reference::new("ts").less_than(ns(1_000 * factor + 500)),
+                        vec![(0, None), (1, None)],
+                    ),
+                    (
+                        Reference::new("ts").equal_to(ns(1_000 * factor + 500)),
+                        vec![],
+                    ),
+                    (
+                        Reference::new("ts").is_in([ns(1_000 * factor + 500), ns(-1_500 * factor)]),
+                        vec![(0, None)],
+                    ),
+                ];
+                let label = format!("{primitive_type} {unit_name}");
+                assert_timestamp_column_in_every_pruning_mode(
+                    &path,
+                    primitive_type.clone(),
+                    ts_array,
+                    &cases,
+                    &[false],
+                    &label,
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_nanosecond_timestamp_column_under_microsecond_field_in_every_pruning_mode() {
+        let tmp = TempDir::new().unwrap();
+
+        for (primitive_type, tz) in [
+            (PrimitiveType::Timestamp, None),
+            (PrimitiveType::Timestamptz, Some("UTC")),
+        ] {
+            let path = format!(
+                "{}/ts_nanos_{primitive_type}.parquet",
+                tmp.path().to_str().unwrap()
+            );
+            let ts = Arc::new(
+                TimestampNanosecondArray::from(vec![-1_500_500, 1_000_500, 2_000_000])
+                    .with_timezone_opt(tz),
+            ) as ArrayRef;
+            let cases = [(
+                Reference::new("ts").equal_to(Datum::new(
+                    primitive_type.clone(),
+                    PrimitiveLiteral::Long(1_000),
+                )),
+                vec![(1, Some(1_000))],
+            )];
+            let label = primitive_type.to_string();
+            assert_timestamp_column_in_every_pruning_mode(
+                &path,
+                primitive_type,
+                ts,
+                &cases,
+                &[false, true],
+                &label,
+            )
+            .await;
+        }
     }
 
     /// Writes a file that stores only field 1 (`a`), with values 1, 2, 3.

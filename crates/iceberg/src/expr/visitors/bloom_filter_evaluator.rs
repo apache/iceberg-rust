@@ -21,11 +21,12 @@
 use std::collections::{HashMap, HashSet};
 
 use fnv::FnvHashSet;
-use parquet::basic::Type as PhysicalType;
+use parquet::basic::{TimeUnit, Type as PhysicalType};
 use parquet::bloom_filter::Sbbf;
 use parquet::data_type::ByteArray;
 
 use crate::Result;
+use crate::arrow::{ParquetTimestampProbe, parquet_timestamp_bloom_probe};
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::{BoundPredicate, BoundReference};
 use crate::spec::decimal_utils::decimal_to_fixed_length_bytes_exact;
@@ -43,6 +44,7 @@ pub(crate) struct ColumnBloomFilter {
     /// `type_length` from the file's column descriptor. Only meaningful for
     /// `FIXED_LEN_BYTE_ARRAY`.
     type_length: i32,
+    timestamp_unit: Option<TimeUnit>,
 }
 
 impl ColumnBloomFilter {
@@ -51,7 +53,13 @@ impl ColumnBloomFilter {
             sbbf,
             physical_type,
             type_length,
+            timestamp_unit: None,
         }
+    }
+
+    pub(crate) fn with_timestamp_unit(mut self, timestamp_unit: Option<TimeUnit>) -> Self {
+        self.timestamp_unit = timestamp_unit;
+        self
     }
 }
 
@@ -251,6 +259,7 @@ fn check_in_bloom_filter(column: &ColumnBloomFilter, datum: &Datum) -> bool {
         sbbf,
         physical_type,
         type_length,
+        timestamp_unit,
     } = column;
     let physical_type = *physical_type;
 
@@ -269,7 +278,13 @@ fn check_in_bloom_filter(column: &ColumnBloomFilter, datum: &Datum) -> bool {
             _ => true,
         },
         PrimitiveLiteral::Long(v) => match physical_type {
-            PhysicalType::INT64 => sbbf.check(v),
+            PhysicalType::INT64 => {
+                match parquet_timestamp_bloom_probe(datum.data_type(), *v, *timestamp_unit) {
+                    ParquetTimestampProbe::Value(probe) => sbbf.check(&probe),
+                    ParquetTimestampProbe::NoMatch => false,
+                    ParquetTimestampProbe::Skip => true,
+                }
+            }
             PhysicalType::INT32 => match i32::try_from(*v) {
                 Ok(narrowed) => sbbf.check(&narrowed),
                 // Too wide for an INT32 column to hold, so the value is provably
@@ -513,15 +528,16 @@ impl BoundPredicateVisitor for BloomFilterEvaluator<'_> {
 mod tests {
     use std::collections::HashMap;
     use std::ops::Not;
+    use std::sync::Arc;
 
-    use parquet::basic::Type as PhysicalType;
+    use parquet::basic::{TimeUnit, Type as PhysicalType};
     use parquet::bloom_filter::Sbbf;
     use parquet::data_type::ByteArray;
 
     use super::{BloomFilterEvaluator, ColumnBloomFilter, collect_bloom_filter_field_ids};
     use crate::expr::{Bind, BoundPredicate, Reference};
     use crate::spec::decimal_utils::decimal_to_fixed_length_bytes_exact;
-    use crate::spec::{Datum, NestedField, PrimitiveType, Schema, Type};
+    use crate::spec::{Datum, NestedField, PrimitiveLiteral, PrimitiveType, Schema, Type};
 
     fn create_test_schema() -> Schema {
         Schema::builder()
@@ -1611,5 +1627,83 @@ mod tests {
 
         let result = BloomFilterEvaluator::eval(&predicate, &bloom_filters).unwrap();
         assert!(result, "non-representable double must not prune");
+    }
+
+    #[test]
+    fn test_eq_probes_timestamp_in_column_unit() {
+        let filter = |unit: Option<TimeUnit>, values: &[i64]| {
+            let mut sbbf = Sbbf::new_with_ndv_fpp(values.len() as u64, 0.01).unwrap();
+            for v in values {
+                sbbf.insert(v);
+            }
+            HashMap::from([(
+                1,
+                ColumnBloomFilter::new(sbbf, PhysicalType::INT64, 0).with_timestamp_unit(unit),
+            )])
+        };
+
+        for us_type in [PrimitiveType::Timestamp, PrimitiveType::Timestamptz] {
+            let schema = Arc::new(single_field_schema("ts", us_type.clone()));
+            let us = |v| Datum::new(us_type.clone(), PrimitiveLiteral::Long(v));
+            let millis = filter(Some(TimeUnit::MILLIS), &[-1_500, 2_000]);
+            // Sub-microsecond nanosecond value (1_000_500 ns) under µs field must skip bloom pruning.
+            let nanos = filter(Some(TimeUnit::NANOS), &[1_000_500, 2_000_000_000]);
+            let unannotated = filter(None, &[1_000_500]);
+
+            for (filters, micros, expected) in [
+                (&millis, 2_000_000, true),
+                (&millis, 2_000_500, false),
+                (&millis, -1_500_000, true),
+                (&millis, 3_000_000, false),
+                (&millis, i64::MIN, false),
+                (&nanos, 1_000, true),
+                (&nanos, 2_000_000, true),
+                (&unannotated, 1_000_500, true),
+                (&unannotated, 2_000_000, false),
+            ] {
+                let predicate = Reference::new("ts")
+                    .equal_to(us(micros))
+                    .bind(schema.clone(), true)
+                    .unwrap();
+                assert_eq!(
+                    BloomFilterEvaluator::eval(&predicate, filters).unwrap(),
+                    expected,
+                    "{us_type} ts = {micros}"
+                );
+            }
+        }
+
+        for ns_type in [PrimitiveType::TimestampNs, PrimitiveType::TimestamptzNs] {
+            let schema = Arc::new(single_field_schema("ts", ns_type.clone()));
+            let ns = |v| Datum::new(ns_type.clone(), PrimitiveLiteral::Long(v));
+            let millis = filter(Some(TimeUnit::MILLIS), &[-1_500, 2_000]);
+            let micros = filter(Some(TimeUnit::MICROS), &[-1_500, 2_000]);
+            let unannotated = filter(None, &[1_000_500]);
+
+            for (filters, val, expected) in [
+                (&millis, 2_000_000_000, true),
+                (&millis, -1_500_000_000, true),
+                (&millis, 3_000_000_000, false),
+                (&millis, 2_000_000_500, false),
+                (&millis, i64::MIN, false),
+                (&micros, 2_000_000, true),
+                (&micros, -1_500_000, true),
+                (&micros, 3_000_000, false),
+                (&micros, 2_000_500, false),
+                (&micros, i64::MIN, false),
+                (&unannotated, 1_000_500, true),
+                (&unannotated, 2_000_000, false),
+            ] {
+                let predicate = Reference::new("ts")
+                    .equal_to(ns(val))
+                    .bind(schema.clone(), true)
+                    .unwrap();
+                assert_eq!(
+                    BloomFilterEvaluator::eval(&predicate, filters).unwrap(),
+                    expected,
+                    "{ns_type} ts = {val}"
+                );
+            }
+        }
     }
 }

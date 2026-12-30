@@ -24,7 +24,7 @@ use arrow_array::{
     Array as ArrowArray, ArrayRef, Int32Array, Int64Array, ListArray, MapArray, RecordBatch,
     RecordBatchOptions, RunArray, StructArray,
 };
-use arrow_cast::cast;
+use arrow_cast::{CastOptions, cast, cast_with_options};
 use arrow_schema::{
     DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
     SchemaRef,
@@ -496,7 +496,34 @@ impl PromotePlan {
     ) -> Result<ArrayRef> {
         match self {
             PromotePlan::PassThrough => Ok(Arc::clone(array)),
-            PromotePlan::Cast(target_type) => Ok(cast(array.as_ref(), target_type)?),
+            PromotePlan::Cast(target_type) => {
+                let options = CastOptions {
+                    safe: false,
+                    ..Default::default()
+                };
+                let cast_err = |e| {
+                    invalid_data!(
+                        "cannot promote a value from {} to {target_type}",
+                        array.data_type()
+                    )
+                    .with_source(e)
+                };
+                match cast_with_options(array.as_ref(), target_type, &options) {
+                    Ok(casted) => Ok(casted),
+                    Err(_) if matches!(array.data_type(), DataType::Dictionary(_, _)) => {
+                        // Arrow casts a dictionary's entire values buffer before applying keys,
+                        // so an unreferenced overflowing entry fails unless decoded first.
+                        let mut decoded = Arc::clone(array);
+                        while let DataType::Dictionary(_, value_type) = decoded.data_type() {
+                            let next =
+                                cast(decoded.as_ref(), value_type.as_ref()).map_err(cast_err)?;
+                            decoded = next;
+                        }
+                        cast_with_options(decoded.as_ref(), target_type, &options).map_err(cast_err)
+                    }
+                    Err(e) => Err(cast_err(e)),
+                }
+            }
             PromotePlan::Struct {
                 fields,
                 children,
@@ -1608,8 +1635,9 @@ mod test {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
     use arrow_array::{
-        Array, ArrayRef, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array,
-        LargeListArray, ListArray, MapArray, RecordBatch, StringArray, StructArray, new_null_array,
+        Array, ArrayRef, Date32Array, DictionaryArray, Float32Array, Float64Array, Int32Array,
+        Int64Array, LargeListArray, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, new_null_array,
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_cast::cast;
@@ -1680,6 +1708,64 @@ mod test {
         ])
         .unwrap();
         Ok(transformer.process_record_batch(batch)?.column(1).clone())
+    }
+
+    #[test]
+    fn promote_millisecond_timestamp_overflow_errors() {
+        let column = NestedField::optional(2, "ts", Type::Primitive(PrimitiveType::Timestamp));
+        let file_column = Arc::new(TimestampMillisecondArray::from(vec![i64::MAX])) as ArrayRef;
+
+        let err = transform_top_level(column, file_column).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[test]
+    fn promote_dictionary_millisecond_timestamp_to_microseconds() {
+        let column = NestedField::optional(2, "ts", Type::Primitive(PrimitiveType::Timestamp));
+        let keys = Int32Array::from(vec![Some(0), None, Some(1)]);
+        let values = Arc::new(TimestampMillisecondArray::from(vec![-1_500, 2_000])) as ArrayRef;
+        let file_column = Arc::new(DictionaryArray::<Int32Type>::new(keys, values)) as ArrayRef;
+
+        let out = transform_top_level(column, file_column).unwrap();
+        assert_eq!(
+            out.as_ref(),
+            &TimestampMicrosecondArray::from(vec![Some(-1_500_000), None, Some(2_000_000)])
+        );
+    }
+
+    #[test]
+    fn promote_dictionary_millisecond_timestamp_ignores_unused_overflowing_entry() {
+        let column = NestedField::optional(2, "ts", Type::Primitive(PrimitiveType::Timestamp));
+        let keys = Int32Array::from(vec![Some(0), None]);
+        let values = Arc::new(TimestampMillisecondArray::from(vec![2_000, i64::MAX])) as ArrayRef;
+        let file_column = Arc::new(DictionaryArray::<Int32Type>::new(keys, values)) as ArrayRef;
+
+        let out = transform_top_level(column, file_column).unwrap();
+        assert_eq!(
+            out.as_ref(),
+            &TimestampMicrosecondArray::from(vec![Some(2_000_000), None])
+        );
+    }
+
+    #[test]
+    fn promote_dictionary_millisecond_timestamp_referenced_overflow_errors() {
+        let column = NestedField::optional(2, "ts", Type::Primitive(PrimitiveType::Timestamp));
+        let keys = Int32Array::from(vec![Some(0), Some(1)]);
+        let values = Arc::new(TimestampMillisecondArray::from(vec![2_000, i64::MAX])) as ArrayRef;
+        let file_column = Arc::new(DictionaryArray::<Int32Type>::new(keys, values)) as ArrayRef;
+
+        let err = transform_top_level(column, file_column).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[test]
+    fn promote_date_beyond_timestamp_ns_range_errors() {
+        // Day 200000 is in the year 2517, after the last `timestamp_ns`.
+        let column = NestedField::optional(2, "d", Type::Primitive(PrimitiveType::TimestampNs));
+        let file_column = Arc::new(Date32Array::from(vec![18000, 200000])) as ArrayRef;
+
+        let err = transform_top_level(column, file_column).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
     #[test]
