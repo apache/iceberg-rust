@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, Int64Array, StringArray, StructArray};
+use arrow_array::{Array, ArrayRef, StructArray};
 use bytes::Bytes;
 use fnv::FnvHashSet;
 use futures::{StreamExt, TryStreamExt};
@@ -29,7 +29,7 @@ use super::delete_filter::{DeleteFilter, PosDelLoadAction, PosDelLoadGuard};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::delete_file_loader::{
     BasicDeleteFileLoader, equality_delete_schema, evolve_equality_delete_stream,
-    validate_equality_ids,
+    iter_position_deletes, validate_equality_ids,
 };
 use crate::arrow::scan_metrics::ScanMetrics;
 use crate::delete_vector::DeleteVector;
@@ -634,18 +634,6 @@ impl CachingDeleteFileLoader {
             debug_assert!(run_positions.is_empty());
 
             let batch = batch?;
-            let columns = batch.columns();
-
-            let Some(file_paths) = columns[0].as_any().downcast_ref::<StringArray>() else {
-                return Err(invalid_data!(
-                    "Could not downcast file paths array to StringArray"
-                ));
-            };
-            let Some(positions) = columns[1].as_any().downcast_ref::<Int64Array>() else {
-                return Err(invalid_data!(
-                    "Could not downcast positions array to Int64Array"
-                ));
-            };
 
             // Within a batch, positional deletes are sorted by (file_path, pos),
             // so the rows for one data file form a contiguous run. Buffer each
@@ -656,15 +644,8 @@ impl CachingDeleteFileLoader {
             // into its existing delete vector (order does not affect the result).
             let mut run_path: Option<&str> = None;
 
-            for (file_path, pos) in file_paths.iter().zip(positions.iter()) {
-                let (Some(file_path), Some(pos)) = (file_path, pos) else {
-                    return Err(invalid_data!("null values in delete file"));
-                };
-                if pos < 0 {
-                    return Err(invalid_data!(
-                        "negative position in delete file {file_path}: {pos}"
-                    ));
-                }
+            for row in iter_position_deletes(&batch, 0, 1)? {
+                let (file_path, pos) = row?;
 
                 if run_path != Some(file_path) {
                     if let Some(prev_path) = run_path {
@@ -675,7 +656,7 @@ impl CachingDeleteFileLoader {
                     run_path = Some(file_path);
                 }
 
-                run_positions.push(pos as u64);
+                run_positions.push(pos);
             }
 
             if let Some(prev_path) = run_path {
