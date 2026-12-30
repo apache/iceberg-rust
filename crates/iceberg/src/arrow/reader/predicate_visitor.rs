@@ -1213,7 +1213,7 @@ mod tests {
             .unwrap()
             .add_partition_field("p", "p", Transform::Identity)
             .unwrap()
-            .add_partition_field("q", "q_bucket", Transform::Bucket(4))
+            .add_partition_field("q", "q_bucket", Transform::bucket(4))
             .unwrap()
             .build()
             .unwrap();

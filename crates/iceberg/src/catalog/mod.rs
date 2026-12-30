@@ -1754,7 +1754,7 @@ mod tests {
                         UnboundPartitionField::builder()
                             .source_ids(vec![1])
                             .name("id_bucket")
-                            .transform(Transform::Bucket(16))
+                            .transform(Transform::bucket(16))
                             .build()
                             .unwrap(),
                     )
@@ -1763,7 +1763,7 @@ mod tests {
                         UnboundPartitionField::builder()
                             .source_ids(vec![2])
                             .name("id_truncate")
-                            .transform(Transform::Truncate(4))
+                            .transform(Transform::truncate(4))
                             .build()
                             .unwrap(),
                     )
@@ -1827,7 +1827,7 @@ mod tests {
                         .source_id(3)
                         .direction(SortDirection::Descending)
                         .null_order(NullOrder::Last)
-                        .transform(Transform::Bucket(4))
+                        .transform(Transform::bucket(4))
                         .build(),
                 )
                 .build_unbound()

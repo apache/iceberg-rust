@@ -2001,12 +2001,12 @@ pub fn iceberg::spec::SortOrderBuilderError::fmt(&self, f: &mut core::fmt::Forma
 impl core::fmt::Display for iceberg::spec::SortOrderBuilderError
 pub fn iceberg::spec::SortOrderBuilderError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum iceberg::spec::Transform
-pub iceberg::spec::Transform::Bucket(u32)
+pub iceberg::spec::Transform::Bucket(core::num::nonzero::NonZeroU32)
 pub iceberg::spec::Transform::Day
 pub iceberg::spec::Transform::Hour
 pub iceberg::spec::Transform::Identity
 pub iceberg::spec::Transform::Month
-pub iceberg::spec::Transform::Truncate(u32)
+pub iceberg::spec::Transform::Truncate(core::num::nonzero::NonZeroU32)
 pub iceberg::spec::Transform::Unknown
 pub iceberg::spec::Transform::Void
 pub iceberg::spec::Transform::Year

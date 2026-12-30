@@ -308,7 +308,7 @@ mod test {
 
     #[test]
     fn test_bucket_transform() {
-        let trans = Transform::Bucket(8);
+        let trans = Transform::bucket(8);
 
         let fixture = TestTransformFixture {
             display: "bucket[8]".to_string(),
@@ -316,8 +316,8 @@ mod test {
             dedup_name: "bucket[8]".to_string(),
             preserves_order: false,
             satisfies_order_of: vec![
-                (Transform::Bucket(8), true),
-                (Transform::Bucket(4), false),
+                (Transform::bucket(8), true),
+                (Transform::bucket(4), false),
                 (Transform::Void, false),
                 (Transform::Day, false),
             ],
@@ -360,7 +360,7 @@ mod test {
         let another = uuid::Uuid::from_u64_pair(456, 123);
 
         let fixture = TestProjectionFixture::new(
-            Transform::Bucket(10),
+            Transform::bucket(10),
             "name",
             NestedField::required(1, "value", Primitive(Uuid)),
         );
@@ -420,7 +420,7 @@ mod test {
         let another = "abcdehij".as_bytes().to_vec();
 
         let fixture = TestProjectionFixture::new(
-            Transform::Bucket(10),
+            Transform::bucket(10),
             "name",
             NestedField::required(1, "value", Primitive(Fixed(value.len() as u64))),
         );
@@ -483,7 +483,7 @@ mod test {
         let another = "abcdefgabc";
 
         let fixture = TestProjectionFixture::new(
-            Transform::Bucket(10),
+            Transform::bucket(10),
             "name",
             NestedField::required(1, "value", Primitive(PrimitiveType::String)),
         );
@@ -544,7 +544,7 @@ mod test {
         let next = "101.00";
 
         let fixture = TestProjectionFixture::new(
-            Transform::Bucket(10),
+            Transform::bucket(10),
             "name",
             NestedField::required(
                 1,
@@ -619,7 +619,7 @@ mod test {
     fn test_projection_bucket_long() -> Result<()> {
         let value = 100;
         let fixture = TestProjectionFixture::new(
-            Transform::Bucket(10),
+            Transform::bucket(10),
             "name",
             NestedField::required(1, "value", Primitive(Long)),
         );
@@ -679,7 +679,7 @@ mod test {
         let value = 100;
 
         let fixture = TestProjectionFixture::new(
-            Transform::Bucket(10),
+            Transform::bucket(10),
             "name",
             NestedField::required(1, "value", Primitive(Int)),
         );

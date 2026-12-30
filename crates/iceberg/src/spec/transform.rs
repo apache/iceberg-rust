@@ -19,6 +19,7 @@
 
 use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
+use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use fnv::FnvHashSet;
@@ -75,7 +76,7 @@ pub enum Transform {
     /// - Source type could be `int`, `long`, `decimal`, `date`, `time`,
     ///   `timestamp`, `timestamptz`, `string`, `uuid`, `fixed`, `binary`.
     /// - Return type is `int`.
-    Bucket(u32),
+    Bucket(NonZeroU32),
     /// Value truncated to width `W`
     ///
     /// For `int`:
@@ -104,7 +105,7 @@ pub enum Transform {
     ///
     /// - Source type could be `int`, `long`, `decimal`, `string`
     /// - Return type is the same with source type.
-    Truncate(u32),
+    Truncate(NonZeroU32),
     /// Extract a date or timestamp year, as years from 1970
     ///
     /// - Source type could be `date`, `timestamp`, `timestamptz`
@@ -505,7 +506,7 @@ impl Transform {
                                 ));
                             }
                         };
-                        match len.cmp(&(*width as usize)) {
+                        match len.cmp(&(width.get() as usize)) {
                             Ordering::Less => Ok(Some(Predicate::Binary(BinaryExpression::new(
                                 PredicateOperator::StartsWith,
                                 Reference::new(name),
@@ -529,7 +530,7 @@ impl Transform {
                                 ));
                             }
                         };
-                        match len.cmp(&(*width as usize)) {
+                        match len.cmp(&(width.get() as usize)) {
                             Ordering::Less => Ok(Some(Predicate::Binary(BinaryExpression::new(
                                 PredicateOperator::NotStartsWith,
                                 Reference::new(name),
@@ -614,7 +615,7 @@ impl Transform {
             Transform::Truncate(width) => match predicate {
                 BoundPredicate::Unary(expr) => Self::project_unary(expr.op(), name),
                 BoundPredicate::Binary(expr) => {
-                    self.project_binary_with_adjusted_boundary(name, expr, &func, Some(*width))
+                    self.project_binary_with_adjusted_boundary(name, expr, &func, Some(width.get()))
                 }
                 BoundPredicate::Set(expr) => {
                     self.project_set_expr(expr, PredicateOperator::In, name, &func)
@@ -1121,10 +1122,27 @@ impl Display for Transform {
     }
 }
 
-impl FromStr for Transform {
-    type Err = Error;
+/// What a zero bucket count or truncate width parses to.
+#[derive(Clone, Copy)]
+enum ZeroParameter {
+    Reject,
+    /// Metadata written while zero was still accepted must stay loadable.
+    Unknown,
+}
 
-    fn from_str(s: &str) -> Result<Self> {
+impl ZeroParameter {
+    fn resolve(self, name: &str) -> Result<Transform> {
+        match self {
+            ZeroParameter::Reject => Err(invalid_data!(
+                "transform {name}[0] is invalid: parameter must be greater than 0"
+            )),
+            ZeroParameter::Unknown => Ok(Transform::Unknown),
+        }
+    }
+}
+
+impl Transform {
+    fn parse(s: &str, zero: ZeroParameter) -> Result<Self> {
         let t = match s {
             "identity" => Transform::Identity,
             "year" => Transform::Year,
@@ -1144,7 +1162,10 @@ impl FromStr for Transform {
                         invalid_data!("transform bucket type {v:?} is invalid").with_source(err)
                     })?;
 
-                Transform::Bucket(length)
+                match NonZeroU32::new(length) {
+                    Some(length) => Transform::Bucket(length),
+                    None => return zero.resolve("bucket"),
+                }
             }
             v if v.starts_with("truncate") => {
                 let width = v
@@ -1157,7 +1178,10 @@ impl FromStr for Transform {
                         invalid_data!("transform truncate type {v:?} is invalid").with_source(err)
                     })?;
 
-                Transform::Truncate(width)
+                match NonZeroU32::new(width) {
+                    Some(width) => Transform::Truncate(width),
+                    None => return zero.resolve("truncate"),
+                }
             }
             v => {
                 return Err(invalid_data!("transform {v:?} is invalid"));
@@ -1165,6 +1189,14 @@ impl FromStr for Transform {
         };
 
         Ok(t)
+    }
+}
+
+impl FromStr for Transform {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s, ZeroParameter::Reject)
     }
 }
 
@@ -1179,7 +1211,7 @@ impl<'de> Deserialize<'de> for Transform {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where D: Deserializer<'de> {
         let s = String::deserialize(deserializer)?;
-        s.parse().map_err(<D::Error as serde::de::Error>::custom)
+        Transform::parse(&s, ZeroParameter::Unknown).map_err(<D::Error as serde::de::Error>::custom)
     }
 }
 
@@ -1189,6 +1221,17 @@ impl<'de> Deserialize<'de> for Transform {
 enum AdjustedProjection {
     Single(Datum),
     Set(FnvHashSet<Datum>),
+}
+
+#[cfg(test)]
+impl Transform {
+    pub(crate) fn bucket(n: u32) -> Self {
+        Transform::Bucket(NonZeroU32::new(n).unwrap())
+    }
+
+    pub(crate) fn truncate(width: u32) -> Self {
+        Transform::Truncate(NonZeroU32::new(width).unwrap())
+    }
 }
 
 #[cfg(test)]
@@ -1327,7 +1370,7 @@ mod tests {
             human(Transform::Identity, PrimitiveType::Date, 17332),
             "2017-06-15"
         );
-        assert_eq!(human(Transform::Bucket(16), PrimitiveType::Int, 5), "5");
+        assert_eq!(human(Transform::bucket(16), PrimitiveType::Int, 5), "5");
 
         // A literal that is not an `int` also defers to the datum rather than being
         // reported as `null`, so the temporal arms add no second behaviour change.
@@ -1357,5 +1400,26 @@ mod tests {
                 "null"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_rejects_zero_parameter() {
+        let actual =
+            ["bucket[0]", "truncate[0]"].map(|s| s.parse::<Transform>().map_err(|err| err.kind()));
+        assert_eq!(actual, [
+            Err(ErrorKind::DataInvalid),
+            Err(ErrorKind::DataInvalid)
+        ]);
+    }
+
+    #[test]
+    fn test_deserialize_maps_zero_parameter_to_unknown() {
+        let actual = [r#""bucket[0]""#, r#""truncate[0]""#, r#""bucket[]""#]
+            .map(|json| serde_json::from_str::<Transform>(json).ok());
+        assert_eq!(actual, [
+            Some(Transform::Unknown),
+            Some(Transform::Unknown),
+            None
+        ]);
     }
 }

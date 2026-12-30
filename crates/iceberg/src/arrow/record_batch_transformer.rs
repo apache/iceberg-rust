@@ -3114,7 +3114,7 @@ mod test {
         let partition_spec = Arc::new(
             crate::spec::PartitionSpec::builder(snapshot_schema.clone())
                 .with_spec_id(0)
-                .add_partition_field("id", "id_bucket", Transform::Bucket(4))
+                .add_partition_field("id", "id_bucket", Transform::bucket(4))
                 .unwrap()
                 .build()
                 .unwrap(),
@@ -3492,7 +3492,7 @@ mod test {
         let partition_spec = Arc::new(
             crate::spec::PartitionSpec::builder(snapshot_schema.clone())
                 .with_spec_id(0)
-                .add_partition_field("row_id", "row_id_bucket", Transform::Bucket(4))
+                .add_partition_field("row_id", "row_id_bucket", Transform::bucket(4))
                 .unwrap()
                 .build()
                 .unwrap(),

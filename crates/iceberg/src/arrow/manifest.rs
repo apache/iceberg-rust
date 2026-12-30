@@ -957,7 +957,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_schema_is_spec_manifest_entry() {
-        let spec = partition_spec(&[("i", Transform::Identity), ("s", Transform::Truncate(2))]);
+        let spec = partition_spec(&[("i", Transform::Identity), ("s", Transform::truncate(2))]);
         let (bytes, manifest_file) =
             write_manifest(spec, Some(1), |b| b.build_v2_data(), |_| {}).await;
         let batch = read_entries(&bytes, &manifest_file).unwrap();
@@ -1210,9 +1210,9 @@ mod tests {
             .map(|column| (*column, Transform::Identity))
             .collect();
         fields.extend([
-            ("i", Transform::Bucket(4)),
+            ("i", Transform::bucket(4)),
             ("ts", Transform::Day),
-            ("s", Transform::Truncate(2)),
+            ("s", Transform::truncate(2)),
             ("l", Transform::Void),
         ]);
         let spec = partition_spec(&fields);

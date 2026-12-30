@@ -83,7 +83,7 @@ impl ReplaceSortOrderAction {
     }
 
     /// Adds a field for sorting in ascending order by a transform of the column's value
-    /// (e.g. `Transform::Bucket(16)`, `Transform::Year`, `Transform::Truncate(4)`).
+    /// (e.g. `bucket[N]`, `year`, `truncate[W]`).
     ///
     /// Whether the transform is valid for the column's type is checked at commit time,
     /// once the table schema is available (mirroring Java's `SortOrder.Builder.build()`).
@@ -223,8 +223,8 @@ mod tests {
         let replace_sort_order = tx.replace_sort_order();
 
         let tx = replace_sort_order
-            .asc_with_transform("x", Transform::Bucket(16), NullOrder::First)
-            .desc_with_transform("y", Transform::Truncate(4), NullOrder::Last)
+            .asc_with_transform("x", Transform::bucket(16), NullOrder::First)
+            .desc_with_transform("y", Transform::truncate(4), NullOrder::Last)
             .apply(tx)
             .unwrap();
 
@@ -236,13 +236,13 @@ mod tests {
         assert_eq!(replace_sort_order.pending_sort_fields, vec![
             PendingSortField {
                 name: String::from("x"),
-                transform: Transform::Bucket(16),
+                transform: Transform::bucket(16),
                 direction: SortDirection::Ascending,
                 null_order: NullOrder::First,
             },
             PendingSortField {
                 name: String::from("y"),
-                transform: Transform::Truncate(4),
+                transform: Transform::truncate(4),
                 direction: SortDirection::Descending,
                 null_order: NullOrder::Last,
             }
@@ -254,7 +254,7 @@ mod tests {
         let table = make_v2_table();
         let action = ReplaceSortOrderAction::new().asc_with_transform(
             "x",
-            Transform::Bucket(16),
+            Transform::bucket(16),
             NullOrder::First,
         );
 
@@ -266,7 +266,7 @@ mod tests {
             panic!("expected AddSortOrder, got {:?}", updates[0]);
         };
         assert_eq!(sort_order.fields.len(), 1);
-        assert_eq!(sort_order.fields[0].transform, Transform::Bucket(16));
+        assert_eq!(sort_order.fields[0].transform, Transform::bucket(16));
     }
 
     #[tokio::test]
@@ -321,8 +321,8 @@ mod tests {
         let tx = Transaction::new(&table);
         let tx = tx
             .replace_sort_order()
-            .asc_with_transform("x", Transform::Bucket(16), NullOrder::First)
-            .desc_with_transform("y", Transform::Truncate(4), NullOrder::Last)
+            .asc_with_transform("x", Transform::bucket(16), NullOrder::First)
+            .desc_with_transform("y", Transform::truncate(4), NullOrder::Last)
             .apply(tx)
             .unwrap();
         let committed = tx.commit(&catalog).await.unwrap();
@@ -332,10 +332,10 @@ mod tests {
         let sort_order = reloaded.metadata().default_sort_order();
 
         assert_eq!(sort_order.fields.len(), 2);
-        assert_eq!(sort_order.fields[0].transform, Transform::Bucket(16));
+        assert_eq!(sort_order.fields[0].transform, Transform::bucket(16));
         assert_eq!(sort_order.fields[0].direction, SortDirection::Ascending);
         assert_eq!(sort_order.fields[0].null_order, NullOrder::First);
-        assert_eq!(sort_order.fields[1].transform, Transform::Truncate(4));
+        assert_eq!(sort_order.fields[1].transform, Transform::truncate(4));
         assert_eq!(sort_order.fields[1].direction, SortDirection::Descending);
         assert_eq!(sort_order.fields[1].null_order, NullOrder::Last);
     }

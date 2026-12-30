@@ -109,6 +109,14 @@ def test_truncate_transform():
     assert result == expected
 
 
+def test_bucket_and_truncate_reject_zero_parameter():
+    arr = pa.array([1, 2])
+    with pytest.raises(ValueError):
+        transform.bucket(arr, 0)
+    with pytest.raises(ValueError):
+        transform.truncate(arr, 0)
+
+
 def test_identity_transform_with_direct_import():
     from pyiceberg_core.transform import identity
 

@@ -213,7 +213,7 @@ mod test {
 
     #[test]
     fn test_truncate_transform() {
-        let trans = Transform::Truncate(4);
+        let trans = Transform::truncate(4);
 
         let fixture = TestTransformFixture {
             display: "truncate[4]".to_string(),
@@ -221,9 +221,9 @@ mod test {
             dedup_name: "truncate[4]".to_string(),
             preserves_order: true,
             satisfies_order_of: vec![
-                (Transform::Truncate(4), true),
-                (Transform::Truncate(2), false),
-                (Transform::Bucket(4), false),
+                (Transform::truncate(4), true),
+                (Transform::truncate(2), false),
+                (Transform::bucket(4), false),
                 (Transform::Void, false),
                 (Transform::Day, false),
             ],
@@ -266,7 +266,7 @@ mod test {
     #[test]
     fn test_projection_truncate_binary() -> Result<()> {
         let fixture = TestProjectionFixture::new(
-            Transform::Truncate(3),
+            Transform::truncate(3),
             "name",
             NestedField::required(1, "value", Primitive(Binary)),
         );
@@ -301,7 +301,7 @@ mod test {
 
     #[test]
     fn test_strict_projection_truncate_binary() -> Result<()> {
-        let transform = Transform::Truncate(3);
+        let transform = Transform::truncate(3);
         let fixture = TestProjectionFixture::new(
             transform,
             "name",
@@ -335,7 +335,7 @@ mod test {
 
     #[test]
     fn test_projection_truncate_decimal_outside_precision() -> Result<()> {
-        let transform = Transform::Truncate(10);
+        let transform = Transform::truncate(10);
         let fixture = TestProjectionFixture::new(
             transform,
             "name",
@@ -390,7 +390,7 @@ mod test {
         let value = "abcde";
 
         let fixture = TestProjectionFixture::new(
-            Transform::Truncate(5),
+            Transform::truncate(5),
             "name",
             NestedField::required(1, "value", Primitive(PrimitiveType::String)),
         );
@@ -424,7 +424,7 @@ mod test {
         let value = "abcdefg";
 
         let fixture = TestProjectionFixture::new(
-            Transform::Truncate(5),
+            Transform::truncate(5),
             "name",
             NestedField::required(1, "value", Primitive(PrimitiveType::String)),
         );
@@ -480,7 +480,7 @@ mod test {
         let next = "100.99";
 
         let fixture = TestProjectionFixture::new(
-            Transform::Truncate(10),
+            Transform::truncate(10),
             "name",
             NestedField::required(
                 1,
@@ -550,7 +550,7 @@ mod test {
         let next = "101.00";
 
         let fixture = TestProjectionFixture::new(
-            Transform::Truncate(10),
+            Transform::truncate(10),
             "name",
             NestedField::required(
                 1,
@@ -618,7 +618,7 @@ mod test {
         let value = 99i64;
 
         let fixture = TestProjectionFixture::new(
-            Transform::Truncate(10),
+            Transform::truncate(10),
             "name",
             NestedField::required(1, "value", Primitive(Long)),
         );
@@ -673,7 +673,7 @@ mod test {
         let value = 100i64;
 
         let fixture = TestProjectionFixture::new(
-            Transform::Truncate(10),
+            Transform::truncate(10),
             "name",
             NestedField::required(1, "value", Primitive(Long)),
         );
@@ -728,7 +728,7 @@ mod test {
         let value = 99;
 
         let fixture = TestProjectionFixture::new(
-            Transform::Truncate(10),
+            Transform::truncate(10),
             "name",
             NestedField::required(1, "value", Primitive(Int)),
         );
@@ -783,7 +783,7 @@ mod test {
         let value = 100;
 
         let fixture = TestProjectionFixture::new(
-            Transform::Truncate(10),
+            Transform::truncate(10),
             "name",
             NestedField::required(1, "value", Primitive(Int)),
         );
@@ -836,7 +836,7 @@ mod test {
     #[test]
     fn test_projection_truncate_integer_large_width() -> Result<()> {
         let fixture = TestProjectionFixture::new(
-            Transform::Truncate(2_000_000_000),
+            Transform::truncate(2_000_000_000),
             "name",
             NestedField::required(1, "value", Primitive(Int)),
         );

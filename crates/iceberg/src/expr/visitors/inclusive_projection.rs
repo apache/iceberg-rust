@@ -459,7 +459,7 @@ mod tests {
                     .source_ids(vec![3])
                     .name("name_truncate".to_string())
                     .field_id(3)
-                    .transform(Transform::Truncate(4))
+                    .transform(Transform::truncate(4))
                     .build()
                     .unwrap(),
             )
@@ -500,7 +500,7 @@ mod tests {
                     .source_ids(vec![1])
                     .name("a_bucket[7]".to_string())
                     .field_id(1)
-                    .transform(Transform::Bucket(7))
+                    .transform(Transform::bucket(7))
                     .build()
                     .unwrap(),
             )

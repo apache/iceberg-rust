@@ -234,7 +234,7 @@ mod tests {
         "#;
 
         let field: SortField = serde_json::from_str(spec).unwrap();
-        assert_eq!(Transform::Bucket(4), field.transform);
+        assert_eq!(Transform::bucket(4), field.transform);
         assert_eq!(3, field.source_id);
         assert_eq!(SortDirection::Descending, field.direction);
         assert_eq!(NullOrder::Last, field.null_order);
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(SortDirection::Ascending, order.fields[0].direction);
         assert_eq!(NullOrder::First, order.fields[0].null_order);
 
-        assert_eq!(Transform::Bucket(4), order.fields[1].transform);
+        assert_eq!(Transform::bucket(4), order.fields[1].transform);
         assert_eq!(3, order.fields[1].source_id);
         assert_eq!(SortDirection::Descending, order.fields[1].direction);
         assert_eq!(NullOrder::Last, order.fields[1].null_order);

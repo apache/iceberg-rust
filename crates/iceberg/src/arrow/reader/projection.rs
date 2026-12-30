@@ -3047,7 +3047,7 @@ message schema {
         let partition_spec = Arc::new(
             PartitionSpec::builder(schema.clone())
                 .with_spec_id(0)
-                .add_partition_field("id", "id_bucket", Transform::Bucket(4))
+                .add_partition_field("id", "id_bucket", Transform::bucket(4))
                 .unwrap()
                 .build()
                 .unwrap(),

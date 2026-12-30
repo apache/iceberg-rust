@@ -2457,17 +2457,17 @@ mod tests {
         let partition_spec = Arc::new(
             PartitionSpec::builder(schema.clone())
                 .with_spec_id(1)
-                .add_partition_field("col1", "pcol1", Transform::Bucket(10))
+                .add_partition_field("col1", "pcol1", Transform::bucket(10))
                 .unwrap()
-                .add_partition_field("col2", "pcol2", Transform::Bucket(10))
+                .add_partition_field("col2", "pcol2", Transform::bucket(10))
                 .unwrap()
-                .add_partition_field("col3", "pcol3", Transform::Bucket(10))
+                .add_partition_field("col3", "pcol3", Transform::bucket(10))
                 .unwrap()
-                .add_partition_field("col4", "pcol4", Transform::Bucket(10))
+                .add_partition_field("col4", "pcol4", Transform::bucket(10))
                 .unwrap()
-                .add_partition_field("col5", "pcol5", Transform::Bucket(10))
+                .add_partition_field("col5", "pcol5", Transform::bucket(10))
                 .unwrap()
-                .add_partition_field("col6", "pcol6", Transform::Bucket(10))
+                .add_partition_field("col6", "pcol6", Transform::bucket(10))
                 .unwrap()
                 .build()
                 .unwrap(),
@@ -2733,11 +2733,11 @@ mod tests {
         let partition_spec = Arc::new(
             PartitionSpec::builder(schema.clone())
                 .with_spec_id(1)
-                .add_partition_field("col1", "pcol1", Transform::Truncate(10))
+                .add_partition_field("col1", "pcol1", Transform::truncate(10))
                 .unwrap()
-                .add_partition_field("col2", "pcol2", Transform::Truncate(10))
+                .add_partition_field("col2", "pcol2", Transform::truncate(10))
                 .unwrap()
-                .add_partition_field("col3", "pcol3", Transform::Truncate(10))
+                .add_partition_field("col3", "pcol3", Transform::truncate(10))
                 .unwrap()
                 .build()
                 .unwrap(),
@@ -2956,11 +2956,11 @@ mod tests {
         let partition_spec = Arc::new(
             PartitionSpec::builder(schema.clone())
                 .with_spec_id(1)
-                .add_partition_field("col1", "pcol1", Transform::Truncate(10))
+                .add_partition_field("col1", "pcol1", Transform::truncate(10))
                 .unwrap()
-                .add_partition_field("col2", "pcol2", Transform::Truncate(10))
+                .add_partition_field("col2", "pcol2", Transform::truncate(10))
                 .unwrap()
-                .add_partition_field("col3", "pcol3", Transform::Truncate(10))
+                .add_partition_field("col3", "pcol3", Transform::truncate(10))
                 .unwrap()
                 .build()
                 .unwrap(),
@@ -3164,7 +3164,7 @@ mod tests {
         let partition_spec = Arc::new(
             PartitionSpec::builder(schema.clone())
                 .with_spec_id(1)
-                .add_partition_field("col1", "pcol1", Transform::Truncate(5))
+                .add_partition_field("col1", "pcol1", Transform::truncate(5))
                 .unwrap()
                 .build()
                 .unwrap(),
