@@ -254,29 +254,6 @@ fn resolve_parent_target<'a>(
         })
 }
 
-/// A list element, map key, or map value is not a field of a struct. The spec
-/// allows deleting struct fields only, so those names must be rejected rather
-/// than accepted and then dropped while the schema is rebuilt.
-fn is_struct_field(schema: &Schema, id: i32) -> bool {
-    fn walk(field: &NestedField, id: i32) -> bool {
-        match field.field_type.as_ref() {
-            Type::Struct(struct_type) => struct_type
-                .fields()
-                .iter()
-                .any(|child| child.id == id || walk(child, id)),
-            Type::List(list) => walk(&list.element_field, id),
-            Type::Map(map) => walk(&map.key_field, id) || walk(&map.value_field, id),
-            Type::Primitive(_) | Type::Variant(_) => false,
-        }
-    }
-
-    schema
-        .as_struct()
-        .fields()
-        .iter()
-        .any(|field| field.id == id || walk(field, id))
-}
-
 /// Insert the ID of `field` and of every field nested under it into `ids`.
 fn collect_subtree_ids(field: &NestedField, ids: &mut HashSet<i32>) {
     ids.insert(field.id);
@@ -452,6 +429,9 @@ impl StatelessAction for UpdateSchemaAction {
         let mut last_column_id = table.metadata().last_column_id();
 
         // --- 1. Validate deletes ---
+        // One parent index for the whole batch. A field is deletable when it
+        // has no parent or its immediate parent is a struct.
+        let parents = base_schema.field_parent_ids()?;
         let delete_ids = self
             .deletes
             .iter()
@@ -465,7 +445,7 @@ impl StatelessAction for UpdateSchemaAction {
                         )
                     })
                     .and_then(|field| {
-                        if !is_struct_field(base_schema, field.id) {
+                        if !base_schema.is_struct_field(field.id, &parents) {
                             return Err(Error::new(
                                 ErrorKind::PreconditionFailed,
                                 format!("Cannot delete {name}: not a struct field"),
@@ -753,6 +733,91 @@ mod tests {
             .unwrap()
     }
 
+    /// Same nested table, plus `version` beside `data` in the map value struct.
+    ///
+    /// Deleting `props.value.data` must leave `version` in place. A guard that
+    /// skips the map value subtree rejects this delete before any update.
+    fn make_v2_table_with_map_value_sibling() -> Table {
+        let json = r#"{
+            "format-version": 2,
+            "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c2",
+            "location": "s3://bucket/test/location",
+            "last-sequence-number": 0,
+            "last-updated-ms": 1602638573590,
+            "last-column-id": 15,
+            "current-schema-id": 0,
+            "schemas": [
+                {
+                    "type": "struct",
+                    "schema-id": 0,
+                    "identifier-field-ids": [1, 2],
+                    "fields": [
+                        {"id": 1, "name": "x", "required": true, "type": "long"},
+                        {"id": 2, "name": "y", "required": true, "type": "long"},
+                        {"id": 3, "name": "z", "required": true, "type": "long"},
+                        {"id": 4, "name": "person", "required": false, "type": {
+                            "type": "struct",
+                            "fields": [
+                                {"id": 5, "name": "name", "required": false, "type": "string"},
+                                {"id": 6, "name": "age", "required": true, "type": "int"}
+                            ]
+                        }},
+                        {"id": 7, "name": "tags", "required": false, "type": {
+                            "type": "list",
+                            "element-id": 8,
+                            "element": {
+                                "type": "struct",
+                                "fields": [
+                                    {"id": 9, "name": "key", "required": false, "type": "string"},
+                                    {"id": 10, "name": "value", "required": false, "type": "string"}
+                                ]
+                            },
+                            "element-required": true
+                        }},
+                        {"id": 11, "name": "props", "required": false, "type": {
+                            "type": "map",
+                            "key-id": 12,
+                            "key": "string",
+                            "value-id": 13,
+                            "value": {
+                                "type": "struct",
+                                "fields": [
+                                    {"id": 14, "name": "data", "required": false, "type": "string"},
+                                    {"id": 15, "name": "version", "required": true, "type": "int"}
+                                ]
+                            },
+                            "value-required": true
+                        }}
+                    ]
+                }
+            ],
+            "default-spec-id": 0,
+            "partition-specs": [
+                {"spec-id": 0, "fields": []}
+            ],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [
+                {"order-id": 0, "fields": []}
+            ],
+            "properties": {},
+            "current-snapshot-id": -1,
+            "snapshots": []
+        }"#;
+
+        let reader = BufReader::new(json.as_bytes());
+        let metadata = serde_json::from_reader::<_, TableMetadata>(reader).unwrap();
+
+        Table::builder()
+            .metadata(metadata)
+            .metadata_location("s3://bucket/test/location/metadata/v1.json".to_string())
+            .identifier(TableIdent::from_strs(["ns1", "test1"]).unwrap())
+            .file_io(crate::io::FileIO::new_with_memory())
+            .runtime(crate::test_utils::test_runtime())
+            .build()
+            .unwrap()
+    }
+
     /// Build the V2 test table plus a struct inside a struct, which
     /// `make_v2_table_with_nested` doesn't have:
     ///
@@ -999,6 +1064,25 @@ mod tests {
 
         assert!(new_schema.field_by_name("tags.element.key").is_none());
         assert!(new_schema.field_by_name("tags.element.value").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_delete_struct_field_nested_in_map_value() {
+        let table = make_v2_table_with_map_value_sibling();
+        let action = Transaction::new(&table)
+            .update_schema()
+            .delete_column("props.value.data");
+
+        let mut action_commit = commit_with_fresh_state(action, &table).await.unwrap();
+        let updates = action_commit.take_updates();
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert!(new_schema.field_by_name("props.value.data").is_none());
+        assert!(new_schema.field_by_name("props.value.version").is_some());
+        assert!(new_schema.field_by_name("props.key").is_some());
     }
 
     #[tokio::test]
