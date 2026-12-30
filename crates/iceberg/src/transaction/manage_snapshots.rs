@@ -20,12 +20,13 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 
 use crate::error::invalid_data;
-use crate::spec::{MAIN_BRANCH, SnapshotReference, SnapshotRetention, TableMetadata};
+use crate::spec::{MAIN_BRANCH, SnapshotReference, SnapshotRetention, TableMetadataRef};
 use crate::table::Table;
 use crate::transaction::action::{ActionCommit, StatelessAction};
+use crate::util::snapshot::ancestors_of;
 use crate::{Result, TableRequirement, TableUpdate};
 
-/// The snapshot a tag should point to.
+/// The snapshot a branch or tag should point to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SnapshotTarget {
@@ -45,8 +46,10 @@ pub enum SnapshotTarget {
 /// actions added to the transaction before this one. [`SnapshotTarget::Ref`] therefore sees
 /// their snapshots: tagging `main` after a fast append tags the appended snapshot.
 ///
-/// The commit requires each ref it changes to be unchanged in the catalog. It does not add any
-/// requirements on any [`SnapshotTarget::Ref`], so a concurrent move of that ref is not detected.
+/// The commit requires each ref it changes to still be on the snapshot it had when the table
+/// was loaded, or to still not exist. If one is not, the transaction retries on the reloaded
+/// table. It does not add any requirements on any [`SnapshotTarget::Ref`], so a concurrent
+/// move of that ref is not detected.
 #[derive(Debug, Clone)]
 pub struct ManageSnapshotsAction {
     ops: Vec<RefOp>,
@@ -68,6 +71,33 @@ enum RefOp {
     SetMaxRefAgeMs {
         name: String,
         max_ref_age_ms: i64,
+    },
+    CreateBranch {
+        name: String,
+        target: SnapshotTarget,
+    },
+    ReplaceBranch {
+        name: String,
+        target: SnapshotTarget,
+    },
+    FastForwardBranch {
+        name: String,
+        target: SnapshotTarget,
+    },
+    RenameBranch {
+        name: String,
+        new_name: String,
+    },
+    RemoveBranch {
+        name: String,
+    },
+    SetMinSnapshotsToKeep {
+        name: String,
+        min_snapshots_to_keep: i32,
+    },
+    SetMaxSnapshotAgeMs {
+        name: String,
+        max_snapshot_age_ms: i64,
     },
 }
 
@@ -128,11 +158,111 @@ impl ManageSnapshotsAction {
         });
         self
     }
+
+    /// Creates the branch `name` at `target`.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails if `name` is an existing ref or `target` does not resolve to a snapshot
+    /// of the table.
+    pub fn create_branch(mut self, name: impl Into<String>, target: SnapshotTarget) -> Self {
+        self.ops.push(RefOp::CreateBranch {
+            name: name.into(),
+            target,
+        });
+        self
+    }
+
+    /// Moves the branch `name` to `target`, keeping its retention.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails if `name` is not a branch or `target` does not resolve to a snapshot of
+    /// the table.
+    pub fn replace_branch(mut self, name: impl Into<String>, target: SnapshotTarget) -> Self {
+        self.ops.push(RefOp::ReplaceBranch {
+            name: name.into(),
+            target,
+        });
+        self
+    }
+
+    /// Moves the branch `name` forward to `target`, keeping its retention. The branch is created
+    /// if it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails if `name` is a tag, `target` does not resolve to a snapshot of the
+    /// table, or the branch's snapshot is not an ancestor of `target`.
+    pub fn fast_forward_branch(mut self, name: impl Into<String>, target: SnapshotTarget) -> Self {
+        self.ops.push(RefOp::FastForwardBranch {
+            name: name.into(),
+            target,
+        });
+        self
+    }
+
+    /// Renames the branch `name` to `new_name`.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails if `name` is `main` or not a branch, or `new_name` is an existing ref.
+    pub fn rename_branch(mut self, name: impl Into<String>, new_name: impl Into<String>) -> Self {
+        self.ops.push(RefOp::RenameBranch {
+            name: name.into(),
+            new_name: new_name.into(),
+        });
+        self
+    }
+
+    /// Removes the branch `name`.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails if `name` is `main` or not a branch.
+    pub fn remove_branch(mut self, name: impl Into<String>) -> Self {
+        self.ops.push(RefOp::RemoveBranch { name: name.into() });
+        self
+    }
+
+    /// Sets the minimum number of snapshots that snapshot expiration keeps on the branch `name`.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails if `name` is not a branch or `min_snapshots_to_keep` is not positive.
+    pub fn set_min_snapshots_to_keep(
+        mut self,
+        name: impl Into<String>,
+        min_snapshots_to_keep: i32,
+    ) -> Self {
+        self.ops.push(RefOp::SetMinSnapshotsToKeep {
+            name: name.into(),
+            min_snapshots_to_keep,
+        });
+        self
+    }
+
+    /// Sets the max age of the snapshots that snapshot expiration keeps on the branch `name`.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails if `name` is not a branch or `max_snapshot_age_ms` is not positive.
+    pub fn set_max_snapshot_age_ms(
+        mut self,
+        name: impl Into<String>,
+        max_snapshot_age_ms: i64,
+    ) -> Self {
+        self.ops.push(RefOp::SetMaxSnapshotAgeMs {
+            name: name.into(),
+            max_snapshot_age_ms,
+        });
+        self
+    }
 }
 
 type Refs = HashMap<String, SnapshotReference>;
 
-fn resolve(target: &SnapshotTarget, refs: &Refs, metadata: &TableMetadata) -> Result<i64> {
+fn resolve(target: &SnapshotTarget, refs: &Refs, metadata: &TableMetadataRef) -> Result<i64> {
     match target {
         SnapshotTarget::Snapshot(snapshot_id) => {
             if metadata.snapshot_by_id(*snapshot_id).is_none() {
@@ -157,7 +287,21 @@ fn existing_tag<'a>(refs: &'a mut Refs, name: &str) -> Result<&'a mut SnapshotRe
     Ok(reference)
 }
 
-fn apply_op(op: &RefOp, refs: &mut Refs, metadata: &TableMetadata) -> Result<()> {
+fn existing_branch<'a>(refs: &'a mut Refs, name: &str) -> Result<&'a mut SnapshotReference> {
+    let reference = refs
+        .get_mut(name)
+        .ok_or_else(|| invalid_data!("Branch does not exist: {name}"))?;
+    if !reference.is_branch() {
+        return Err(invalid_data!("Ref {name} is a tag not a branch"));
+    }
+    Ok(reference)
+}
+
+fn new_branch(snapshot_id: i64) -> SnapshotReference {
+    SnapshotReference::new(snapshot_id, SnapshotRetention::branch(None, None, None))
+}
+
+fn apply_op(op: &RefOp, refs: &mut Refs, metadata: &TableMetadataRef) -> Result<()> {
     match op {
         RefOp::CreateTag { name, target } => {
             if name == MAIN_BRANCH {
@@ -206,6 +350,85 @@ fn apply_op(op: &RefOp, refs: &mut Refs, metadata: &TableMetadata) -> Result<()>
                 | SnapshotRetention::Tag { max_ref_age_ms } => *max_ref_age_ms = Some(*value),
             }
         }
+        RefOp::CreateBranch { name, target } => {
+            if refs.contains_key(name) {
+                return Err(invalid_data!("Ref {name} already exists"));
+            }
+            let snapshot_id = resolve(target, refs, metadata)?;
+            refs.insert(name.clone(), new_branch(snapshot_id));
+        }
+        RefOp::ReplaceBranch { name, target } => {
+            let snapshot_id = resolve(target, refs, metadata)?;
+            existing_branch(refs, name)?.snapshot_id = snapshot_id;
+        }
+        RefOp::FastForwardBranch { name, target } => {
+            let snapshot_id = resolve(target, refs, metadata)?;
+            if !refs.contains_key(name) {
+                refs.insert(name.clone(), new_branch(snapshot_id));
+                return Ok(());
+            }
+            let branch = existing_branch(refs, name)?;
+            if !ancestors_of(metadata, snapshot_id)
+                .any(|snapshot| snapshot.snapshot_id() == branch.snapshot_id)
+            {
+                return Err(invalid_data!(
+                    "Cannot fast-forward: {name} is not an ancestor of snapshot {snapshot_id}"
+                ));
+            }
+            branch.snapshot_id = snapshot_id;
+        }
+        RefOp::RenameBranch { name, new_name } => {
+            if name == MAIN_BRANCH {
+                return Err(invalid_data!("Cannot rename {MAIN_BRANCH} branch"));
+            }
+            let branch = existing_branch(refs, name)?.clone();
+            if refs.contains_key(new_name) {
+                return Err(invalid_data!("Ref {new_name} already exists"));
+            }
+            refs.remove(name);
+            refs.insert(new_name.clone(), branch);
+        }
+        RefOp::RemoveBranch { name } => {
+            if name == MAIN_BRANCH {
+                return Err(invalid_data!("Cannot remove {MAIN_BRANCH} branch"));
+            }
+            existing_branch(refs, name)?;
+            refs.remove(name);
+        }
+        RefOp::SetMinSnapshotsToKeep {
+            name,
+            min_snapshots_to_keep: value,
+        } => {
+            if *value <= 0 {
+                return Err(invalid_data!(
+                    "Min snapshots to keep must be greater than 0, was {value}"
+                ));
+            }
+            if let SnapshotRetention::Branch {
+                min_snapshots_to_keep,
+                ..
+            } = &mut existing_branch(refs, name)?.retention
+            {
+                *min_snapshots_to_keep = Some(*value);
+            }
+        }
+        RefOp::SetMaxSnapshotAgeMs {
+            name,
+            max_snapshot_age_ms: value,
+        } => {
+            if *value <= 0 {
+                return Err(invalid_data!(
+                    "Max snapshot age must be greater than 0 ms, was {value}"
+                ));
+            }
+            if let SnapshotRetention::Branch {
+                max_snapshot_age_ms,
+                ..
+            } = &mut existing_branch(refs, name)?.retention
+            {
+                *max_snapshot_age_ms = Some(*value);
+            }
+        }
     }
     Ok(())
 }
@@ -213,11 +436,11 @@ fn apply_op(op: &RefOp, refs: &mut Refs, metadata: &TableMetadata) -> Result<()>
 #[async_trait]
 impl StatelessAction for ManageSnapshotsAction {
     async fn commit(&self, table: &Table) -> Result<ActionCommit> {
-        let metadata = table.metadata();
+        let metadata = table.metadata_ref();
         let base = &metadata.refs;
         let mut refs = base.clone();
         for op in &self.ops {
-            apply_op(op, &mut refs, metadata)?;
+            apply_op(op, &mut refs, &metadata)?;
         }
 
         let mut changed: Vec<&String> = base
@@ -325,18 +548,22 @@ mod tests {
         )
     }
 
-    /// `make_v2_table` with `refs` added.
-    fn table_with(refs: Vec<(&str, SnapshotReference)>) -> Table {
-        let table = make_v2_table();
-        let mut builder = table.metadata().clone().into_builder(None);
-        for (name, reference) in refs {
-            builder = builder.set_ref(name, reference).unwrap();
-        }
+    fn with_ref(table: Table, name: &str, reference: SnapshotReference) -> Table {
+        let builder = table.metadata().clone().into_builder(None);
+        let metadata = builder.set_ref(name, reference).unwrap().build().unwrap();
         table
             .into_builder()
-            .metadata(builder.build().unwrap().metadata)
+            .metadata(metadata.metadata)
             .build()
             .unwrap()
+    }
+
+    /// `make_v2_table` with `refs` added.
+    fn table_with(refs: Vec<(&str, SnapshotReference)>) -> Table {
+        refs.into_iter()
+            .fold(make_v2_table(), |table, (name, reference)| {
+                with_ref(table, name, reference)
+            })
     }
 
     /// `make_v2_table` with the tag `v1` and the branch `dev`, both on `OLD_SNAPSHOT`. The tag
@@ -667,6 +894,345 @@ mod tests {
             .unwrap()
     }
 
+    fn kept_branch(snapshot_id: i64) -> SnapshotReference {
+        SnapshotReference::new(
+            snapshot_id,
+            SnapshotRetention::branch(Some(2), Some(3), Some(4)),
+        )
+    }
+
+    fn remove(name: &str) -> TableUpdate {
+        TableUpdate::RemoveSnapshotRef {
+            ref_name: name.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_branch_at_ref() {
+        let table = make_v2_table();
+        assert_eq!(
+            commit(&table, action().create_branch("dev", main_ref())).await,
+            (
+                vec![set("dev", branch(CURRENT_SNAPSHOT, None))],
+                requirements(&table, &[("dev", None)])
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_branch_at_snapshot() {
+        let table = make_v2_table();
+        let action = action().create_branch("dev", SnapshotTarget::Snapshot(OLD_SNAPSHOT));
+        assert_eq!(
+            commit(&table, action).await,
+            (
+                vec![set("dev", branch(OLD_SNAPSHOT, None))],
+                requirements(&table, &[("dev", None)])
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_branch_rejects_existing_ref() {
+        assert_eq!(
+            commit_err(&table_with_refs(), action().create_branch("v1", main_ref())).await,
+            (ErrorKind::DataInvalid, "Ref v1 already exists".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_replace_branch_keeps_retention() {
+        let table = table_with(vec![("dev", kept_branch(CURRENT_SNAPSHOT))]);
+        let action = action().replace_branch("dev", SnapshotTarget::Snapshot(OLD_SNAPSHOT));
+        assert_eq!(
+            commit(&table, action).await,
+            (
+                vec![set("dev", kept_branch(OLD_SNAPSHOT))],
+                requirements(&table, &[("dev", Some(CURRENT_SNAPSHOT))])
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_replace_branch_moves_main() {
+        let table = make_v2_table();
+        let mut expected = table.metadata().refs[MAIN_BRANCH].clone();
+        expected.snapshot_id = OLD_SNAPSHOT;
+        let action = action().replace_branch(MAIN_BRANCH, SnapshotTarget::Snapshot(OLD_SNAPSHOT));
+        assert_eq!(
+            commit(&table, action).await,
+            (
+                vec![set(MAIN_BRANCH, expected)],
+                requirements(&table, &[(MAIN_BRANCH, Some(CURRENT_SNAPSHOT))])
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_replace_branch_rejects_missing_branch() {
+        assert_eq!(
+            commit_err(&make_v2_table(), action().replace_branch("dev", main_ref())).await,
+            (
+                ErrorKind::DataInvalid,
+                "Branch does not exist: dev".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_replace_branch_rejects_tag() {
+        assert_eq!(
+            commit_err(
+                &table_with_refs(),
+                action().replace_branch("v1", main_ref())
+            )
+            .await,
+            (
+                ErrorKind::DataInvalid,
+                "Ref v1 is a tag not a branch".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fast_forward_branch_keeps_retention() {
+        let table = table_with(vec![("dev", kept_branch(OLD_SNAPSHOT))]);
+        assert_eq!(
+            commit(&table, action().fast_forward_branch("dev", main_ref())).await,
+            (
+                vec![set("dev", kept_branch(CURRENT_SNAPSHOT))],
+                requirements(&table, &[("dev", Some(OLD_SNAPSHOT))])
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fast_forward_branch_creates_missing_branch() {
+        let table = make_v2_table();
+        assert_eq!(
+            commit(&table, action().fast_forward_branch("dev", main_ref())).await,
+            (
+                vec![set("dev", branch(CURRENT_SNAPSHOT, None))],
+                requirements(&table, &[("dev", None)])
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fast_forward_branch_to_its_current_snapshot_emits_nothing() {
+        let action = action().fast_forward_branch("dev", SnapshotTarget::Snapshot(OLD_SNAPSHOT));
+        assert_eq!(commit(&table_with_refs(), action).await, (vec![], vec![]));
+    }
+
+    #[tokio::test]
+    async fn test_fast_forward_branch_rejects_target_behind_branch() {
+        let action =
+            action().fast_forward_branch(MAIN_BRANCH, SnapshotTarget::Snapshot(OLD_SNAPSHOT));
+        assert_eq!(
+            commit_err(&make_v2_table(), action).await,
+            (
+                ErrorKind::DataInvalid,
+                format!("Cannot fast-forward: main is not an ancestor of snapshot {OLD_SNAPSHOT}")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fast_forward_branch_rejects_tag() {
+        assert_eq!(
+            commit_err(
+                &table_with_refs(),
+                action().fast_forward_branch("v1", main_ref())
+            )
+            .await,
+            (
+                ErrorKind::DataInvalid,
+                "Ref v1 is a tag not a branch".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rename_branch() {
+        let table = table_with(vec![("dev", kept_branch(OLD_SNAPSHOT))]);
+        assert_eq!(
+            commit(&table, action().rename_branch("dev", "feature")).await,
+            (
+                vec![remove("dev"), set("feature", kept_branch(OLD_SNAPSHOT))],
+                requirements(&table, &[("dev", Some(OLD_SNAPSHOT)), ("feature", None)])
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rename_branch_rejects_missing_branch() {
+        assert_eq!(
+            commit_err(&make_v2_table(), action().rename_branch("dev", "feature")).await,
+            (
+                ErrorKind::DataInvalid,
+                "Branch does not exist: dev".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rename_branch_rejects_tag() {
+        assert_eq!(
+            commit_err(&table_with_refs(), action().rename_branch("v1", "feature")).await,
+            (
+                ErrorKind::DataInvalid,
+                "Ref v1 is a tag not a branch".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rename_branch_rejects_main() {
+        assert_eq!(
+            commit_err(&make_v2_table(), action().rename_branch(MAIN_BRANCH, "dev")).await,
+            (
+                ErrorKind::DataInvalid,
+                "Cannot rename main branch".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rename_branch_rejects_existing_new_name() {
+        assert_eq!(
+            commit_err(&table_with_refs(), action().rename_branch("dev", "v1")).await,
+            (ErrorKind::DataInvalid, "Ref v1 already exists".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remove_branch() {
+        let table = table_with_refs();
+        assert_eq!(
+            commit(&table, action().remove_branch("dev")).await,
+            (
+                vec![remove("dev")],
+                requirements(&table, &[("dev", Some(OLD_SNAPSHOT))])
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remove_branch_rejects_missing_branch() {
+        assert_eq!(
+            commit_err(&make_v2_table(), action().remove_branch("dev")).await,
+            (
+                ErrorKind::DataInvalid,
+                "Branch does not exist: dev".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remove_branch_rejects_tag() {
+        assert_eq!(
+            commit_err(&table_with_refs(), action().remove_branch("v1")).await,
+            (
+                ErrorKind::DataInvalid,
+                "Ref v1 is a tag not a branch".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remove_branch_rejects_main() {
+        assert_eq!(
+            commit_err(&make_v2_table(), action().remove_branch(MAIN_BRANCH)).await,
+            (
+                ErrorKind::DataInvalid,
+                "Cannot remove main branch".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_set_branch_retention() {
+        let table = table_with_refs();
+        let action = action()
+            .set_min_snapshots_to_keep("dev", 2)
+            .set_max_snapshot_age_ms("dev", 3);
+        let expected = SnapshotReference::new(
+            OLD_SNAPSHOT,
+            SnapshotRetention::branch(Some(2), Some(3), None),
+        );
+        assert_eq!(
+            commit(&table, action).await,
+            (
+                vec![set("dev", expected)],
+                requirements(&table, &[("dev", Some(OLD_SNAPSHOT))])
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_set_min_snapshots_to_keep_rejects_non_positive_count() {
+        for count in [0, -1] {
+            assert_eq!(
+                commit_err(
+                    &table_with_refs(),
+                    action().set_min_snapshots_to_keep("dev", count)
+                )
+                .await,
+                (
+                    ErrorKind::DataInvalid,
+                    format!("Min snapshots to keep must be greater than 0, was {count}")
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_set_min_snapshots_to_keep_rejects_tag() {
+        assert_eq!(
+            commit_err(
+                &table_with_refs(),
+                action().set_min_snapshots_to_keep("v1", 2)
+            )
+            .await,
+            (
+                ErrorKind::DataInvalid,
+                "Ref v1 is a tag not a branch".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_set_max_snapshot_age_ms_rejects_non_positive_age() {
+        for age in [0, -1] {
+            assert_eq!(
+                commit_err(
+                    &table_with_refs(),
+                    action().set_max_snapshot_age_ms("dev", age)
+                )
+                .await,
+                (
+                    ErrorKind::DataInvalid,
+                    format!("Max snapshot age must be greater than 0 ms, was {age}")
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_set_max_snapshot_age_ms_rejects_tag() {
+        assert_eq!(
+            commit_err(
+                &table_with_refs(),
+                action().set_max_snapshot_age_ms("v1", 3)
+            )
+            .await,
+            (
+                ErrorKind::DataInvalid,
+                "Ref v1 is a tag not a branch".to_string()
+            )
+        );
+    }
+
     #[tokio::test]
     async fn test_tag_after_append_tags_the_appended_snapshot_in_one_commit() {
         let base = committable(make_v2_minimal_table());
@@ -787,6 +1353,97 @@ mod tests {
         assert_eq!(
             table.metadata().refs.get("v1"),
             Some(&tag(appended.snapshot_id(), None))
+        );
+    }
+
+    /// A concurrent writer commits to `main` between the first attempt's load and its commit.
+    #[tokio::test]
+    async fn test_replace_branch_moves_main_across_a_retry() {
+        let base = committable(make_v2_minimal_table());
+        let first = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;
+        let target = first.metadata().current_snapshot_id().unwrap();
+        let second = append_to(&first, vec![data_file(&first, "test/b.parquet", 1)]).await;
+        let concurrent = append_to(&second, vec![data_file(&second, "test/c.parquet", 1)]).await;
+        let catalog = catalog_serving(vec![second.clone(), concurrent], 2);
+
+        let tx = Transaction::new(&second);
+        let tx = tx
+            .manage_snapshots()
+            .replace_branch(MAIN_BRANCH, SnapshotTarget::Snapshot(target))
+            .apply(tx)
+            .unwrap();
+        let table = tx.commit(&catalog).await.unwrap();
+
+        assert_eq!(
+            table.metadata().refs.get(MAIN_BRANCH),
+            Some(&branch(target, None))
+        );
+    }
+
+    /// A concurrent writer commits to `main` between the first attempt's load and its commit, so
+    /// the append is rebased and the branch must follow it.
+    #[tokio::test]
+    async fn test_fast_forward_branch_after_append_follows_the_append_across_a_retry() {
+        let base = committable(make_v2_minimal_table());
+        let base = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;
+        let first = base.metadata().current_snapshot_id().unwrap();
+        let base = with_ref(base, "dev", branch(first, None));
+        let concurrent = append_to(&base, vec![data_file(&base, "test/b.parquet", 1)]).await;
+        let catalog = catalog_serving(vec![base.clone(), concurrent.clone()], 2);
+
+        let tx = Transaction::new(&base);
+        let tx = tx
+            .fast_append()
+            .add_data_files(vec![data_file(&base, "test/c.parquet", 1)])
+            .apply(tx)
+            .unwrap();
+        let tx = tx
+            .manage_snapshots()
+            .fast_forward_branch("dev", main_ref())
+            .apply(tx)
+            .unwrap();
+        let table = tx.commit(&catalog).await.unwrap();
+
+        let appended = table.metadata().current_snapshot().unwrap();
+        assert_eq!(
+            appended.parent_snapshot_id(),
+            concurrent.metadata().current_snapshot_id()
+        );
+        assert_eq!(
+            table.metadata().refs.get("dev"),
+            Some(&branch(appended.snapshot_id(), None))
+        );
+    }
+
+    /// A concurrent writer moves the branch past the target between the first attempt's load and
+    /// its commit.
+    #[tokio::test]
+    async fn test_fast_forward_branch_fails_on_retry_when_the_branch_moved_past_the_target() {
+        let base = committable(make_v2_minimal_table());
+        let base = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;
+        let first = base.metadata().current_snapshot_id().unwrap();
+        let base = with_ref(base, "dev", branch(first, None));
+        let base = append_to(&base, vec![data_file(&base, "test/b.parquet", 1)]).await;
+        let target = base.metadata().current_snapshot_id().unwrap();
+        let concurrent = append_to(&base, vec![data_file(&base, "test/c.parquet", 1)]).await;
+        let latest = concurrent.metadata().current_snapshot_id().unwrap();
+        let concurrent = with_ref(concurrent, "dev", branch(latest, None));
+        let catalog = catalog_serving(vec![base.clone(), concurrent], 1);
+
+        let tx = Transaction::new(&base);
+        let tx = tx
+            .manage_snapshots()
+            .fast_forward_branch("dev", SnapshotTarget::Snapshot(target))
+            .apply(tx)
+            .unwrap();
+        let err = tx.commit(&catalog).await.unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.message().to_string()),
+            (
+                ErrorKind::DataInvalid,
+                format!("Cannot fast-forward: dev is not an ancestor of snapshot {target}")
+            )
         );
     }
 }
