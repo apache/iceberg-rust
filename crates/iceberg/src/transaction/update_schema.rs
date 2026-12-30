@@ -96,8 +96,8 @@ impl AddColumn {
 /// This action accumulates schema modifications (column additions and deletions)
 /// via builder methods. At commit time, it validates all operations against the
 /// current table schema, auto-assigns field IDs from `table.metadata().last_column_id()`,
-/// builds a new schema, and emits `AddSchema` + `SetCurrentSchema` updates with a
-/// `CurrentSchemaIdMatch` requirement.
+/// builds a new schema, and emits `AddSchema` + `SetCurrentSchema` updates with
+/// `CurrentSchemaIdMatch` and `LastAssignedFieldIdMatch` requirements.
 ///
 /// # Example
 ///
@@ -594,9 +594,14 @@ impl StatelessAction for UpdateSchemaAction {
             }
         }
 
-        let requirements = vec![TableRequirement::CurrentSchemaIdMatch {
-            current_schema_id: base_schema.schema_id(),
-        }];
+        let requirements = vec![
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: base_schema.schema_id(),
+            },
+            TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: table.metadata().last_column_id(),
+            },
+        ];
 
         Ok(ActionCommit::new(updates, requirements))
     }
@@ -609,6 +614,7 @@ mod tests {
 
     use as_any::Downcast;
 
+    use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
         DEFAULT_SCHEMA_ID, ListType, Literal, MapType, MappedField, NameMapping, NestedField,
         PrimitiveType, StructType, TableMetadata, TableProperties, Type, VariantType,
@@ -617,9 +623,11 @@ mod tests {
     use crate::test_utils::commit_with_fresh_state;
     use crate::transaction::Transaction;
     use crate::transaction::action::{ActionEntry, ApplyTransactionAction};
-    use crate::transaction::tests::make_v2_table;
+    use crate::transaction::tests::{make_v2_table, make_v3_minimal_table_in_catalog};
     use crate::transaction::update_schema::{AddColumn, DEFAULT_FIELD_ID, UpdateSchemaAction};
-    use crate::{ErrorKind, TableIdent, TableRequirement, TableUpdate};
+    use crate::{
+        Catalog, CommitErrorKind, ErrorKind, TableCommit, TableIdent, TableRequirement, TableUpdate,
+    };
 
     // The V2 test table has:
     //   last_column_id: 3
@@ -823,11 +831,75 @@ mod tests {
 
         assert_eq!(updates[1], TableUpdate::SetCurrentSchema { schema_id: -1 });
 
-        // Verify requirement.
-        assert_eq!(requirements.len(), 1);
-        assert_eq!(requirements[0], TableRequirement::CurrentSchemaIdMatch {
-            current_schema_id: table.metadata().current_schema().schema_id()
-        });
+        assert_eq!(requirements, vec![
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: table.metadata().current_schema().schema_id()
+            },
+            TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: table.metadata().last_column_id()
+            },
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_add_column_on_stale_base_conflicts_after_concurrent_add_and_drop() {
+        let catalog = new_memory_catalog().await;
+        let stale = make_v3_minimal_table_in_catalog(&catalog).await;
+
+        let tx = Transaction::new(&stale);
+        let with_c = tx
+            .update_schema()
+            .add_column(AddColumn::optional(
+                "c",
+                Type::Primitive(PrimitiveType::Int),
+            ))
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let tx = Transaction::new(&with_c);
+        let without_c = tx
+            .update_schema()
+            .delete_column("c")
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        assert_eq!(
+            without_c.metadata().current_schema_id(),
+            stale.metadata().current_schema_id()
+        );
+
+        let mut action_commit = commit_with_fresh_state(
+            UpdateSchemaAction::new().add_column(AddColumn::optional(
+                "r",
+                Type::Primitive(PrimitiveType::String),
+            )),
+            &stale,
+        )
+        .await
+        .unwrap();
+        let err = catalog
+            .update_table(
+                TableCommit::builder()
+                    .ident(stale.identifier().clone())
+                    .updates(action_commit.take_updates())
+                    .requirements(action_commit.take_requirements())
+                    .build(),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            (err.kind(), err.retryable(), err.message()),
+            (
+                ErrorKind::Commit(CommitErrorKind::Conflict),
+                true,
+                "Requirement failed: Last assigned field id does not match"
+            )
+        );
     }
 
     #[tokio::test]
