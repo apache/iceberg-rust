@@ -324,7 +324,17 @@ impl<'de> Deserialize<'de> for Type {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where D: Deserializer<'de> {
         let type_serde = _serde::SerdeType::deserialize(deserializer)?;
-        Ok(Type::from(type_serde))
+        let r#type = Type::from(type_serde);
+        match &r#type {
+            Type::List(list) => list.element_field.check_unknown_is_optional(),
+            Type::Map(map) => map
+                .key_field
+                .check_unknown_is_optional()
+                .and_then(|_| map.value_field.check_unknown_is_optional()),
+            _ => Ok(()),
+        }
+        .map_err(D::Error::custom)?;
+        Ok(r#type)
     }
 }
 
@@ -663,7 +673,7 @@ impl TryFrom<SerdeNestedField> for NestedField {
             .transpose()?
             .flatten();
 
-        Ok(NestedField {
+        let field = NestedField {
             id: value.id,
             name: value.name,
             required: value.required,
@@ -671,7 +681,9 @@ impl TryFrom<SerdeNestedField> for NestedField {
             write_default,
             field_type: value.field_type,
             doc: value.doc,
-        })
+        };
+        field.check_unknown_is_optional()?;
+        Ok(field)
     }
 }
 
@@ -762,6 +774,16 @@ impl NestedField {
     /// Construct map type's value field.
     pub fn map_value_element(id: i32, field_type: impl Into<Type>, required: bool) -> Self {
         Self::new(id, MAP_VALUE_FIELD_NAME, field_type, required)
+    }
+
+    /// The spec requires a field of type `unknown` to be optional.
+    fn check_unknown_is_optional(&self) -> Result<()> {
+        ensure_data_valid!(
+            !self.required || *self.field_type != Type::Primitive(PrimitiveType::Unknown),
+            "Cannot create required field with unknown type: {}",
+            self.name
+        );
+        Ok(())
     }
 
     /// Set the field's doc.

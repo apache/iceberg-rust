@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 * Support timestamp-based time travel through `TableScanBuilder::as_of_time` and `snapshot_id_as_of_time`.
+* `TableMetadataBuilder::set_last_updated_ms` sets `last-updated-ms` of the new metadata, so a catalog can store its own commit time.
 
 ### Breaking Changes
 
@@ -46,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 * `Transaction::commit` now returns `ErrorKind::PreconditionFailed` for read-only tables (`Table::readonly()`, e.g. from `StaticTable::into_table` or `TableBuilder::readonly(true)`), including empty transactions, which previously returned the table unchanged. Java treats an empty transaction on a static table as a no-op.
 * `ArrowReader` reads nested struct fields as null for Parquet files that have neither field ids nor a name mapping, as iceberg-java does. Earlier versions returned their stored values by position. Tables migrated without field ids need a name mapping (`schema.name-mapping.default`) that covers nested fields to read them.
 * `Catalog` and `SessionCatalog` have a new required method, `unregister_table`, which removes a table from the catalog without deleting its data or metadata files and returns the last committed table as read-only. Custom implementations must implement it; catalogs that cannot support it should return `ErrorKind::FeatureUnsupported`.
+* `TableMetadataBuilder` no longer copies the timestamp of an added snapshot into `last-updated-ms`. It stores the commit time, as Iceberg Java does since 1.11: the current time, or the time given to `set_last_updated_ms`. `add_snapshot` no longer refuses a snapshot more than a minute before the table's `last-updated-ms`, and `build` now fails if the commit leaves `main` on a snapshot it added that is more than a minute after the commit time.
+* `TableMetadataBuilder` logs only the snapshot `main` ends on; earlier moves of `main` in the same commit get no snapshot log entry. Iceberg Java logs earlier moves of `main` to existing snapshots.
 * `ArrowReader` now fails instead of returning null when a promoted column holds a value that does not fit the target type, for example a `date` promoted to `timestamp_ns` beyond the year 2262 or a millisecond timestamp beyond about ±292,000 years. Batch transformation returns `ErrorKind::DataInvalid`, while promotion failures inside a Parquet row filter wrap it in `ErrorKind::Unexpected`.
 
 ## [v0.10.1] - 2026-07-28

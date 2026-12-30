@@ -30,7 +30,7 @@ use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelectio
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
-use super::{ArrowReader, PredicateConverter};
+use super::{ArrowReader, CollectFieldIdVisitor, PredicateConverter};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
 use crate::arrow::record_batch_transformer::{RecordBatchTransformerBuilder, constants_map};
@@ -50,10 +50,15 @@ impl ArrowReader {
     pub(super) fn build_scan_predicate(
         predicates: &BoundPredicate,
         parquet_schema: &SchemaDescriptor,
-        iceberg_field_ids: &HashSet<i32>,
         field_id_map: &HashMap<i32, usize>,
         snapshot_schema: &Schema,
     ) -> Result<Box<dyn ArrowPredicate>> {
+        let mut collector = CollectFieldIdVisitor {
+            field_ids: HashSet::default(),
+        };
+        visit(&mut collector, predicates)?;
+        let iceberg_field_ids = collector.field_ids();
+
         // Collect Parquet column indices from field ids, keeping each column's field id.
         // If the field id is not found in Parquet schema, it will be ignored due to schema evolution.
         let mut columns = Vec::with_capacity(iceberg_field_ids.len());
@@ -4085,5 +4090,186 @@ mod tests {
             (b().is_null(), 0),
         ])
         .await;
+    }
+
+    async fn assert_folded_nested_predicates(predicate: Predicate) {
+        use arrow_array::StructArray;
+        use arrow_schema::Fields;
+
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(
+                        1,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::required(2, "x", long()).into(),
+                            NestedField::required(3, "y", long()).into(),
+                        ])),
+                    )
+                    .into(),
+                    NestedField::required(4, "id", long()).into(),
+                    NestedField::required(5, "other", long()).into(),
+                    NestedField::optional(6, "b", long())
+                        .with_initial_default(Literal::long(7))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let fields = Fields::from(vec![
+            field_with_id("x", DataType::Int64, 2),
+            field_with_id("y", DataType::Int64, 3),
+        ]);
+        let file_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("s", DataType::Struct(fields.clone()), 1),
+            field_with_id("id", DataType::Int64, 4),
+            field_with_id("other", DataType::Int64, 5),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StructArray::new(
+                fields,
+                vec![
+                    Arc::new(Int64Array::from(vec![10, 20])),
+                    Arc::new(Int64Array::from(vec![30, 40])),
+                ],
+                None,
+            )),
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![2, 1])),
+        ];
+        let batch = RecordBatch::try_new(file_schema.clone(), columns).unwrap();
+        let dir = TempDir::new().unwrap();
+        let path = format!("{}/1.parquet", dir.path().display());
+        write_row_groups(&path, file_schema, vec![batch], false);
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let (batches, _) = read_once(reader, &path, schema, vec![4], predicate, None, vec![]).await;
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_primitive::<Int64Type>().iter())
+            .collect();
+        assert_eq!(ids, vec![Some(1)]);
+    }
+
+    #[tokio::test]
+    async fn folded_nested_predicates_with_other_column() {
+        // The stale index for `id` points to `other` when projected and is out of bounds otherwise.
+        let predicate = Reference::new("b")
+            .equal_to(Datum::long(7))
+            .or(Reference::new("s.x").equal_to(Datum::long(0)))
+            .or(Reference::new("s.y").equal_to(Datum::long(0)))
+            .or(Reference::new("other").equal_to(Datum::long(0)))
+            .and(Reference::new("id").equal_to(Datum::long(1)));
+        assert_folded_nested_predicates(predicate).await;
+    }
+
+    #[tokio::test]
+    async fn folded_nested_predicates_without_other_column() {
+        let predicate = Reference::new("b")
+            .equal_to(Datum::long(7))
+            .or(Reference::new("s.x").equal_to(Datum::long(0)))
+            .or(Reference::new("s.y").equal_to(Datum::long(0)))
+            .and(Reference::new("id").equal_to(Datum::long(1)));
+        assert_folded_nested_predicates(predicate).await;
+    }
+
+    #[tokio::test]
+    async fn folded_nested_predicates_control() {
+        assert_folded_nested_predicates(Reference::new("id").equal_to(Datum::long(1))).await;
+    }
+
+    /// `IS NULL` / `IS NOT NULL` on a required leaf inside an optional struct is not folded at
+    /// bind time, so the Arrow reader's row filter rejects the nested column reference with
+    /// `ErrorKind::DataInvalid` (matching other nested predicates) rather than silently folding
+    /// it to `AlwaysFalse` / `AlwaysTrue`.
+    #[tokio::test]
+    async fn test_nested_required_null_predicate_under_optional_struct_returns_data_invalid() {
+        use arrow_array::StructArray;
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::Fields;
+
+        let req_leaf =
+            NestedField::required(3, "req_leaf", Type::Primitive(PrimitiveType::Int)).into();
+        let opt_struct = NestedField::optional(
+            2,
+            "opt_struct",
+            Type::Struct(StructType::new(vec![req_leaf])),
+        )
+        .into();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    opt_struct,
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = tmp_dir
+            .path()
+            .join("nested_opt_struct.parquet")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let req_leaf_field = Arc::new(field_with_id("req_leaf", DataType::Int32, 3));
+        let struct_fields = Fields::from(vec![req_leaf_field]);
+        let id_field = field_with_id("id", DataType::Int32, 1);
+        let opt_struct_field =
+            field_with_id("opt_struct", DataType::Struct(struct_fields.clone()), 2)
+                .with_nullable(true);
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![id_field, opt_struct_field]));
+
+        let id_col = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
+        let leaf_col = Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef;
+        let nulls = Some(NullBuffer::from(vec![true, false]));
+        let opt_struct_col =
+            Arc::new(StructArray::new(struct_fields, vec![leaf_col], nulls)) as ArrayRef;
+        let batch =
+            RecordBatch::try_new(arrow_schema.clone(), vec![id_col, opt_struct_col]).unwrap();
+        write_row_groups(&file_path, arrow_schema, vec![batch], false);
+
+        let file_size = std::fs::metadata(&file_path).unwrap().len();
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+
+        for predicate in [
+            Reference::new("opt_struct.req_leaf").is_null(),
+            Reference::new("opt_struct.req_leaf").is_not_null(),
+        ] {
+            let bound = predicate.bind(schema.clone(), true).unwrap();
+            let task = FileScanTask::builder()
+                .with_file_size_in_bytes(file_size)
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(file_path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(schema.clone())
+                .with_project_field_ids(vec![1])
+                .with_predicate(Some(bound))
+                .with_case_sensitive(true)
+                .build()
+                .unwrap();
+            let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+
+            let err = reader
+                .clone()
+                .read(tasks)
+                .unwrap()
+                .stream()
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), crate::ErrorKind::DataInvalid, "{predicate}");
+            assert!(
+                err.message().contains("isn't a root column"),
+                "{predicate}: unexpected error message: {}",
+                err.message()
+            );
+        }
     }
 }
