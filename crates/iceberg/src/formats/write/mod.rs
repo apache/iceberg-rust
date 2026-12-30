@@ -16,6 +16,7 @@
 // under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::Result;
 use crate::encryption::EncryptionManagerRef;
@@ -42,7 +43,7 @@ pub enum FileCreationMode {
 /// The caller can then add partition metadata, equality IDs, and a sort order ID.
 pub trait FileAppender: Send {
     /// In-memory record or batch accepted by this appender.
-    type Data: Send + 'static;
+    type Data: Send + Sync + 'static;
     /// Metadata returned by [`close`](Self::close).
     type Output: Send;
 
@@ -77,6 +78,9 @@ pub trait FileAppender: Send {
 }
 
 /// Storage, destination and options for a physical file.
+///
+/// Cloned contexts share [`Self::properties`] and [`Self::metadata`].
+/// Use [`Arc::make_mut`] to override entries for one file.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct AppenderBuilderContext<S> {
@@ -84,16 +88,18 @@ pub struct AppenderBuilderContext<S> {
     pub file_io: FileIO,
     /// Absolute path of the file to write.
     pub output_path: String,
-    /// Iceberg schema of the file.
-    pub schema: Option<SchemaRef>,
-    /// Engine schema accepted by the writer.
+    /// Iceberg schema defining the file's fields, their IDs, and logical types.
+    pub schema: SchemaRef,
+    /// Optional in-memory representation of the incoming data.
+    /// The writer always takes the output field IDs from [`Self::schema`].
     pub engine_schema: Option<S>,
     /// Iceberg content type to record in the file metadata.
     pub content: DataContentType,
-    /// Format-specific writer properties.
-    pub properties: HashMap<String, String>,
+    /// Iceberg and format-specific writer properties.
+    /// Appenders must honor `write.metadata.metrics.*` when collecting column statistics.
+    pub properties: Arc<HashMap<String, String>>,
     /// Key-value entries for the file header or footer.
-    pub metadata: HashMap<String, String>,
+    pub metadata: Arc<HashMap<String, String>>,
     /// How to handle an existing file at the output path.
     pub creation_mode: FileCreationMode,
     /// When set, the appender builder must use this manager to generate fresh
@@ -103,15 +109,15 @@ pub struct AppenderBuilderContext<S> {
 
 impl<S> AppenderBuilderContext<S> {
     /// Creates a context for writing a new data file with default options.
-    pub fn new(file_io: FileIO, output_path: impl Into<String>) -> Self {
+    pub fn new(file_io: FileIO, output_path: impl Into<String>, schema: SchemaRef) -> Self {
         Self {
             file_io,
             output_path: output_path.into(),
-            schema: None,
+            schema,
             engine_schema: None,
             content: DataContentType::Data,
-            properties: HashMap::new(),
-            metadata: HashMap::new(),
+            properties: Arc::default(),
+            metadata: Arc::default(),
             creation_mode: FileCreationMode::default(),
             encryption_manager: None,
         }
@@ -121,7 +127,7 @@ impl<S> AppenderBuilderContext<S> {
 /// Opens typed file appenders for a format.
 pub trait FileAppenderBuilder: Send + Sync + 'static {
     /// In-memory record or batch type.
-    type Data: Send + 'static;
+    type Data: Send + Sync + 'static;
     /// Engine schema for the in-memory data.
     type Schema: Send + Sync + 'static;
     /// File appender returned by this builder.

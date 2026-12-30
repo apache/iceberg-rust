@@ -51,9 +51,10 @@ pub struct ReaderBuilderContext<S> {
     /// ranges partition the file, each row must belong to exactly one range
     /// before filtering. An empty range selects no rows.
     pub split: Option<Range<u64>>,
-    /// Iceberg projection, or the full file schema when omitted.
-    pub projected_schema: Option<SchemaRef>,
-    /// Optional engine representation of the projected data.
+    /// Iceberg schema defining the requested fields, their IDs, and logical types.
+    pub projected_schema: SchemaRef,
+    /// Optional in-memory representation of [`Self::projected_schema`].
+    /// It may change how values are represented but must preserve field selection and IDs.
     pub engine_projection: Option<S>,
     /// Best-effort pushdown predicate bound to the logical scan schema.
     ///
@@ -66,7 +67,7 @@ pub struct ReaderBuilderContext<S> {
     /// Callers apply residual predicates for exact filtering.
     pub filter: Option<BoundPredicate>,
     /// Format-specific reader properties.
-    pub properties: HashMap<String, String>,
+    pub properties: Arc<HashMap<String, String>>,
     /// Target number of records per batch.
     pub batch_size: Option<usize>,
     /// Metadata-derived constants keyed by Iceberg field ID.
@@ -87,16 +88,16 @@ pub struct ReaderBuilderContext<S> {
 }
 
 impl<S> ReaderBuilderContext<S> {
-    /// Creates a context for reading the full file with default options.
-    pub fn new(input_file: InputFile) -> Self {
+    /// Creates a context for reading the requested Iceberg projection from the entire file.
+    pub fn new(input_file: InputFile, projected_schema: SchemaRef) -> Self {
         Self {
             input_file,
             file_size_in_bytes: None,
             split: None,
-            projected_schema: None,
+            projected_schema,
             engine_projection: None,
             filter: None,
-            properties: HashMap::new(),
+            properties: Arc::default(),
             batch_size: None,
             id_to_constant: HashMap::new(),
             name_mapping: None,
@@ -121,11 +122,11 @@ pub trait FileReaderBuilder: Send + Sync + 'static {
     /// file across splits and pruning. Report unsupported projections as
     /// [`crate::ErrorKind::FeatureUnsupported`].
     ///
-    /// Position delete files expose `file_path` (string) and `pos` (long) with
-    /// their reserved Iceberg field IDs. For equality deletes, preserve the
-    /// file schema and field IDs so the scan can project and evolve keys by
-    /// `equality_ids`. Arrow readers carry IDs in `PARQUET:field_id` metadata
-    /// for every file format.
+    /// For position deletes, the scan projects `file_path` (string) and `pos`
+    /// (long) with their reserved Iceberg field IDs. For equality deletes, the
+    /// scan selects the fields in `equality_ids`, preserving their parent structs.
+    /// Readers must project and evolve these fields by ID. Arrow readers carry
+    /// IDs in `PARQUET:field_id` metadata for every file format.
     fn build(
         &self,
         context: ReaderBuilderContext<Self::Schema>,

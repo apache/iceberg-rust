@@ -25,12 +25,14 @@
 //! use iceberg::Result;
 //! use iceberg::formats::{FileReader, FileReaderBuilder, FormatModel, ReaderBuilderContext};
 //! use iceberg::io::InputFile;
+//! use iceberg::spec::SchemaRef;
 //!
 //! async fn open<M: FormatModel>(
 //!     model: &M,
 //!     input: InputFile,
+//!     projection: SchemaRef,
 //! ) -> Result<impl FileReader<Data = M::Data, Schema = M::Schema>> {
-//!     let mut context = ReaderBuilderContext::new(input);
+//!     let mut context = ReaderBuilderContext::new(input, projection);
 //!     context.batch_size = Some(1024);
 //!     model.reader_builder().build(context).await
 //! }

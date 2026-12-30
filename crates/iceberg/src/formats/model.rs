@@ -23,7 +23,7 @@ use crate::spec::DataFileFormat;
 /// Bridges a physical [`DataFileFormat`] and its in-memory data and schema types.
 pub trait FormatModel: Debug + Send + Sync + 'static {
     /// In-memory record or batch type.
-    type Data: Send + 'static;
+    type Data: Send + Sync + 'static;
     /// Engine schema for the in-memory data.
     type Schema: Send + Sync + 'static;
     /// Builder for reading this model's data.
