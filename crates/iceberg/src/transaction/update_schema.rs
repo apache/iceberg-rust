@@ -254,6 +254,29 @@ fn resolve_parent_target<'a>(
         })
 }
 
+/// A list element, map key, or map value is not a field of a struct. The spec
+/// allows deleting struct fields only, so those names must be rejected rather
+/// than accepted and then dropped while the schema is rebuilt.
+fn is_struct_field(schema: &Schema, id: i32) -> bool {
+    fn walk(field: &NestedField, id: i32) -> bool {
+        match field.field_type.as_ref() {
+            Type::Struct(struct_type) => struct_type
+                .fields()
+                .iter()
+                .any(|child| child.id == id || walk(child, id)),
+            Type::List(list) => walk(&list.element_field, id),
+            Type::Map(map) => walk(&map.key_field, id) || walk(&map.value_field, id),
+            Type::Primitive(_) | Type::Variant(_) => false,
+        }
+    }
+
+    schema
+        .as_struct()
+        .fields()
+        .iter()
+        .any(|field| field.id == id || walk(field, id))
+}
+
 /// Insert the ID of `field` and of every field nested under it into `ids`.
 fn collect_subtree_ids(field: &NestedField, ids: &mut HashSet<i32>) {
     ids.insert(field.id);
@@ -442,6 +465,12 @@ impl StatelessAction for UpdateSchemaAction {
                         )
                     })
                     .and_then(|field| {
+                        if !is_struct_field(base_schema, field.id) {
+                            return Err(Error::new(
+                                ErrorKind::PreconditionFailed,
+                                format!("Cannot delete {name}: not a struct field"),
+                            ));
+                        }
                         match base_schema
                             .identifier_field_ids()
                             .find(|id| *id == field.id)
@@ -933,6 +962,43 @@ mod tests {
         );
         assert!(new_schema.field_by_name("x").is_some());
         assert!(new_schema.field_by_name("y").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_delete_list_element_or_map_key_or_value_fails() {
+        let table = make_v2_table_with_nested();
+
+        for name in ["tags.element", "props.key", "props.value"] {
+            let action = Transaction::new(&table).update_schema().delete_column(name);
+
+            let err = match commit_with_fresh_state(action, &table).await {
+                Err(e) => e,
+                Ok(_) => panic!("should reject deleting {name}"),
+            };
+            assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+            assert_eq!(
+                err.message(),
+                format!("Cannot delete {name}: not a struct field")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_struct_field_nested_in_list() {
+        let table = make_v2_table_with_nested();
+        let action = Transaction::new(&table)
+            .update_schema()
+            .delete_column("tags.element.key");
+
+        let mut action_commit = commit_with_fresh_state(action, &table).await.unwrap();
+        let updates = action_commit.take_updates();
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert!(new_schema.field_by_name("tags.element.key").is_none());
+        assert!(new_schema.field_by_name("tags.element.value").is_some());
     }
 
     #[tokio::test]
