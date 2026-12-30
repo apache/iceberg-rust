@@ -345,6 +345,29 @@ fn json_timestamp_outside_chrono_range() {
     }
 }
 
+/// iceberg-java 1.12.0 `SingleValueParser` rejects the same out-of-range values.
+#[test]
+fn json_time_outside_one_day_is_an_error() {
+    let time = Primitive(PrimitiveType::Time);
+
+    // The first and last microseconds of a day.
+    check_json_serde(r#""00:00:00""#, Literal::time(0), &time);
+    check_json_serde(r#""23:59:59.999999""#, Literal::time(86_399_999_999), &time);
+
+    for micros in [
+        -1,
+        86_400_000_000,
+        // 2^32 seconds, which is 0 as a `u32`.
+        4_294_967_296_000_000,
+        i64::MIN,
+        i64::MAX,
+    ] {
+        let err = Literal::time(micros).try_into_json(&time).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid, "{micros}");
+        assert!(err.message().contains(&micros.to_string()), "{err}");
+    }
+}
+
 #[test]
 fn json_temporal_outside_value_range_is_an_error() {
     for (json, primitive) in [
