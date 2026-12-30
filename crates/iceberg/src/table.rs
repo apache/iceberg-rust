@@ -31,7 +31,22 @@ use crate::scan::TableScanBuilder;
 use crate::spec::{
     ManifestListReader, ManifestReader, SchemaRef, SnapshotRef, TableMetadata, TableMetadataRef,
 };
-use crate::{Labels, Result, TableIdent};
+use crate::{Error, Labels, ReadRestrictions, Result, TableIdent};
+
+pub(crate) fn check_read_restrictions(
+    restricted_table: Option<&TableIdent>,
+    operation: &str,
+) -> Result<()> {
+    if let Some(identifier) = restricted_table {
+        return Err(Error::new(
+            crate::ErrorKind::FeatureUnsupported,
+            format!(
+                "Table {identifier} has read restrictions this client cannot enforce yet; refusing to {operation} it to avoid returning unrestricted data"
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// Builder to create table scan.
 pub struct TableBuilder {
@@ -46,6 +61,7 @@ pub struct TableBuilder {
     object_cache: Option<Arc<ObjectCache>>,
     runtime: Option<Runtime>,
     labels: Option<Labels>,
+    read_restrictions: Option<ReadRestrictions>,
 }
 
 impl TableBuilder {
@@ -62,6 +78,7 @@ impl TableBuilder {
             object_cache: None,
             runtime: None,
             labels: None,
+            read_restrictions: None,
         }
     }
 
@@ -134,6 +151,12 @@ impl TableBuilder {
         self
     }
 
+    /// optional - sets the read restrictions the catalog returned with the table
+    pub fn read_restrictions(mut self, read_restrictions: ReadRestrictions) -> Self {
+        self.read_restrictions = Some(read_restrictions);
+        self
+    }
+
     /// build the Table
     pub fn build(self) -> Result<Table> {
         let Self {
@@ -148,6 +171,7 @@ impl TableBuilder {
             object_cache,
             runtime,
             labels,
+            read_restrictions,
         } = self;
 
         let Some(file_io) = file_io else {
@@ -197,6 +221,7 @@ impl TableBuilder {
             runtime,
             encryption_manager,
             labels,
+            read_restrictions,
         })
     }
 }
@@ -213,6 +238,7 @@ pub struct Table {
     runtime: Runtime,
     encryption_manager: Option<Arc<EncryptionManager>>,
     labels: Option<Labels>,
+    read_restrictions: Option<ReadRestrictions>,
 }
 
 impl Table {
@@ -220,6 +246,24 @@ impl Table {
     pub(crate) fn with_labels(mut self, labels: Option<Labels>) -> Self {
         self.labels = labels;
         self
+    }
+
+    pub(crate) fn with_read_restrictions(
+        mut self,
+        read_restrictions: Option<ReadRestrictions>,
+    ) -> Self {
+        self.read_restrictions = read_restrictions;
+        self
+    }
+
+    pub(crate) fn read_restrictions(&self) -> Option<&ReadRestrictions> {
+        self.read_restrictions.as_ref()
+    }
+
+    pub(crate) fn restricted_identifier(&self) -> Option<&TableIdent> {
+        self.read_restrictions()
+            .filter(|restrictions| !restrictions.is_empty())
+            .map(|_| &self.identifier)
     }
 
     /// Returns this table bound to `runtime`, sharing its manifest cache.
@@ -257,6 +301,7 @@ impl Table {
             object_cache: Some(self.object_cache),
             runtime: Some(self.runtime),
             labels: self.labels,
+            read_restrictions: self.read_restrictions,
         }
     }
 
@@ -370,6 +415,7 @@ impl Table {
     /// Create a reader for the table.
     pub fn reader_builder(&self) -> ArrowReaderBuilder {
         ArrowReaderBuilder::new(self.file_io.clone(), self.runtime().clone())
+            .with_restricted_table(self.restricted_identifier().cloned())
     }
 }
 
@@ -753,6 +799,10 @@ mod tests {
             )]),
             fields: vec![],
         };
+        let restrictions: ReadRestrictions = serde_json::from_value(serde_json::json!({
+            "required-column-projections": [{"field-id": 1, "action": "replace-with-null"}]
+        }))
+        .unwrap();
 
         let custom_cache_table = Table::builder()
             .file_io(FileIO::new_with_memory())
@@ -762,6 +812,7 @@ mod tests {
             .readonly(true)
             .cache_size_bytes(1024)
             .labels(labels.clone())
+            .read_restrictions(restrictions.clone())
             .runtime(runtime.clone())
             .build()
             .unwrap();
@@ -782,6 +833,7 @@ mod tests {
         );
         assert!(rebuilt.readonly());
         assert_eq!(rebuilt.labels(), Some(&labels));
+        assert_eq!(rebuilt.read_restrictions(), Some(&restrictions));
         assert_eq!(rebuilt.object_cache.cache_size_bytes(), 1024);
         assert!(Arc::ptr_eq(&original_cache, &rebuilt.object_cache));
 
@@ -790,6 +842,7 @@ mod tests {
             .cache_size_bytes(2048)
             .build()
             .unwrap();
+        assert_eq!(resized.read_restrictions(), Some(&restrictions));
         assert_eq!(resized.object_cache.cache_size_bytes(), 2048);
         assert!(!Arc::ptr_eq(&original_cache, &resized.object_cache));
 

@@ -20,6 +20,7 @@
 mod labels;
 pub mod memory;
 mod metadata_location;
+mod read_restrictions;
 mod session;
 pub(crate) mod utils;
 
@@ -38,6 +39,7 @@ pub use memory::MemoryCatalog;
 pub use metadata_location::*;
 #[cfg(test)]
 use mockall::automock;
+pub use read_restrictions::*;
 use serde_derive::{Deserialize, Serialize};
 pub use session::*;
 use typed_builder::TypedBuilder;

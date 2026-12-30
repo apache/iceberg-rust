@@ -62,12 +62,19 @@ use crate::metadata_columns::{
 use crate::runtime::Runtime;
 use crate::scan::{ArrowRecordBatchStream, FileScanTask, FileScanTaskStream};
 use crate::spec::{Datum, PartitionSpec, Struct};
+use crate::table::check_read_restrictions;
 use crate::{Error, ErrorKind};
 
 impl ArrowReader {
     /// Take a stream of FileScanTasks and reads all the files.
     /// Returns a [`ScanResult`] containing the record batch stream and scan metrics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::FeatureUnsupported`] if the reader's table has non-empty read restrictions.
     pub fn read(self, tasks: FileScanTaskStream) -> Result<ScanResult> {
+        check_read_restrictions(self.restricted_table.as_ref(), "read")?;
+
         let concurrency_limit_data_files = self
             .options
             .data_file_concurrency_limit()
@@ -933,7 +940,6 @@ mod tests {
     use parquet::file::properties::WriterProperties;
     use tempfile::TempDir;
 
-    use crate::Runtime;
     use crate::arrow::test_utils::write_encrypted_parquet;
     use crate::arrow::{ArrowReaderBuilder, ArrowReaderOptions as ReaderOptions};
     use crate::io::FileIO;
@@ -946,6 +952,8 @@ mod tests {
         DataFileFormat, MappedField, NameMapping, NestedField, PrimitiveType, Schema, SchemaRef,
         Type,
     };
+    use crate::test_utils::scan::TableTestFixture;
+    use crate::{ReadRestrictions, Runtime};
 
     fn record_count_task(path: &str, file_size: u64, record_count: Option<u64>) -> FileScanTask {
         let schema = Schema::builder()
@@ -984,6 +992,92 @@ mod tests {
             .stream()
             .try_collect()
             .await
+    }
+
+    #[tokio::test]
+    async fn test_table_reader_rejects_read_restrictions() {
+        for restrictions in [
+            serde_json::json!({"required-row-filter": false}),
+            serde_json::json!({"required-row-filter": {"type": "eq"}}),
+            serde_json::json!({
+                "required-column-projections": [{"field-id": 1, "action": "unknown"}],
+                "required-row-filter": true,
+            }),
+        ] {
+            let restrictions: ReadRestrictions = serde_json::from_value(restrictions).unwrap();
+            let table = TableTestFixture::new()
+                .table
+                .with_read_restrictions(Some(restrictions));
+            let reader = table
+                .reader_builder()
+                .with_options(ReaderOptions::default())
+                .with_parquet_options(Default::default())
+                .build();
+            let err = reader
+                .clone()
+                .read(Box::pin(futures::stream::empty()))
+                .err()
+                .unwrap();
+            let expected_message = format!(
+                "Table {} has read restrictions this client cannot enforce yet; refusing to read it to avoid returning unrestricted data",
+                table.identifier()
+            );
+            assert_eq!(
+                (err.kind(), err.message()),
+                (
+                    crate::ErrorKind::FeatureUnsupported,
+                    expected_message.as_str()
+                )
+            );
+            assert!(reader.read(Box::pin(futures::stream::empty())).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_table_reader_reads_without_read_restrictions() {
+        use arrow_array::types::Int32Type;
+
+        let temp_dir = TempDir::new().unwrap();
+        let path = write_plain_parquet(
+            temp_dir.path().to_str().unwrap(),
+            "data.parquet",
+            vec![],
+            vec![],
+        );
+        let file_size = std::fs::metadata(&path).unwrap().len();
+        let empty: ReadRestrictions = serde_json::from_value(serde_json::json!({})).unwrap();
+        let true_filter: ReadRestrictions =
+            serde_json::from_value(serde_json::json!({"required-row-filter": true})).unwrap();
+        let true_expression: ReadRestrictions = serde_json::from_value(serde_json::json!({
+            "required-row-filter": {"type": "true"},
+        }))
+        .unwrap();
+        for restrictions in [None, Some(empty), Some(true_filter), Some(true_expression)] {
+            let table = TableTestFixture::new()
+                .table
+                .with_read_restrictions(restrictions);
+            let task = record_count_task(&path, file_size, Some(3));
+            let batches: Vec<RecordBatch> = table
+                .reader_builder()
+                .build()
+                .read(Box::pin(futures::stream::iter([Ok(task)])))
+                .unwrap()
+                .stream()
+                .try_collect()
+                .await
+                .unwrap();
+            let values: Vec<i32> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            assert_eq!(values, vec![1, 2, 3]);
+        }
     }
 
     #[tokio::test]

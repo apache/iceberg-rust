@@ -22,7 +22,8 @@ use std::collections::HashMap;
 use iceberg::io::StorageCredential;
 use iceberg::spec::{Schema, SortOrder, TableMetadata, UnboundPartitionSpec};
 use iceberg::{
-    Error, ErrorKind, Labels, Namespace, NamespaceIdent, TableIdent, TableRequirement, TableUpdate,
+    Error, ErrorKind, Labels, Namespace, NamespaceIdent, ReadRestrictions, TableIdent,
+    TableRequirement, TableUpdate,
 };
 use serde_derive::{Deserialize, Serialize};
 
@@ -233,6 +234,9 @@ pub struct LoadTableResult {
     /// Labels the catalog attaches to the table and its fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<Labels>,
+    /// Restrictions the catalog requires readers to apply to this table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_restrictions: Option<ReadRestrictions>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -567,21 +571,23 @@ mod tests {
     }
 
     #[test]
-    fn load_table_result_without_labels_has_none() {
-        let without_labels = load_table_result_json();
+    fn load_table_result_omits_absent_labels_and_read_restrictions() {
         let mut null_labels = load_table_result_json();
         null_labels["labels"] = serde_json::Value::Null;
+        let mut null_restrictions = load_table_result_json();
+        null_restrictions["read-restrictions"] = serde_json::Value::Null;
 
-        for json in [without_labels, null_labels] {
+        for json in [load_table_result_json(), null_labels, null_restrictions] {
             let result: LoadTableResult = serde_json::from_value(json).unwrap();
             assert_eq!(result.labels, None);
-            assert!(
-                !serde_json::to_value(&result)
-                    .unwrap()
-                    .as_object()
-                    .unwrap()
-                    .contains_key("labels")
-            );
+            assert_eq!(result.read_restrictions, None);
+            let serialized = serde_json::to_value(&result)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone();
+            assert!(!serialized.contains_key("labels"));
+            assert!(!serialized.contains_key("read-restrictions"));
         }
     }
 }
