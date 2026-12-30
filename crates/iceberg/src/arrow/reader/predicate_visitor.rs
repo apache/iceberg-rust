@@ -53,6 +53,15 @@ impl CollectFieldIdVisitor {
     }
 }
 
+/// Returns the field IDs that `predicate` references.
+pub(super) fn predicate_field_ids(predicate: &BoundPredicate) -> Result<HashSet<i32>> {
+    let mut collector = CollectFieldIdVisitor {
+        field_ids: HashSet::default(),
+    };
+    visit(&mut collector, predicate)?;
+    Ok(collector.field_ids())
+}
+
 impl BoundPredicateVisitor for CollectFieldIdVisitor {
     type T = ();
 
@@ -901,6 +910,7 @@ mod tests {
 
     use arrow_array::{Array, ArrayRef, BooleanArray, Int32Array, RecordBatch};
     use arrow_schema::{ArrowError, DataType, Field, Schema as ArrowSchema};
+    use parquet::arrow::parquet_to_arrow_schema;
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
 
@@ -1014,7 +1024,8 @@ mod tests {
         let bound = predicate.bind(schema, true).unwrap();
         let parquet_type = parse_message_type(message_type).expect("parse schema");
         let parquet_schema = SchemaDescriptor::new(Arc::new(parquet_type));
-        let column_map = build_field_id_map(&parquet_schema).unwrap().unwrap();
+        let column_map =
+            build_field_id_map(&parquet_to_arrow_schema(&parquet_schema, None).unwrap());
         let column_indices: Vec<usize> = (0..parquet_schema.num_columns()).collect();
 
         let mut converter = PredicateConverter {

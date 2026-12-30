@@ -24,13 +24,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{BooleanArray, RecordBatch};
-use arrow_schema::{ArrowError, SchemaRef as ArrowSchemaRef};
+use arrow_schema::ArrowError;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelection};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
-use super::{ArrowReader, CollectFieldIdVisitor, PredicateConverter};
+use super::predicate_visitor::predicate_field_ids;
+use super::{ArrowReader, PredicateConverter};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
 use crate::arrow::record_batch_transformer::{RecordBatchTransformerBuilder, constants_map};
@@ -53,11 +54,7 @@ impl ArrowReader {
         field_id_map: &HashMap<i32, usize>,
         snapshot_schema: &Schema,
     ) -> Result<Box<dyn ArrowPredicate>> {
-        let mut collector = CollectFieldIdVisitor {
-            field_ids: HashSet::default(),
-        };
-        visit(&mut collector, predicates)?;
-        let iceberg_field_ids = collector.field_ids();
+        let iceberg_field_ids = predicate_field_ids(predicates)?;
 
         // Collect Parquet column indices from field ids, keeping each column's field id.
         // If the field id is not found in Parquet schema, it will be ignored due to schema evolution.
@@ -112,15 +109,11 @@ impl ArrowReader {
     pub(super) fn build_equality_delete_predicates(
         sets: &[Arc<EqDeleteSet>],
         parquet_schema: &SchemaDescriptor,
-        arrow_schema: &ArrowSchemaRef,
-        use_position_fallback: bool,
+        field_id_map: &HashMap<i32, usize>,
         schema: &Schema,
         partition_spec: Option<&PartitionSpec>,
         partition: Option<&Struct>,
     ) -> Result<Vec<Box<dyn ArrowPredicate>>> {
-        let field_id_map =
-            Self::resolve_field_id_map(parquet_schema, arrow_schema, use_position_fallback)?;
-
         let missing_field_ids: HashSet<i32> = sets
             .iter()
             .flat_map(|set| set.fields.iter().map(|(_, id, _)| *id))
@@ -431,8 +424,8 @@ impl ArrowReader {
 
 /// Returns the value each top-level field in `field_ids` reads as in a data file that does not
 /// store it, per the spec's column projection rules: the identity partition value, otherwise the
-/// field's `initial-default`. Fields with neither read as null and are left out. Nested fields are
-/// left out too, because a nested field also reads as null in any row where an ancestor struct is
+/// field's `initial-default`. An optional field with neither reads as null and is left out, and a
+/// required one is an error. Nested fields are left out too, because a nested field also reads as null in any row where an ancestor struct is
 /// null.
 pub(super) fn missing_field_values(
     field_ids: &HashSet<i32>,
@@ -459,6 +452,9 @@ pub(super) fn missing_field_values(
             continue;
         }
         let Some(default) = &field.initial_default else {
+            if field.required {
+                return Err(invalid_data!("Missing required field: {}", field.name));
+            }
             continue;
         };
         let (Type::Primitive(ty), Literal::Primitive(value)) = (&*field.field_type, default) else {
@@ -537,6 +533,7 @@ mod tests {
         DataContentType, DataFileFormat, Datum, Literal, NestedField, NestedFieldRef,
         PartitionSpec, PrimitiveType, Schema, SchemaRef, Struct, StructType, Transform, Type,
     };
+    use crate::test_utils::name_mapping_of;
 
     async fn test_perform_read(
         predicate: Predicate,
@@ -760,7 +757,7 @@ mod tests {
         let schema = value_schema(Type::Primitive(iceberg_type));
         let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
         for with_field_id in [true, false] {
-            // Without a field id, the reader assigns one by position.
+            // Without a field id, the name mapping assigns one.
             let path = format!("{}/{with_field_id}.parquet", tmp.path().to_str().unwrap());
             let field = if with_field_id {
                 field_with_id("v", column.data_type().clone(), 1)
@@ -2049,6 +2046,7 @@ mod tests {
             .with_length(0)
             .with_data_file_path(data_path.to_string())
             .with_data_file_format(DataFileFormat::Parquet)
+            .with_name_mapping(Some(name_mapping_of(&table_schema)))
             .with_schema(table_schema)
             .with_project_field_ids(project_field_ids)
             .with_deletes(deletes)
@@ -2479,7 +2477,7 @@ mod tests {
     }
 
     // Spark writes `ShortType` as `INT32` with the `INT(16)` annotation, which Arrow reads as
-    // `Int16`. A migrated file often has no field ids; the reader then assigns them by position,
+    // `Int16`. A migrated file often has no field ids; the name mapping then assigns them,
     // and the probe needs them to convert the `Int16` column.
     #[tokio::test]
     async fn test_eq_delete_int16_data_column_with_int_key() {
@@ -3181,8 +3179,7 @@ mod tests {
         let result = ArrowReader::build_equality_delete_predicates(
             &[set],
             &parquet_schema,
-            &Arc::new(ArrowSchema::empty()),
-            false,
+            &HashMap::from([(3, 0)]),
             &Schema::builder().build().unwrap(),
             None,
             None,
@@ -3258,6 +3255,7 @@ mod tests {
             .with_length(0)
             .with_data_file_path(file_path.to_string())
             .with_data_file_format(DataFileFormat::Parquet)
+            .with_name_mapping(Some(name_mapping_of(&schema)))
             .with_schema(schema.clone())
             .with_project_field_ids(project_field_ids)
             .with_predicate(Some(predicate.bind(schema, true).unwrap()))

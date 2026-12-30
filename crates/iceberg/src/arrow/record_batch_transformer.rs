@@ -850,10 +850,10 @@ impl RecordBatchTransformerBuilder {
 ///
 /// # Field ID Resolution
 ///
-/// Field ID resolution happens in ArrowReader before data is read (matching Java's ReadConf):
-/// - If file has embedded field IDs: trust them (ParquetSchemaUtil.hasIds() = true)
-/// - If file lacks IDs and name_mapping exists: apply name mapping (ParquetSchemaUtil.applyNameMapping())
-/// - If file lacks IDs and no name_mapping: use position-based fallback (ParquetSchemaUtil.addFallbackIds())
+/// Field ID resolution happens in ArrowReader before data is read:
+/// - If any field in the file has an ID: trust the file's IDs
+/// - If the file has no IDs: apply the name mapping, if there is one, except to top-level columns
+///   whose field has an identity partition value (rule #1)
 ///
 /// By the time RecordBatchTransformer processes data, all field IDs are trustworthy.
 /// This transformer only handles remaining projection rules (#1, #3, #4) for fields still "not present".
@@ -902,7 +902,11 @@ impl RecordBatchTransformer {
                     .with_row_count(Some(record_batch.num_rows()));
                 RecordBatch::try_new_with_options(
                     Arc::clone(target_schema),
-                    self.transform_columns(record_batch.columns(), operations)?,
+                    self.transform_columns(
+                        record_batch.columns(),
+                        record_batch.num_rows(),
+                        operations,
+                    )?,
                     &options,
                 )?
             }
@@ -1191,9 +1195,9 @@ impl RecordBatchTransformer {
                         //
                         // For identity-partitioned fields, the Iceberg spec's "Column
                         // Projection" rules only apply to "field ids which are not present in
-                        // a data file". When the column IS present in the Parquet file, it
-                        // must be read from the file; the partition metadata constant is only
-                        // a fallback for when the column is absent (e.g. add_files).
+                        // a data file". The reader decides which column holds each field (see
+                        // `resolve_field_ids`), so a field whose ID is in the batch is read from
+                        // the file, and the partition metadata constant is for one that isn't.
                         let is_metadata = get_metadata_field(*field_id).is_ok();
                         let present_in_file =
                             field_id_to_source_schema_map.contains_key(field_id);
@@ -1281,20 +1285,8 @@ impl RecordBatchTransformer {
                 // 3. Use initial_default
                 // 4. Return null
                 //
-                // Why check partition constants before Parquet field IDs (Java: BaseParquetReaders.java:299):
-                // In add_files scenarios, partition columns may exist in BOTH Parquet AND partition metadata.
-                // Partition metadata is authoritative - it defines which partition this file belongs to.
-
-                // Field ID resolution now happens in ArrowReader via:
-                // 1. Embedded field IDs (ParquetSchemaUtil.hasIds() = true) - trust them
-                // 2. Name mapping (ParquetSchemaUtil.applyNameMapping()) - applied upfront
-                // 3. Position-based fallback (ParquetSchemaUtil.addFallbackIds()) - applied upfront
-                //
-                // At this point, all field IDs in the source schema are trustworthy.
-                // No conflict detection needed - schema resolution happened in reader.rs.
-                //
-                // Apply spec's fallback steps for "not present" fields.
-                // Rule #1 (constants) is handled at the beginning of this function
+                // `resolve_field_ids` has applied rule #2, and rule #1 (constants) is handled at the
+                // beginning of this function.
                 let column_source = if let Some((source_field, source_index)) =
                     field_id_to_source_schema_map.get(field_id)
                 {
@@ -1376,13 +1368,9 @@ impl RecordBatchTransformer {
     fn transform_columns(
         &self,
         columns: &[Arc<dyn ArrowArray>],
+        num_rows: usize,
         operations: &[ColumnSource],
     ) -> Result<Vec<Arc<dyn ArrowArray>>> {
-        if columns.is_empty() {
-            return Ok(columns.to_vec());
-        }
-        let num_rows = columns[0].len();
-
         operations
             .iter()
             .map(|op| {
