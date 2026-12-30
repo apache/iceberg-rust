@@ -1608,12 +1608,14 @@ mod test {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
     use arrow_array::{
-        Array, ArrayRef, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array,
-        LargeListArray, ListArray, MapArray, RecordBatch, StringArray, StructArray, new_null_array,
+        Array, ArrayRef, Date32Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array,
+        Int64Array, LargeListArray, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+        new_null_array,
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_cast::cast;
     use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
+    use uuid::Uuid;
 
     use super::{field_with_id, schema_to_arrow_schema};
     use crate::ErrorKind;
@@ -3736,6 +3738,57 @@ mod test {
         assert!(data_col.is_null(0));
         assert!(data_col.is_null(1));
         assert!(data_col.is_null(2));
+    }
+
+    #[test]
+    fn identity_partition_uuid_constant_fills_absent_column() {
+        let uuid = Uuid::parse_str("a1a2a3a4-b1b2-c1c2-d1d2-d3d4d5d6d7d8").unwrap();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(2, "u", Type::Primitive(PrimitiveType::Uuid)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = Arc::new(
+            crate::spec::PartitionSpec::builder(schema.clone())
+                .with_spec_id(0)
+                .add_partition_field("u", "u", crate::spec::Transform::Identity)
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let partition_data = Struct::from_iter(vec![Some(Literal::uuid(uuid))]);
+        let file_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field_with_id(
+                "id",
+                DataType::Int32,
+                false,
+                1,
+            )])),
+            vec![Arc::new(Int32Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+
+        let mut transformer = RecordBatchTransformerBuilder::new(schema.clone(), &[1, 2])
+            .with_partition(partition_spec, partition_data)
+            .unwrap()
+            .build();
+        let result = transformer.process_record_batch(file_batch).unwrap();
+
+        let expected =
+            RecordBatch::try_new(Arc::new(schema_to_arrow_schema(&schema).unwrap()), vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_iter([uuid.into_bytes(); 2].into_iter())
+                        .unwrap(),
+                ),
+            ])
+            .unwrap();
+        assert_eq!(result, expected);
     }
 
     #[test]

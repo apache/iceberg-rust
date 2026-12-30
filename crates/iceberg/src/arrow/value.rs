@@ -24,7 +24,7 @@ use arrow_array::{
     StructArray, Time64MicrosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray,
     new_null_array,
 };
-use arrow_buffer::BooleanBuffer;
+use arrow_buffer::{BooleanBuffer, Buffer};
 use arrow_schema::{DataType, FieldRef, TimeUnit};
 use uuid::Uuid;
 
@@ -696,6 +696,10 @@ pub(crate) fn create_primitive_array_repeated(
                         invalid_data!("Failed to create FixedSizeBinary({len}) array: {e}")
                     })?,
             )
+        }
+        (DataType::FixedSizeBinary(16), Some(PrimitiveLiteral::UInt128(value))) => {
+            let values = Uuid::from_u128(*value).into_bytes().repeat(num_rows);
+            Arc::new(FixedSizeBinaryArray::new(16, Buffer::from_vec(values), None))
         }
         (DataType::Time64(TimeUnit::Microsecond), Some(PrimitiveLiteral::Long(value))) => {
             Arc::new(Time64MicrosecondArray::from(vec![*value; num_rows]))
@@ -1928,5 +1932,30 @@ mod test {
             0,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_create_uuid_array_repeated() {
+        let uuid = Uuid::parse_str("a1a2a3a4-b1b2-c1c2-d1d2-d3d4d5d6d7d8").unwrap();
+
+        for num_rows in [0, 3] {
+            let array = create_primitive_array_repeated(
+                &DataType::FixedSizeBinary(16),
+                Some(&PrimitiveLiteral::UInt128(uuid.as_u128())),
+                num_rows,
+            )
+            .unwrap();
+
+            let expected = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                std::iter::repeat_n(Some(uuid.as_bytes()), num_rows),
+                16,
+            )
+            .unwrap();
+            assert_eq!(
+                array.as_any().downcast_ref::<FixedSizeBinaryArray>(),
+                Some(&expected),
+                "rows={num_rows}"
+            );
+        }
     }
 }
