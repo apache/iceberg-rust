@@ -162,7 +162,7 @@ async fn test_catalog_update_namespace_unsupported(#[case] kind: CatalogKind) ->
     Ok(())
 }
 
-// Common behavior: listing namespaces under a parent returns its children.
+// Common behavior: listing namespaces under a parent returns only its direct children.
 #[rstest]
 #[case::rest_catalog(CatalogKind::Rest)]
 #[case::sql_catalog(CatalogKind::Sql)]
@@ -175,25 +175,42 @@ async fn test_catalog_namespace_listing_with_parent(#[case] kind: CatalogKind) -
     let catalog = harness.catalog;
     let parent_name =
         normalize_test_name_with_parts!("catalog_namespace_listing_with_parent", harness.label);
+    let sibling_name = format!("{parent_name}x");
     let parent = NamespaceIdent::new(parent_name.clone());
     let child1 = NamespaceIdent::from_strs([&parent_name, "child1"]).unwrap();
     let child2 = NamespaceIdent::from_strs([&parent_name, "child2"]).unwrap();
+    let grandchild = NamespaceIdent::from_strs([&parent_name, "child1", "grandchild"]).unwrap();
+    let sibling = NamespaceIdent::new(sibling_name.clone());
+    let sibling_child = NamespaceIdent::from_strs([&sibling_name, "child"]).unwrap();
 
-    cleanup_namespace_dyn(catalog.as_ref(), &child1).await;
-    cleanup_namespace_dyn(catalog.as_ref(), &child2).await;
-    cleanup_namespace_dyn(catalog.as_ref(), &parent).await;
+    for namespace in [
+        &grandchild,
+        &child1,
+        &child2,
+        &parent,
+        &sibling_child,
+        &sibling,
+    ] {
+        cleanup_namespace_dyn(catalog.as_ref(), namespace).await;
+    }
 
-    catalog.create_namespace(&parent, HashMap::new()).await?;
-
-    catalog.create_namespace(&child1, HashMap::new()).await?;
-    catalog.create_namespace(&child2, HashMap::new()).await?;
+    for namespace in [
+        &parent,
+        &child1,
+        &child2,
+        &grandchild,
+        &sibling,
+        &sibling_child,
+    ] {
+        catalog.create_namespace(namespace, HashMap::new()).await?;
+    }
 
     let top_level = catalog.list_namespaces(None).await?;
     assert!(top_level.contains(&parent));
 
-    let children = catalog.list_namespaces(Some(&parent)).await?;
-    assert!(children.contains(&child1));
-    assert!(children.contains(&child2));
+    let mut children = catalog.list_namespaces(Some(&parent)).await?;
+    children.sort();
+    assert_eq!(children, vec![child1, child2]);
 
     Ok(())
 }
