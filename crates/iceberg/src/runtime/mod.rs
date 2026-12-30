@@ -115,6 +115,11 @@ impl RuntimeHandle {
     {
         JoinHandle(self.handle.spawn_blocking(f))
     }
+
+    /// The number of worker threads the runtime runs async tasks on.
+    pub(crate) fn workers(&self) -> usize {
+        self.handle.metrics().num_workers()
+    }
 }
 
 /// Iceberg's runtime abstraction.
@@ -256,6 +261,15 @@ mod tests {
         let h = TestRuntime::new();
         let handle = h.rt.cpu().spawn_blocking(|| 1 + 1);
         assert_eq!(h.block_on(handle).unwrap(), 2);
+    }
+
+    #[test]
+    fn test_runtime_workers() {
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .build()
+            .unwrap();
+        assert_eq!(Runtime::new(&tokio).cpu().workers(), 3);
     }
 
     #[test]
