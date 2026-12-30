@@ -112,7 +112,9 @@ impl SchemaVisitor for HiveSchemaBuilder {
             PrimitiveType::Date => "date".to_string(),
             PrimitiveType::Timestamp => "timestamp".to_string(),
             PrimitiveType::TimestampNs => "timestamp_ns".to_string(),
-            PrimitiveType::Timestamptz | PrimitiveType::TimestamptzNs => {
+            // Hive 3+ type, matching iceberg-java's HiveSchemaUtil.
+            PrimitiveType::Timestamptz => "timestamp with local time zone".to_string(),
+            PrimitiveType::TimestamptzNs => {
                 return Err(Error::new(
                     ErrorKind::FeatureUnsupported,
                     format!("Conversion from {p:?} is not supported"),
@@ -369,6 +371,12 @@ mod tests {
                     "name": "c13",
                     "required": true,
                     "type": "binary"
+                },
+                {
+                    "id": 14,
+                    "name": "c14",
+                    "required": true,
+                    "type": "timestamptz"
                 }
             ]
         }"#;
@@ -391,6 +399,7 @@ mod tests {
             FieldSchema::new("c11", "string"),
             FieldSchema::new("c12", "binary"),
             FieldSchema::new("c13", "binary"),
+            FieldSchema::new("c14", "timestamp with local time zone"),
         ];
 
         assert_eq!(result, expected);
@@ -436,6 +445,20 @@ mod tests {
                     Type::Primitive(PrimitiveType::Geometry(GeometryType::default())),
                 )
                 .into(),
+            ])
+            .build()
+            .unwrap();
+
+        let err = HiveSchemaBuilder::from_iceberg(&schema).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{err}");
+    }
+
+    #[test]
+    fn test_schema_with_timestamptz_ns_is_unsupported() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "ts", Type::Primitive(PrimitiveType::TimestamptzNs))
+                    .into(),
             ])
             .build()
             .unwrap();
