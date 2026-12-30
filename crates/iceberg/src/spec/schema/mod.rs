@@ -141,6 +141,9 @@ impl SchemaBuilder {
         let r#struct = StructType::new(self.fields);
         let id_to_field = index_by_id(&r#struct)?;
 
+        for field in id_to_field.values() {
+            field.check_unknown_is_optional()?;
+        }
         Self::validate_identifier_ids(
             &r#struct,
             &id_to_field,
@@ -1662,6 +1665,74 @@ table {
             let field = schema.field_by_id(id).unwrap();
             assert!(!field.required);
             assert_eq!(*field.field_type, Primitive(PrimitiveType::Unknown));
+        }
+    }
+
+    #[test]
+    fn test_schema_builder_rejects_required_unknown_field() {
+        let unknown = || Primitive(PrimitiveType::Unknown);
+        let cases = [
+            ("u", NestedField::required(1, "u", unknown())),
+            (
+                "element",
+                NestedField::optional(
+                    1,
+                    "l",
+                    List(ListType::new(
+                        NestedField::list_element(2, unknown(), true).into(),
+                    )),
+                ),
+            ),
+            (
+                "key",
+                NestedField::optional(
+                    1,
+                    "m",
+                    Map(MapType::optional(
+                        2,
+                        unknown(),
+                        3,
+                        Primitive(PrimitiveType::String),
+                    )),
+                ),
+            ),
+            (
+                "value",
+                NestedField::optional(
+                    1,
+                    "m",
+                    Map(MapType::required(
+                        2,
+                        Primitive(PrimitiveType::String),
+                        3,
+                        unknown(),
+                    )),
+                ),
+            ),
+            (
+                "inner",
+                NestedField::optional(
+                    1,
+                    "s",
+                    Struct(StructType::new(vec![
+                        NestedField::required(2, "inner", unknown()).into(),
+                    ])),
+                ),
+            ),
+        ];
+
+        for (name, field) in cases {
+            let error = Schema::builder()
+                .with_fields(vec![field.into()])
+                .build()
+                .unwrap_err();
+            assert_eq!(
+                (error.kind(), error.message()),
+                (
+                    crate::ErrorKind::DataInvalid,
+                    format!("Cannot create required field with unknown type: {name}").as_str()
+                )
+            );
         }
     }
 
