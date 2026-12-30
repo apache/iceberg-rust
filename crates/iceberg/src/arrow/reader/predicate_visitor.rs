@@ -29,12 +29,12 @@ use arrow_array::{Array, ArrayRef, BooleanArray, Datum as ArrowDatum, RecordBatc
 use arrow_buffer::BooleanBuffer;
 use arrow_cast::cast::{CastOptions, cast_with_options};
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
-use arrow_schema::{ArrowError, DataType};
+use arrow_schema::{ArrowError, DataType, Schema as ArrowSchema};
 use arrow_string::like::starts_with;
 use fnv::FnvHashSet;
 use parquet::schema::types::SchemaDescriptor;
 
-use super::row_filter::missing_field_values;
+use super::row_filter::{missing_field_values, reject_nested_constants};
 use crate::arrow::get_arrow_datum;
 use crate::error::{Result, invalid_data};
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
@@ -205,43 +205,64 @@ impl BoundPredicateVisitor for CollectFieldIdVisitor {
 /// are folded out of `AND` and `OR`.
 ///
 /// Leaves on nested fields are kept, because a nested field also reads as null in any row where
-/// an ancestor struct is null.
+/// an ancestor struct is null. A nested field that the file lacks, under a struct the file stores,
+/// reads as its identity partition value or `initial-default` only where that struct is present.
+/// The row filter cannot evaluate that, so this errors if the residual has a leaf on such a
+/// field.
 pub(super) fn residual_for_missing_fields(
     predicate: BoundPredicate,
     predicate_field_ids: &HashSet<i32>,
     field_id_map: &HashMap<i32, usize>,
+    file_schema: &ArrowSchema,
     schema: &Schema,
     partition_spec: Option<&PartitionSpec>,
     partition: Option<&Struct>,
 ) -> Result<BoundPredicate> {
-    let missing_field_ids: HashSet<i32> = predicate_field_ids
+    let mut missing_field_ids: HashSet<i32> = predicate_field_ids
         .iter()
         .filter(|id| !field_id_map.contains_key(id))
         .copied()
         .collect();
     let values = missing_field_values(&missing_field_ids, schema, partition_spec, partition)?;
-    if values.is_empty() {
-        return Ok(predicate);
-    }
+    let residual = if values.is_empty() {
+        predicate
+    } else {
+        let constant_field_ids: HashSet<i32> = values.keys().copied().collect();
+        let row: Struct = schema
+            .as_struct()
+            .fields()
+            .iter()
+            .map(|field| {
+                values
+                    .get(&field.id)
+                    .map(|datum| Literal::Primitive(datum.literal().clone()))
+            })
+            .collect();
+        let residual = visit(
+            &mut MissingFieldResidualVisitor {
+                row: &row,
+                constant_field_ids: &constant_field_ids,
+            },
+            &predicate,
+        )?;
 
-    let constant_field_ids: HashSet<i32> = values.keys().copied().collect();
-    let row: Struct = schema
-        .as_struct()
-        .fields()
-        .iter()
-        .map(|field| {
-            values
-                .get(&field.id)
-                .map(|datum| Literal::Primitive(datum.literal().clone()))
-        })
-        .collect();
-    visit(
-        &mut MissingFieldResidualVisitor {
-            row: &row,
-            constant_field_ids: &constant_field_ids,
-        },
-        &predicate,
-    )
+        let mut collector = CollectFieldIdVisitor {
+            field_ids: HashSet::default(),
+        };
+        visit(&mut collector, &residual)?;
+        let residual_field_ids = collector.field_ids();
+        missing_field_ids.retain(|id| residual_field_ids.contains(id));
+        residual
+    };
+
+    reject_nested_constants(
+        &missing_field_ids,
+        file_schema,
+        schema,
+        partition_spec,
+        partition,
+    )?;
+    Ok(residual)
 }
 
 /// Replaces leaves on the fields in `constant_field_ids` with their result on `row`, which holds each
@@ -901,12 +922,14 @@ mod tests {
 
     use arrow_array::{Array, ArrayRef, BooleanArray, Int32Array, RecordBatch};
     use arrow_schema::{ArrowError, DataType, Field, Schema as ArrowSchema};
+    use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
 
     use super::{
         CollectFieldIdVisitor, PredicateConverter, constant_bool_array, residual_for_missing_fields,
     };
+    use crate::ErrorKind;
     use crate::arrow::reader::projection::build_field_id_map;
     use crate::expr::visitors::bound_predicate_visitor::visit;
     use crate::expr::{Bind, BoundPredicate, Predicate, Reference};
@@ -1077,6 +1100,13 @@ mod tests {
         assert!(!result.is_null(2));
     }
 
+    fn with_id(field: Field, id: i32) -> Field {
+        field.with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            id.to_string(),
+        )]))
+    }
+
     /// Returns the residual of `predicate` for a data file that stores only field 1.
     fn residual_for_file_with_field_1(
         schema: &SchemaRef,
@@ -1092,6 +1122,7 @@ mod tests {
             predicate,
             &collector.field_ids(),
             &HashMap::from([(1, 0)]),
+            &ArrowSchema::new(vec![with_id(Field::new("f1", DataType::Int64, true), 1)]),
             schema,
             partition.map(|(spec, _)| spec),
             partition.map(|(_, data)| data),
@@ -1251,7 +1282,7 @@ mod tests {
                 bind(Reference::new("d").is_null()),
             ),
             (
-                "s.x = 7 is nested",
+                "s.x = 7 reads null, because the file lacks s",
                 Reference::new("s.x").equal_to(Datum::long(7)),
                 bind(Reference::new("s.x").equal_to(Datum::long(7))),
             ),
@@ -1324,6 +1355,113 @@ mod tests {
             );
             assert_eq!(residual, expected, "{name}");
         }
+    }
+
+    /// A nested field the file lacks under a struct it stores reads as its initial-default or
+    /// identity partition value only where the struct is present, so a filter on it errors unless
+    /// folding drops it.
+    #[test]
+    fn test_residual_for_nested_field_with_value_under_stored_struct_errors() {
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let s = Type::Struct(StructType::new(vec![
+            NestedField::optional(3, "x", long())
+                .with_initial_default(Literal::long(7))
+                .into(),
+            NestedField::optional(4, "p", long()).into(),
+        ]));
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "o",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(5, "s", s).into(),
+                        ])),
+                    )
+                    .into(),
+                    NestedField::optional(6, "b", long())
+                        .with_initial_default(Literal::long(7))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .add_partition_field("o.s.p", "p", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let partition = Struct::from_iter([Some(Literal::long(7))]);
+        let file_schema = |child: Field| {
+            ArrowSchema::new(vec![with_id(
+                Field::new("o", DataType::Struct(vec![child].into()), true),
+                1,
+            )])
+        };
+        let file_s = |leaf: Field| {
+            with_id(
+                Field::new("s", DataType::Struct(vec![leaf].into()), true),
+                5,
+            )
+        };
+        let dropped = with_id(Field::new("dropped", DataType::Int64, true), 2);
+        let leaf_x = with_id(Field::new("x", DataType::Int64, true), 3);
+
+        let residual = |file_schema: &ArrowSchema, leaf_id: i32, predicate: Predicate| {
+            let predicate = predicate.bind(schema.clone(), true).unwrap();
+            let mut collector = CollectFieldIdVisitor {
+                field_ids: HashSet::default(),
+            };
+            visit(&mut collector, &predicate).unwrap();
+            residual_for_missing_fields(
+                predicate,
+                &collector.field_ids(),
+                &HashMap::from([(leaf_id, 0)]),
+                file_schema,
+                &schema,
+                Some(&partition_spec),
+                Some(&partition),
+            )
+        };
+
+        let stored_s = file_schema(file_s(dropped.clone()));
+        let absent_s = file_schema(dropped);
+        let stored_x = file_schema(file_s(leaf_x));
+        for name in ["o.s.x", "o.s.p"] {
+            let leaf = || Reference::new(name).equal_to(Datum::long(7));
+            let kept = || Reference::new("b").equal_to(Datum::long(7)).and(leaf());
+            for predicate in [leaf(), kept()] {
+                let err = residual(&stored_s, 2, predicate).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{name}");
+                assert!(err.message().contains(&format!("`{name}`")), "{err}");
+            }
+            assert_eq!(
+                residual(
+                    &stored_s,
+                    2,
+                    Reference::new("b").equal_to(Datum::long(8)).and(leaf())
+                )
+                .unwrap(),
+                BoundPredicate::AlwaysFalse,
+                "{name}"
+            );
+            assert_eq!(
+                residual(&absent_s, 2, kept()).unwrap(),
+                leaf().bind(schema.clone(), true).unwrap(),
+                "{name}"
+            );
+        }
+        let x = || Reference::new("o.s.x").equal_to(Datum::long(7));
+        assert_eq!(
+            residual(
+                &stored_x,
+                3,
+                Reference::new("b").equal_to(Datum::long(7)).and(x())
+            )
+            .unwrap(),
+            x().bind(schema.clone(), true).unwrap()
+        );
     }
 
     /// A literal that does not fit the column type fails the predicate instead of becoming null.

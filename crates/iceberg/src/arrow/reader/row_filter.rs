@@ -24,12 +24,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{BooleanArray, RecordBatch};
-use arrow_schema::{ArrowError, SchemaRef as ArrowSchemaRef};
+use arrow_schema::{
+    ArrowError, DataType, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelection};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
+use super::projection::parquet_field_id;
 use super::{ArrowReader, CollectFieldIdVisitor, PredicateConverter};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
@@ -40,8 +43,8 @@ use crate::expr::visitors::bound_predicate_visitor::visit;
 use crate::expr::visitors::page_index_evaluator::PageIndexEvaluator;
 use crate::expr::visitors::row_group_metrics_evaluator::RowGroupMetricsEvaluator;
 use crate::spec::{
-    Datum, Literal, NestedFieldRef, PartitionSpec, PrimitiveType, Schema, Struct, Type,
-    prune_columns,
+    Datum, Literal, NestedField, NestedFieldRef, PartitionSpec, PrimitiveType, Schema, Struct,
+    Type, prune_columns,
 };
 use crate::{Error, ErrorKind};
 
@@ -108,7 +111,8 @@ impl ArrowReader {
     /// in that set. A row is deleted when it matches any set (the predicates are AND-ed by the `RowFilter`).
     ///
     /// A key column the data file does not store reads as the value projection gives it (see
-    /// [`missing_field_values`]), the same for every row of the file.
+    /// [`missing_field_values`]), the same for every row of the file. Errors if
+    /// [`reject_nested_constants`] rejects a nested key column.
     pub(super) fn build_equality_delete_predicates(
         sets: &[Arc<EqDeleteSet>],
         parquet_schema: &SchemaDescriptor,
@@ -126,6 +130,13 @@ impl ArrowReader {
             .flat_map(|set| set.fields.iter().map(|(_, id, _)| *id))
             .filter(|id| !field_id_map.contains_key(id))
             .collect();
+        reject_nested_constants(
+            &missing_field_ids,
+            arrow_schema,
+            schema,
+            partition_spec,
+            partition,
+        )?;
         let missing_values =
             missing_field_values(&missing_field_ids, schema, partition_spec, partition)?;
 
@@ -475,6 +486,91 @@ pub(super) fn missing_field_values(
     Ok(values)
 }
 
+/// Errors if a field in `field_ids` is missing under a struct the file stores and has an identity
+/// partition value or `initial-default`, which it reads as only where that struct is present.
+pub(super) fn reject_nested_constants(
+    field_ids: &HashSet<i32>,
+    file_schema: &ArrowSchema,
+    schema: &Schema,
+    partition_spec: Option<&PartitionSpec>,
+    partition: Option<&Struct>,
+) -> Result<()> {
+    let mut nested_ids = field_ids
+        .iter()
+        .copied()
+        .filter(|id| schema.as_struct().field_by_id(*id).is_none())
+        .peekable();
+    if nested_ids.peek().is_none() {
+        return Ok(());
+    }
+
+    let partition_constants = match (partition_spec, partition) {
+        (Some(spec), Some(data)) => constants_map(spec, data, schema)?,
+        _ => HashMap::new(),
+    };
+
+    let nested_constants: HashSet<i32> = nested_ids
+        .filter(|id| {
+            partition_constants.contains_key(id)
+                || schema
+                    .field_by_id(*id)
+                    .is_some_and(|field| field.initial_default.is_some())
+        })
+        .collect();
+    if nested_constants.is_empty() {
+        return Ok(());
+    }
+
+    let mut stored = HashSet::new();
+    collect_stored_ids(file_schema.fields(), &mut stored);
+    match find_nested_constant(schema.as_struct().fields(), &nested_constants, &stored) {
+        Some(field) => Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            format!(
+                "A filter or equality delete on nested field `{}` is not supported for a data \
+                 file that lacks it: it reads as its initial-default or partition value only \
+                 where its parent struct is present, see \
+                 https://github.com/apache/iceberg-rust/issues/3842",
+                schema.name_by_field_id(field.id).unwrap_or(&field.name)
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Adds the field ids of `fields` and of the fields of their structs, at any depth.
+fn collect_stored_ids(fields: &Fields, ids: &mut HashSet<i32>) {
+    for field in fields {
+        ids.extend(parquet_field_id(field));
+        if let DataType::Struct(children) = field.data_type() {
+            collect_stored_ids(children, ids);
+        }
+    }
+}
+
+/// The first field in `nested_constants` that the file lacks under a struct it stores. Filters
+/// and equality deletes only use fields reached through structs, so lists and maps are not
+/// searched.
+fn find_nested_constant<'a>(
+    fields: &'a [NestedFieldRef],
+    nested_constants: &HashSet<i32>,
+    stored: &HashSet<i32>,
+) -> Option<&'a NestedField> {
+    for field in fields {
+        if !stored.contains(&field.id) {
+            if nested_constants.contains(&field.id) {
+                return Some(field);
+            }
+        } else if let Type::Struct(struct_type) = field.field_type.as_ref()
+            && let Some(found) =
+                find_nested_constant(struct_type.fields(), nested_constants, stored)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// The top-level fields holding `leaf_ids`, pruned to those leaves, in leaf order (the filter
 /// batch's column order). Only these fields are converted, so the transformer's per-file setup
 /// does not grow with the table's width. Fails for a leaf that is not in `snapshot_schema`,
@@ -515,7 +611,7 @@ mod tests {
     use arrow_schema::extension::Uuid as UuidExtensionType;
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
-    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY, parquet_to_arrow_schema};
     use parquet::basic::Compression;
     use parquet::file::metadata::page_index::PageIndexProvider;
     use parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataBuilder};
@@ -3193,6 +3289,63 @@ mod tests {
         assert!(err.to_string().contains("`s.f`"), "{err}");
     }
 
+    /// An equality delete on a `s.f` that the file lacks errors when `s` is stored and `s.f` has
+    /// an identity partition value. Without `s` in the file, `s.f` is null on every row.
+    #[test]
+    fn test_eq_delete_on_missing_nested_key_column() {
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "id", long()).into(),
+                    NestedField::optional(
+                        2,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(3, "f", long()).into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let spec = PartitionSpec::builder(schema.clone())
+            .add_partition_field("s.f", "f", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let partition = Struct::from_iter([Some(Literal::long(7))]);
+        let set = Arc::new(EqDeleteSet {
+            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![None])]),
+            fields: vec![("s.f".to_string(), 3, long())],
+        });
+        let build = |message: &str| {
+            let parquet_schema =
+                SchemaDescriptor::new(Arc::new(parse_message_type(message).unwrap()));
+            let arrow_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
+            ArrowReader::build_equality_delete_predicates(
+                std::slice::from_ref(&set),
+                &parquet_schema,
+                &arrow_schema,
+                false,
+                &schema,
+                Some(&spec),
+                Some(&partition),
+            )
+        };
+
+        let stored = "message schema { OPTIONAL group s = 2 { OPTIONAL INT64 dropped = 4; } }";
+        let err = build(stored)
+            .err()
+            .expect("a partitioned nested key is rejected");
+        assert_eq!(err.kind(), crate::ErrorKind::FeatureUnsupported);
+        assert!(err.to_string().contains("`s.f`"), "{err}");
+
+        let absent = "message schema { OPTIONAL INT64 id = 1; }";
+        assert_eq!(build(absent).unwrap().len(), 1);
+    }
+
     // Bloom filter pushdown: on-vs-off equivalence
     // Pushdown must never change results. An encoding bug in the probe shows up as
     // rows the bloom filter drops and the row filter keeps, so every case below
@@ -3863,6 +4016,9 @@ mod tests {
                         Type::Struct(StructType::new(vec![
                             NestedField::required(2, "x", long()).into(),
                             NestedField::required(3, "y", long()).into(),
+                            NestedField::optional(7, "z", long())
+                                .with_initial_default(Literal::long(0))
+                                .into(),
                         ])),
                     )
                     .into(),
@@ -3928,6 +4084,16 @@ mod tests {
             .equal_to(Datum::long(7))
             .or(Reference::new("s.x").equal_to(Datum::long(0)))
             .or(Reference::new("s.y").equal_to(Datum::long(0)))
+            .and(Reference::new("id").equal_to(Datum::long(1)));
+        assert_folded_nested_predicates(predicate).await;
+    }
+
+    /// Folding drops the leaf on `s.z`, which the file lacks, so its default isn't needed.
+    #[tokio::test]
+    async fn folded_nested_predicates_on_missing_nested_field() {
+        let predicate = Reference::new("b")
+            .equal_to(Datum::long(7))
+            .or(Reference::new("s.z").equal_to(Datum::long(0)))
             .and(Reference::new("id").equal_to(Datum::long(1)));
         assert_folded_nested_predicates(predicate).await;
     }
