@@ -41,9 +41,6 @@ use crate::error::{Error, ErrorKind, Result, invalid_data};
 use crate::spec::MAX_DECIMAL_PRECISION;
 use crate::spec::datatypes::{PrimitiveType, Type};
 
-/// Maximum value for [`PrimitiveType::Time`] type in microseconds, e.g. 23 hours 59 minutes 59 seconds 999999 microseconds.
-pub(crate) const MAX_TIME_VALUE: i64 = 24 * 60 * 60 * 1_000_000i64 - 1;
-
 pub(crate) const INT_MAX: i32 = 2147483647;
 pub(crate) const INT_MIN: i32 = -2147483648;
 pub(crate) const LONG_MAX: i64 = 9223372036854775807;
@@ -721,7 +718,7 @@ impl Datum {
     /// ```
     pub fn time_micros(value: i64) -> Result<Self> {
         ensure_data_valid!(
-            (0..=MAX_TIME_VALUE).contains(&value),
+            time::is_time_of_day(value),
             "Invalid value for Time type: {}",
             value
         );

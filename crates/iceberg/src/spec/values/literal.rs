@@ -677,9 +677,18 @@ impl Literal {
                 (PrimitiveType::Date, PrimitiveLiteral::Int(val)) => {
                     Ok(JsonValue::String(date::days_to_iso_string(val)))
                 }
-                (PrimitiveType::Time, PrimitiveLiteral::Long(val)) => Ok(JsonValue::String(
-                    time::microseconds_to_time(val).to_string(),
-                )),
+                (PrimitiveType::Time, PrimitiveLiteral::Long(val)) => {
+                    // Outside one day there is no time of day to write.
+                    if !time::is_time_of_day(val) {
+                        return Err(invalid_data!(
+                            "Cannot write time {val} as JSON: it must be in 0..{} microseconds",
+                            date::MICROSECONDS_PER_DAY
+                        ));
+                    }
+                    Ok(JsonValue::String(
+                        time::microseconds_to_time(val).to_string(),
+                    ))
+                }
                 (PrimitiveType::Timestamp, PrimitiveLiteral::Long(val)) => Ok(JsonValue::String(
                     timestamp::microseconds_to_iso_string(val),
                 )),
