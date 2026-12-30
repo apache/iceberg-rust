@@ -16,6 +16,7 @@
 // under the License.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
@@ -105,11 +106,18 @@ fn clone_failed_index_error(err: &Error) -> Error {
 impl DeleteFileIndex {
     /// create a new `DeleteFileIndex` along with the sender that populates it with delete files
     ///
+    /// Lookups wait for the returned future, which publishes the index. Await it only once
+    /// every sender has succeeded: a dropped sender looks like a finished one.
+    ///
     /// With `ignore_file_sizes`, the delete files it returns carry no file size.
     pub(crate) fn new(
         runtime: Runtime,
         ignore_file_sizes: bool,
-    ) -> (DeleteFileIndex, Sender<DeleteFileContext>) {
+    ) -> (
+        DeleteFileIndex,
+        Sender<DeleteFileContext>,
+        impl Future<Output = Result<()>> + Send + 'static,
+    ) {
         // TODO: what should the channel limit be?
         let (tx, rx) = channel(10);
         let notify = Arc::new(Notify::new());
@@ -118,24 +126,31 @@ impl DeleteFileIndex {
         )));
         let delete_file_stream = rx.boxed();
 
-        runtime.io().spawn({
-            let state = state.clone();
-            async move {
+        let new_state = runtime
+            .io()
+            .spawn(async move {
                 let delete_files: Vec<DeleteFileContext> =
                     delete_file_stream.collect::<Vec<_>>().await;
 
-                let new_state = match PopulatedDeleteFileIndex::new(delete_files) {
+                match PopulatedDeleteFileIndex::new(delete_files) {
                     Ok(index) => DeleteFileIndexState::Populated(Box::new(index)),
                     Err(err) => DeleteFileIndexState::Failed(Box::new(err)),
-                };
+                }
+            })
+            .abort_on_drop();
 
+        let publish = {
+            let state = state.clone();
+            async move {
+                let new_state = new_state.await?;
                 {
                     let mut guard = state.write().unwrap();
                     *guard = new_state;
                 }
                 notify.notify_waiters();
+                Ok(())
             }
-        });
+        };
 
         (
             DeleteFileIndex {
@@ -143,6 +158,7 @@ impl DeleteFileIndex {
                 ignore_file_sizes,
             },
             tx,
+            publish,
         )
     }
 
@@ -1412,7 +1428,7 @@ mod tests {
         let dv_1 = build_deletion_vector(data_file.file_path(), &partition, spec_id);
         let dv_2 = build_deletion_vector(data_file.file_path(), &partition, spec_id);
 
-        let (index, mut tx) = DeleteFileIndex::new(Runtime::current(), false);
+        let (index, mut tx, publish) = DeleteFileIndex::new(Runtime::current(), false);
         tx.try_send(DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &dv_1).into(),
             partition_spec_id: spec_id,
@@ -1426,6 +1442,7 @@ mod tests {
         })
         .unwrap();
         drop(tx);
+        tokio::spawn(publish);
 
         let err = index
             .get_deletes_for_data_file(&data_file, Some(0))
@@ -1452,7 +1469,8 @@ mod tests {
         ];
 
         for (ignore_file_sizes, expected) in [(false, Some(100)), (true, None)] {
-            let (index, mut tx) = DeleteFileIndex::new(Runtime::current(), ignore_file_sizes);
+            let (index, mut tx, publish) =
+                DeleteFileIndex::new(Runtime::current(), ignore_file_sizes);
             for delete in &deletes {
                 tx.try_send(DeleteFileContext {
                     manifest_entry: build_added_manifest_entry(1, delete).into(),
@@ -1462,6 +1480,7 @@ mod tests {
                 .unwrap();
             }
             drop(tx);
+            tokio::spawn(publish);
 
             // Once before and once after the index settles into the Populated state.
             for _ in 0..2 {
