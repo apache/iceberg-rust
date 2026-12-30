@@ -407,22 +407,33 @@ impl ArrowReader {
     ) -> Result<Vec<usize>> {
         let row_groups = parquet_metadata.row_groups();
         let mut selected = Vec::new();
-        let end = start + length;
-
-        // Row groups are stored sequentially after the 4-byte magic header.
-        let mut current_byte_offset = 4u64;
+        let end = start.saturating_add(length);
 
         for (idx, row_group) in row_groups.iter().enumerate() {
-            let row_group_size = row_group.compressed_size() as u64;
-            let row_group_midpoint = current_byte_offset + row_group_size / 2;
+            // Bloom filters or padding can separate the column data of successive groups.
+            let group_start = match row_group.columns().first() {
+                Some(column) => {
+                    let data = column.data_page_offset();
+                    column
+                        .dictionary_page_offset()
+                        .filter(|&dict| dict > 0 && dict < data)
+                        .unwrap_or(data)
+                }
+                None => row_group.file_offset().ok_or_else(|| {
+                    invalid_data!("Missing file offset for row group {idx} with no columns")
+                })?,
+            };
+            let group_start = u64::try_from(group_start)
+                .map_err(|_| invalid_data!("Negative page offset for row group {idx}"))?;
+            let size = u64::try_from(row_group.compressed_size())
+                .map_err(|_| invalid_data!("Negative compressed size for row group {idx}"))?;
+            let row_group_midpoint = group_start + size / 2;
 
             // Half-open ownership: a midpoint on a task boundary belongs to the upper task,
             // so exactly one task ever claims a given row group.
             if start <= row_group_midpoint && row_group_midpoint < end {
                 selected.push(idx);
             }
-
-            current_byte_offset += row_group_size;
         }
 
         Ok(selected)
@@ -1250,26 +1261,22 @@ mod tests {
         }
         writer.close().unwrap();
 
-        // Locate the middle row group's exact midpoint. Row groups are stored back to back after
-        // the 4-byte magic header.
         let metadata = SerializedFileReader::new(File::open(&file_path).unwrap())
             .unwrap()
             .metadata()
             .clone();
         assert_eq!(metadata.num_row_groups(), 3);
-        let rg1_start = 4 + metadata.row_group(0).compressed_size() as u64;
-        let rg1_size = metadata.row_group(1).compressed_size() as u64;
-        let rg1_midpoint = rg1_start + rg1_size / 2;
-        let file_end = rg1_start + rg1_size + metadata.row_group(2).compressed_size() as u64;
+        let middle = metadata.row_group(1);
+        let (start, _) = middle.column(0).byte_range();
+        let rg1_midpoint = start + middle.compressed_size() as u64 / 2;
 
         let file_size = std::fs::metadata(&file_path).unwrap().len();
         let file_io = FileIO::new_with_fs();
         let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
 
-        // Two splits meeting exactly at rg1's midpoint. The lower split ends there, the upper
-        // starts there; the middle row group must fall to the upper split alone.
+        // Only the split starting at the middle row group's midpoint should read that group.
         let mut per_split = Vec::new();
-        for (start, end) in [(0, rg1_midpoint), (rg1_midpoint, file_end)] {
+        for (start, end) in [(0, rg1_midpoint), (rg1_midpoint, file_size)] {
             let task = FileScanTask::builder()
                 .with_file_size_in_bytes(file_size)
                 .with_start(start)
@@ -1312,6 +1319,57 @@ mod tests {
             (100..300).collect::<Vec<i32>>(),
             "upper split, starting at rg1's midpoint, must read rg1 and rg2"
         );
+    }
+
+    #[tokio::test]
+    async fn test_split_reads_row_group_after_bloom_filter() {
+        use arrow_array::types::Int32Type;
+        use parquet::file::properties::BloomFilterPosition;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("bloom-between-groups.parquet");
+        let schema = Arc::new(ArrowSchema::new(vec![field_with_id(
+            "x",
+            DataType::Int32,
+            1,
+        )]));
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(4))
+            .set_dictionary_enabled(false)
+            .set_bloom_filter_enabled(true)
+            .set_bloom_filter_position(BloomFilterPosition::AfterRowGroup)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), schema.clone(), Some(props))
+                .unwrap();
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from_iter_values(0..8))])
+                .unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+
+        let second_group_start = metadata.row_group(1).file_offset().unwrap() as u64;
+        let file_size = path.metadata().unwrap().len();
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(file_size)
+            .with_start(second_group_start)
+            .with_length(file_size - second_group_start)
+            .with_data_file_path(path.to_str().unwrap().to_owned())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(int_schema())
+            .with_project_field_ids(vec![1])
+            .with_case_sensitive(true)
+            .build()
+            .unwrap();
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let tasks = Box::pin(futures::stream::iter([Ok(task)]));
+        let mut stream = reader.read(tasks).unwrap().stream();
+        let mut ids = Vec::new();
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            ids.extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
+        }
+        assert_eq!(ids, [4, 5, 6, 7]);
     }
 
     fn int_schema() -> SchemaRef {
