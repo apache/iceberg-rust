@@ -53,6 +53,13 @@ pub(crate) mod date {
         (year as i32, date.month(), date.day())
     }
 
+    /// Formats `days` since the epoch as `yyyy-MM-dd`, like Java's `TransformUtil.humanDay`,
+    /// for every `i32`. Unlike [`days_to_iso_string`], years past 9999 have no `+`.
+    pub(crate) fn human_day(days: i32) -> String {
+        let (year, month, day) = days_to_ymd(days);
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+
     /// Formats `days` since the epoch as an ISO-8601 date, for every `i32`.
     ///
     /// Years outside `0..=9999` carry a sign, as chrono and Java's `ISO_LOCAL_DATE`

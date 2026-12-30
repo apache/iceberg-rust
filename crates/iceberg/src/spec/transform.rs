@@ -254,8 +254,7 @@ impl Transform {
     /// Integer value)`, this ignores the declared field type rather than relying on
     /// it being `date`.
     fn human_day(day_ordinal: i32) -> String {
-        let (year, month, day) = date::days_to_ymd(day_ordinal);
-        format!("{year:04}-{month:02}-{day:02}")
+        date::human_day(day_ordinal)
     }
 
     /// Formats an hour ordinal, the number of hours since 1970-01-01T00:00:00Z,
