@@ -34,6 +34,7 @@ const DEFAULT_RANGE_FETCH_CONCURRENCY: usize = 10;
 /// Matches DataFusion's default `ParquetOptions::metadata_size_hint`.
 const DEFAULT_METADATA_SIZE_HINT: usize = 512 * 1024;
 
+mod field_ids;
 mod file_reader;
 mod options;
 mod pipeline;
@@ -42,13 +43,11 @@ mod predicate_visitor;
 mod projection;
 mod row_filter;
 mod row_lineage;
+use field_ids::{has_field_ids, resolve_field_ids};
 pub use file_reader::ArrowFileReader;
 pub use options::{ArrowReaderOptions, ParquetReadOptions};
-use predicate_visitor::{CollectFieldIdVisitor, PredicateConverter};
-use projection::{
-    add_fallback_field_ids_to_arrow_schema, apply_name_mapping_to_arrow_schema,
-    coerce_list_layouts, find_leaf_by_field_id,
-};
+use predicate_visitor::PredicateConverter;
+use projection::{build_field_id_map, coerce_list_layouts, find_leaf_by_field_id};
 
 /// Builder to create ArrowReader
 pub struct ArrowReaderBuilder {

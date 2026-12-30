@@ -35,11 +35,11 @@ use parquet::arrow::{
 };
 use parquet::encryption::decrypt::FileDecryptionProperties;
 
-use super::predicate_visitor::residual_for_missing_fields;
+use super::predicate_visitor::{predicate_field_ids, residual_for_missing_fields};
 use super::row_lineage::synthesize_row_id_column;
 use super::{
-    ArrowFileReader, ArrowReader, ParquetReadOptions, add_fallback_field_ids_to_arrow_schema,
-    apply_name_mapping_to_arrow_schema, coerce_list_layouts, find_leaf_by_field_id,
+    ArrowFileReader, ArrowReader, ParquetReadOptions, build_field_id_map, coerce_list_layouts,
+    find_leaf_by_field_id, has_field_ids, resolve_field_ids,
 };
 use crate::arrow::build_partition_constant;
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
@@ -198,21 +198,7 @@ impl FileScanTaskReader {
             .abort_on_drop();
         let (parquet_file_reader, arrow_metadata) = opening.await??;
 
-        // Check if Parquet file has embedded field IDs
-        // Corresponds to Java's ParquetSchemaUtil.hasIds()
-        // Reference: parquet/src/main/java/org/apache/iceberg/parquet/ParquetSchemaUtil.java:118
-        let missing_field_ids = arrow_metadata
-            .schema()
-            .fields()
-            .iter()
-            .next()
-            .is_some_and(|f| f.metadata().get(PARQUET_FIELD_ID_META_KEY).is_none());
-
-        // Position-based fallback applies only when the file has no embedded field IDs
-        // AND no name mapping is available. With a name mapping, field IDs are assigned
-        // to the Arrow schema below, and projection/predicate planning must use them
-        // (see #2403).
-        let use_position_fallback = missing_field_ids && task.name_mapping().is_none();
+        let has_field_ids = has_field_ids(arrow_metadata.schema().fields());
 
         let project_pos = task.project_field_ids().contains(&RESERVED_FIELD_ID_POS);
         let project_row_id = task.project_field_ids().contains(&RESERVED_FIELD_ID_ROW_ID);
@@ -234,7 +220,7 @@ impl FileScanTaskReader {
         let arrow_metadata = Self::configure_arrow_reader_metadata(
             arrow_metadata,
             &task,
-            missing_field_ids,
+            has_field_ids,
             install_row_number,
         )?;
 
@@ -291,11 +277,10 @@ impl FileScanTaskReader {
 
         // A column named `_row_id` that carries no embedded field id, in a file that DOES
         // use embedded ids -- an unthreadable physically-stored `_row_id`, rejected below.
-        // Gated on `!use_position_fallback`: under positional fallback every column lacks an
-        // embedded id and synthetic ids are assigned by position, so a user column that
-        // happens to be named `_row_id` is real data, not a reserved metadata column.
+        // In a file with no field ids, a column named `_row_id` is user data, not a reserved
+        // metadata column.
         let row_id_present_by_name_only = project_row_id
-            && !use_position_fallback
+            && has_field_ids
             && phys_row_id_leaf.is_none()
             && record_batch_stream_builder
                 .schema()
@@ -315,17 +300,11 @@ impl FileScanTaskReader {
             .copied()
             .collect();
 
-        // Create projection mask based on field IDs
-        // - If file has embedded IDs: field-ID-based projection
-        // - If name mapping applied: field-ID-based projection using the IDs the name
-        //   mapping assigned to the Arrow schema
-        // - Otherwise: position-based fallback projection
         let mut projection_mask = ArrowReader::get_arrow_projection_mask(
             &project_field_ids_without_metadata,
             task.schema(),
             record_batch_stream_builder.parquet_schema(),
             record_batch_stream_builder.schema(),
-            use_position_fallback, // Whether to use position-based (true) or field-ID-based (false) projection
         )?;
 
         // A projection with no data columns leaves `project_field_ids_without_metadata`
@@ -400,13 +379,13 @@ impl FileScanTaskReader {
                                 datum,
                             )
                         } else if last_updated_seq_present_by_name_only {
-                            // Present by name but without the embedded field id (name mapping /
-                            // positional fallback). The transformer keys the source column by
-                            // field id, so we can't thread it; no real writer produces this, so
-                            // reject loudly rather than silently overwrite with the constant.
-                            // Arm-local by design: only this arm reads the physical column, so
-                            // only here can a name-only column defeat us. The `(None, _)` arm
-                            // nulls the column without reading it, so it needs no such guard.
+                            // Present by name but without the embedded field id. The transformer
+                            // keys the source column by field id, so we can't thread it; no real
+                            // writer produces this, so reject loudly rather than silently
+                            // overwrite with the constant. Arm-local by design: only this arm
+                            // reads the physical column, so only here can a name-only column
+                            // defeat us. The `(None, _)` arm nulls the column without reading
+                            // it, so it needs no such guard.
                             return Err(Error::new(
                                 ErrorKind::FeatureUnsupported,
                                 "Reading a physically-stored _last_updated_sequence_number column \
@@ -539,6 +518,12 @@ impl FileScanTaskReader {
 
         let mut row_filter_predicates: Vec<Box<dyn ArrowPredicate>> = Vec::new();
 
+        let field_id_map = if final_predicate.is_some() || !eq_delete_sets.is_empty() {
+            build_field_id_map(record_batch_stream_builder.schema())
+        } else {
+            HashMap::new()
+        };
+
         if let Some(predicate) = final_predicate {
             // Normalize NOT out of the predicate once for every consumer below. The
             // conservative row-group and page-index evaluators cannot soundly negate
@@ -548,12 +533,7 @@ impl FileScanTaskReader {
             // rewrite it here. Matches TableScan::with_filter.
             let predicate = predicate.rewrite_not();
 
-            let (iceberg_field_ids, field_id_map) = ArrowReader::build_field_id_set_and_map(
-                record_batch_stream_builder.parquet_schema(),
-                record_batch_stream_builder.schema(),
-                &predicate,
-                use_position_fallback,
-            )?;
+            let iceberg_field_ids = predicate_field_ids(&predicate)?;
             // Apply the residual before the row filter and every pruning layer below, so they all
             // see the same predicate.
             let predicate = residual_for_missing_fields(
@@ -636,8 +616,7 @@ impl FileScanTaskReader {
             row_filter_predicates.extend(ArrowReader::build_equality_delete_predicates(
                 &eq_delete_sets,
                 record_batch_stream_builder.parquet_schema(),
-                record_batch_stream_builder.schema(),
-                use_position_fallback,
+                &field_id_map,
                 task.schema(),
                 task.partition_spec().map(Arc::as_ref),
                 task.partition(),
@@ -704,42 +683,33 @@ impl FileScanTaskReader {
     fn configure_arrow_reader_metadata(
         arrow_metadata: ArrowReaderMetadata,
         task: &FileScanTask,
-        missing_field_ids: bool,
+        has_field_ids: bool,
         install_row_number: bool,
     ) -> Result<ArrowReaderMetadata> {
         // Schema resolution follows the Iceberg Column Projection rule:
         // "Columns in Iceberg data files are selected by field id."
         // https://iceberg.apache.org/spec/#column-projection
         //
-        // This mirrors Java's ReadConf strategy: use embedded IDs with pruneColumns();
-        // otherwise, use applyNameMapping() followed by pruneColumns() when configured, or
-        // addFallbackIds() followed by pruneColumnsFallback() for position-based fallback.
         // The fast path returns early without materializing an owned schema.
         //
         // Rewrite fixed-size lists and list views to lists first, so everything below,
         // including the emitted batches, sees `List` or `LargeList`.
         let coerced_lists = coerce_list_layouts(arrow_metadata.schema());
         let file_schema = coerced_lists.as_ref().unwrap_or(arrow_metadata.schema());
-        let arrow_schema = if missing_field_ids {
-            let schema = if let Some(name_mapping) = task.name_mapping() {
-                apply_name_mapping_to_arrow_schema(Arc::clone(file_schema), name_mapping)?
-            } else {
-                add_fallback_field_ids_to_arrow_schema(file_schema)
-            };
-            // Coerce INT96 timestamp columns before building the stream reader to avoid
-            // i64 overflow in arrow-rs. Apply this after assigning any missing field IDs
-            // so the final schema contains both changes.
-            coerce_int96_timestamps(&schema, task.schema(), arrow_metadata.parquet_schema())?
-                .unwrap_or(schema)
-        } else if let Some(coerced) =
-            coerce_int96_timestamps(file_schema, task.schema(), arrow_metadata.parquet_schema())?
-        {
-            coerced
-        } else if coerced_lists.is_some() || install_row_number {
+        let schema = if has_field_ids {
             Arc::clone(file_schema)
         } else {
-            return Ok(arrow_metadata);
+            resolve_field_ids(file_schema, task)?
         };
+        // Coerce INT96 timestamp columns before building the stream reader to avoid
+        // i64 overflow in arrow-rs. Apply this after assigning any missing field IDs
+        // so the final schema contains both changes.
+        let arrow_schema =
+            coerce_int96_timestamps(&schema, task.schema(), arrow_metadata.parquet_schema())?
+                .unwrap_or(schema);
+        if !install_row_number && Arc::ptr_eq(&arrow_schema, arrow_metadata.schema()) {
+            return Ok(arrow_metadata);
+        }
 
         let mut options = ArrowReaderOptions::new().with_schema(Arc::clone(&arrow_schema));
         if install_row_number {
@@ -759,7 +729,7 @@ impl FileScanTaskReader {
                 ErrorKind::Unexpected,
                 format!(
                     "Failed to create ArrowReaderMetadata with the configured reader options \
-                     (missing_field_ids: {missing_field_ids}, \
+                     (has_field_ids: {has_field_ids}, \
                       install_row_number: {install_row_number}, schema: {arrow_schema})"
                 ),
             )
@@ -946,6 +916,7 @@ mod tests {
         DataFileFormat, MappedField, NameMapping, NestedField, PrimitiveType, Schema, SchemaRef,
         Type,
     };
+    use crate::test_utils::name_mapping_of;
 
     fn record_count_task(path: &str, file_size: u64, record_count: Option<u64>) -> FileScanTask {
         let schema = Schema::builder()
@@ -1734,9 +1705,8 @@ mod tests {
     async fn test_last_updated_sequence_number_present_by_name_without_id_unsupported() {
         let tmp_dir = TempDir::new().unwrap();
         let dir = tmp_dir.path().to_str().unwrap();
-        // Column present by name but WITHOUT the embedded field id (e.g. name mapping /
-        // positional fallback). The transformer keys the source column by field id, so
-        // this shape can't be threaded and is rejected loudly.
+        // Column present by name but WITHOUT the embedded field id. The transformer keys the
+        // source column by field id, so this shape can't be threaded and is rejected loudly.
         let seq_field = Field::new(
             crate::metadata_columns::RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
             DataType::Int64,
@@ -2696,15 +2666,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_row_id_name_collision_under_positional_fallback() {
+    async fn test_row_id_name_collision_without_field_ids() {
         let tmp_dir = TempDir::new().unwrap();
         let dir = tmp_dir.path().to_str().unwrap();
 
-        // A file with NO embedded field ids (positional fallback) whose columns include one
-        // literally named `_row_id` (user data). Projecting `_row_id` must NOT be rejected as
-        // an unthreadable physical metadata column -- under fallback the reserved column is
-        // synthesized and the same-named user column is just data.
-        let file_path = format!("{dir}/fallback_row_id_name.parquet");
+        // A file with no field ids whose columns include one literally named `_row_id` (user data). Projecting `_row_id` must not be rejected as an unthreadable
+        // physical metadata column. The reserved column is synthesized.
+        let file_path = format!("{dir}/row_id_name.parquet");
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new(RESERVED_COL_NAME_ROW_ID, DataType::Int64, true),
@@ -2722,19 +2690,41 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
 
-        let task = row_id_task(file_path, Some(100));
-        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
-        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
-        let batches: Vec<RecordBatch> = reader
-            .read(tasks)
-            .unwrap()
-            .stream()
-            .try_collect()
-            .await
-            .unwrap();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        for name_mapped in [false, true] {
+            let task = FileScanTask::builder()
+                .with_file_size_in_bytes(std::fs::metadata(&file_path).unwrap().len())
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(file_path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_name_mapping(name_mapped.then(|| name_mapping_of(&schema)))
+                .with_schema(schema.clone())
+                .with_project_field_ids(vec![RESERVED_FIELD_ID_ROW_ID])
+                .with_first_row_id(Some(100))
+                .with_case_sensitive(false)
+                .build()
+                .unwrap();
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+            let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+            let batches: Vec<RecordBatch> = reader
+                .read(tasks)
+                .unwrap()
+                .stream()
+                .try_collect()
+                .await
+                .unwrap();
 
-        // Not rejected; `_row_id` is synthesized as first_row_id + pos.
-        assert_row_id_column(&batches, &[Some(100), Some(101), Some(102)]);
+            // Not rejected; `_row_id` is synthesized as first_row_id + pos.
+            assert_row_id_column(&batches, &[Some(100), Some(101), Some(102)]);
+        }
     }
 
     #[tokio::test]
@@ -3214,13 +3204,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_int96_timestamps_without_field_ids() {
-        for timestamp_type in [PrimitiveType::Timestamp, PrimitiveType::Timestamptz] {
-            assert_int96_microsecond_projections(timestamp_type, false, None).await;
-        }
-    }
-
-    #[tokio::test]
     async fn test_read_int96_timestamps_with_name_mapping() {
         let name_mapping = Arc::new(NameMapping::new(vec![
             MappedField::new(Some(1), vec!["ts".to_string()], vec![]),
@@ -3567,11 +3550,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_int96_timestamps_with_fallback_ids_and_pos() {
+    async fn test_read_int96_timestamps_with_name_mapping_and_pos() {
         use arrow_array::TimestampMicrosecondArray;
 
-        // Regression test for the combined path this refactor introduced: a field-id-less
-        // file (positional fallback IDs) with an INT96 column and a `_pos` projection.
+        // A file without field IDs, with a name mapping, an INT96 column, and a `_pos` projection.
         // All three transforms -- field-ID assignment, INT96 coercion, and the row-number
         // virtual column -- apply in the single ArrowReaderMetadata rebuild.
         let schema = Arc::new(
@@ -3591,8 +3573,14 @@ mod tests {
         let (file_path, expected_micros) =
             write_int96_parquet_file(&table_location, "no_ids_with_pos.parquet", false);
 
-        let batches =
-            read_int96_batches(&file_path, schema, vec![1, 2, RESERVED_FIELD_ID_POS]).await;
+        let name_mapping = name_mapping_of(&schema);
+        let batches = read_int96_batches_with_name_mapping(
+            &file_path,
+            schema,
+            vec![1, 2, RESERVED_FIELD_ID_POS],
+            Some(name_mapping),
+        )
+        .await;
 
         assert_eq!(batches.len(), 1);
         // The INT96 timestamps are coerced to micros...
@@ -4071,7 +4059,7 @@ mod tests {
     }
 
     /// Regression test for https://github.com/apache/iceberg-rust/issues/3393: list views are
-    /// read as lists, with embedded field IDs, through a name mapping, and with fallback IDs.
+    /// read as lists, with embedded field IDs and through a name mapping.
     #[tokio::test]
     async fn test_read_list_view_columns() {
         use arrow_array::types::Int32Type;
@@ -4080,8 +4068,7 @@ mod tests {
         use crate::spec::{ListType, MappedField, NameMapping, StructType};
 
         // Writes `1: lv list_view<3: struct<4: a int, 5: b int>>, 2: id int` with the IDs, or
-        // without them and as a `LargeListView`. The IDs follow the column order, so fallback
-        // IDs match them too.
+        // without them and as a `LargeListView`.
         let tmp_dir = TempDir::new().unwrap();
         let write = |with_ids: bool| {
             let field = |name: &str, data_type, id: i32| {
@@ -4183,12 +4170,10 @@ mod tests {
             Int32Array::from(vec![10, 20, 30]),
             Int32Array::from(vec![-10, -20, -30]),
         ];
-        // Fallback IDs are top-level only, so the struct's fields read as null.
-        let nulls = [Int32Array::new_null(3), Int32Array::new_null(3)];
-        for (task, [a, b]) in [
-            (task(write(true), None), &values),
-            (task(without_ids.clone(), Some(name_mapping)), &values),
-            (task(without_ids, None), &nulls),
+        let [a, b] = &values;
+        for task in [
+            task(write(true), None),
+            task(without_ids, Some(name_mapping)),
         ] {
             let (result, _) = scan_task(task).await;
             let lv = result[0].column(0).as_list::<i32>();

@@ -17,7 +17,7 @@
 
 //! Column projection for `ArrowReader`: building the Parquet projection mask
 //! from Iceberg field IDs, and mapping field IDs between Iceberg and Parquet
-//! (including fallback handling for files without embedded IDs).
+//! (including the name mapping for files without embedded IDs).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -30,59 +30,22 @@ use arrow_schema::{
 use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
-use super::{ArrowReader, CollectFieldIdVisitor};
+use super::ArrowReader;
+use super::field_ids::has_field_ids;
 use crate::arrow::schema::validate_variant_storage;
 use crate::arrow::{VariantExtensionType, arrow_schema_to_schema, arrow_type_to_type};
 use crate::error::{Result, invalid_data};
-use crate::expr::BoundPredicate;
-use crate::expr::visitors::bound_predicate_visitor::visit;
 use crate::spec::{
     LIST_FIELD_NAME, MAP_KEY_FIELD_NAME, MAP_VALUE_FIELD_NAME, MappedField, NameMapping,
     NestedField, PrimitiveType, Schema, Type,
 };
 
 impl ArrowReader {
-    pub(super) fn build_field_id_set_and_map(
-        parquet_schema: &SchemaDescriptor,
-        arrow_schema: &ArrowSchemaRef,
-        predicate: &BoundPredicate,
-        use_position_fallback: bool,
-    ) -> Result<(HashSet<i32>, HashMap<i32, usize>)> {
-        // Collects all Iceberg field IDs referenced in the filter predicate
-        let mut collector = CollectFieldIdVisitor {
-            field_ids: HashSet::default(),
-        };
-        visit(&mut collector, predicate)?;
-
-        let iceberg_field_ids = collector.field_ids();
-        let field_id_map =
-            Self::resolve_field_id_map(parquet_schema, arrow_schema, use_position_fallback)?;
-
-        Ok((iceberg_field_ids, field_id_map))
-    }
-
-    /// Resolves the field-id-to-leaf-column-index map for a Parquet file
-    pub(super) fn resolve_field_id_map(
-        parquet_schema: &SchemaDescriptor,
-        arrow_schema: &ArrowSchemaRef,
-        use_position_fallback: bool,
-    ) -> Result<HashMap<i32, usize>> {
-        Ok(match build_field_id_map(parquet_schema)? {
-            Some(map) => map,
-            // No embedded field IDs and no name mapping: position-based fallback
-            None if use_position_fallback => build_fallback_field_id_map(parquet_schema),
-            // No embedded field IDs, but a name mapping assigned them to the Arrow
-            // schema: resolve columns through the mapped Arrow field-id metadata
-            None => build_field_id_map_from_arrow_schema(arrow_schema),
-        })
-    }
-
     pub(super) fn get_arrow_projection_mask(
         field_ids: &[i32],
         iceberg_schema_of_task: &Schema,
         parquet_schema: &SchemaDescriptor,
         arrow_schema: &ArrowSchemaRef,
-        use_fallback: bool, // Position-based fallback: file lacks embedded field IDs and no name mapping assigned any
     ) -> Result<ProjectionMask> {
         fn type_promotion_is_valid(
             file_type: Option<&PrimitiveType>,
@@ -92,6 +55,10 @@ impl ArrowReader {
                 (Some(lhs), Some(rhs)) if lhs == rhs => true,
                 (Some(PrimitiveType::Int), Some(PrimitiveType::Long)) => true,
                 (Some(PrimitiveType::Float), Some(PrimitiveType::Double)) => true,
+                (
+                    Some(PrimitiveType::Date),
+                    Some(PrimitiveType::Timestamp | PrimitiveType::TimestampNs),
+                ) => true,
                 // Not a spec type promotion. Migrated files (for example from `add_files`) can
                 // store `TIMESTAMP(NANOS)` under a microsecond field, and `RecordBatchTransformer`
                 // casts them to microseconds.
@@ -117,32 +84,24 @@ impl ArrowReader {
             return Ok(ProjectionMask::all());
         }
 
-        if use_fallback {
-            // Position-based projection necessary because file lacks embedded field IDs
-            Self::get_arrow_projection_mask_fallback(field_ids, parquet_schema)
-        } else {
-            // Field-ID-based projection using embedded field IDs from Parquet metadata
-
-            // Parquet's columnar format requires leaf-level (not top-level struct/list/map) projection
-            let mut projected = ProjectedFields::default();
-            for field_id in field_ids {
-                let field = iceberg_schema_of_task.field_by_id(*field_id);
-                if let Some(field) = field {
-                    projected.include(field);
-                }
+        // Parquet's columnar format requires leaf-level (not top-level struct/list/map) projection
+        let mut projected = ProjectedFields::default();
+        for field_id in field_ids {
+            if let Some(field) = iceberg_schema_of_task.field_by_id(*field_id) {
+                projected.include(field);
             }
-
-            Self::get_arrow_projection_mask_with_field_ids(
-                &projected,
-                iceberg_schema_of_task,
-                parquet_schema,
-                arrow_schema,
-                type_promotion_is_valid,
-            )
         }
+
+        Self::get_arrow_projection_mask_with_field_ids(
+            &projected,
+            iceberg_schema_of_task,
+            parquet_schema,
+            arrow_schema,
+            type_promotion_is_valid,
+        )
     }
 
-    /// Standard projection using embedded field IDs from Parquet metadata.
+    /// Projection using the field IDs on the Arrow schema.
     /// For iceberg-java compatibility with ParquetSchemaUtil.pruneColumns().
     fn get_arrow_projection_mask_with_field_ids(
         projected: &ProjectedFields,
@@ -263,13 +222,7 @@ impl ArrowReader {
         // Read only for struct validity; `RecordBatchTransformer` drops these leaves.
         indices.extend(presence);
 
-        if indices.is_empty() {
-            // Edge case: All requested columns are new (don't exist in file).
-            // Project all columns so RecordBatchTransformer has a batch to transform.
-            Ok(ProjectionMask::all())
-        } else {
-            Ok(ProjectionMask::leaves(parquet_schema, indices))
-        }
+        Ok(ProjectionMask::leaves(parquet_schema, indices))
     }
 
     /// Walks an Arrow `Fields` tree, recording `leaf_idx → variant_field_id` for every
@@ -432,66 +385,11 @@ impl ArrowReader {
         };
         Arc::new(field.as_ref().clone().with_data_type(data_type))
     }
-
-    /// Fallback projection for Parquet files without field IDs.
-    /// Uses position-based matching: field ID N → column position N-1.
-    /// Projects entire top-level columns (including nested content) for iceberg-java compatibility.
-    fn get_arrow_projection_mask_fallback(
-        field_ids: &[i32],
-        parquet_schema: &SchemaDescriptor,
-    ) -> Result<ProjectionMask> {
-        // Position-based: field_id N → column N-1 (field IDs are 1-indexed)
-        let parquet_root_fields = parquet_schema.root_schema().get_fields();
-        let mut root_indices = vec![];
-
-        for field_id in field_ids.iter() {
-            let parquet_pos = (*field_id - 1) as usize;
-
-            if parquet_pos < parquet_root_fields.len() {
-                root_indices.push(parquet_pos);
-            }
-            // RecordBatchTransformer adds missing columns with NULL values
-        }
-
-        if root_indices.is_empty() {
-            Ok(ProjectionMask::all())
-        } else {
-            Ok(ProjectionMask::roots(parquet_schema, root_indices))
-        }
-    }
-}
-
-/// Build the map of parquet field id to Parquet column index in the schema.
-/// Returns None if the Parquet file doesn't have field IDs embedded (e.g., migrated tables).
-pub(super) fn build_field_id_map(
-    parquet_schema: &SchemaDescriptor,
-) -> Result<Option<HashMap<i32, usize>>> {
-    let mut column_map = HashMap::new();
-
-    for (idx, field) in parquet_schema.columns().iter().enumerate() {
-        let field_type = field.self_type();
-        match field_type {
-            ParquetType::PrimitiveType { basic_info, .. } => {
-                if !basic_info.has_id() {
-                    return Ok(None);
-                }
-                column_map.insert(basic_info.id(), idx);
-            }
-            ParquetType::GroupType { .. } => {
-                return Err(invalid_data!(
-                    "Leaf column in schema should be primitive type but got {field_type:?}"
-                ));
-            }
-        };
-    }
-
-    Ok(Some(column_map))
 }
 
 /// Finds the Parquet leaf column index carrying `field_id` by its embedded id.
 ///
-/// Unlike [`build_field_id_map`], a leaf without an embedded id does not abort the
-/// search -- it is simply skipped. This tolerates files that legitimately mix id-bearing
+/// A leaf without an embedded id is skipped. This tolerates files that legitimately mix id-bearing
 /// and id-less leaves, e.g. a Variant column whose internal metadata/value leaves are
 /// required by the spec to have no field id, alongside a reserved metadata column that
 /// does carry its id.
@@ -508,54 +406,12 @@ pub(super) fn find_leaf_by_field_id(
     })
 }
 
-/// Build a fallback field ID map for Parquet files without embedded field IDs.
+/// Maps the field ID of each leaf of `arrow_schema` to its Parquet column index. Leaves without a
+/// field ID are left out.
 ///
-/// Returns the number of primitive (leaf) columns in a Parquet type, recursing into groups.
-fn leaf_count(ty: &parquet::schema::types::Type) -> usize {
-    if ty.is_primitive() {
-        1
-    } else {
-        ty.get_fields().iter().map(|f| leaf_count(f)).sum()
-    }
-}
-
-/// Builds a mapping from fallback field IDs to leaf column indices for Parquet files
-/// without embedded field IDs. Returns entries only for primitive top-level fields.
-///
-/// Must use top-level field positions (not leaf column positions) to stay consistent
-/// with `add_fallback_field_ids_to_arrow_schema`, which assigns ordinal IDs to
-/// top-level Arrow fields. Using leaf positions instead would produce wrong indices
-/// when nested types (struct/list/map) expand into multiple leaf columns.
-///
-/// Mirrors iceberg-java's ParquetSchemaUtil.addFallbackIds() which iterates
-/// fileSchema.getFields() assigning ordinal IDs to top-level fields.
-pub(super) fn build_fallback_field_id_map(
-    parquet_schema: &SchemaDescriptor,
-) -> HashMap<i32, usize> {
-    let mut column_map = HashMap::new();
-    let mut leaf_idx = 0;
-
-    for (top_pos, field) in parquet_schema.root_schema().get_fields().iter().enumerate() {
-        let field_id = (top_pos + 1) as i32;
-        if field.is_primitive() {
-            column_map.insert(field_id, leaf_idx);
-        }
-        leaf_idx += leaf_count(field);
-    }
-
-    column_map
-}
-
-/// Builds a mapping from field IDs to leaf column indices using the field-id metadata
-/// carried by the Arrow schema.
-///
-/// Used for Parquet files without embedded field IDs when a name mapping has assigned
-/// IDs to the Arrow schema (see [`apply_name_mapping_to_arrow_schema`]): the Parquet
-/// schema descriptor itself still has no IDs, but the Arrow leaves are flattened in the
-/// same depth-first order as Parquet leaf columns, so the Arrow leaf index lines up with
-/// the Parquet column index. Columns the mapping did not match carry no field-id
-/// metadata and are simply absent from the map.
-fn build_field_id_map_from_arrow_schema(arrow_schema: &ArrowSchemaRef) -> HashMap<i32, usize> {
+/// Arrow leaves are flattened in the same depth-first order as Parquet leaf columns, so the
+/// indices line up.
+pub(super) fn build_field_id_map(arrow_schema: &ArrowSchema) -> HashMap<i32, usize> {
     let mut column_map = HashMap::new();
     arrow_schema.fields().filter_leaves(|idx, field| {
         if let Some(field_id) = parquet_field_id(field) {
@@ -567,7 +423,7 @@ fn build_field_id_map_from_arrow_schema(arrow_schema: &ArrowSchemaRef) -> HashMa
 }
 
 /// Returns the field ID in `field`'s `PARQUET:field_id` metadata, if it has a valid one.
-fn parquet_field_id(field: &Field) -> Option<i32> {
+pub(super) fn parquet_field_id(field: &Field) -> Option<i32> {
     field
         .metadata()
         .get(PARQUET_FIELD_ID_META_KEY)
@@ -753,11 +609,7 @@ pub(super) fn apply_name_mapping_to_arrow_schema(
     name_mapping: &NameMapping,
 ) -> Result<Arc<ArrowSchema>> {
     debug_assert!(
-        arrow_schema
-            .fields()
-            .iter()
-            .next()
-            .is_none_or(|f| f.metadata().get(PARQUET_FIELD_ID_META_KEY).is_none()),
+        !has_field_ids(arrow_schema.fields()),
         "Schema already has field IDs - name mapping should not be applied"
     );
 
@@ -881,7 +733,7 @@ fn try_map_fields(
 /// padding). Returns `None` when there is nothing to rewrite. Unchanged fields are shared, and
 /// nothing is allocated before the first change.
 ///
-/// Call this before name mapping and fallback IDs so nested IDs land on the rewritten fields.
+/// Call this before name mapping so nested IDs land on the rewritten fields.
 pub(super) fn coerce_list_layouts(arrow_schema: &ArrowSchemaRef) -> Option<ArrowSchemaRef> {
     let fields = coerce_list_layouts_in_fields(arrow_schema.fields())?;
     Some(Arc::new(ArrowSchema::new_with_metadata(
@@ -935,44 +787,6 @@ fn coerce_list_layouts_or_share(field: &FieldRef) -> FieldRef {
     coerce_list_layouts_in_field(field).unwrap_or_else(|| Arc::clone(field))
 }
 
-/// Add position-based fallback field IDs to Arrow schema for Parquet files lacking them.
-/// Enables projection on migrated files (e.g., from Hive/Spark).
-///
-/// Why at schema level (not per-batch): Efficiency - avoids repeated schema modification.
-/// Why only top-level: Nested projection uses leaf column indices, not parent struct IDs.
-/// Why 1-indexed: Compatibility with iceberg-java's ParquetSchemaUtil.addFallbackIds().
-pub(super) fn add_fallback_field_ids_to_arrow_schema(
-    arrow_schema: &ArrowSchemaRef,
-) -> Arc<ArrowSchema> {
-    debug_assert!(
-        arrow_schema
-            .fields()
-            .iter()
-            .next()
-            .is_none_or(|f| f.metadata().get(PARQUET_FIELD_ID_META_KEY).is_none()),
-        "Schema already has field IDs"
-    );
-
-    let fields_with_fallback_ids: Vec<_> = arrow_schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(pos, field)| {
-            let mut metadata = field.metadata().clone();
-            let field_id = (pos + 1) as i32; // 1-indexed for Java compatibility
-            metadata.insert(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string());
-
-            Field::new(field.name(), field.data_type().clone(), field.is_nullable())
-                .with_metadata(metadata)
-        })
-        .collect();
-
-    Arc::new(ArrowSchema::new_with_metadata(
-        fields_with_fallback_ids,
-        arrow_schema.metadata().clone(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
@@ -1001,6 +815,7 @@ mod tests {
         DataFileFormat, Datum, MappedField, NameMapping, NestedField, PrimitiveType, Schema,
         StructType, Type, VariantType,
     };
+    use crate::test_utils::name_mapping_of;
     use crate::{ErrorKind, Runtime};
 
     #[test]
@@ -1085,7 +900,6 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
-            false,
         )
         .unwrap_err();
 
@@ -1101,7 +915,6 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
-            false,
         )
         .unwrap_err();
 
@@ -1112,14 +925,9 @@ message schema {
         );
 
         // Finally avoid selecting fields with unsupported data types
-        let mask = ArrowReader::get_arrow_projection_mask(
-            &[1],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            false,
-        )
-        .expect("Some ProjectionMask");
+        let mask =
+            ArrowReader::get_arrow_projection_mask(&[1], &schema, &parquet_schema, &arrow_schema)
+                .expect("Some ProjectionMask");
         assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![0]));
     }
 
@@ -1181,34 +989,23 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
-            false,
         )
         .unwrap();
         assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![0, 1, 2]));
 
         // Variant only: its two leaves (metadata, value).
-        let mask_variant = ArrowReader::get_arrow_projection_mask(
-            &[2],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            false,
-        )
-        .unwrap();
+        let mask_variant =
+            ArrowReader::get_arrow_projection_mask(&[2], &schema, &parquet_schema, &arrow_schema)
+                .unwrap();
         assert_eq!(
             mask_variant,
             ProjectionMask::leaves(&parquet_schema, vec![1, 2])
         );
 
         // Primitive only: variant leaves must not leak in.
-        let mask_primitive = ArrowReader::get_arrow_projection_mask(
-            &[1],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            false,
-        )
-        .unwrap();
+        let mask_primitive =
+            ArrowReader::get_arrow_projection_mask(&[1], &schema, &parquet_schema, &arrow_schema)
+                .unwrap();
         assert_eq!(
             mask_primitive,
             ProjectionMask::leaves(&parquet_schema, vec![0])
@@ -1280,7 +1077,6 @@ message schema {
                 &schema,
                 &parquet_schema,
                 &arrow_schema,
-                false,
             )
             .unwrap()
         };
@@ -1325,14 +1121,8 @@ message schema {
                 )
                 .unwrap(),
             ));
-            ArrowReader::get_arrow_projection_mask(
-                &[1, 2],
-                &schema,
-                &parquet_schema,
-                &arrow_schema,
-                false,
-            )
-            .map(|mask| (mask, parquet_schema))
+            ArrowReader::get_arrow_projection_mask(&[1, 2], &schema, &parquet_schema, &arrow_schema)
+                .map(|mask| (mask, parquet_schema))
         };
         let error_of = |storage: DataType| {
             let err = mask_for(storage).unwrap_err();
@@ -1483,14 +1273,9 @@ message schema {
             SchemaDescriptor::new(Arc::new(parse_message_type(message_type).unwrap()));
 
         // Nested variant: both of its leaves.
-        let mask_variant = ArrowReader::get_arrow_projection_mask(
-            &[3],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            false,
-        )
-        .unwrap();
+        let mask_variant =
+            ArrowReader::get_arrow_projection_mask(&[3], &schema, &parquet_schema, &arrow_schema)
+                .unwrap();
         assert_eq!(
             mask_variant,
             ProjectionMask::leaves(&parquet_schema, vec![1, 2]),
@@ -1498,14 +1283,9 @@ message schema {
         );
 
         // Sibling primitive: no variant leaves.
-        let mask_primitive = ArrowReader::get_arrow_projection_mask(
-            &[2],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            false,
-        )
-        .unwrap();
+        let mask_primitive =
+            ArrowReader::get_arrow_projection_mask(&[2], &schema, &parquet_schema, &arrow_schema)
+                .unwrap();
         assert_eq!(
             mask_primitive,
             ProjectionMask::leaves(&parquet_schema, vec![0])
@@ -1517,7 +1297,6 @@ message schema {
             &schema,
             &parquet_schema,
             &arrow_schema,
-            false,
         )
         .unwrap();
         assert_eq!(
@@ -1578,14 +1357,9 @@ message schema {
         let parquet_schema =
             SchemaDescriptor::new(Arc::new(parse_message_type(message_type).unwrap()));
 
-        let mask = ArrowReader::get_arrow_projection_mask(
-            &[1],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            false,
-        )
-        .unwrap();
+        let mask =
+            ArrowReader::get_arrow_projection_mask(&[1], &schema, &parquet_schema, &arrow_schema)
+                .unwrap();
         assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![0, 1, 2]));
     }
 
@@ -1631,14 +1405,9 @@ message schema {
         let parquet_schema =
             SchemaDescriptor::new(Arc::new(parse_message_type(message_type).unwrap()));
 
-        let mask = ArrowReader::get_arrow_projection_mask(
-            &[1],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            false,
-        )
-        .unwrap();
+        let mask =
+            ArrowReader::get_arrow_projection_mask(&[1], &schema, &parquet_schema, &arrow_schema)
+                .unwrap();
         assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![0, 1]));
     }
 
@@ -1842,110 +1611,12 @@ message schema {
         assert!(col_b.is_null(2));
     }
 
-    /// Test reading Parquet files without field ID metadata (e.g., migrated tables).
-    /// This exercises the position-based fallback path.
-    ///
-    /// Corresponds to Java's ParquetSchemaUtil.addFallbackIds() + pruneColumnsFallback()
-    /// in /parquet/src/main/java/org/apache/iceberg/parquet/ParquetSchemaUtil.java
-    #[tokio::test]
-    async fn test_read_parquet_file_without_field_ids() {
-        let schema = Arc::new(
-            Schema::builder()
-                .with_schema_id(1)
-                .with_fields(vec![
-                    NestedField::required(1, "name", Type::Primitive(PrimitiveType::String)).into(),
-                    NestedField::required(2, "age", Type::Primitive(PrimitiveType::Int)).into(),
-                ])
-                .build()
-                .unwrap(),
-        );
-
-        // Parquet file from a migrated table - no field ID metadata
-        let arrow_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("name", DataType::Utf8, false),
-            Field::new("age", DataType::Int32, false),
-        ]));
-
-        let tmp_dir = TempDir::new().unwrap();
-        let table_location = tmp_dir.path().to_str().unwrap().to_string();
-        let file_io = FileIO::new_with_fs();
-
-        let name_data = vec!["Alice", "Bob", "Charlie"];
-        let age_data = vec![30, 25, 35];
-
-        use arrow_array::Int32Array;
-        let name_col = Arc::new(StringArray::from(name_data.clone())) as ArrayRef;
-        let age_col = Arc::new(Int32Array::from(age_data.clone())) as ArrayRef;
-
-        let to_write = RecordBatch::try_new(arrow_schema.clone(), vec![name_col, age_col]).unwrap();
-
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .build();
-
-        let file = File::create(format!("{table_location}/1.parquet")).unwrap();
-        let mut writer = ArrowWriter::try_new(file, to_write.schema(), Some(props)).unwrap();
-
-        writer.write(&to_write).expect("Writing batch");
-        writer.close().unwrap();
-
-        let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
-
-        let tasks = Box::pin(futures::stream::iter(
-            vec![Ok(FileScanTask::builder()
-                .with_file_size_in_bytes(
-                    std::fs::metadata(format!("{table_location}/1.parquet"))
-                        .unwrap()
-                        .len(),
-                )
-                .with_start(0)
-                .with_length(0)
-                .with_data_file_path(format!("{table_location}/1.parquet"))
-                .with_data_file_format(DataFileFormat::Parquet)
-                .with_schema(schema.clone())
-                .with_project_field_ids(vec![1, 2])
-                .with_case_sensitive(false)
-                .build()
-                .unwrap())]
-            .into_iter(),
-        )) as FileScanTaskStream;
-
-        let result = reader
-            .read(tasks)
-            .unwrap()
-            .stream()
-            .try_collect::<Vec<RecordBatch>>()
-            .await
-            .unwrap();
-
-        assert_eq!(result.len(), 1);
-        let batch = &result[0];
-        assert_eq!(batch.num_rows(), 3);
-        assert_eq!(batch.num_columns(), 2);
-
-        // Verify position-based mapping: field_id 1 → position 0, field_id 2 → position 1
-        let name_array = batch.column(0).as_string::<i32>();
-        assert_eq!(name_array.value(0), "Alice");
-        assert_eq!(name_array.value(1), "Bob");
-        assert_eq!(name_array.value(2), "Charlie");
-
-        let age_array = batch
-            .column(1)
-            .as_primitive::<arrow_array::types::Int32Type>();
-        assert_eq!(age_array.value(0), 30);
-        assert_eq!(age_array.value(1), 25);
-        assert_eq!(age_array.value(2), 35);
-    }
-
     /// Regression test for #2403: when a Parquet file lacks embedded field IDs but a
     /// name mapping is present, projection must use the field IDs assigned by the name
-    /// mapping — not the position-based fallback (field_id N → column N-1).
+    /// mapping, not column positions.
     ///
-    /// The scenario uses a file whose physical column order does not line up with the
-    /// Iceberg field IDs: physical columns are `[name, subdept]` while the mapping
-    /// assigns `name → 2` and `subdept → 4`. The position fallback would project
-    /// field 2 from physical column 1 (`subdept`) and drop field 4 (column 3 is out of
-    /// range), silently misreading data.
+    /// The file's physical columns are `[name, subdept]`, while the mapping assigns field 2 to
+    /// `name` and field 4 to `subdept`.
     #[tokio::test]
     async fn test_read_parquet_with_name_mapping_uses_mapped_field_ids() {
         // Iceberg schema: physical file order does NOT match field-id order.
@@ -2032,7 +1703,7 @@ message schema {
         assert_eq!(
             name_array.null_count(),
             0,
-            "`name` was NULL-filled: name mapping was ignored and position fallback was used"
+            "`name` was NULL-filled: the name mapping was ignored"
         );
         assert_eq!(name_array.value(0), "Alice");
         assert_eq!(name_array.value(1), "Bob");
@@ -2047,8 +1718,8 @@ message schema {
     }
 
     /// Regression test for #2403, predicate side: with a name mapping present, predicate
-    /// pushdown must resolve field IDs via the mapping rather than the position fallback,
-    /// which would evaluate the filter against the wrong physical column.
+    /// pushdown must resolve field IDs via the mapping, not column
+    /// positions.
     #[tokio::test]
     async fn test_predicate_on_name_mapped_file_uses_mapped_field_ids() {
         let schema = Arc::new(
@@ -2341,7 +2012,7 @@ message schema {
     fn test_apply_name_mapping_skips_unmapped_fields() {
         use arrow_schema::Fields;
 
-        use super::{apply_name_mapping_to_arrow_schema, build_field_id_map_from_arrow_schema};
+        use super::{apply_name_mapping_to_arrow_schema, build_field_id_map};
 
         let int = |name: &str| Field::new(name, DataType::Int32, true);
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
@@ -2362,528 +2033,7 @@ message schema {
         let mapped = apply_name_mapping_to_arrow_schema(arrow_schema, &name_mapping).unwrap();
 
         // Only `s.a`, leaf 0, resolves to an ID.
-        assert_eq!(
-            build_field_id_map_from_arrow_schema(&mapped),
-            HashMap::from([(2, 0)])
-        );
-    }
-
-    /// Test reading Parquet files without field IDs with partial projection.
-    /// Only a subset of columns are requested, verifying position-based fallback
-    /// handles column selection correctly.
-    #[tokio::test]
-    async fn test_read_parquet_without_field_ids_partial_projection() {
-        use arrow_array::Int32Array;
-
-        let schema = Arc::new(
-            Schema::builder()
-                .with_schema_id(1)
-                .with_fields(vec![
-                    NestedField::required(1, "col1", Type::Primitive(PrimitiveType::String)).into(),
-                    NestedField::required(2, "col2", Type::Primitive(PrimitiveType::Int)).into(),
-                    NestedField::required(3, "col3", Type::Primitive(PrimitiveType::String)).into(),
-                    NestedField::required(4, "col4", Type::Primitive(PrimitiveType::Int)).into(),
-                ])
-                .build()
-                .unwrap(),
-        );
-
-        let arrow_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("col1", DataType::Utf8, false),
-            Field::new("col2", DataType::Int32, false),
-            Field::new("col3", DataType::Utf8, false),
-            Field::new("col4", DataType::Int32, false),
-        ]));
-
-        let tmp_dir = TempDir::new().unwrap();
-        let table_location = tmp_dir.path().to_str().unwrap().to_string();
-        let file_io = FileIO::new_with_fs();
-
-        let col1_data = Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef;
-        let col2_data = Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef;
-        let col3_data = Arc::new(StringArray::from(vec!["c", "d"])) as ArrayRef;
-        let col4_data = Arc::new(Int32Array::from(vec![30, 40])) as ArrayRef;
-
-        let to_write = RecordBatch::try_new(arrow_schema.clone(), vec![
-            col1_data, col2_data, col3_data, col4_data,
-        ])
-        .unwrap();
-
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .build();
-
-        let file = File::create(format!("{table_location}/1.parquet")).unwrap();
-        let mut writer = ArrowWriter::try_new(file, to_write.schema(), Some(props)).unwrap();
-
-        writer.write(&to_write).expect("Writing batch");
-        writer.close().unwrap();
-
-        let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
-
-        let tasks = Box::pin(futures::stream::iter(
-            vec![Ok(FileScanTask::builder()
-                .with_file_size_in_bytes(
-                    std::fs::metadata(format!("{table_location}/1.parquet"))
-                        .unwrap()
-                        .len(),
-                )
-                .with_start(0)
-                .with_length(0)
-                .with_data_file_path(format!("{table_location}/1.parquet"))
-                .with_data_file_format(DataFileFormat::Parquet)
-                .with_schema(schema.clone())
-                .with_project_field_ids(vec![1, 3])
-                .with_case_sensitive(false)
-                .build()
-                .unwrap())]
-            .into_iter(),
-        )) as FileScanTaskStream;
-
-        let result = reader
-            .read(tasks)
-            .unwrap()
-            .stream()
-            .try_collect::<Vec<RecordBatch>>()
-            .await
-            .unwrap();
-
-        assert_eq!(result.len(), 1);
-        let batch = &result[0];
-        assert_eq!(batch.num_rows(), 2);
-        assert_eq!(batch.num_columns(), 2);
-
-        let col1_array = batch.column(0).as_string::<i32>();
-        assert_eq!(col1_array.value(0), "a");
-        assert_eq!(col1_array.value(1), "b");
-
-        let col3_array = batch.column(1).as_string::<i32>();
-        assert_eq!(col3_array.value(0), "c");
-        assert_eq!(col3_array.value(1), "d");
-    }
-
-    /// Test reading Parquet files without field IDs with schema evolution.
-    /// The Iceberg schema has more fields than the Parquet file, testing that
-    /// missing columns are filled with NULLs.
-    #[tokio::test]
-    async fn test_read_parquet_without_field_ids_schema_evolution() {
-        use arrow_array::{Array, Int32Array};
-
-        // Schema with field 3 added after the file was written
-        let schema = Arc::new(
-            Schema::builder()
-                .with_schema_id(1)
-                .with_fields(vec![
-                    NestedField::required(1, "name", Type::Primitive(PrimitiveType::String)).into(),
-                    NestedField::required(2, "age", Type::Primitive(PrimitiveType::Int)).into(),
-                    NestedField::optional(3, "city", Type::Primitive(PrimitiveType::String)).into(),
-                ])
-                .build()
-                .unwrap(),
-        );
-
-        let arrow_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("name", DataType::Utf8, false),
-            Field::new("age", DataType::Int32, false),
-        ]));
-
-        let tmp_dir = TempDir::new().unwrap();
-        let table_location = tmp_dir.path().to_str().unwrap().to_string();
-        let file_io = FileIO::new_with_fs();
-
-        let name_data = Arc::new(StringArray::from(vec!["Alice", "Bob"])) as ArrayRef;
-        let age_data = Arc::new(Int32Array::from(vec![30, 25])) as ArrayRef;
-
-        let to_write =
-            RecordBatch::try_new(arrow_schema.clone(), vec![name_data, age_data]).unwrap();
-
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .build();
-
-        let file = File::create(format!("{table_location}/1.parquet")).unwrap();
-        let mut writer = ArrowWriter::try_new(file, to_write.schema(), Some(props)).unwrap();
-
-        writer.write(&to_write).expect("Writing batch");
-        writer.close().unwrap();
-
-        let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
-
-        let tasks = Box::pin(futures::stream::iter(
-            vec![Ok(FileScanTask::builder()
-                .with_file_size_in_bytes(
-                    std::fs::metadata(format!("{table_location}/1.parquet"))
-                        .unwrap()
-                        .len(),
-                )
-                .with_start(0)
-                .with_length(0)
-                .with_data_file_path(format!("{table_location}/1.parquet"))
-                .with_data_file_format(DataFileFormat::Parquet)
-                .with_schema(schema.clone())
-                .with_project_field_ids(vec![1, 2, 3])
-                .with_case_sensitive(false)
-                .build()
-                .unwrap())]
-            .into_iter(),
-        )) as FileScanTaskStream;
-
-        let result = reader
-            .read(tasks)
-            .unwrap()
-            .stream()
-            .try_collect::<Vec<RecordBatch>>()
-            .await
-            .unwrap();
-
-        assert_eq!(result.len(), 1);
-        let batch = &result[0];
-        assert_eq!(batch.num_rows(), 2);
-        assert_eq!(batch.num_columns(), 3);
-
-        let name_array = batch.column(0).as_string::<i32>();
-        assert_eq!(name_array.value(0), "Alice");
-        assert_eq!(name_array.value(1), "Bob");
-
-        let age_array = batch
-            .column(1)
-            .as_primitive::<arrow_array::types::Int32Type>();
-        assert_eq!(age_array.value(0), 30);
-        assert_eq!(age_array.value(1), 25);
-
-        // Verify missing column filled with NULLs
-        let city_array = batch.column(2).as_string::<i32>();
-        assert_eq!(city_array.null_count(), 2);
-        assert!(city_array.is_null(0));
-        assert!(city_array.is_null(1));
-    }
-
-    /// Test reading Parquet files without field IDs that have multiple row groups.
-    /// This ensures the position-based fallback works correctly across row group boundaries.
-    #[tokio::test]
-    async fn test_read_parquet_without_field_ids_multiple_row_groups() {
-        use arrow_array::Int32Array;
-
-        let schema = Arc::new(
-            Schema::builder()
-                .with_schema_id(1)
-                .with_fields(vec![
-                    NestedField::required(1, "name", Type::Primitive(PrimitiveType::String)).into(),
-                    NestedField::required(2, "value", Type::Primitive(PrimitiveType::Int)).into(),
-                ])
-                .build()
-                .unwrap(),
-        );
-
-        let arrow_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("name", DataType::Utf8, false),
-            Field::new("value", DataType::Int32, false),
-        ]));
-
-        let tmp_dir = TempDir::new().unwrap();
-        let table_location = tmp_dir.path().to_str().unwrap().to_string();
-        let file_io = FileIO::new_with_fs();
-
-        // Small row group size to create multiple row groups
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .set_write_batch_size(2)
-            .set_max_row_group_row_count(Some(2))
-            .build();
-
-        let file = File::create(format!("{table_location}/1.parquet")).unwrap();
-        let mut writer = ArrowWriter::try_new(file, arrow_schema.clone(), Some(props)).unwrap();
-
-        // Write 6 rows in 3 batches (will create 3 row groups)
-        for batch_num in 0..3 {
-            let name_data = Arc::new(StringArray::from(vec![
-                format!("name_{}", batch_num * 2),
-                format!("name_{}", batch_num * 2 + 1),
-            ])) as ArrayRef;
-            let value_data =
-                Arc::new(Int32Array::from(vec![batch_num * 2, batch_num * 2 + 1])) as ArrayRef;
-
-            let batch =
-                RecordBatch::try_new(arrow_schema.clone(), vec![name_data, value_data]).unwrap();
-            writer.write(&batch).expect("Writing batch");
-        }
-        writer.close().unwrap();
-
-        let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
-
-        let tasks = Box::pin(futures::stream::iter(
-            vec![Ok(FileScanTask::builder()
-                .with_file_size_in_bytes(
-                    std::fs::metadata(format!("{table_location}/1.parquet"))
-                        .unwrap()
-                        .len(),
-                )
-                .with_start(0)
-                .with_length(0)
-                .with_data_file_path(format!("{table_location}/1.parquet"))
-                .with_data_file_format(DataFileFormat::Parquet)
-                .with_schema(schema.clone())
-                .with_project_field_ids(vec![1, 2])
-                .with_case_sensitive(false)
-                .build()
-                .unwrap())]
-            .into_iter(),
-        )) as FileScanTaskStream;
-
-        let result = reader
-            .read(tasks)
-            .unwrap()
-            .stream()
-            .try_collect::<Vec<RecordBatch>>()
-            .await
-            .unwrap();
-
-        assert!(!result.is_empty());
-
-        let mut all_names = Vec::new();
-        let mut all_values = Vec::new();
-
-        for batch in &result {
-            let name_array = batch.column(0).as_string::<i32>();
-            let value_array = batch
-                .column(1)
-                .as_primitive::<arrow_array::types::Int32Type>();
-
-            for i in 0..batch.num_rows() {
-                all_names.push(name_array.value(i).to_string());
-                all_values.push(value_array.value(i));
-            }
-        }
-
-        assert_eq!(all_names.len(), 6);
-        assert_eq!(all_values.len(), 6);
-
-        for i in 0..6 {
-            assert_eq!(all_names[i], format!("name_{i}"));
-            assert_eq!(all_values[i], i as i32);
-        }
-    }
-
-    /// Test reading Parquet files without field IDs with nested types (struct).
-    /// Java's pruneColumnsFallback() projects entire top-level columns including nested content,
-    /// but only top-level fields get fallback ids, so struct fields read as null.
-    #[tokio::test]
-    async fn test_read_parquet_without_field_ids_reads_struct_fields_as_null() {
-        use arrow_array::{Int32Array, StructArray};
-        use arrow_schema::Fields;
-
-        let schema = Arc::new(
-            Schema::builder()
-                .with_schema_id(1)
-                .with_fields(vec![
-                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-                    NestedField::required(
-                        2,
-                        "person",
-                        Type::Struct(StructType::new(vec![
-                            NestedField::optional(
-                                3,
-                                "name",
-                                Type::Primitive(PrimitiveType::String),
-                            )
-                            .into(),
-                            NestedField::optional(4, "age", Type::Primitive(PrimitiveType::Int))
-                                .into(),
-                        ])),
-                    )
-                    .into(),
-                ])
-                .build()
-                .unwrap(),
-        );
-
-        let arrow_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new(
-                "person",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("name", DataType::Utf8, false),
-                    Field::new("age", DataType::Int32, false),
-                ])),
-                false,
-            ),
-        ]));
-
-        let tmp_dir = TempDir::new().unwrap();
-        let table_location = tmp_dir.path().to_str().unwrap().to_string();
-        let file_io = FileIO::new_with_fs();
-
-        let id_data = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
-        let name_data = Arc::new(StringArray::from(vec!["Alice", "Bob"])) as ArrayRef;
-        let age_data = Arc::new(Int32Array::from(vec![30, 25])) as ArrayRef;
-        let person_data = Arc::new(StructArray::from(vec![
-            (
-                Arc::new(Field::new("name", DataType::Utf8, false)),
-                name_data,
-            ),
-            (
-                Arc::new(Field::new("age", DataType::Int32, false)),
-                age_data,
-            ),
-        ])) as ArrayRef;
-
-        let to_write =
-            RecordBatch::try_new(arrow_schema.clone(), vec![id_data, person_data]).unwrap();
-
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .build();
-
-        let file = File::create(format!("{table_location}/1.parquet")).unwrap();
-        let mut writer = ArrowWriter::try_new(file, to_write.schema(), Some(props)).unwrap();
-
-        writer.write(&to_write).expect("Writing batch");
-        writer.close().unwrap();
-
-        let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
-
-        let tasks = Box::pin(futures::stream::iter(
-            vec![Ok(FileScanTask::builder()
-                .with_file_size_in_bytes(
-                    std::fs::metadata(format!("{table_location}/1.parquet"))
-                        .unwrap()
-                        .len(),
-                )
-                .with_start(0)
-                .with_length(0)
-                .with_data_file_path(format!("{table_location}/1.parquet"))
-                .with_data_file_format(DataFileFormat::Parquet)
-                .with_schema(schema.clone())
-                .with_project_field_ids(vec![1, 2])
-                .with_case_sensitive(false)
-                .build()
-                .unwrap())]
-            .into_iter(),
-        )) as FileScanTaskStream;
-
-        let result = reader
-            .read(tasks)
-            .unwrap()
-            .stream()
-            .try_collect::<Vec<RecordBatch>>()
-            .await
-            .unwrap();
-
-        assert_eq!(result.len(), 1);
-        let batch = &result[0];
-        assert_eq!(batch.num_rows(), 2);
-        assert_eq!(batch.num_columns(), 2);
-
-        let id_array = batch
-            .column(0)
-            .as_primitive::<arrow_array::types::Int32Type>();
-        assert_eq!(id_array.value(0), 1);
-        assert_eq!(id_array.value(1), 2);
-
-        let person_array = batch.column(1).as_struct();
-        assert_eq!(person_array.num_columns(), 2);
-        assert_eq!(person_array.null_count(), 0);
-        assert_eq!(person_array.column(0).null_count(), 2);
-        assert_eq!(person_array.column(1).null_count(), 2);
-    }
-
-    /// Test reading Parquet files without field IDs with schema evolution - column added in the middle.
-    /// When a new column is inserted between existing columns in the schema order,
-    /// the fallback projection must correctly map field IDs to output positions.
-    #[tokio::test]
-    async fn test_read_parquet_without_field_ids_schema_evolution_add_column_in_middle() {
-        use arrow_array::{Array, Int32Array};
-
-        let arrow_schema_old = Arc::new(ArrowSchema::new(vec![
-            Field::new("col0", DataType::Int32, true),
-            Field::new("col1", DataType::Int32, true),
-        ]));
-
-        // New column added between existing columns: col0 (id=1), newCol (id=5), col1 (id=2)
-        let schema = Arc::new(
-            Schema::builder()
-                .with_schema_id(1)
-                .with_fields(vec![
-                    NestedField::optional(1, "col0", Type::Primitive(PrimitiveType::Int)).into(),
-                    NestedField::optional(5, "newCol", Type::Primitive(PrimitiveType::Int)).into(),
-                    NestedField::optional(2, "col1", Type::Primitive(PrimitiveType::Int)).into(),
-                ])
-                .build()
-                .unwrap(),
-        );
-
-        let tmp_dir = TempDir::new().unwrap();
-        let table_location = tmp_dir.path().to_str().unwrap().to_string();
-        let file_io = FileIO::new_with_fs();
-
-        let col0_data = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
-        let col1_data = Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef;
-
-        let to_write =
-            RecordBatch::try_new(arrow_schema_old.clone(), vec![col0_data, col1_data]).unwrap();
-
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .build();
-
-        let file = File::create(format!("{table_location}/1.parquet")).unwrap();
-        let mut writer = ArrowWriter::try_new(file, to_write.schema(), Some(props)).unwrap();
-        writer.write(&to_write).expect("Writing batch");
-        writer.close().unwrap();
-
-        let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();
-
-        let tasks = Box::pin(futures::stream::iter(
-            vec![Ok(FileScanTask::builder()
-                .with_file_size_in_bytes(
-                    std::fs::metadata(format!("{table_location}/1.parquet"))
-                        .unwrap()
-                        .len(),
-                )
-                .with_start(0)
-                .with_length(0)
-                .with_data_file_path(format!("{table_location}/1.parquet"))
-                .with_data_file_format(DataFileFormat::Parquet)
-                .with_schema(schema.clone())
-                .with_project_field_ids(vec![1, 5, 2])
-                .with_case_sensitive(false)
-                .build()
-                .unwrap())]
-            .into_iter(),
-        )) as FileScanTaskStream;
-
-        let result = reader
-            .read(tasks)
-            .unwrap()
-            .stream()
-            .try_collect::<Vec<RecordBatch>>()
-            .await
-            .unwrap();
-
-        assert_eq!(result.len(), 1);
-        let batch = &result[0];
-        assert_eq!(batch.num_rows(), 2);
-        assert_eq!(batch.num_columns(), 3);
-
-        let result_col0 = batch
-            .column(0)
-            .as_primitive::<arrow_array::types::Int32Type>();
-        assert_eq!(result_col0.value(0), 1);
-        assert_eq!(result_col0.value(1), 2);
-
-        // New column should be NULL (doesn't exist in old file)
-        let result_newcol = batch
-            .column(1)
-            .as_primitive::<arrow_array::types::Int32Type>();
-        assert_eq!(result_newcol.null_count(), 2);
-        assert!(result_newcol.is_null(0));
-        assert!(result_newcol.is_null(1));
-
-        let result_col1 = batch
-            .column(2)
-            .as_primitive::<arrow_array::types::Int32Type>();
-        assert_eq!(result_col1.value(0), 10);
-        assert_eq!(result_col1.value(1), 20);
+        assert_eq!(build_field_id_map(&mapped), HashMap::from([(2, 0)]));
     }
 
     /// Test reading Parquet files without field IDs with a filter that eliminates all row groups.
@@ -2893,7 +2043,6 @@ message schema {
     async fn test_read_parquet_without_field_ids_filter_eliminates_all_rows() {
         use arrow_array::{Float64Array, Int32Array};
 
-        // Schema with fields that will use fallback IDs 1, 2, 3
         let schema = Arc::new(
             Schema::builder()
                 .with_schema_id(1)
@@ -2960,6 +2109,7 @@ message schema {
                 .with_data_file_path(format!("{table_location}/1.parquet"))
                 .with_data_file_format(DataFileFormat::Parquet)
                 .with_schema(schema.clone())
+                .with_name_mapping(Some(name_mapping_of(&schema)))
                 .with_project_field_ids(vec![1, 2, 3])
                 .with_case_sensitive(false)
                 .with_predicate(Some(predicate.bind(schema, true).unwrap()))
@@ -3146,7 +2296,7 @@ message schema {
     /// Regression for <https://github.com/apache/iceberg-rust/issues/2306>:
     /// predicate on a column after nested types in a migrated file (no field IDs).
     /// Schema has struct, list, and map columns before the predicate target (`id`),
-    /// exercising the fallback field ID mapping across all nested type variants.
+    /// exercising the name-mapped field IDs across all nested type variants.
     #[tokio::test]
     async fn test_predicate_on_migrated_file_with_nested_types() {
         use serde::{Deserialize, Serialize};
@@ -3213,7 +2363,6 @@ message schema {
         let arrow_schema = Arc::new(ArrowSchema::new(fields.clone()));
         let batch = serde_arrow::to_record_batch(&fields, &rows).unwrap();
 
-        // Fallback field IDs: person=1, people=2, props=3, id=4
         let iceberg_schema = Arc::new(
             Schema::builder()
                 .with_schema_id(1)
@@ -3315,6 +2464,7 @@ message schema {
                 .with_data_file_path(file_path)
                 .with_data_file_format(DataFileFormat::Parquet)
                 .with_schema(iceberg_schema.clone())
+                .with_name_mapping(Some(name_mapping_of(&iceberg_schema)))
                 .with_project_field_ids(vec![4])
                 .with_case_sensitive(false)
                 .with_predicate(Some(predicate.bind(iceberg_schema, true).unwrap()))
@@ -3563,14 +2713,78 @@ message schema {
         reader.read(tasks)?.stream().try_collect().await
     }
 
-    /// Reads `path`, checking that each batch's schema matches its columns, nested field
-    /// metadata included.
+    #[tokio::test]
+    async fn test_read_promoted_date_alone_and_with_another_column() {
+        use arrow_array::{Date32Array, Int32Array};
+
+        use crate::arrow::schema_to_arrow_schema;
+
+        let schema = |promoted| {
+            Arc::new(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::optional(1, "d", Type::Primitive(promoted)).into(),
+                        NestedField::optional(2, "a", Type::Primitive(PrimitiveType::Int)).into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let stored = Arc::new(schema_to_arrow_schema(&schema(PrimitiveType::Date)).unwrap());
+        let dates: ArrayRef = Arc::new(Date32Array::from(vec![Some(18000), Some(-1), None]));
+        let ints: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        let batch = RecordBatch::try_new(stored.clone(), vec![dates.clone(), ints]).unwrap();
+        let tmp_dir = TempDir::new().unwrap();
+        let path = tmp_dir
+            .path()
+            .join("date.parquet")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), stored, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        for promoted in [PrimitiveType::Timestamp, PrimitiveType::TimestampNs] {
+            for project_field_ids in [vec![1], vec![1, 2], vec![2, 1]] {
+                let index = project_field_ids.iter().position(|id| *id == 1).unwrap();
+                let task = FileScanTask::builder()
+                    .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+                    .with_start(0)
+                    .with_length(0)
+                    .with_data_file_path(path.clone())
+                    .with_data_file_format(DataFileFormat::Parquet)
+                    .with_schema(schema(promoted.clone()))
+                    .with_project_field_ids(project_field_ids)
+                    .with_case_sensitive(false)
+                    .build()
+                    .unwrap();
+                let tasks = Box::pin(futures::stream::iter([Ok(task)])) as FileScanTaskStream;
+                let batches: Vec<RecordBatch> =
+                    ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                        .build()
+                        .read(tasks)
+                        .unwrap()
+                        .stream()
+                        .try_collect()
+                        .await
+                        .unwrap();
+                let column = batches[0].column(index);
+                let expected = arrow_cast::cast(&dates, column.data_type()).unwrap();
+                assert_eq!(column, &expected, "{promoted}");
+            }
+        }
+    }
+
+    /// Reads `path` with a name mapping for files without field IDs, checking that each batch's
+    /// schema matches its columns, nested field metadata included.
     async fn read_variant(
         schema: Arc<Schema>,
         path: &str,
         project_field_ids: Vec<i32>,
     ) -> Vec<RecordBatch> {
-        let batches = try_read_variant(schema, path, project_field_ids, None)
+        let name_mapping = name_mapping_of(&schema);
+        let batches = try_read_variant(schema, path, project_field_ids, Some(name_mapping))
             .await
             .unwrap();
         for batch in &batches {
@@ -3872,32 +3086,6 @@ message schema {
             Field::new("id", DataType::Int32, false),
             Field::new("v", DataType::Struct(variant_arrow_fields()), false),
         );
-        let name_mapping = Arc::new(NameMapping::new(vec![
-            MappedField::new(Some(1), vec!["id".to_string()], vec![]),
-            MappedField::new(Some(2), vec!["v".to_string()], vec![]),
-        ]));
-
-        let batches = try_read_variant(
-            top_level_variant_schema(),
-            &path,
-            vec![1, 2],
-            Some(name_mapping),
-        )
-        .await
-        .unwrap();
-        assert_id_values(batches[0].column_by_name("id").unwrap());
-        assert_top_level_variant(&batches[0]);
-    }
-
-    #[tokio::test]
-    async fn test_read_variant_without_field_ids() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().to_str().unwrap();
-        let path = write_top_level_variant_as(
-            dir,
-            Field::new("id", DataType::Int32, false),
-            Field::new("v", DataType::Struct(variant_arrow_fields()), false),
-        );
 
         for project_field_ids in [vec![1, 2], vec![2, 1]] {
             let batches = read_variant(top_level_variant_schema(), &path, project_field_ids).await;
@@ -3906,10 +3094,8 @@ message schema {
         }
     }
 
-    /// List elements and map values are matched by position, not field id, so a variant inside
-    /// a top-level list or map reads its values on this path.
     #[tokio::test]
-    async fn test_read_variant_in_list_without_field_ids() {
+    async fn test_read_variant_in_list_with_name_mapping() {
         use arrow_array::{Int32Array, ListArray};
         use arrow_buffer::OffsetBuffer;
 
@@ -3964,7 +3150,7 @@ message schema {
     }
 
     #[tokio::test]
-    async fn test_read_variant_in_map_without_field_ids() {
+    async fn test_read_variant_in_map_with_name_mapping() {
         use arrow_array::{Int32Array, MapArray, StructArray};
         use arrow_buffer::OffsetBuffer;
 
@@ -4034,11 +3220,9 @@ message schema {
         }
     }
 
-    /// Only top-level columns get fallback ids, so a variant inside a struct reads as null, as
-    /// every other struct field does on this path.
     #[tokio::test]
-    async fn test_read_variant_nested_in_struct_without_field_ids_reads_null() {
-        use arrow_array::{StructArray, new_null_array};
+    async fn test_read_variant_nested_in_struct_with_name_mapping() {
+        use arrow_array::StructArray;
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap();
         let schema = Arc::new(
@@ -4077,21 +3261,12 @@ message schema {
         );
 
         let batches = read_variant(schema.clone(), &path, vec![1]).await;
-        let table = crate::arrow::schema_to_arrow_schema(&schema).unwrap();
-        let DataType::Struct(table_fields) = table.field(0).data_type() else {
-            unreachable!()
-        };
-        let expected = Arc::new(StructArray::new(
-            table_fields.clone(),
-            vec![new_null_array(table_fields[0].data_type(), 3)],
-            None,
-        )) as ArrayRef;
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].columns(), [expected]);
+        let nested = batches[0].column(0).as_struct();
+        assert_variant(&nested.fields()[0], nested.column(0));
     }
 
     #[tokio::test]
-    async fn test_read_variant_without_field_ids_rejects_invalid_storage() {
+    async fn test_read_variant_with_name_mapping_rejects_invalid_storage() {
         use arrow_array::{BinaryArray, Int32Array, StructArray};
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap();
@@ -4119,7 +3294,9 @@ message schema {
             dir,
         );
 
-        let err = try_read_variant(top_level_variant_schema(), &path, vec![1, 2], None)
+        let schema = top_level_variant_schema();
+        let name_mapping = name_mapping_of(&schema);
+        let err = try_read_variant(schema, &path, vec![1, 2], Some(name_mapping))
             .await
             .unwrap_err();
         assert_eq!(
@@ -4440,7 +3617,7 @@ message schema {
                 .unwrap(),
         );
         let mask = |ids: &[i32]| {
-            ArrowReader::get_arrow_projection_mask(ids, &table, &parquet_schema, &file_arrow, false)
+            ArrowReader::get_arrow_projection_mask(ids, &table, &parquet_schema, &file_arrow)
                 .unwrap()
         };
         assert_eq!(
@@ -4542,14 +3719,8 @@ message schema {
             .build()
             .unwrap();
         assert_eq!(
-            ArrowReader::get_arrow_projection_mask(
-                &[20],
-                &table,
-                &parquet_schema,
-                &file_arrow,
-                false
-            )
-            .unwrap(),
+            ArrowReader::get_arrow_projection_mask(&[20], &table, &parquet_schema, &file_arrow,)
+                .unwrap(),
             ProjectionMask::leaves(&parquet_schema, vec![6])
         );
     }
@@ -4930,7 +4101,7 @@ message schema {
         );
     }
 
-    /// Migrated files have no field IDs. Cover name mapping and fallback IDs with a null row,
+    /// Migrated files have no field IDs. Cover name mapping with a null row,
     /// nested FixedSizeList shapes, and a required top-level element.
     #[tokio::test]
     async fn test_read_fixed_size_list_without_field_ids() {
@@ -5210,9 +4381,9 @@ message schema {
                 .with_file_size_in_bytes(file_size)
                 .with_start(0)
                 .with_length(0)
-                .with_data_file_path(path.clone())
+                .with_data_file_path(path)
                 .with_data_file_format(DataFileFormat::Parquet)
-                .with_schema(Arc::clone(&table_schema))
+                .with_schema(table_schema)
                 .with_project_field_ids(vec![1, 2, 3, 4, 5])
                 .with_case_sensitive(false)
                 .with_name_mapping(Some(Arc::clone(&name_mapping)))
@@ -5229,31 +4400,6 @@ message schema {
             .unwrap();
         assert_eq!(mapped.len(), 1);
         assert_top_list(&mapped[0]);
-
-        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
-        let fallback_tasks = Box::pin(futures::stream::iter(
-            vec![Ok(FileScanTask::builder()
-                .with_file_size_in_bytes(file_size)
-                .with_start(0)
-                .with_length(0)
-                .with_data_file_path(path)
-                .with_data_file_format(DataFileFormat::Parquet)
-                .with_schema(table_schema)
-                .with_project_field_ids(vec![1, 2, 3, 4, 5])
-                .with_case_sensitive(false)
-                .build()
-                .unwrap())]
-            .into_iter(),
-        )) as FileScanTaskStream;
-        let fallback = reader
-            .read(fallback_tasks)
-            .unwrap()
-            .stream()
-            .try_collect::<Vec<RecordBatch>>()
-            .await
-            .unwrap();
-        assert_eq!(fallback.len(), 1);
-        assert_top_list(&fallback[0]);
     }
 
     /// Makes one variant from each JSON row. `None` makes a null row.
