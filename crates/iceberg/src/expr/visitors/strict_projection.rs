@@ -2799,7 +2799,7 @@ mod tests {
         let result = strict_projection.strict_project(&predicate).unwrap();
         assert_eq!(
             result.to_string(),
-            "((pcol1 > 100) AND (pcol2 > 100)) AND (pcol3 > 100.00)".to_string()
+            "(((pcol1 > 100) AND (pcol1 != 2147483646)) AND ((pcol2 > 100) AND (pcol2 != 9223372036854775806))) AND (pcol3 > 100.00)".to_string()
         );
 
         // test greater or eq
@@ -2818,7 +2818,7 @@ mod tests {
         let result = strict_projection.strict_project(&predicate).unwrap();
         assert_eq!(
             result.to_string(),
-            "((pcol1 > 90) AND (pcol2 > 90)) AND (pcol3 > 99.90)".to_string()
+            "(((pcol1 > 90) AND (pcol1 != 2147483646)) AND ((pcol2 > 90) AND (pcol2 != 9223372036854775806))) AND (pcol3 > 99.90)".to_string()
         );
 
         // test not eq
@@ -3022,7 +3022,7 @@ mod tests {
         let result = strict_projection.strict_project(&predicate).unwrap();
         assert_eq!(
             result.to_string(),
-            "((pcol1 > 90) AND (pcol2 > 90)) AND (pcol3 > 99.90)".to_string()
+            "(((pcol1 > 90) AND (pcol1 != 2147483646)) AND ((pcol2 > 90) AND (pcol2 != 9223372036854775806))) AND (pcol3 > 99.90)".to_string()
         );
 
         // test greater or eq
@@ -3041,7 +3041,7 @@ mod tests {
         let result = strict_projection.strict_project(&predicate).unwrap();
         assert_eq!(
             result.to_string(),
-            "((pcol1 > 90) AND (pcol2 > 90)) AND (pcol3 > 99.90)".to_string()
+            "(((pcol1 > 90) AND (pcol1 != 2147483646)) AND ((pcol2 > 90) AND (pcol2 != 9223372036854775806))) AND (pcol3 > 99.90)".to_string()
         );
 
         // test not eq
