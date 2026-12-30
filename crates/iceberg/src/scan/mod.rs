@@ -87,16 +87,11 @@ fn collect_scan_field_ids(
     column_names
         .iter()
         .map(|column_name| {
-            if is_metadata_column_name(column_name) {
-                return get_metadata_field_id(column_name);
-            }
-
-            let field_id = require_field_id(schema, column_name, case_sensitive)?;
-
-            schema
-                .as_struct()
-                .field_by_id(field_id)
-                .ok_or_else(|| {
+            // A data column keeps its own name even when that name is also a metadata
+            // column. Otherwise `select(["_file"])` returns file paths for a real `_file`
+            // field. A name that is not in the schema is still a metadata column.
+            if let Some(field_id) = resolve_field_id(schema, column_name, case_sensitive)? {
+                schema.as_struct().field_by_id(field_id).ok_or_else(|| {
                     Error::new(
                         ErrorKind::FeatureUnsupported,
                         format!(
@@ -104,8 +99,14 @@ fn collect_scan_field_ids(
                         ),
                     )
                 })?;
+                return Ok(field_id);
+            }
 
-            Ok(field_id)
+            if is_metadata_column_name(column_name) {
+                return get_metadata_field_id(column_name);
+            }
+
+            require_field_id(schema, column_name, case_sensitive)
         })
         .collect()
 }
@@ -121,7 +122,12 @@ fn resolve_column_stats_columns(
             column_names
                 .iter()
                 .map(|column_name| {
-                    if is_metadata_column_name(column_name) {
+                    // Same name collision as scan projection: a real column named `_file`
+                    // has statistics. Only a metadata name that is absent from the schema
+                    // is rejected here.
+                    if resolve_field_id(schema, column_name, case_sensitive)?.is_none()
+                        && is_metadata_column_name(column_name)
+                    {
                         return Err(invalid_data!(
                             "Metadata column {column_name} has no column statistics"
                         ));
@@ -836,8 +842,10 @@ mod tests {
     use crate::io::FileIO;
     use crate::memory::tests::new_memory_catalog;
     use crate::metadata_columns::{
-        RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
-        RESERVED_COL_NAME_POS, RESERVED_COL_NAME_SPEC_ID, RESERVED_FIELD_ID_POS,
+        RESERVED_COL_NAME_DELETED, RESERVED_COL_NAME_FILE,
+        RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_COL_NAME_PARTITION,
+        RESERVED_COL_NAME_POS, RESERVED_COL_NAME_ROW_ID, RESERVED_COL_NAME_SPEC_ID,
+        RESERVED_FIELD_ID_FILE, RESERVED_FIELD_ID_POS,
     };
     use crate::scan::{FileScanTask, FileScanTaskColumnStats, FileScanTaskDeleteFile, TableScan};
     use crate::spec::{
@@ -990,6 +998,26 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::DataInvalid, "{name}");
             assert!(err.message().starts_with(expected), "{name}: {err}");
         }
+    }
+
+    #[test]
+    fn test_resolve_column_stats_columns_uses_data_column_named_like_metadata() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(7, RESERVED_COL_NAME_FILE, PrimitiveType::Long).into(),
+            ])
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            resolve_column_stats_columns(
+                &schema,
+                Some(&column_names(&[RESERVED_COL_NAME_FILE])),
+                true
+            )
+            .unwrap(),
+            Some(Arc::<[_]>::from([(7, PrimitiveType::Long)]))
+        );
     }
 
     #[test]
@@ -3871,6 +3899,62 @@ mod tests {
             .expect_err("projecting an absent column should fail");
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.to_string().contains("not found"));
+    }
+
+    /// A data column whose name is a metadata column must be projected as that data
+    /// column. Selecting the same name on a table that has no such field still returns
+    /// the metadata column. Regression test for issue #3362.
+    #[test]
+    fn test_scan_projects_data_column_named_like_metadata_column() {
+        for column_name in [
+            RESERVED_COL_NAME_FILE,
+            RESERVED_COL_NAME_POS,
+            RESERVED_COL_NAME_DELETED,
+            RESERVED_COL_NAME_SPEC_ID,
+            RESERVED_COL_NAME_PARTITION,
+            RESERVED_COL_NAME_ROW_ID,
+            RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
+        ] {
+            let table = table_with_data_column(column_name);
+            let table_scan = table
+                .scan()
+                .select([column_name])
+                .build()
+                .unwrap_or_else(|e| panic!("scan of data column `{column_name}` failed: {e}"));
+            assert_eq!(
+                table_scan.plan_context.as_ref().unwrap().field_ids.as_ref(),
+                &[2],
+                "{column_name}"
+            );
+
+            let default_scan = table.scan().build().unwrap();
+            assert_eq!(
+                default_scan
+                    .plan_context
+                    .as_ref()
+                    .unwrap()
+                    .field_ids
+                    .as_ref(),
+                &[1, 2],
+                "{column_name}"
+            );
+        }
+
+        let table = table_with_data_column("amount");
+        let metadata_scan = table
+            .scan()
+            .select([RESERVED_COL_NAME_FILE])
+            .build()
+            .expect("metadata _file is projectable when the schema has no _file field");
+        assert_eq!(
+            metadata_scan
+                .plan_context
+                .as_ref()
+                .unwrap()
+                .field_ids
+                .as_ref(),
+            &[RESERVED_FIELD_ID_FILE]
+        );
     }
 
     #[tokio::test]
