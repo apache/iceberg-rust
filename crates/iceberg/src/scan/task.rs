@@ -79,6 +79,10 @@ pub struct FileScanTask {
 
     /// The schema of the file to scan.
     schema: SchemaRef,
+    /// The schema the equality deletes are applied with: `schema` plus the equality fields of
+    /// `deletes` that were since dropped from the table. `None` if no equality field was dropped.
+    #[builder(default)]
+    equality_delete_schema: Option<SchemaRef>,
     /// The field ids to project.
     project_field_ids: Vec<i32>,
     /// The predicate to filter.
@@ -213,6 +217,18 @@ impl FileScanTask {
     /// Returns the schema of this file scan task as a [`SchemaRef`].
     pub fn schema_ref(&self) -> SchemaRef {
         self.schema.clone()
+    }
+
+    /// Returns the schema to apply this task's equality deletes with, if it is not
+    /// [`Self::schema`]: that schema plus the equality fields that were since dropped from the
+    /// table. A task rebuilt from another one has to keep it.
+    pub fn equality_delete_schema(&self) -> Option<&SchemaRef> {
+        self.equality_delete_schema.as_ref()
+    }
+
+    /// Returns [`Self::equality_delete_schema`], or [`Self::schema`] if there is none.
+    pub(crate) fn schema_for_equality_deletes(&self) -> &SchemaRef {
+        self.equality_delete_schema.as_ref().unwrap_or(&self.schema)
     }
 
     /// Returns the project field id of this file scan task.
@@ -521,6 +537,8 @@ mod _serde {
         data_file_path: String,
         data_file_format: DataFileFormat,
         schema: SchemaRef,
+        #[serde(default)]
+        equality_delete_schema: Option<SchemaRef>,
         project_field_ids: Vec<i32>,
         predicate: Option<BoundPredicate>,
         deletes: Vec<FileScanTaskDeleteFile>,
@@ -559,6 +577,8 @@ mod _serde {
         data_file_path: &'a str,
         data_file_format: DataFileFormat,
         schema: &'a SchemaRef,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        equality_delete_schema: Option<&'a SchemaRef>,
         project_field_ids: &'a [i32],
         #[serde(skip_serializing_if = "Option::is_none")]
         predicate: Option<&'a BoundPredicate>,
@@ -619,6 +639,7 @@ mod _serde {
                 data_file_path: &value.data_file_path,
                 data_file_format: value.data_file_format,
                 schema: &value.schema,
+                equality_delete_schema: value.equality_delete_schema.as_ref(),
                 project_field_ids: &value.project_field_ids,
                 predicate: value.predicate.as_ref(),
                 deletes: &value.deletes,
@@ -671,6 +692,7 @@ mod _serde {
                 .with_data_file_path(value.data_file_path)
                 .with_data_file_format(value.data_file_format)
                 .with_schema(value.schema)
+                .with_equality_delete_schema(value.equality_delete_schema)
                 .with_project_field_ids(value.project_field_ids)
                 .with_predicate(value.predicate)
                 .with_deletes(value.deletes)
@@ -1162,6 +1184,30 @@ mod tests {
             Some(Arc::new(PartitionSpec::unpartition_spec())),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn test_file_scan_task_serde_keeps_equality_delete_schema() {
+        let (equality_delete_schema, _) = schema_and_spec(PrimitiveType::Long, Transform::Identity);
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(100)
+            .with_start(0)
+            .with_length(100)
+            .with_data_file_path("data_file_path".to_string())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(Arc::new(Schema::builder().build().unwrap()))
+            .with_equality_delete_schema(Some(equality_delete_schema))
+            .with_project_field_ids(vec![])
+            .with_case_sensitive(false)
+            .build()
+            .unwrap();
+
+        let serialized = serde_json::to_string(&task).unwrap();
+
+        assert_eq!(
+            serde_json::from_str::<FileScanTask>(&serialized).unwrap(),
+            task
+        );
     }
 
     fn build_file_scan_task_with_split_offsets(

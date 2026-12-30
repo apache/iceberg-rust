@@ -459,6 +459,11 @@ impl<'a> TableScanBuilder<'a> {
                 .collect::<HashMap<i64, SortOrderRef>>(),
         );
 
+        let equality_delete_schemas = Arc::new(EqualityDeleteSchemas::new(
+            schema.clone(),
+            self.table.metadata().schemas_iter(),
+        ));
+
         let plan_context = PlanContext {
             manifest_list_reader: self.table.manifest_list_reader(&snapshot),
             snapshot,
@@ -475,6 +480,7 @@ impl<'a> TableScanBuilder<'a> {
             expression_evaluator_cache: Arc::new(ExpressionEvaluatorCache::new()),
             unified_partition_type,
             sort_orders,
+            equality_delete_schemas,
             column_stats_columns,
             ignore_delete_file_sizes: self.ignore_delete_file_sizes,
         };
@@ -820,8 +826,8 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
     use arrow_array::{
-        Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, RunArray,
-        StringArray,
+        Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
+        RecordBatch, RunArray, StringArray,
     };
     use futures::{StreamExt, TryStreamExt, stream};
     use parquet::arrow::ArrowWriter;
@@ -2272,6 +2278,103 @@ mod tests {
         assert_eq!(tasks[0].deletes().len(), 1);
     }
 
+    async fn scan_y(table: &Table) -> Vec<i64> {
+        let batches: Vec<RecordBatch> = table
+            .scan()
+            .select(["y"])
+            .build()
+            .unwrap()
+            .to_arrow(ArrowReaderOptions::default())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch["y"]
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    /// Drops the partition source `x`, a `field_type` with the value `partition`, and checks that
+    /// an equality delete of `matching` removes all the rows and one of `other` none.
+    async fn check_eq_delete_on_dropped_partition_column(
+        field_type: &str,
+        partition: Literal,
+        stored: ArrayRef,
+        matching: ArrayRef,
+        other: ArrayRef,
+    ) {
+        // Planning widens the partition value of a dropped source. The key comes from that value
+        // if the data file does not store `x`, and from the file if it does.
+        for x in [None, Some(stored)] {
+            for (keys, expected) in [(&matching, vec![]), (&other, vec![1, 2, 3])] {
+                let case = format!("{field_type}, stored: {}, deleted: {keys:?}", x.is_some());
+                let mut fixture = TableTestFixture::new();
+                fixture.set_partition_source_type(field_type);
+                fixture
+                    .setup_manifest_with_eq_delete(
+                        fixture.write_data_file_with_partition_source(x.clone()),
+                        partition.clone(),
+                        &[(1, keys.clone())],
+                    )
+                    .await;
+                fixture.drop_partition_source(1);
+
+                assert_eq!(scan_y(&fixture.table).await, expected, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scan_applies_eq_delete_on_dropped_int_partition_column() {
+        check_eq_delete_on_dropped_partition_column(
+            "int",
+            Literal::int(7),
+            Arc::new(Int32Array::from(vec![7, 7, 7])),
+            Arc::new(Int32Array::from(vec![7])),
+            Arc::new(Int32Array::from(vec![8])),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_scan_applies_eq_delete_on_dropped_float_partition_column() {
+        check_eq_delete_on_dropped_partition_column(
+            "float",
+            Literal::float(7.1_f32),
+            Arc::new(Float32Array::from(vec![7.1, 7.1, 7.1])),
+            Arc::new(Float32Array::from(vec![7.1])),
+            Arc::new(Float32Array::from(vec![8.1])),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_scan_applies_eq_delete_on_dropped_column() {
+        let mut fixture = TableTestFixture::new();
+        fixture
+            .setup_manifest_with_eq_delete(
+                fixture.write_multi_row_group_data_file(),
+                Literal::long(1000),
+                &[(1, Arc::new(Int64Array::from(vec![1005, 1150])))],
+            )
+            .await;
+        fixture.drop_partition_source(1);
+
+        // The data file stores 1000..1300 in both `x` (id 1) and `y`.
+        let values = scan_y(&fixture.table).await;
+        let expected: Vec<i64> = (1000..1300)
+            .filter(|value| ![1005, 1150].contains(value))
+            .collect();
+        assert_eq!(values, expected);
+    }
+
     #[tokio::test]
     async fn test_scan_keeps_deletion_vector_after_dropping_promoted_source() {
         // Same as above for a deletion vector: without widening the dropped numeric
@@ -2293,6 +2396,25 @@ mod tests {
             .unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].deletes().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_scan_applies_eq_delete_on_dropped_column_whose_name_is_reused() {
+        let long = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+        let mut fixture = TableTestFixture::new();
+        // The rows are (x, y) = (2, 1), (1, 2), (3, 3), and the delete is of (1, 2). The delete
+        // schema is (y, x_1), so reading the file by position would delete (2, 1) instead.
+        fixture
+            .setup_manifest_with_eq_delete(
+                fixture.write_data_file_with_partition_source(Some(long(vec![2, 1, 3]))),
+                Literal::long(1),
+                &[(1, long(vec![1])), (2, long(vec![2]))],
+            )
+            .await;
+        fixture.drop_partition_source(1);
+        fixture.add_long_column("x");
+
+        assert_eq!(scan_y(&fixture.table).await, [1, 3]);
     }
 
     #[tokio::test]

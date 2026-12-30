@@ -1009,6 +1009,29 @@ impl TableTestFixture {
         self.drop_partition_source(9);
     }
 
+    /// Makes the partition source `x` (field id `1`) a `field_type` in all the table's schemas, and
+    /// no longer an identifier field, which can't be a `float`.
+    pub(crate) fn set_partition_source_type(&mut self, field_type: &str) {
+        let mut metadata = serde_json::to_value(self.table.metadata()).unwrap();
+        for schema in metadata["schemas"].as_array_mut().unwrap() {
+            if let Some(ids) = schema["identifier-field-ids"].as_array_mut() {
+                ids.retain(|id| id != 1);
+            }
+            for field in schema["fields"].as_array_mut().unwrap() {
+                if field["id"] == 1 {
+                    field["type"] = field_type.into();
+                }
+            }
+        }
+        self.table = self
+            .table
+            .clone()
+            .into_builder()
+            .metadata(serde_json::from_value::<TableMetadata>(metadata).unwrap())
+            .build()
+            .unwrap();
+    }
+
     /// Drops a source column after making the default partition spec unpartitioned.
     pub(crate) fn drop_partition_source(&mut self, source_id: i32) {
         let current_schema = self.table.metadata().current_schema();
@@ -1032,6 +1055,34 @@ impl TableTestFixture {
             .add_default_partition_spec(UnboundPartitionSpec::builder().build())
             .unwrap()
             .add_current_schema(evolved_schema)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        self.table = self
+            .table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
+    }
+
+    /// Adds an optional `long` column to the current schema.
+    pub(crate) fn add_long_column(&mut self, name: &str) {
+        let metadata = self.table.metadata();
+        let id = metadata.last_column_id() + 1;
+        let field = NestedField::optional(id, name, Type::Primitive(PrimitiveType::Long));
+        let schema = metadata
+            .current_schema()
+            .as_ref()
+            .clone()
+            .into_builder()
+            .with_fields([field.into()])
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new_from_metadata(metadata.clone(), None)
+            .add_current_schema(schema)
             .unwrap()
             .build()
             .unwrap()
@@ -1485,6 +1536,123 @@ impl TableTestFixture {
         manifest_list_write.close().await.unwrap();
     }
 
+    /// Adds the data file `(path, file_size_in_bytes)` under the parent snapshot, and an equality
+    /// delete of `keys`, by field id, under the current one, both in `partition`.
+    pub(crate) async fn setup_manifest_with_eq_delete(
+        &self,
+        (data_file_path, data_file_size): (String, u64),
+        partition: Literal,
+        keys: &[(i32, ArrayRef)],
+    ) {
+        let metadata = self.table.metadata();
+        let snapshot = metadata.current_snapshot().unwrap();
+        let parent_snapshot = snapshot.parent_snapshot(metadata).unwrap();
+        let schema = snapshot.schema(metadata).unwrap();
+        let partition_spec = metadata.default_partition_spec();
+        let partition = Struct::from_iter([Some(partition)]);
+
+        let delete_file_path = format!("{}/eq-del.parquet", &self.table_location);
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(
+                keys.iter()
+                    .map(|(id, column)| {
+                        arrow_schema::Field::new(
+                            format!("key_{id}"),
+                            column.data_type().clone(),
+                            false,
+                        )
+                        .with_metadata(HashMap::from([(
+                            PARQUET_FIELD_ID_META_KEY.to_string(),
+                            id.to_string(),
+                        )]))
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+            keys.iter().map(|(_, column)| column.clone()).collect(),
+        )
+        .unwrap();
+        let file = File::create(&delete_file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let manifest_writer = || {
+            ManifestWriterBuilder::new(
+                self.next_manifest_file(),
+                Some(snapshot.snapshot_id()),
+                schema.clone(),
+                partition_spec.as_ref().clone(),
+            )
+        };
+        let mut data_writer = manifest_writer().build_v2_data();
+        data_writer
+            .add_existing_entry(
+                ManifestEntry::builder()
+                    .status(ManifestStatus::Existing)
+                    .snapshot_id(parent_snapshot.snapshot_id())
+                    .sequence_number(parent_snapshot.sequence_number())
+                    .file_sequence_number(parent_snapshot.sequence_number())
+                    .data_file(
+                        DataFileBuilder::default()
+                            .partition_spec_id(0)
+                            .content(DataContentType::Data)
+                            .file_path(data_file_path)
+                            .file_format(DataFileFormat::Parquet)
+                            .file_size_in_bytes(data_file_size)
+                            .record_count(300)
+                            .partition(partition.clone())
+                            .build()
+                            .unwrap(),
+                    )
+                    .build(),
+            )
+            .unwrap();
+        let mut delete_writer = manifest_writer().build_v2_deletes();
+        delete_writer
+            .add_entry(
+                ManifestEntry::builder()
+                    .status(ManifestStatus::Added)
+                    .data_file(
+                        DataFileBuilder::default()
+                            .partition_spec_id(0)
+                            .content(DataContentType::EqualityDeletes)
+                            .equality_ids(Some(keys.iter().map(|(id, _)| *id).collect()))
+                            .file_size_in_bytes(fs::metadata(&delete_file_path).unwrap().len())
+                            .file_path(delete_file_path)
+                            .file_format(DataFileFormat::Parquet)
+                            .record_count(batch.num_rows() as u64)
+                            .partition(partition)
+                            .build()
+                            .unwrap(),
+                    )
+                    .build(),
+            )
+            .unwrap();
+        let manifests = vec![
+            data_writer.write_manifest_file().await.unwrap(),
+            delete_writer.write_manifest_file().await.unwrap(),
+        ];
+
+        let manifest_list_writer = self
+            .table
+            .file_io()
+            .new_output(snapshot.manifest_list())
+            .unwrap()
+            .writer()
+            .await
+            .unwrap();
+        let mut manifest_list_write = ManifestListWriter::v2(
+            manifest_list_writer,
+            snapshot.snapshot_id(),
+            snapshot.parent_snapshot_id(),
+            snapshot.sequence_number(),
+        );
+        manifest_list_write
+            .add_manifests(manifests.into_iter())
+            .unwrap();
+        manifest_list_write.close().await.unwrap();
+    }
+
     /// Writes a manifest with three live "Added" data-file entries (partitioned on `x`
     /// = 100, 200, 300), each with the given `sort_order_id` set on its `DataFile`
     /// (`None` leaves the field unset). Used to test how `sort_order_id` resolution
@@ -1709,7 +1877,7 @@ impl TableTestFixture {
     /// Writes `mrg.parquet` with three 100-row row groups. Columns `x` (field
     /// id `1`) and `y` (field id `2`) both run 1000..1300, so row position `p`
     /// carries `x = y = 1000 + p`. Returns `(path, file_size_in_bytes)`.
-    fn write_multi_row_group_data_file(&self) -> (String, u64) {
+    pub(crate) fn write_multi_row_group_data_file(&self) -> (String, u64) {
         fs::create_dir_all(&self.table_location).unwrap();
 
         let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![
@@ -1738,6 +1906,43 @@ impl TableTestFixture {
             let batch = RecordBatch::try_new(arrow_schema.clone(), vec![col.clone(), col]).unwrap();
             writer.write(&batch).unwrap();
         }
+        writer.close().unwrap();
+
+        let size = fs::metadata(&path).unwrap().len();
+        (path, size)
+    }
+
+    /// Writes a data file with `y` (field id `2`), 1 to 3, and the partition source `x` (field id
+    /// `1`) if given; an imported file can have `x` only in its path. Returns
+    /// `(path, file_size_in_bytes)`.
+    pub(crate) fn write_data_file_with_partition_source(
+        &self,
+        x: Option<ArrayRef>,
+    ) -> (String, u64) {
+        fs::create_dir_all(&self.table_location).unwrap();
+        let path = format!("{}/small.parquet", &self.table_location);
+        let y = Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef;
+        let columns: Vec<_> = x
+            .map(|x| ("x", "1", x))
+            .into_iter()
+            .chain([("y", "2", y)])
+            .collect();
+        let fields: Vec<_> = columns
+            .iter()
+            .map(|(name, id, column)| {
+                arrow_schema::Field::new(*name, column.data_type().clone(), false).with_metadata(
+                    HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]),
+                )
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(fields)),
+            columns.into_iter().map(|(_, _, column)| column).collect(),
+        )
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
         writer.close().unwrap();
 
         let size = fs::metadata(&path).unwrap().len();
