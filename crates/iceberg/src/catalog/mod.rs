@@ -391,9 +391,9 @@ pub struct TableCreation {
         props.into_iter().collect()
     }))]
     pub properties: HashMap<String, String>,
-    /// Format version of the table. Defaults to V2.
-    #[builder(default = FormatVersion::V2)]
-    pub format_version: FormatVersion,
+    /// The format version of the table. If `None`, the catalog chooses one.
+    #[builder(default, setter(strip_option(fallback = format_version_opt)))]
+    pub format_version: Option<FormatVersion>,
 }
 
 /// TableCommit represents the commit of a table in the catalog.

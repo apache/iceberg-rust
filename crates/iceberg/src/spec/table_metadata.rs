@@ -3872,6 +3872,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
+        assert_eq!(table_metadata.format_version, FormatVersion::V2);
         assert_eq!(table_metadata.location, "s3://db/table");
         assert_eq!(table_metadata.schemas.len(), 1);
         assert_eq!(
@@ -3907,6 +3908,23 @@ mod tests {
                 })
             )])
         );
+    }
+
+    #[test]
+    fn test_table_metadata_builder_from_table_creation_uses_format_version() {
+        let table_creation = TableCreation::builder()
+            .location("s3://db/table".to_string())
+            .name("table".to_string())
+            .schema(Schema::builder().build().unwrap())
+            .format_version(FormatVersion::V3)
+            .build();
+        let table_metadata = TableMetadataBuilder::from_table_creation(table_creation)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_eq!(table_metadata.format_version, FormatVersion::V3);
     }
 
     #[tokio::test]
