@@ -2884,7 +2884,6 @@ fn test_datum_to_human_string_temporal_and_binary_matches_java() {
         "2017-11-16T22:31:00+00:00"
     );
 
-    // Before the epoch, the fraction is still the positive part of the second.
     assert_eq!(
         Datum::timestamp_micros(-315_619_199_500_000).to_human_string(),
         "1960-01-01T00:00:00.5"
@@ -2898,9 +2897,10 @@ fn test_datum_to_human_string_temporal_and_binary_matches_java() {
     assert_eq!(Datum::binary([]).to_human_string(), "");
 }
 
+/// Expected values are what iceberg-java 1.12.0 returns from
+/// `Transforms.identity().toHumanString`, including values outside chrono's range.
 #[test]
 fn test_datum_to_human_string_timestamp_full_range() {
-    // Values chrono cannot represent must still format, without panicking.
     assert_eq!(
         Datum::timestamp_micros(i64::MIN).to_human_string(),
         "-290308-12-21T19:59:05.224192"
@@ -2922,7 +2922,6 @@ fn test_datum_to_human_string_timestamp_full_range() {
         "2262-04-11T23:47:16.854775807"
     );
 
-    // Years around zero and beyond 9999 follow the ISO formatter's sign rules.
     assert_eq!(
         Datum::timestamp_micros(-62_167_219_200_000_000).to_human_string(),
         "0000-01-01T00:00:00"
