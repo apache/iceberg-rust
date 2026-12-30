@@ -30,7 +30,7 @@ use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::{BoundPredicate, BoundReference};
-use crate::spec::decimal_utils::i128_from_be_bytes;
+use crate::spec::decimal_utils::decimal_from_fixed_length_bytes;
 use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType, Schema};
 use crate::{Error, ErrorKind, Result};
 
@@ -171,8 +171,7 @@ impl<'a> PageIndexEvaluator<'a> {
             .columns()
             .get(parquet_column_index)
             .map(|column| column.column_descr().type_length())
-            .filter(|&len| len > 0)
-            .map(|len| len as usize);
+            .filter(|&len| len > 0);
 
         // `UINT_32` (and narrower unsigned) columns store their page bounds as
         // INT32 bits ordered as unsigned values.
@@ -258,7 +257,7 @@ impl<'a> PageIndexEvaluator<'a> {
         field_id: i32,
         predicate: F,
         field_type: &PrimitiveType,
-        type_length: Option<usize>,
+        type_length: Option<i32>,
         unsigned: bool,
         column_index: &ColumnIndexMetaData,
         row_counts: &[usize],
@@ -438,16 +437,10 @@ impl<'a> PageIndexEvaluator<'a> {
                     .enumerate()
                     .zip(row_counts.iter())
                 {
-                    // An undecodable bound (only a non-conforming writer
-                    // produces one, see fixed_len_byte_array_decimal_bound_to_datum)
-                    // means this column's page index can't be trusted, so skip
-                    // pruning for the whole column rather than abort the scan.
                     let decode = |val: &[u8]| {
-                        Self::fixed_len_byte_array_decimal_bound_to_datum(
-                            field_type,
-                            val,
-                            type_length,
-                        )
+                        decimal_from_fixed_length_bytes(val, type_length).map(|value| {
+                            Datum::new(field_type.clone(), PrimitiveLiteral::Int128(value))
+                        })
                     };
                     let (min, max) = match (
                         min.map(decode).transpose(),
@@ -589,42 +582,6 @@ impl<'a> PageIndexEvaluator<'a> {
                 format!("Unsupported primitive type for BYTE_ARRAY page bound: {field_type}"),
             )),
         }
-    }
-
-    /// Converts a `FIXED_LEN_BYTE_ARRAY` decimal page bound into a [`Datum`].
-    /// Parquet stores Iceberg decimals with precision > 18 as big-endian
-    /// two's-complement `FIXED_LEN_BYTE_ARRAY` of width `type_length`.
-    ///
-    /// Returns an error for a bound whose width differs from `type_length`.
-    /// Conforming writers never truncate a decimal column index (a truncated
-    /// two's-complement prefix would not preserve numeric order), so a short
-    /// bound comes from a non-conforming writer and would decode to the wrong
-    /// value. Reject it rather than prune on a bad bound.
-    fn fixed_len_byte_array_decimal_bound_to_datum(
-        field_type: &PrimitiveType,
-        bytes: &[u8],
-        type_length: usize,
-    ) -> Result<Datum> {
-        if bytes.len() != type_length {
-            return Err(Error::new(
-                ErrorKind::DataInvalid,
-                format!(
-                    "Truncated FIXED_LEN_BYTE_ARRAY decimal page bound: {} bytes (expected {type_length})",
-                    bytes.len()
-                ),
-            ));
-        }
-
-        let value = i128_from_be_bytes(bytes).ok_or_else(|| {
-            Error::new(
-                ErrorKind::DataInvalid,
-                format!("Can't convert bytes to i128: {bytes:?}"),
-            )
-        })?;
-        Ok(Datum::new(
-            field_type.clone(),
-            PrimitiveLiteral::Int128(value),
-        ))
     }
 
     fn visit_inequality(

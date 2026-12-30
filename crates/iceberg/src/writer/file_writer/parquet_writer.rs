@@ -525,9 +525,10 @@ impl MinMaxColAggregator {
             return Ok(());
         };
         let ty = ty.clone();
+        let type_length = column.column_descr().type_length();
 
         if value.min_is_exact() {
-            let Some(min_datum) = get_parquet_stat_min_as_datum(&ty, value)? else {
+            let Some(min_datum) = get_parquet_stat_min_as_datum(&ty, value, type_length)? else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
                     format!("Statistics {value} is not match with field type {ty}."),
@@ -541,7 +542,7 @@ impl MinMaxColAggregator {
         }
 
         if value.max_is_exact() {
-            let Some(max_datum) = get_parquet_stat_max_as_datum(&ty, value)? else {
+            let Some(max_datum) = get_parquet_stat_max_as_datum(&ty, value, type_length)? else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
                     format!("Statistics {value} is not match with field type {ty}."),

@@ -20,12 +20,13 @@
 use std::collections::HashMap;
 
 use fnv::FnvHashSet;
-use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 
 use crate::arrow::{get_parquet_stat_max_as_datum, get_parquet_stat_min_as_datum};
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::{BoundPredicate, BoundReference};
+use crate::spec::decimal_utils::decimal_from_fixed_length_bytes;
 use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType, Schema};
 use crate::{Error, ErrorKind, Result};
 
@@ -71,17 +72,17 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         visit(&mut evaluator, filter)
     }
 
-    fn stats_for_field_id(&self, field_id: i32) -> Option<&Statistics> {
+    fn column_for_field_id(&self, field_id: i32) -> Option<&ColumnChunkMetaData> {
         let parquet_column_index = *self
             .iceberg_field_id_to_parquet_column_index
             .get(&field_id)?;
-        self.row_group_metadata
-            .column(parquet_column_index)
-            .statistics()
+        Some(self.row_group_metadata.column(parquet_column_index))
     }
 
     fn null_count(&self, field_id: i32) -> Option<u64> {
-        self.stats_for_field_id(field_id)?.null_count_opt()
+        self.column_for_field_id(field_id)?
+            .statistics()?
+            .null_count_opt()
     }
 
     fn value_count(&self) -> u64 {
@@ -106,9 +107,11 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
     fn stats_and_type_for_field_id(
         &self,
         field_id: i32,
-    ) -> Result<Option<(&Statistics, PrimitiveType)>> {
-        let Some(stats) = self.stats_for_field_id(field_id) else {
-            // No statistics for column
+    ) -> Result<Option<(&Statistics, PrimitiveType, i32)>> {
+        let Some(column) = self.column_for_field_id(field_id) else {
+            return Ok(None);
+        };
+        let Some(stats) = column.statistics() else {
             return Ok(None);
         };
 
@@ -132,23 +135,39 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
             ));
         };
 
-        Ok(Some((stats, primitive_type.clone())))
+        let type_length = column.column_descr().type_length();
+        if type_length > size_of::<i128>() as i32
+            && let (PrimitiveType::Decimal { .. }, Statistics::FixedLenByteArray(bounds)) =
+                (primitive_type, stats)
+            && [bounds.min_bytes_opt(), bounds.max_bytes_opt()]
+                .into_iter()
+                .flatten()
+                .any(|bound| decimal_from_fixed_length_bytes(bound, type_length).is_err())
+        {
+            return Ok(None);
+        }
+
+        Ok(Some((stats, primitive_type.clone(), type_length)))
     }
 
     fn min_value(&self, field_id: i32) -> Result<Option<Datum>> {
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
+        let Some((stats, primitive_type, type_length)) =
+            self.stats_and_type_for_field_id(field_id)?
+        else {
             return Ok(None);
         };
 
-        get_parquet_stat_min_as_datum(&primitive_type, stats)
+        get_parquet_stat_min_as_datum(&primitive_type, stats, type_length)
     }
 
     fn max_value(&self, field_id: i32) -> Result<Option<Datum>> {
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
+        let Some((stats, primitive_type, type_length)) =
+            self.stats_and_type_for_field_id(field_id)?
+        else {
             return Ok(None);
         };
 
-        get_parquet_stat_max_as_datum(&primitive_type, stats)
+        get_parquet_stat_max_as_datum(&primitive_type, stats, type_length)
     }
 
     fn visit_inequality(
@@ -310,11 +329,15 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             return ROW_GROUP_CANT_MATCH;
         }
 
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
+        let Some((stats, primitive_type, type_length)) =
+            self.stats_and_type_for_field_id(field_id)?
+        else {
             return ROW_GROUP_MIGHT_MATCH;
         };
 
-        if let Some(lower_bound) = get_parquet_stat_min_as_datum(&primitive_type, stats)? {
+        if let Some(lower_bound) =
+            get_parquet_stat_min_as_datum(&primitive_type, stats, type_length)?
+        {
             if lower_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -324,7 +347,9 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             }
         }
 
-        if let Some(upper_bound) = get_parquet_stat_max_as_datum(&primitive_type, stats)? {
+        if let Some(upper_bound) =
+            get_parquet_stat_max_as_datum(&primitive_type, stats, type_length)?
+        {
             if upper_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -368,11 +393,15 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             ));
         };
 
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
+        let Some((stats, primitive_type, type_length)) =
+            self.stats_and_type_for_field_id(field_id)?
+        else {
             return ROW_GROUP_MIGHT_MATCH;
         };
 
-        if let Some(lower_bound) = get_parquet_stat_min_as_datum(&primitive_type, stats)? {
+        if let Some(lower_bound) =
+            get_parquet_stat_min_as_datum(&primitive_type, stats, type_length)?
+        {
             let PrimitiveLiteral::String(lower_bound) = lower_bound.literal() else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -390,7 +419,9 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             }
         }
 
-        if let Some(upper_bound) = get_parquet_stat_max_as_datum(&primitive_type, stats)? {
+        if let Some(upper_bound) =
+            get_parquet_stat_max_as_datum(&primitive_type, stats, type_length)?
+        {
             let PrimitiveLiteral::String(upper_bound) = upper_bound.literal() else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -497,11 +528,13 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             return ROW_GROUP_MIGHT_MATCH;
         }
 
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
+        let Some((stats, primitive_type, type_length)) =
+            self.stats_and_type_for_field_id(field_id)?
+        else {
             return ROW_GROUP_MIGHT_MATCH;
         };
-        let lower_bound = get_parquet_stat_min_as_datum(&primitive_type, stats)?;
-        let upper_bound = get_parquet_stat_max_as_datum(&primitive_type, stats)?;
+        let lower_bound = get_parquet_stat_min_as_datum(&primitive_type, stats, type_length)?;
+        let upper_bound = get_parquet_stat_max_as_datum(&primitive_type, stats, type_length)?;
 
         // A NaN bound is unreliable on that side only. Drop it to unbounded
         // so a valid bound can still prune. See InclusiveMetricsEvaluator.
