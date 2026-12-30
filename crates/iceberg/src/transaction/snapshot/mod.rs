@@ -17,26 +17,21 @@
 
 //! Snapshot production for transaction actions.
 //!
-//! Producers (see [`simple`]) own retry-persistent state: identity, reusable
+//! Producers ([`simple`] and [`merging`]) own retry-persistent state: identity, reusable
 //! artifacts, and the action's intent. This module holds what they share: the
 //! stateless functions that translate explicit inputs into Iceberg metadata
 //! and files, never select operation policy and never cache across calls, and
 //! the state types every producer keeps the same way ([`AddedManifests`],
 //! [`OwnedArtifacts`]).
 
-// TODO(#1607): remove the allows once `RowDeltaAction` consumes the merging
-// producer.
-#[allow(dead_code)]
 pub(crate) mod manifest_filter;
-#[allow(dead_code)]
 pub(crate) mod merging;
 pub(crate) mod simple;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use futures::TryStreamExt;
-use futures::stream::FuturesUnordered;
+use futures::{StreamExt, TryStreamExt};
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
@@ -51,6 +46,7 @@ use crate::spec::{
 use crate::table::Table;
 use crate::transaction::ActionCommit;
 use crate::transaction::action::CommitStatus;
+use crate::util::available_parallelism;
 use crate::{Error, ErrorKind, TableRequirement, TableUpdate};
 
 /// Generates a positive snapshot id not already present in `table`.
@@ -453,49 +449,61 @@ pub(crate) async fn write_added_manifest<'a>(
 /// added one of these files. Manifest reads go through the table's object
 /// cache, so manifests unchanged by a rebase are not re-read.
 pub(crate) async fn validate_files_not_live(table: &Table, data_files: &[DataFile]) -> Result<()> {
-    let Some(current_snapshot) = table.metadata().current_snapshot() else {
-        return Ok(());
-    };
-
-    let new_files: HashSet<&str> = data_files.iter().map(|df| df.file_path()).collect();
-    if new_files.is_empty() {
+    if data_files.is_empty() || table.metadata().current_snapshot().is_none() {
         return Ok(());
     }
+    let new_files: HashSet<&str> = data_files.iter().map(DataFile::file_path).collect();
 
-    let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
-    let runtime = table.runtime();
-    let manifest_reader = Arc::new(table.manifest_reader());
-    let total_bytes = manifests_length(manifest_list.entries());
-
-    let new_files_ref = &new_files;
-    let referenced_files: Vec<String> = manifest_list
-        .entries()
-        .iter()
-        .cloned()
-        .map(|entry| {
-            let manifest_reader = manifest_reader.clone();
-            runtime
-                .io()
-                .spawn(async move { manifest_reader.read_among(&entry, total_bytes).await })
-        })
-        .collect::<FuturesUnordered<_>>()
-        .try_fold(Vec::new(), |mut acc, manifest| async move {
-            acc.extend(
-                manifest?
-                    .entries()
-                    .iter()
-                    .filter(|e| new_files_ref.contains(e.file_path()) && e.is_alive())
-                    .map(|e| e.file_path().to_string()),
-            );
-            Ok(acc)
-        })
-        .await?;
+    let mut referenced_files = Vec::new();
+    visit_live_files(table, |file| {
+        if new_files.contains(file.file_path()) {
+            referenced_files.push(file.file_path().to_string());
+        }
+        Ok(())
+    })
+    .await?;
 
     if !referenced_files.is_empty() {
         return Err(invalid_data!(
             "Cannot add files that are already referenced by table, files: {}",
             referenced_files.join(", ")
         ));
+    }
+
+    Ok(())
+}
+
+/// Visits live data and delete files in the current snapshot, reading manifests concurrently.
+pub(crate) async fn visit_live_files(
+    table: &Table,
+    mut visit: impl FnMut(&DataFile) -> Result<()>,
+) -> Result<()> {
+    fn has_live_files(manifest: &&ManifestFile) -> bool {
+        manifest.has_added_files() || manifest.has_existing_files()
+    }
+
+    let Some(current_snapshot) = table.metadata().current_snapshot() else {
+        return Ok(());
+    };
+    let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
+    let runtime = table.runtime();
+    let manifest_reader = Arc::new(table.manifest_reader());
+
+    let live = manifest_list.entries().iter().filter(has_live_files);
+    let total_bytes = manifests_length(live.clone());
+    let mut manifests = futures::stream::iter(live.cloned())
+        .map(|entry| {
+            let manifest_reader = manifest_reader.clone();
+            runtime
+                .io()
+                .spawn(async move { manifest_reader.read_among(&entry, total_bytes).await })
+                .abort_on_drop()
+        })
+        .buffer_unordered(available_parallelism().get());
+    while let Some(manifest) = manifests.try_next().await? {
+        for entry in manifest?.entries().iter().filter(|entry| entry.is_alive()) {
+            visit(entry.data_file())?;
+        }
     }
 
     Ok(())

@@ -351,24 +351,13 @@ mod tests {
         ManifestContentType, ManifestStatus, Operation, SnapshotRef, Struct,
     };
     use crate::table::Table;
-    use crate::test_utils::{append_to, data_file};
+    use crate::test_utils::{
+        append_to, data_file, delete_file, deletion_vector, equality_delete_file,
+    };
     use crate::transaction::tests::{
         make_v1_table, make_v2_minimal_table, make_v3_minimal_table, with_bucket_partition_spec,
     };
     use crate::{ErrorKind, TableUpdate};
-
-    fn delete_file(table: &Table, path: &str) -> DataFile {
-        DataFileBuilder::default()
-            .content(DataContentType::PositionDeletes)
-            .file_path(path.to_string())
-            .file_format(DataFileFormat::Parquet)
-            .file_size_in_bytes(50)
-            .record_count(1)
-            .partition_spec_id(table.metadata().default_partition_spec_id())
-            .partition(Struct::from_iter([Some(Literal::long(300))]))
-            .build()
-            .unwrap()
-    }
 
     fn intent(operation: Operation) -> MergingIntent {
         MergingIntent::builder()
@@ -1438,38 +1427,6 @@ mod tests {
             .err()
             .expect("v1 tables cannot hold delete files");
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
-    }
-
-    /// A deletion vector for `data_path`: one blob of a Puffin file, located
-    /// by offset and size.
-    fn deletion_vector(table: &Table, path: &str, data_path: &str, offset: i64) -> DataFile {
-        DataFileBuilder::default()
-            .content(DataContentType::PositionDeletes)
-            .file_path(path.to_string())
-            .file_format(DataFileFormat::Puffin)
-            .file_size_in_bytes(200)
-            .record_count(1)
-            .partition_spec_id(table.metadata().default_partition_spec_id())
-            .partition(Struct::from_iter([Some(Literal::long(300))]))
-            .referenced_data_file(Some(data_path.to_string()))
-            .content_offset(Some(offset))
-            .content_size_in_bytes(Some(10))
-            .build()
-            .unwrap()
-    }
-
-    fn equality_delete_file(table: &Table, path: &str) -> DataFile {
-        DataFileBuilder::default()
-            .content(DataContentType::EqualityDeletes)
-            .file_path(path.to_string())
-            .file_format(DataFileFormat::Parquet)
-            .file_size_in_bytes(50)
-            .record_count(1)
-            .partition_spec_id(table.metadata().default_partition_spec_id())
-            .partition(Struct::from_iter([Some(Literal::long(300))]))
-            .equality_ids(Some(vec![1]))
-            .build()
-            .unwrap()
     }
 
     #[tokio::test]
