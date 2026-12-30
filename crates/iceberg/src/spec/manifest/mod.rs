@@ -280,7 +280,7 @@ mod tests {
     use super::*;
     use crate::ErrorKind;
     use crate::io::FileIO;
-    use crate::spec::{Literal, NestedField, PrimitiveType, Struct, Transform, Type};
+    use crate::spec::{Literal, NestedField, PrimitiveType, Struct, StructType, Transform, Type};
 
     #[tokio::test]
     async fn test_parse_manifest_v2_unpartition() {
@@ -1476,6 +1476,39 @@ mod tests {
 
         assert_eq!(deserialized_data_file1, original_data_file1);
         assert_eq!(deserialized_data_file2, original_data_file2);
+    }
+
+    #[test]
+    fn test_deserialize_data_file_from_json_with_reordered_partition_fields() {
+        let partition_type = StructType::new(vec![
+            NestedField::optional(1000, "region", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::optional(1001, "day", Type::Primitive(PrimitiveType::Date)).into(),
+            NestedField::optional(1002, "hour", Type::Primitive(PrimitiveType::Int)).into(),
+        ]);
+        let data_file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("path/to/file1.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(1024)
+            .record_count(100)
+            .partition(Struct::from_iter([
+                Some(Literal::string("eu")),
+                None,
+                Some(Literal::int(7)),
+            ]))
+            .build()
+            .unwrap();
+        let json =
+            serialize_data_file_to_json(data_file.clone(), &partition_type, FormatVersion::V2)
+                .unwrap();
+
+        // `serde_json::Value` sorts object keys.
+        let reordered = serde_json::from_str::<Value>(&json).unwrap().to_string();
+        let schema = Schema::builder().build().unwrap();
+        let deserialized =
+            deserialize_data_file_from_json(&reordered, 0, &partition_type, &schema).unwrap();
+
+        assert_eq!(deserialized, data_file);
     }
 
     /// Metadata for the writer schema tests: a data manifest of `format_version`

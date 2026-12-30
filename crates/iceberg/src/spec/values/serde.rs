@@ -723,10 +723,12 @@ pub(crate) mod _serde {
                     _ => Err(invalid_err("list")),
                 },
                 RawLiteralEnum::Record(Record {
-                    required,
+                    mut required,
                     optional: _,
                 }) => match ty {
                     Type::Struct(struct_ty) => {
+                        // JSON object keys are unordered.
+                        required.sort_by_key(|(name, _)| struct_ty.field_name_to_index(name));
                         let iters: Vec<Option<Literal>> = required
                             .into_iter()
                             .map(|(field_name, value)| {
