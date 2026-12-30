@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 * `Catalog` and `SessionCatalog` have a new required method, `unregister_table`, which removes a table from the catalog without deleting its data or metadata files and returns the last committed table as read-only. Custom implementations must implement it; catalogs that cannot support it should return `ErrorKind::FeatureUnsupported`.
 * `TableMetadataBuilder` no longer copies the timestamp of an added snapshot into `last-updated-ms`. It stores the commit time, as Iceberg Java does since 1.11: the current time, or the time given to `set_last_updated_ms`. `add_snapshot` no longer refuses a snapshot more than a minute before the table's `last-updated-ms`, and `build` now fails if the commit leaves `main` on a snapshot it added that is more than a minute after the commit time.
 * `TableMetadataBuilder` logs only the snapshot `main` ends on; earlier moves of `main` in the same commit get no snapshot log entry. Iceberg Java logs earlier moves of `main` to existing snapshots.
+* Partition paths for `timestamp`, `timestamptz`, `timestamp_ns`, `timestamptz_ns`, `binary`, and `fixed` partition values now match iceberg-java, for example `ts=2017-11-16T22%3A31%3A08.123456%2B00%3A00`. In existing tables, new files for these partitions go to differently named directories, and the `partitions.<path>` snapshot summary keys change. Reads are not affected.
 
 ## [v0.10.1] - 2026-07-28
 

@@ -2846,6 +2846,132 @@ fn test_datum_to_human_string_float_matches_java() {
     assert_eq!(float(f32::from_bits(0x4a00_0001)), "2097152.2");
 }
 
+/// Expected values are what iceberg-java 1.12.0 returns from
+/// `Transforms.identity().toHumanString`, which partition paths use.
+#[test]
+fn test_datum_to_human_string_temporal_and_binary_matches_java() {
+    // 2017-11-16T22:31:08.123456 UTC, in micros and nanos.
+    let micros = 1_510_871_468_123_456;
+    let nanos = 1_510_871_468_123_456_789;
+
+    assert_eq!(
+        Datum::timestamp_micros(micros).to_human_string(),
+        "2017-11-16T22:31:08.123456"
+    );
+    assert_eq!(
+        Datum::timestamptz_micros(micros).to_human_string(),
+        "2017-11-16T22:31:08.123456+00:00"
+    );
+    assert_eq!(
+        Datum::timestamp_nanos(nanos).to_human_string(),
+        "2017-11-16T22:31:08.123456789"
+    );
+    assert_eq!(
+        Datum::timestamptz_nanos(nanos).to_human_string(),
+        "2017-11-16T22:31:08.123456789+00:00"
+    );
+
+    assert_eq!(
+        Datum::timestamp_micros(1_510_871_460_120_000).to_human_string(),
+        "2017-11-16T22:31:00.12"
+    );
+    assert_eq!(
+        Datum::timestamp_micros(1_510_871_460_000_000).to_human_string(),
+        "2017-11-16T22:31:00"
+    );
+    assert_eq!(
+        Datum::timestamptz_micros(1_510_871_460_000_000).to_human_string(),
+        "2017-11-16T22:31:00+00:00"
+    );
+
+    assert_eq!(
+        Datum::timestamp_micros(-315_619_199_500_000).to_human_string(),
+        "1960-01-01T00:00:00.5"
+    );
+
+    assert_eq!(Datum::binary([0x01, 0x02, 0xFF]).to_human_string(), "AQL/");
+    assert_eq!(Datum::fixed([0x01, 0x02, 0xFF]).to_human_string(), "AQL/");
+    assert_eq!(Datum::fixed([0x01]).to_human_string(), "AQ==");
+    assert_eq!(Datum::fixed([]).to_human_string(), "");
+    assert_eq!(Datum::binary([0x01]).to_human_string(), "AQ==");
+    assert_eq!(Datum::binary([]).to_human_string(), "");
+}
+
+/// Expected values are what iceberg-java 1.12.0 returns from
+/// `Transforms.identity().toHumanString`, including values outside chrono's range.
+#[test]
+fn test_datum_to_human_string_timestamp_full_range() {
+    assert_eq!(
+        Datum::timestamp_micros(i64::MIN).to_human_string(),
+        "-290308-12-21T19:59:05.224192"
+    );
+    assert_eq!(
+        Datum::timestamp_micros(i64::MAX).to_human_string(),
+        "+294247-01-10T04:00:54.775807"
+    );
+    assert_eq!(
+        Datum::timestamptz_micros(i64::MAX).to_human_string(),
+        "+294247-01-10T04:00:54.775807+00:00"
+    );
+    assert_eq!(
+        Datum::timestamp_nanos(i64::MIN).to_human_string(),
+        "1677-09-21T00:12:43.145224192"
+    );
+    assert_eq!(
+        Datum::timestamp_nanos(i64::MAX).to_human_string(),
+        "2262-04-11T23:47:16.854775807"
+    );
+
+    assert_eq!(
+        Datum::timestamp_micros(-62_167_219_200_000_000).to_human_string(),
+        "0000-01-01T00:00:00"
+    );
+    assert_eq!(
+        Datum::timestamp_micros(-62_198_755_200_000_000).to_human_string(),
+        "-0001-01-01T00:00:00"
+    );
+    assert_eq!(
+        Datum::timestamp_micros(253_402_300_800_000_000).to_human_string(),
+        "+10000-01-01T00:00:00"
+    );
+    assert_eq!(
+        Datum::timestamp_micros(0).to_human_string(),
+        "1970-01-01T00:00:00"
+    );
+}
+
+/// Expected values are what iceberg-java 1.12.0 returns from
+/// `Transforms.identity().toHumanString`.
+#[test]
+fn test_datum_to_human_string_timestamp_calendar_boundaries() {
+    for (micros, expected) in [
+        (951_782_400_000_000, "2000-02-29T00:00:00"),
+        (951_868_799_999_999, "2000-02-29T23:59:59.999999"),
+        (951_868_800_000_000, "2000-03-01T00:00:00"),
+        (-2_203_891_200_000_001, "1900-02-28T23:59:59.999999"),
+        (-2_203_891_200_000_000, "1900-03-01T00:00:00"),
+        (4_107_542_399_999_999, "2100-02-28T23:59:59.999999"),
+        (4_107_542_400_000_000, "2100-03-01T00:00:00"),
+        (946_684_799_999_999, "1999-12-31T23:59:59.999999"),
+        (946_684_800_000_000, "2000-01-01T00:00:00"),
+    ] {
+        assert_eq!(Datum::timestamp_micros(micros).to_human_string(), expected);
+    }
+
+    for (nanos, expected) in [
+        (-1, "1969-12-31T23:59:59.999999999"),
+        (-299_590_200_000_000_000, "1960-07-04T12:30:00"),
+        (-2_203_891_200_000_000_001, "1900-02-28T23:59:59.999999999"),
+    ] {
+        assert_eq!(Datum::timestamp_nanos(nanos).to_human_string(), expected);
+    }
+
+    assert_eq!(
+        Datum::timestamptz_nanos(-1).to_human_string(),
+        "1969-12-31T23:59:59.999999999+00:00"
+    );
+}
+
 #[test]
 fn test_datum_promote_date() {
     // 2024-01-02 is 19_724 days after the epoch. Day 106_751 fits in timestamp_ns;

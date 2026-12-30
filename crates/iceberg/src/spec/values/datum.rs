@@ -21,6 +21,8 @@ use std::cmp::Ordering;
 use std::fmt::{Display, Formatter, LowerExp};
 use std::str::FromStr;
 
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use ordered_float::{Float, OrderedFloat};
 use serde::de::{self, MapAccess};
@@ -1306,14 +1308,52 @@ impl Datum {
     /// For string literals, this returns the raw string value without quotes.
     /// Float and double literals are formatted like Java's `Float.toString` /
     /// `Double.toString` (JDK 19+).
+    /// Timestamps are formatted like Java's `DateTimeUtil` ISO strings, and binary
+    /// and fixed literals are standard Base64 with padding, like Java's
+    /// `TransformUtil.base64encode`.
+    /// These forms are used in partition paths, so they must match Java exactly.
     /// For all other literals, it falls back to [`to_string()`](ToString::to_string).
     pub fn to_human_string(&self) -> String {
-        match self.literal() {
-            PrimitiveLiteral::String(s) => s.to_string(),
-            PrimitiveLiteral::Float(val) => human_float(val.0),
-            PrimitiveLiteral::Double(val) => human_float(val.0),
+        match (&self.r#type, self.literal()) {
+            (_, PrimitiveLiteral::String(s)) => s.to_string(),
+            (_, PrimitiveLiteral::Float(val)) => human_float(val.0),
+            (_, PrimitiveLiteral::Double(val)) => human_float(val.0),
+            (PrimitiveType::Timestamp, PrimitiveLiteral::Long(micros)) => {
+                trim_fraction(&timestamp::microseconds_to_iso_string(*micros)).to_string()
+            }
+            (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(micros)) => {
+                let iso = timestamp::microseconds_to_iso_string(*micros);
+                format!("{}+00:00", trim_fraction(&iso))
+            }
+            (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(nanos)) => {
+                trim_fraction(&nanoseconds_to_iso_string(*nanos)).to_string()
+            }
+            (PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(nanos)) => {
+                format!(
+                    "{}+00:00",
+                    trim_fraction(&nanoseconds_to_iso_string(*nanos))
+                )
+            }
+            (_, PrimitiveLiteral::Binary(bytes)) => BASE64_STANDARD.encode(bytes),
             _ => self.to_string(),
         }
+    }
+}
+
+/// Formats `nanos` since the epoch like `%Y-%m-%dT%H:%M:%S%.f`. Every `i64` nanosecond
+/// is inside chrono's range.
+fn nanoseconds_to_iso_string(nanos: i64) -> String {
+    timestamp::nanoseconds_to_datetime(nanos)
+        .format("%Y-%m-%dT%H:%M:%S%.f")
+        .to_string()
+}
+
+/// Removes the zeros chrono's `%.f` pads a fraction with, which Java doesn't write.
+fn trim_fraction(iso: &str) -> &str {
+    if iso.contains('.') {
+        iso.trim_end_matches('0')
+    } else {
+        iso
     }
 }
 

@@ -2381,6 +2381,36 @@ mod tests {
     }
 
     #[test]
+    fn test_partition_to_path_timestamptz_and_binary_matches_java() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "ts", Type::Primitive(PrimitiveType::Timestamptz)).into(),
+                NestedField::required(2, "bin", Type::Primitive(PrimitiveType::Binary)).into(),
+            ])
+            .build()
+            .unwrap();
+
+        let spec = PartitionSpec::builder(schema.clone())
+            .add_partition_field("ts", "ts", Transform::Identity)
+            .unwrap()
+            .add_partition_field("bin", "bin", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        // 2017-11-16T22:31:08.123456 UTC. The path escapes ':', '+' and '/' like Java does.
+        let data = Struct::from_iter([
+            Some(Literal::timestamptz(1_510_871_468_123_456)),
+            Some(Literal::binary(vec![0x01, 0x02, 0xFF])),
+        ]);
+
+        assert_eq!(
+            spec.partition_to_path(&data, schema.into()),
+            "ts=2017-11-16T22%3A31%3A08.123456%2B00%3A00/bin=AQL%2F"
+        );
+    }
+
+    #[test]
     fn test_partition_to_path_escaped_strings() {
         let schema = Schema::builder()
             .with_fields(vec![
