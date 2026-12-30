@@ -57,6 +57,7 @@ mod append;
 mod expire_snapshots;
 mod manage_snapshots;
 mod replace_table;
+mod rewrite_manifests;
 pub(crate) mod snapshot;
 mod sort_order;
 mod update_location;
@@ -78,6 +79,7 @@ pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::manage_snapshots::{ManageSnapshotsAction, SnapshotTarget};
 pub use crate::transaction::replace_table::ReplaceTableAction;
+pub use crate::transaction::rewrite_manifests::RewriteManifestsAction;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
@@ -212,6 +214,12 @@ impl Transaction {
     /// Creates a manage snapshots action, for changing tags and ref retention.
     pub fn manage_snapshots(&self) -> ManageSnapshotsAction {
         ManageSnapshotsAction::new()
+    }
+
+    /// Replace manifests of the current snapshot with new manifests that track the
+    /// same files.
+    pub fn rewrite_manifests(&self) -> RewriteManifestsAction {
+        RewriteManifestsAction::new()
     }
 
     /// Commit transaction.

@@ -39,7 +39,7 @@ use crate::spec::{
 
 /// Placeholder for snapshot ID. The field with this value must be replaced
 /// with the actual snapshot ID before it is committed.
-const UNASSIGNED_SNAPSHOT_ID: i64 = -1;
+pub(crate) const UNASSIGNED_SNAPSHOT_ID: i64 = -1;
 
 /// Retains the output until close provides the size required by encrypted key metadata.
 pub(crate) enum ManifestOutput {

@@ -3629,6 +3629,14 @@ pub fn iceberg::transaction::ReplaceTableAction::set_sort_order(self, sort_order
 pub fn iceberg::transaction::ReplaceTableAction::staged_table(&self) -> iceberg::Result<iceberg::table::Table>
 impl core::clone::Clone for iceberg::transaction::ReplaceTableAction
 pub fn iceberg::transaction::ReplaceTableAction::clone(&self) -> iceberg::transaction::ReplaceTableAction
+pub struct iceberg::transaction::RewriteManifestsAction
+impl iceberg::transaction::RewriteManifestsAction
+pub fn iceberg::transaction::RewriteManifestsAction::add_manifest(self, manifest: iceberg::spec::ManifestFile) -> Self
+pub fn iceberg::transaction::RewriteManifestsAction::delete_manifest(self, manifest: iceberg::spec::ManifestFile) -> Self
+pub fn iceberg::transaction::RewriteManifestsAction::set_commit_uuid(self, commit_uuid: uuid::Uuid) -> Self
+pub fn iceberg::transaction::RewriteManifestsAction::set_snapshot_properties(self, snapshot_properties: std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>) -> Self
+impl core::clone::Clone for iceberg::transaction::RewriteManifestsAction
+pub fn iceberg::transaction::RewriteManifestsAction::clone(&self) -> iceberg::transaction::RewriteManifestsAction
 pub struct iceberg::transaction::Transaction
 impl iceberg::transaction::Transaction
 pub async fn iceberg::transaction::Transaction::commit(self, catalog: &dyn iceberg::Catalog) -> iceberg::Result<iceberg::table::Table>
@@ -3638,6 +3646,7 @@ pub fn iceberg::transaction::Transaction::manage_snapshots(&self) -> iceberg::tr
 pub fn iceberg::transaction::Transaction::new(table: &iceberg::table::Table) -> Self
 pub fn iceberg::transaction::Transaction::replace(replace: iceberg::transaction::ReplaceTableAction) -> Self
 pub fn iceberg::transaction::Transaction::replace_sort_order(&self) -> iceberg::transaction::ReplaceSortOrderAction
+pub fn iceberg::transaction::Transaction::rewrite_manifests(&self) -> iceberg::transaction::RewriteManifestsAction
 pub fn iceberg::transaction::Transaction::update_location(&self) -> iceberg::transaction::UpdateLocationAction
 pub fn iceberg::transaction::Transaction::update_schema(&self) -> iceberg::transaction::UpdateSchemaAction
 pub fn iceberg::transaction::Transaction::update_statistics(&self) -> iceberg::transaction::UpdateStatisticsAction
