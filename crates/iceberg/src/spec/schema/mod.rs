@@ -341,21 +341,13 @@ impl Schema {
         self.id_to_field.get(&field_id)
     }
 
-    /// Immediate parent id of every nested field.
-    ///
-    /// Top-level fields are absent. Callers that validate a batch of ids should
-    /// build this once instead of walking the schema per id.
-    pub(crate) fn field_parent_ids(&self) -> Result<HashMap<i32, i32>> {
-        index_parents(&self.r#struct)
-    }
-
     /// Whether `field_id` is a struct field and may be deleted.
     ///
     /// A field qualifies when it has no parent, or its immediate parent is a
     /// struct. List elements and map keys and values do not, even when a
-    /// struct is nested under them. `parents` comes from [`Self::field_parent_ids`].
-    pub(crate) fn is_struct_field(&self, field_id: i32, parents: &HashMap<i32, i32>) -> bool {
-        match parents.get(&field_id) {
+    /// struct is nested under them.
+    pub(crate) fn is_struct_field(&self, field_id: i32) -> bool {
+        match self.id_to_parent.get(&field_id) {
             None => self.field_by_id(field_id).is_some(),
             Some(parent_id) => self
                 .field_by_id(*parent_id)

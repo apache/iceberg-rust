@@ -429,9 +429,7 @@ impl StatelessAction for UpdateSchemaAction {
         let mut last_column_id = table.metadata().last_column_id();
 
         // --- 1. Validate deletes ---
-        // One parent index for the whole batch. A field is deletable when it
-        // has no parent or its immediate parent is a struct.
-        let parents = base_schema.field_parent_ids()?;
+        // A field is deletable when it has no parent or its immediate parent is a struct.
         let delete_ids = self
             .deletes
             .iter()
@@ -445,7 +443,7 @@ impl StatelessAction for UpdateSchemaAction {
                         )
                     })
                     .and_then(|field| {
-                        if !base_schema.is_struct_field(field.id, &parents) {
+                        if !base_schema.is_struct_field(field.id) {
                             return Err(Error::new(
                                 ErrorKind::PreconditionFailed,
                                 format!("Cannot delete {name}: not a struct field"),
