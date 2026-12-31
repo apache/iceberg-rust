@@ -69,12 +69,6 @@ fn resolve_field_id(
     }
 }
 
-/// Resolves a column name to its field ID, failing if no field matches.
-fn require_field_id(schema: &Schema, column_name: &str, case_sensitive: bool) -> Result<i32> {
-    resolve_field_id(schema, column_name, case_sensitive)?
-        .ok_or_else(|| invalid_data!("Column {column_name} not found in table. Schema: {schema}"))
-}
-
 fn collect_scan_field_ids(
     schema: &Schema,
     column_names: Option<&[String]>,
@@ -87,9 +81,7 @@ fn collect_scan_field_ids(
     column_names
         .iter()
         .map(|column_name| {
-            // A data column keeps its own name even when that name is also a metadata
-            // column. Otherwise `select(["_file"])` returns file paths for a real `_file`
-            // field. A name that is not in the schema is still a metadata column.
+            // A schema field takes precedence over a metadata column with the same name.
             if let Some(field_id) = resolve_field_id(schema, column_name, case_sensitive)? {
                 schema.as_struct().field_by_id(field_id).ok_or_else(|| {
                     Error::new(
@@ -106,7 +98,7 @@ fn collect_scan_field_ids(
                 return get_metadata_field_id(column_name);
             }
 
-            require_field_id(schema, column_name, case_sensitive)
+            Err(invalid_data!("Column {column_name} not found in table. Schema: {schema}"))
         })
         .collect()
 }
@@ -122,17 +114,16 @@ fn resolve_column_stats_columns(
             column_names
                 .iter()
                 .map(|column_name| {
-                    // Same name collision as scan projection: a real column named `_file`
-                    // has statistics. Only a metadata name that is absent from the schema
-                    // is rejected here.
-                    if resolve_field_id(schema, column_name, case_sensitive)?.is_none()
-                        && is_metadata_column_name(column_name)
-                    {
-                        return Err(invalid_data!(
-                            "Metadata column {column_name} has no column statistics"
-                        ));
-                    }
-                    let field_id = require_field_id(schema, column_name, case_sensitive)?;
+                    // A schema field takes precedence over a metadata column with the same name.
+                    let field_id = match resolve_field_id(schema, column_name, case_sensitive)? {
+                        Some(id) => id,
+                        None if is_metadata_column_name(column_name) => {
+                            return Err(invalid_data!(
+                                "Metadata column {column_name} has no column statistics"
+                            ));
+                        }
+                        None => return Err(invalid_data!("Column {column_name} not found in table. Schema: {schema}")),
+                    };
                     let column_type = schema
                         .field_by_id(field_id)
                         .and_then(|field| field.field_type.as_primitive_type())
@@ -3910,41 +3901,48 @@ mod tests {
     /// A data column whose name is a metadata column must be projected as that data
     /// column. Selecting the same name on a table that has no such field still returns
     /// the metadata column. Regression test for issue #3362.
-    #[test]
-    fn test_scan_projects_data_column_named_like_metadata_column() {
-        for column_name in [
-            RESERVED_COL_NAME_FILE,
-            RESERVED_COL_NAME_POS,
-            RESERVED_COL_NAME_DELETED,
-            RESERVED_COL_NAME_SPEC_ID,
-            RESERVED_COL_NAME_PARTITION,
-            RESERVED_COL_NAME_ROW_ID,
-            RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
-        ] {
-            let table = table_with_data_column(column_name);
-            let table_scan = table
-                .scan()
-                .select([column_name])
-                .build()
-                .unwrap_or_else(|e| panic!("scan of data column `{column_name}` failed: {e}"));
-            assert_eq!(
-                table_scan.plan_context.as_ref().unwrap().field_ids.as_ref(),
-                &[2],
-                "{column_name}"
-            );
+    #[rstest::rstest]
+    #[case::file(RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_FILE, true)]
+    #[case::pos(RESERVED_COL_NAME_POS, RESERVED_COL_NAME_POS, true)]
+    #[case::deleted(RESERVED_COL_NAME_DELETED, RESERVED_COL_NAME_DELETED, true)]
+    #[case::spec_id(RESERVED_COL_NAME_SPEC_ID, RESERVED_COL_NAME_SPEC_ID, true)]
+    #[case::partition(RESERVED_COL_NAME_PARTITION, RESERVED_COL_NAME_PARTITION, true)]
+    #[case::row_id(RESERVED_COL_NAME_ROW_ID, RESERVED_COL_NAME_ROW_ID, true)]
+    #[case::last_updated_sequence_number(
+        RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
+        RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
+        true
+    )]
+    #[case::case_insensitive("_FILE", "_file", false)]
+    fn test_scan_projects_data_column_named_like_metadata_column(
+        #[case] column_name: &str,
+        #[case] selected: &str,
+        #[case] case_sensitive: bool,
+    ) {
+        let table = table_with_data_column(column_name);
+        let table_scan = table
+            .scan()
+            .select([selected])
+            .with_case_sensitive(case_sensitive)
+            .build()
+            .unwrap_or_else(|e| panic!("scan of data column `{column_name}` failed: {e}"));
+        assert_eq!(
+            table_scan.plan_context.as_ref().unwrap().field_ids.as_ref(),
+            &[2],
+            "{column_name}"
+        );
 
-            let default_scan = table.scan().build().unwrap();
-            assert_eq!(
-                default_scan
-                    .plan_context
-                    .as_ref()
-                    .unwrap()
-                    .field_ids
-                    .as_ref(),
-                &[1, 2],
-                "{column_name}"
-            );
-        }
+        let default_scan = table.scan().build().unwrap();
+        assert_eq!(
+            default_scan
+                .plan_context
+                .as_ref()
+                .unwrap()
+                .field_ids
+                .as_ref(),
+            &[1, 2],
+            "{column_name}"
+        );
 
         let table = table_with_data_column("amount");
         let metadata_scan = table
@@ -3961,6 +3959,66 @@ mod tests {
                 .as_ref(),
             &[RESERVED_FIELD_ID_FILE]
         );
+    }
+
+    #[rstest::rstest]
+    #[case::without_deletes(vec![])]
+    #[case::with_positional_deletes(vec![0, 150, 299])]
+    #[tokio::test]
+    async fn test_scan_reads_data_column_named_file(#[case] delete_positions: Vec<i64>) {
+        let mut fixture = TableTestFixture::new();
+        let mut metadata = serde_json::to_value(fixture.table.metadata()).unwrap();
+        for schema in metadata["schemas"].as_array_mut().unwrap() {
+            for field in schema["fields"].as_array_mut().unwrap() {
+                if field["name"] == "y" {
+                    field["name"] = RESERVED_COL_NAME_FILE.into();
+                }
+                if field["name"] == "z" {
+                    field["name"] = RESERVED_COL_NAME_POS.into();
+                }
+            }
+        }
+        let metadata = serde_json::from_value::<crate::spec::TableMetadata>(metadata).unwrap();
+        fixture.table = fixture
+            .table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
+        fixture
+            .setup_multi_row_group_manifest(&delete_positions)
+            .await;
+
+        let batches: Vec<_> = fixture
+            .table
+            .scan()
+            .select([RESERVED_COL_NAME_FILE])
+            .build()
+            .unwrap()
+            .to_arrow(ArrowReaderOptions::default())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        let mut values = Vec::new();
+        for batch in &batches {
+            assert_eq!(batch.num_columns(), 1);
+            let column = batch
+                .column_by_name(RESERVED_COL_NAME_FILE)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("the data column should contain the user's integer values");
+            values.extend_from_slice(column.values());
+        }
+        let expected: Vec<i64> = (0..300)
+            .filter(|pos| !delete_positions.contains(pos))
+            .map(|pos| 1000 + pos)
+            .collect();
+        assert_eq!(values, expected);
     }
 
     #[tokio::test]
