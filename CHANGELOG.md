@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking Changes
 
+* `Datum::to`, and therefore predicate binding, now returns `DataInvalid` for a `string` literal compared with a `boolean`, `int`, `long`, `timestamp`, or `timestamptz` field. Pass a `Datum` of the field's type instead, for example from `Datum::timestamp_from_str`.
 * `RestCatalogBuilder::load` and `RestSessionCatalogBuilder::load` now complete the REST configuration handshake and initialize authentication before returning. Handshake and authentication failures are reported by `load`. Empty or whitespace-only catalog names are rejected.
 * Removed `RestCatalogBuilder::with_page_size` and `RestSessionCatalogBuilder::with_page_size`. Configure pagination via the `REST_CATALOG_PROP_PAGE_SIZE` (`"rest-page-size"`) property passed to `load`.
 * REST `create_table`, `load_table`, and `register_table` now build FileIO with server-default < client < server-override < table-response property precedence, so table-vended configuration and credentials take precedence over catalog properties.
