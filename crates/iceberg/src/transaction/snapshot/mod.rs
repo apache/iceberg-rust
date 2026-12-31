@@ -390,6 +390,15 @@ fn validated_added_files<'a>(
                     data_files[0].file_path()
                 )
             })?;
+            if let Some(field) = partition_spec.find_unknown_transform_field() {
+                return Err(Error::new(
+                    ErrorKind::FeatureUnsupported,
+                    format!(
+                        "Cannot write data files using partition spec {spec_id}: partition field '{}' uses an unknown transform",
+                        field.name
+                    ),
+                ));
+            }
             let partition_type = partition_spec.partition_type(metadata.current_schema())?;
             for data_file in &data_files {
                 validate_partition_value(data_file.partition(), &partition_type).map_err(

@@ -30,7 +30,10 @@ use crate::Result;
 use crate::arrow::schema_to_arrow_schema;
 use crate::error::invalid_data;
 use crate::scan::ArrowRecordBatchStream;
-use crate::spec::{Datum, FieldSummary, ListType, NestedField, PrimitiveType, StructType, Type};
+use crate::spec::{
+    Datum, FieldSummary, ListType, NestedField, PartitionSpec, PrimitiveType, StructType,
+    Transform, Type,
+};
 use crate::table::Table;
 
 /// Manifests table.
@@ -196,6 +199,7 @@ impl<'a> ManifestsTable<'a> {
                 self.append_partition_summaries(
                     &mut partition_summaries,
                     manifest.partitions.as_deref().unwrap_or(&[]),
+                    spec,
                     spec_struct,
                 );
             }
@@ -246,10 +250,15 @@ impl<'a> ManifestsTable<'a> {
         &self,
         builder: &mut GenericListBuilder<i32, StructBuilder>,
         partitions: &[FieldSummary],
+        spec: &PartitionSpec,
         partition_struct: StructType,
     ) {
         let partition_summaries_builder = builder.values();
-        for (summary, field) in partitions.iter().zip(partition_struct.fields()) {
+        for ((summary, field), spec_field) in partitions
+            .iter()
+            .zip(partition_struct.fields())
+            .zip(spec.fields())
+        {
             partition_summaries_builder
                 .field_builder::<BooleanBuilder>(0)
                 .unwrap()
@@ -260,16 +269,15 @@ impl<'a> ManifestsTable<'a> {
                 .append_option(summary.contains_nan);
 
             let field_type = field.field_type.as_primitive_type().unwrap();
+            // Bounds cannot be decoded when the source column's type or the transform is unknown.
+            let decodable =
+                *field_type != PrimitiveType::Unknown && spec_field.transform != Transform::Unknown;
             for (index, bound) in [(2, &summary.lower_bound), (3, &summary.upper_bound)] {
-                // Bounds cannot be decoded when the source column's type is unknown.
-                let bound = bound
-                    .as_ref()
-                    .filter(|_| *field_type != PrimitiveType::Unknown)
-                    .map(|v| {
-                        Datum::try_from_bytes(v, field_type.clone())
-                            .unwrap()
-                            .to_string()
-                    });
+                let bound = bound.as_ref().filter(|_| decodable).map(|v| {
+                    Datum::try_from_bytes(v, field_type.clone())
+                        .unwrap()
+                        .to_string()
+                });
                 partition_summaries_builder
                     .field_builder::<StringBuilder>(index)
                     .unwrap()
@@ -287,7 +295,10 @@ mod tests {
     use expect_test::expect;
     use futures::TryStreamExt;
 
-    use crate::spec::TableMetadata;
+    use crate::spec::{
+        Datum, FieldSummary, NestedField, PartitionSpec, PrimitiveType, StructType, TableMetadata,
+        Type,
+    };
     use crate::test_utils::check_record_batches;
     use crate::test_utils::scan::TableTestFixture;
 
@@ -444,6 +455,37 @@ mod tests {
         assert_eq!(summary.len(), 1);
         assert!(summary.column_by_name("contains_null").unwrap().is_valid(0));
         assert!(summary.column_by_name("contains_nan").unwrap().is_valid(0));
+        assert!(summary.column_by_name("lower_bound").unwrap().is_null(0));
+        assert!(summary.column_by_name("upper_bound").unwrap().is_null(0));
+    }
+
+    #[test]
+    fn test_partition_summaries_skip_bounds_of_unknown_transform() {
+        let fixture = TableTestFixture::new();
+        let manifests = super::ManifestsTable::new(&fixture.table);
+        let mut builder = manifests.partition_summary_builder().unwrap();
+        let spec: PartitionSpec = serde_json::from_value(serde_json::json!({
+            "spec-id": 0,
+            "fields": [{"source-id": 1, "field-id": 1000, "name": "x_zorder", "transform": "zorder"}]
+        }))
+        .unwrap();
+        // The stored values are ints, not the String result type: the lower bound 1 happens to be
+        // valid UTF-8 and the upper bound 200 is not.
+        let summary = FieldSummary {
+            contains_null: false,
+            contains_nan: None,
+            lower_bound: Some(Datum::int(1).to_bytes().unwrap()),
+            upper_bound: Some(Datum::int(200).to_bytes().unwrap()),
+        };
+        let partition_struct = StructType::new(vec![
+            NestedField::optional(1000, "x_zorder", Type::Primitive(PrimitiveType::String)).into(),
+        ]);
+
+        manifests.append_partition_summaries(&mut builder, &[summary], &spec, partition_struct);
+
+        let summaries = builder.finish();
+        let summary = summaries.value(0);
+        let summary = summary.as_any().downcast_ref::<StructArray>().unwrap();
         assert!(summary.column_by_name("lower_bound").unwrap().is_null(0));
         assert!(summary.column_by_name("upper_bound").unwrap().is_null(0));
     }

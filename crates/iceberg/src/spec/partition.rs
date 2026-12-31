@@ -154,6 +154,12 @@ impl PartitionSpec {
         self.fields.iter().map(|f| f.field_id).max()
     }
 
+    pub(crate) fn find_unknown_transform_field(&self) -> Option<&PartitionField> {
+        self.fields
+            .iter()
+            .find(|field| field.transform == Transform::Unknown)
+    }
+
     /// Check if this partition spec is compatible with another partition spec.
     ///
     /// Returns true if the partition spec is equal to the other spec with partition field ids ignored and
