@@ -166,6 +166,8 @@ impl TableMetadataBuilder {
     }
 
     /// Creates a new table metadata builder from the given table creation.
+    ///
+    /// The table is created as V2 if the creation has no format version.
     pub fn from_table_creation(table_creation: TableCreation) -> Result<Self> {
         let TableCreation {
             name: _,
@@ -189,7 +191,7 @@ impl TableMetadataBuilder {
             partition_spec,
             sort_order.unwrap_or(SortOrder::unsorted_order()),
             location,
-            format_version,
+            format_version.unwrap_or(FormatVersion::V2),
             properties,
         )
     }

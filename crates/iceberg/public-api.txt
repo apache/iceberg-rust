@@ -4283,7 +4283,7 @@ pub fn iceberg::TableCommit::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> cor
 impl iceberg::TableCommit
 pub fn iceberg::TableCommit::builder() -> TableCommitBuilder<((), (), ())>
 pub struct iceberg::TableCreation
-pub iceberg::TableCreation::format_version: iceberg::spec::FormatVersion
+pub iceberg::TableCreation::format_version: core::option::Option<iceberg::spec::FormatVersion>
 pub iceberg::TableCreation::location: core::option::Option<alloc::string::String>
 pub iceberg::TableCreation::name: alloc::string::String
 pub iceberg::TableCreation::partition_spec: core::option::Option<iceberg::spec::UnboundPartitionSpec>

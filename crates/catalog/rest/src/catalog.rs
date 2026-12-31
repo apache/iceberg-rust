@@ -28,6 +28,7 @@ use iceberg::io::{
     ADLS_SAS_TOKEN, FileIO, FileIOBuilder, GCS_TOKEN, S3_SESSION_TOKEN, StorageConfig,
     StorageCredential, StorageFactory,
 };
+use iceberg::spec::{FormatVersion, TableProperties};
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, CommitErrorKind, Error, ErrorKind, Namespace, NamespaceIdent, Result,
@@ -1005,16 +1006,25 @@ impl SessionCatalog for RestSessionCatalog {
 
     /// Create a new table inside the namespace.
     ///
+    /// The server chooses the format version if neither `TableCreation::format_version` nor the
+    /// `format-version` property is set.
+    ///
     /// Table-vended FileIO properties take precedence over resolved catalog properties.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::DataInvalid`] if `TableCreation::format_version` and the
+    /// `format-version` property are both set and differ.
     async fn create_table(
         &self,
         context: &SessionContext,
         namespace: &NamespaceIdent,
-        creation: TableCreation,
+        mut creation: TableCreation,
     ) -> Result<Table> {
         let client = &self.client;
 
         let table_ident = TableIdent::new(namespace.clone(), creation.name.clone());
+        creation.properties = with_format_version(creation.properties, creation.format_version)?;
 
         let request = HttpRequest::build(
             client
@@ -1611,6 +1621,38 @@ impl RestSessionCatalogBuilder {
                 kms_client,
             })
         }
+    }
+}
+
+/// Returns `properties` with the `format-version` property set from `field_version`, the
+/// `TableCreation::format_version` field, which a create table request can only carry as a property.
+///
+/// Neither the field nor an existing property takes precedence:
+/// - If only one is set, it is used.
+/// - If both are set, they must agree.
+/// - If neither is set, the property is left out and the server chooses.
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::DataInvalid`] if both are set and differ.
+fn with_format_version(
+    mut properties: HashMap<String, String>,
+    field_version: Option<FormatVersion>,
+) -> Result<HashMap<String, String>> {
+    let key = TableProperties::PROPERTY_FORMAT_VERSION;
+    let field_version = field_version.map(|version| (version as u8).to_string());
+    let property_version = properties.get(key);
+
+    match (field_version, property_version) {
+        (Some(field), Some(property)) if *property != field => Err(Error::new(
+            ErrorKind::DataInvalid,
+            format!("Format version {field} conflicts with table property `{key}={property}`"),
+        )),
+        (Some(field), None) => {
+            properties.insert(key.to_string(), field);
+            Ok(properties)
+        }
+        _ => Ok(properties),
     }
 }
 
@@ -5517,6 +5559,86 @@ mod tests {
         rename_table_mock.assert_async().await;
     }
 
+    #[rstest]
+    #[case::unset(None, None, None)]
+    #[case::field_v2(None, Some(FormatVersion::V2), Some("2"))]
+    #[case::field_v3(None, Some(FormatVersion::V3), Some("3"))]
+    #[case::property(Some("3"), None, Some("3"))]
+    #[case::field_matching_property(Some("3"), Some(FormatVersion::V3), Some("3"))]
+    fn test_with_format_version(
+        #[case] property: Option<&str>,
+        #[case] field: Option<FormatVersion>,
+        #[case] expected: Option<&str>,
+    ) {
+        let to_properties = |version: Option<&str>| {
+            version
+                .map(|version| ("format-version".to_string(), version.to_string()))
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        };
+
+        assert_eq!(
+            to_properties(expected),
+            with_format_version(to_properties(property), field).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_with_format_version_rejects_conflict() {
+        let properties = HashMap::from([("format-version".to_string(), "2".to_string())]);
+
+        let error = with_format_version(properties, Some(FormatVersion::V3)).unwrap_err();
+
+        assert_eq!(ErrorKind::DataInvalid, error.kind());
+        assert_eq!(
+            "Format version 3 conflicts with table property `format-version=2`",
+            error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_table_omits_unset_format_version() {
+        let mut server = Server::new_async().await;
+
+        let config_mock = create_config_mock(&mut server).await;
+
+        let create_table_mock = server
+            .mock("POST", "/v1/namespaces/ns1/tables")
+            .match_body(Matcher::Json(json!({
+                "name": "test1",
+                "schema": {"type": "struct", "schema-id": 0, "fields": []},
+                "stage-create": false
+            })))
+            .with_status(200)
+            .with_body_from_file(format!(
+                "{}/testdata/{}",
+                env!("CARGO_MANIFEST_DIR"),
+                "create_table_response.json"
+            ))
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let table_creation = TableCreation::builder()
+            .name("test1".to_string())
+            .schema(Schema::builder().build().unwrap())
+            .build();
+
+        catalog
+            .create_table(
+                &SessionContext::empty(),
+                &NamespaceIdent::from_strs(["ns1"]).unwrap(),
+                table_creation,
+            )
+            .await
+            .unwrap();
+
+        config_mock.assert_async().await;
+        create_table_mock.assert_async().await;
+    }
+
     #[tokio::test]
     async fn test_create_table_keeps_explicit_partition_spec_id() {
         let mut server = Server::new_async().await;
@@ -5576,7 +5698,8 @@ mod tests {
         let create_table_mock = server
             .mock("POST", "/v1/namespaces/ns1/tables")
             .match_body(Matcher::PartialJson(json!({
-                "partition-spec": {"spec-id": 0}
+                "partition-spec": {"spec-id": 0},
+                "properties": {"owner": "testx", "format-version": "3"}
             })))
             .with_status(200)
             .with_body_from_file(format!(
@@ -5607,6 +5730,7 @@ mod tests {
                     .unwrap(),
             )
             .properties(HashMap::from([("owner".to_string(), "testx".to_string())]))
+            .format_version(FormatVersion::V3)
             .partition_spec(
                 UnboundPartitionSpec::builder()
                     .add_partition_field(

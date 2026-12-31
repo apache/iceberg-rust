@@ -344,7 +344,7 @@ pub fn table_creation(name: impl ToString) -> TableCreation {
 
 pub fn encrypted_table_creation(name: impl ToString) -> TableCreation {
     TableCreation {
-        format_version: FormatVersion::V3,
+        format_version: Some(FormatVersion::V3),
         properties: HashMap::from([(
             TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string(),
             TEST_MASTER_KEY_ID.to_string(),

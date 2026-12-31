@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 * `Catalog` and `SessionCatalog` have a new required method, `unregister_table`, which removes a table from the catalog without deleting its data or metadata files and returns the last committed table as read-only. Custom implementations must implement it; catalogs that cannot support it should return `ErrorKind::FeatureUnsupported`.
 * `TableMetadataBuilder` no longer copies the timestamp of an added snapshot into `last-updated-ms`. It stores the commit time, as Iceberg Java does since 1.11: the current time, or the time given to `set_last_updated_ms`. `add_snapshot` no longer refuses a snapshot more than a minute before the table's `last-updated-ms`, and `build` now fails if the commit leaves `main` on a snapshot it added that is more than a minute after the commit time.
 * `TableMetadataBuilder` logs only the snapshot `main` ends on; earlier moves of `main` in the same commit get no snapshot log entry. Iceberg Java logs earlier moves of `main` to existing snapshots.
+* `TableCreation::format_version` is now `Option<FormatVersion>` and defaults to `None`, which lets the catalog choose: a REST server applies its own default, and other catalogs create V2 tables. Calls to `TableCreation::builder().format_version(..)` are unchanged; code that reads or assigns the field must handle the `Option`. The REST catalog now sends the version to the server, and rejects a `format-version` property that differs from it.
 
 ## [v0.10.1] - 2026-07-28
 
