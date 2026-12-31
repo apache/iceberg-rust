@@ -106,6 +106,10 @@ pub mod writer;
 
 pub mod delete_vector;
 pub mod metadata_columns;
+// TODO(#3513): remove the allow once manifest deletion vectors are read
+// (epic task 2.3) and written (epic task 3.2).
+#[allow(dead_code)]
+pub(crate) mod mumbling;
 pub mod partitioning;
 pub mod puffin;
 /// Utility functions and modules.
