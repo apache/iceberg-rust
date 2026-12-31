@@ -588,7 +588,7 @@ impl FileScanTaskReader {
                 let pruned = candidates.len().saturating_sub(selected.len()) as u64;
                 if pruned > 0 {
                     self.scan_metrics
-                        .row_groups_pruned_minmax_counter()
+                        .row_groups_pruned_by_statistics_counter()
                         .fetch_add(pruned, Ordering::Relaxed);
                 }
                 selected_row_group_indices = Some(selected);
@@ -4928,7 +4928,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_scan_metrics_row_groups_pruned_minmax_and_page_index() {
+    async fn test_scan_metrics_row_groups_pruned_by_statistics_and_page_index() {
         use arrow_array::Int64Array;
         use parquet::arrow::ArrowWriter;
         use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -5029,7 +5029,7 @@ mod tests {
         )
         .await;
         assert_eq!(rows, 1);
-        assert_eq!(m.row_groups_pruned_minmax(), 2);
+        assert_eq!(m.row_groups_pruned_by_statistics(), 2);
 
         let (rows, m) = run_scan(
             rg_path.clone(),
@@ -5038,11 +5038,11 @@ mod tests {
         )
         .await;
         assert_eq!(rows, 0);
-        assert_eq!(m.row_groups_pruned_minmax(), 3);
+        assert_eq!(m.row_groups_pruned_by_statistics(), 3);
 
         let (rows, m) = run_scan(rg_path, None, false).await;
         assert_eq!(rows, 300);
-        assert_eq!(m.row_groups_pruned_minmax(), 0);
+        assert_eq!(m.row_groups_pruned_by_statistics(), 0);
 
         // 2. Page-index row pruning: 1 row group with ~10 data pages.
         let page_path = write_groups("one_rg_pages.parquet", &[(0..1000).collect()], 100);
@@ -5053,7 +5053,7 @@ mod tests {
         )
         .await;
         assert_eq!(rows, 1);
-        assert_eq!(m.row_groups_pruned_minmax(), 0);
+        assert_eq!(m.row_groups_pruned_by_statistics(), 0);
         assert!(
             m.rows_pruned_page_index() >= 500,
             "expected page-index pruning inside surviving row group, got {}",
