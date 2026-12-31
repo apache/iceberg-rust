@@ -420,6 +420,70 @@ mod test {
     }
 
     #[test]
+    fn test_projection_truncate_string_counts_code_points() -> Result<()> {
+        // "É" is one code point and two bytes. A byte-length comparison treats
+        // "Év" as width 3 and rewrites the prefix predicate to equality.
+        let transform = Transform::Truncate(3);
+        let fixture = TestProjectionFixture::new(
+            transform,
+            "name",
+            NestedField::required(1, "value", Primitive(PrimitiveType::String)),
+        );
+
+        for (value, inclusive_starts, strict_starts, inclusive_not, strict_not) in [
+            (
+                "Év",
+                Some(r#"name STARTS WITH "Év""#),
+                Some(r#"name STARTS WITH "Év""#),
+                Some(r#"name NOT STARTS WITH "Év""#),
+                Some(r#"name NOT STARTS WITH "Év""#),
+            ),
+            (
+                "Évo",
+                Some(r#"name = "Évo""#),
+                Some(r#"name = "Évo""#),
+                Some(r#"name != "Évo""#),
+                Some(r#"name != "Évo""#),
+            ),
+            (
+                "Évora",
+                Some(r#"name STARTS WITH "Évo""#),
+                None,
+                None,
+                Some(r#"name NOT STARTS WITH "Évo""#),
+            ),
+        ] {
+            fixture.assert_projection(
+                &fixture.binary_predicate(PredicateOperator::StartsWith, Datum::string(value)),
+                inclusive_starts,
+            )?;
+            let strict = transform.strict_project(
+                "name",
+                &fixture.binary_predicate(PredicateOperator::StartsWith, Datum::string(value)),
+            )?;
+            assert_eq!(
+                strict.as_ref().map(|p| p.to_string()).as_deref(),
+                strict_starts
+            );
+
+            fixture.assert_projection(
+                &fixture.binary_predicate(PredicateOperator::NotStartsWith, Datum::string(value)),
+                inclusive_not,
+            )?;
+            let strict = transform.strict_project(
+                "name",
+                &fixture.binary_predicate(PredicateOperator::NotStartsWith, Datum::string(value)),
+            )?;
+            assert_eq!(
+                strict.as_ref().map(|p| p.to_string()).as_deref(),
+                strict_not
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn test_projection_truncate_string() -> Result<()> {
         let value = "abcdefg";
 
