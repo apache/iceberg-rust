@@ -73,7 +73,7 @@ struct PopulatedDeleteFileIndex {
 /// file. Unequal or missing bounds mean the delete file may reference multiple
 /// data files, so no single path can be inferred. A bound that is not a string
 /// literal is treated the same way.
-fn referenced_data_file(data_file: &DataFile) -> Option<String> {
+pub(crate) fn referenced_data_file(data_file: &DataFile) -> Option<String> {
     if let Some(path) = data_file.referenced_data_file() {
         return Some(path);
     }
@@ -413,6 +413,7 @@ impl PopulatedDeleteFileIndex {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use uuid::Uuid;
 
     use super::*;
@@ -1108,6 +1109,31 @@ mod tests {
             task.referenced_data_file(),
             Some("s3://bucket/data/part-0.parquet")
         );
+    }
+
+    #[rstest]
+    #[case::field(build_pos_delete_referencing("data.parquet"), Some("data.parquet"))]
+    #[case::equal_path_bounds(
+        build_pos_delete_with_path_bounds("data.parquet", "data.parquet"),
+        Some("data.parquet")
+    )]
+    #[case::unequal_path_bounds(
+        build_pos_delete_with_path_bounds("a-data.parquet", "z-data.parquet"),
+        None
+    )]
+    fn test_pos_delete_task_carries_its_single_referenced_data_file(
+        #[case] pos_delete: DataFile,
+        #[case] expected: Option<&str>,
+    ) {
+        let ctx = DeleteFileContext {
+            manifest_entry: build_added_manifest_entry(5, &pos_delete).into(),
+            partition_spec_id: 0,
+            partition_spec: None,
+        };
+
+        let task = FileScanTaskDeleteFile::try_from(&ctx).unwrap();
+
+        assert_eq!(task.referenced_data_file(), expected);
     }
 
     #[test]

@@ -22,6 +22,7 @@ use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
+use crate::delete_file_index::referenced_data_file;
 use crate::error::invalid_data;
 use crate::expr::BoundPredicate;
 use crate::spec::{
@@ -390,7 +391,7 @@ impl TryFrom<&DeleteFileContext> for FileScanTaskDeleteFile {
             .with_file_format(ctx.manifest_entry.data_file().file_format())
             .with_partition_spec_id(ctx.partition_spec_id)
             .with_equality_ids(ctx.manifest_entry.data_file.equality_ids.clone())
-            .with_referenced_data_file(ctx.manifest_entry.data_file.referenced_data_file.clone())
+            .with_referenced_data_file(referenced_data_file(ctx.manifest_entry.data_file()))
             .with_content_offset(to_offset(
                 ctx.manifest_entry.data_file.content_offset,
                 "content_offset",
