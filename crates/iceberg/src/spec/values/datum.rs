@@ -46,8 +46,6 @@ pub(crate) const MAX_TIME_VALUE: i64 = 24 * 60 * 60 * 1_000_000i64 - 1;
 
 pub(crate) const INT_MAX: i32 = 2147483647;
 pub(crate) const INT_MIN: i32 = -2147483648;
-pub(crate) const LONG_MAX: i64 = 9223372036854775807;
-pub(crate) const LONG_MIN: i64 = -9223372036854775808;
 
 /// Literal associated with its type. The value and type pair is checked when construction, so the type and value is
 /// guaranteed to be correct when used.
@@ -1111,26 +1109,6 @@ impl Datum {
         }
     }
 
-    fn i128_to_i32<T: Into<i128> + PartialOrd<i128>>(val: T) -> Datum {
-        if val > INT_MAX as i128 {
-            Datum::new(PrimitiveType::Int, PrimitiveLiteral::AboveMax)
-        } else if val < INT_MIN as i128 {
-            Datum::new(PrimitiveType::Int, PrimitiveLiteral::BelowMin)
-        } else {
-            Datum::int(val.into() as i32)
-        }
-    }
-
-    fn i128_to_i64<T: Into<i128> + PartialOrd<i128>>(val: T) -> Datum {
-        if val > LONG_MAX as i128 {
-            Datum::new(PrimitiveType::Long, PrimitiveLiteral::AboveMax)
-        } else if val < LONG_MIN as i128 {
-            Datum::new(PrimitiveType::Long, PrimitiveLiteral::BelowMin)
-        } else {
-            Datum::long(val.into() as i64)
-        }
-    }
-
     fn f64_to_f32(val: f64) -> Datum {
         if val > f32::MAX as f64 {
             Datum::new(PrimitiveType::Float, PrimitiveLiteral::AboveMax)
@@ -1139,12 +1117,6 @@ impl Datum {
         } else {
             Datum::float(val as f32)
         }
-    }
-
-    fn string_to_i128<S: AsRef<str>>(s: S) -> Result<i128> {
-        s.as_ref()
-            .parse::<i128>()
-            .map_err(|e| invalid_data!("Can't parse string to i128.").with_source(e))
     }
 
     /// Replaces a decimal's unscaled value while preserving its precision and scale.
@@ -1215,21 +1187,6 @@ impl Datum {
                     ) => Err(invalid_data!(
                         "Decimal scale conversion is not supported: source scale {self_scale}, target scale {target_scale}"
                     )),
-                    (PrimitiveLiteral::String(val), _, PrimitiveType::Boolean) => {
-                        Datum::bool_from_str(val)
-                    }
-                    (PrimitiveLiteral::String(val), _, PrimitiveType::Int) => {
-                        Datum::string_to_i128(val).map(Datum::i128_to_i32)
-                    }
-                    (PrimitiveLiteral::String(val), _, PrimitiveType::Long) => {
-                        Datum::string_to_i128(val).map(Datum::i128_to_i64)
-                    }
-                    (PrimitiveLiteral::String(val), _, PrimitiveType::Timestamp) => {
-                        Datum::timestamp_from_str(val)
-                    }
-                    (PrimitiveLiteral::String(val), _, PrimitiveType::Timestamptz) => {
-                        Datum::timestamptz_from_str(val)
-                    }
 
                     // TODO: implement more type conversions
                     (_, self_type, target_type) if self_type == target_type => Ok(self),

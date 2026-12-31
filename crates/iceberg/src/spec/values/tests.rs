@@ -34,7 +34,7 @@ use crate::spec::Type::Primitive;
 use crate::spec::datatypes::{
     ListType, MapType, NestedField, PrimitiveType, StructType, Type, VariantType,
 };
-use crate::spec::values::datum::{INT_MAX, INT_MIN, LONG_MAX, LONG_MIN};
+use crate::spec::values::datum::{INT_MAX, INT_MIN};
 use crate::spec::values::{Datum, Decimal, Literal, Map, PrimitiveLiteral, RawLiteral, Struct};
 
 fn check_json_serde(json: &str, expected_literal: Literal, expected_type: &Type) {
@@ -2160,8 +2160,8 @@ fn test_datum_decimal_convert_to_long_fails() {
     for decimal in [
         decimal_new(12345, 0),
         decimal_new(150, 2),
-        decimal_from_i128_with_scale(LONG_MAX as i128 + 1, 0),
-        decimal_from_i128_with_scale(LONG_MIN as i128 - 1, 0),
+        decimal_from_i128_with_scale(i64::MAX as i128 + 1, 0),
+        decimal_from_i128_with_scale(i64::MIN as i128 - 1, 0),
     ] {
         let datum = Datum::decimal(decimal).unwrap();
         assert_eq!(
@@ -2176,58 +2176,25 @@ fn test_datum_decimal_convert_to_long_fails() {
 }
 
 #[test]
-fn test_datum_string_convert_to_boolean() {
-    let datum = Datum::string("true");
+fn test_datum_convert_string_to_non_string_types_fails() {
+    for (value, target) in [
+        ("true", PrimitiveType::Boolean),
+        ("12345", PrimitiveType::Int),
+        ("99999999999", PrimitiveType::Int),
+        ("12345", PrimitiveType::Long),
+        ("1925-05-20T19:25:00.000", PrimitiveType::Timestamp),
+        ("1925-05-20T19:25:00.000 UTC", PrimitiveType::Timestamptz),
+    ] {
+        let error = Datum::string(value)
+            .to(&Primitive(target.clone()))
+            .unwrap_err();
 
-    let result = datum.to(&Primitive(PrimitiveType::Boolean)).unwrap();
-
-    let expected = Datum::bool(true);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_string_convert_to_int() {
-    let datum = Datum::string("12345");
-
-    let result = datum.to(&Primitive(PrimitiveType::Int)).unwrap();
-
-    let expected = Datum::int(12345);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_string_convert_to_long() {
-    let datum = Datum::string("12345");
-
-    let result = datum.to(&Primitive(PrimitiveType::Long)).unwrap();
-
-    let expected = Datum::long(12345);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_string_convert_to_timestamp() {
-    let datum = Datum::string("1925-05-20T19:25:00.000");
-
-    let result = datum.to(&Primitive(PrimitiveType::Timestamp)).unwrap();
-
-    let expected = Datum::timestamp_micros(-1407990900000000);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_datum_string_convert_to_timestamptz() {
-    let datum = Datum::string("1925-05-20T19:25:00.000 UTC");
-
-    let result = datum.to(&Primitive(PrimitiveType::Timestamptz)).unwrap();
-
-    let expected = Datum::timestamptz_micros(-1407990900000000);
-
-    assert_eq!(result, expected);
+        assert_eq!(
+            error.kind(),
+            ErrorKind::DataInvalid,
+            "{value:?} to {target}"
+        );
+    }
 }
 
 #[test]
