@@ -45,6 +45,24 @@
 //!         .unwrap();
 //! }
 //! ```
+//!
+//! # Catalog properties
+//!
+//! The catalog accepts these properties, including when it is created through
+//! `iceberg-catalog-loader` with the `hms` catalog type:
+//!
+//! - `uri` (required): HMS endpoint, as `host:port` or `thrift://host:port`.
+//! - `warehouse` (required): default location for table metadata.
+//! - `thrift_transport`: `buffered` (default) or `framed`.
+//! - `connect_timeout`: seconds allowed for one connection attempt.
+//! - `attempt_timeout`: seconds allowed for one request attempt, including the
+//!   reply.
+//! - `request_timeout`: overall seconds allowed for one logical call across
+//!   failover attempts.
+//!
+//! The timeout values are positive whole seconds. When a timeout is unset, the
+//! HMS client keeps its native default: 10 seconds to connect, 30 seconds per
+//! attempt, and 60 seconds overall.
 
 #![deny(missing_docs)]
 

@@ -141,6 +141,10 @@ impl EncryptionManager {
         Ok(Some(Arc::new(em)))
     }
 
+    pub(crate) fn kms_client(&self) -> &Arc<dyn KeyManagementClient> {
+        &self.kms_client
+    }
+
     /// Generate key metadata for a single file: a fresh DEK of the table's
     /// configured key length together with a fresh AAD prefix.
     pub fn generate_key_metadata(&self) -> StandardKeyMetadata {

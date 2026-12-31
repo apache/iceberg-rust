@@ -27,7 +27,9 @@ use std::sync::atomic::AtomicU64;
 
 use arrow_schema::{DataType, Field};
 use futures::{StreamExt, TryStreamExt};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::arrow_reader::{
+    ArrowPredicate, ArrowReaderMetadata, ArrowReaderOptions, RowFilter,
+};
 use parquet::arrow::{
     PARQUET_FIELD_ID_META_KEY, ParquetRecordBatchStreamBuilder, ProjectionMask, RowNumber,
 };
@@ -37,7 +39,7 @@ use super::predicate_visitor::residual_for_missing_fields;
 use super::row_lineage::synthesize_row_id_column;
 use super::{
     ArrowFileReader, ArrowReader, ParquetReadOptions, add_fallback_field_ids_to_arrow_schema,
-    apply_name_mapping_to_arrow_schema, coerce_fixed_size_lists, find_leaf_by_field_id,
+    apply_name_mapping_to_arrow_schema, coerce_list_layouts, find_leaf_by_field_id,
 };
 use crate::arrow::build_partition_constant;
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
@@ -161,9 +163,6 @@ impl FileScanTaskReader {
             return Ok(Box::pin(futures::stream::empty()));
         }
 
-        let should_load_page_index = (self.row_selection_enabled && task.predicate().is_some())
-            || !task.deletes().is_empty();
-
         let delete_filter_rx = self
             .delete_file_loader
             .load_deletes(task.deletes(), task.schema_ref());
@@ -177,10 +176,11 @@ impl FileScanTaskReader {
         let file_size_in_bytes = task.file_size_in_bytes();
         let bytes_read = Arc::clone(self.scan_metrics.bytes_read_counter());
         let key_metadata = task.key_metadata().map(|km| km.to_vec());
-        let parquet_read_options = self
-            .parquet_read_options
-            .clone()
-            .with_preload_page_index(should_load_page_index);
+        let parquet_read_options = self.parquet_read_options.clone().for_scan_task(
+            task.predicate().is_some(),
+            task.deletes(),
+            self.row_selection_enabled,
+        );
         let opening = self
             .runtime
             .io()
@@ -505,36 +505,24 @@ impl FileScanTaskReader {
         }
 
         let delete_filter = delete_filter_rx.await.unwrap()?;
-        let delete_predicate = delete_filter.build_equality_delete_predicate(&task).await?;
+        let eq_delete_sets = delete_filter.build_equality_delete_sets(&task).await?;
 
-        // In addition to the optional predicate supplied in the `FileScanTask`,
-        // we also have an optional predicate resulting from equality delete files.
-        // If both are present, we logical-AND them together to form a single filter
-        // predicate that we can pass to the `RecordBatchStreamBuilder`.
-        let final_predicate = match (task.predicate(), delete_predicate) {
-            (None, None) => None,
-            (Some(predicate), None) => Some(predicate.clone()),
-            (None, Some(ref predicate)) => Some(predicate.clone()),
-            (Some(filter_predicate), Some(delete_predicate)) => {
-                Some(filter_predicate.clone().and(delete_predicate))
-            }
-        };
+        // Equality deletes are applied as a row-filter predicate based on a hash-set (see below),
+        // so the scan-predicate carries only the optional predicate
+        let final_predicate = task.predicate().cloned();
 
-        // There are three possible sources for potential lists of selected RowGroup indices,
+        // There are two possible sources for potential lists of selected RowGroup indices,
         // and two for `RowSelection`s.
-        // Selected RowGroup index lists can come from three sources:
+        // Selected RowGroup index lists can come from two sources:
         //   * When task.start and task.length specify a byte range (file splitting);
-        //   * When there are equality delete files that are applicable;
         //   * When there is a scan predicate and row_group_filtering_enabled = true.
         // `RowSelection`s can be created in either or both of the following cases:
         //   * When there are positional delete files that are applicable;
-        //   * When there is a scan predicate and row_selection_enabled = true
-        // Note that row group filtering from predicates only happens when
-        // there is a scan predicate AND row_group_filtering_enabled = true,
-        // but we perform row selection filtering if there are applicable
-        // equality delete files OR (there is a scan predicate AND row_selection_enabled),
-        // since the only implemented method of applying positional deletes is
-        // by using a `RowSelection`.
+        //   * When there is a scan predicate and row_selection_enabled = true.
+        // Equality deletes appear in neither list: they are applied as `RowFilter`
+        // predicates during decoding (see `build_equality_delete_predicates`), so they
+        // never contribute row-group indices or a `RowSelection`. Positional deletes
+        // still do, since a `RowSelection` remains the only way they are applied.
         let mut selected_row_group_indices = None;
         let mut row_selection = None;
 
@@ -548,6 +536,8 @@ impl FileScanTaskReader {
             )?;
             selected_row_group_indices = Some(byte_range_filtered_row_groups);
         }
+
+        let mut row_filter_predicates: Vec<Box<dyn ArrowPredicate>> = Vec::new();
 
         if let Some(predicate) = final_predicate {
             // Normalize NOT out of the predicate once for every consumer below. The
@@ -575,14 +565,12 @@ impl FileScanTaskReader {
                 task.partition(),
             )?;
 
-            let row_filter = ArrowReader::get_row_filter(
+            row_filter_predicates.push(ArrowReader::build_scan_predicate(
                 &predicate,
                 record_batch_stream_builder.parquet_schema(),
-                &iceberg_field_ids,
                 &field_id_map,
                 task.schema(),
-            )?;
-            record_batch_stream_builder = record_batch_stream_builder.with_row_filter(row_filter);
+            )?);
 
             if self.row_group_filtering_enabled {
                 let candidates = candidate_row_groups(
@@ -642,6 +630,23 @@ impl FileScanTaskReader {
                     task.schema(),
                 )?;
             }
+        }
+
+        if !eq_delete_sets.is_empty() {
+            row_filter_predicates.extend(ArrowReader::build_equality_delete_predicates(
+                &eq_delete_sets,
+                record_batch_stream_builder.parquet_schema(),
+                record_batch_stream_builder.schema(),
+                use_position_fallback,
+                task.schema(),
+                task.partition_spec().map(Arc::as_ref),
+                task.partition(),
+            )?);
+        }
+
+        if !row_filter_predicates.is_empty() {
+            record_batch_stream_builder =
+                record_batch_stream_builder.with_row_filter(RowFilter::new(row_filter_predicates));
         }
 
         let positional_delete_indexes = delete_filter.get_delete_vector(&task);
@@ -711,12 +716,10 @@ impl FileScanTaskReader {
         // addFallbackIds() followed by pruneColumnsFallback() for position-based fallback.
         // The fast path returns early without materializing an owned schema.
         //
-        // Rewrite FixedSizeList hints to List before name mapping / fallback IDs so
-        // parquet-rs uses the 3-level LIST reader. Same placement as #3467's list-view rewrite.
-        let without_fixed_size_lists = coerce_fixed_size_lists(arrow_metadata.schema());
-        let file_schema = without_fixed_size_lists
-            .as_ref()
-            .unwrap_or(arrow_metadata.schema());
+        // Rewrite fixed-size lists and list views to lists first, so everything below,
+        // including the emitted batches, sees `List` or `LargeList`.
+        let coerced_lists = coerce_list_layouts(arrow_metadata.schema());
+        let file_schema = coerced_lists.as_ref().unwrap_or(arrow_metadata.schema());
         let arrow_schema = if missing_field_ids {
             let schema = if let Some(name_mapping) = task.name_mapping() {
                 apply_name_mapping_to_arrow_schema(Arc::clone(file_schema), name_mapping)?
@@ -732,7 +735,7 @@ impl FileScanTaskReader {
             coerce_int96_timestamps(file_schema, task.schema(), arrow_metadata.parquet_schema())?
         {
             coerced
-        } else if without_fixed_size_lists.is_some() || install_row_number {
+        } else if coerced_lists.is_some() || install_row_number {
             Arc::clone(file_schema)
         } else {
             return Ok(arrow_metadata);
@@ -4067,6 +4070,139 @@ mod tests {
         )
     }
 
+    /// Regression test for https://github.com/apache/iceberg-rust/issues/3393: list views are
+    /// read as lists, with embedded field IDs, through a name mapping, and with fallback IDs.
+    #[tokio::test]
+    async fn test_read_list_view_columns() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{LargeListViewArray, ListViewArray, StructArray};
+
+        use crate::spec::{ListType, MappedField, NameMapping, StructType};
+
+        // Writes `1: lv list_view<3: struct<4: a int, 5: b int>>, 2: id int` with the IDs, or
+        // without them and as a `LargeListView`. The IDs follow the column order, so fallback
+        // IDs match them too.
+        let tmp_dir = TempDir::new().unwrap();
+        let write = |with_ids: bool| {
+            let field = |name: &str, data_type, id: i32| {
+                let id = with_ids.then(|| (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()));
+                Arc::new(
+                    Field::new(name, data_type, true)
+                        .with_metadata(id.into_iter().collect::<HashMap<_, _>>()),
+                )
+            };
+            let structs = Arc::new(StructArray::new(
+                vec![
+                    field("a", DataType::Int32, 4),
+                    field("b", DataType::Int32, 5),
+                ]
+                .into(),
+                vec![
+                    Arc::new(Int32Array::from(vec![10, 20, 30])) as ArrayRef,
+                    Arc::new(Int32Array::from(vec![-10, -20, -30])) as ArrayRef,
+                ],
+                None,
+            ));
+            let element = field("element", structs.data_type().clone(), 3);
+            let (lv_type, lv): (_, ArrayRef) = if with_ids {
+                let lv = ListViewArray::new(
+                    element.clone(),
+                    vec![0, 1, 2].into(),
+                    vec![1; 3].into(),
+                    structs,
+                    None,
+                );
+                (DataType::ListView(element), Arc::new(lv))
+            } else {
+                let lv = LargeListViewArray::new(
+                    element.clone(),
+                    vec![0, 1, 2].into(),
+                    vec![1; 3].into(),
+                    structs,
+                    None,
+                );
+                (DataType::LargeListView(element), Arc::new(lv))
+            };
+            let schema = Arc::new(ArrowSchema::new(vec![
+                field("lv", lv_type, 1),
+                field("id", DataType::Int32, 2),
+            ]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![
+                lv,
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+            ])
+            .unwrap();
+            let path = format!("{}/{with_ids}.parquet", tmp_dir.path().to_str().unwrap());
+            let mut writer =
+                ArrowWriter::try_new(File::create(&path).unwrap(), schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            path
+        };
+
+        let int = |id, name: &str| {
+            NestedField::optional(id, name, Type::Primitive(PrimitiveType::Int)).into()
+        };
+        let element_type = Type::Struct(StructType::new(vec![int(4, "a"), int(5, "b")]));
+        let element = NestedField::list_element(3, element_type, false).into();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "lv", Type::List(ListType::new(element))).into(),
+                    int(2, "id"),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let mapped =
+            |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
+        let name_mapping = Arc::new(NameMapping::new(vec![
+            mapped(1, "lv", vec![mapped(3, "element", vec![
+                mapped(4, "a", vec![]),
+                mapped(5, "b", vec![]),
+            ])]),
+            mapped(2, "id", vec![]),
+        ]));
+        let task = |path: String, name_mapping| {
+            FileScanTask::builder()
+                .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(path)
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(Arc::clone(&schema))
+                .with_project_field_ids(vec![1, 2])
+                .with_name_mapping(name_mapping)
+                .with_case_sensitive(false)
+                .build()
+                .unwrap()
+        };
+
+        let without_ids = write(false);
+        let values = [
+            Int32Array::from(vec![10, 20, 30]),
+            Int32Array::from(vec![-10, -20, -30]),
+        ];
+        // Fallback IDs are top-level only, so the struct's fields read as null.
+        let nulls = [Int32Array::new_null(3), Int32Array::new_null(3)];
+        for (task, [a, b]) in [
+            (task(write(true), None), &values),
+            (task(without_ids.clone(), Some(name_mapping)), &values),
+            (task(without_ids, None), &nulls),
+        ] {
+            let (result, _) = scan_task(task).await;
+            let lv = result[0].column(0).as_list::<i32>();
+            assert_eq!(lv.value_offsets(), &[0, 1, 2, 3]);
+            let structs = lv.values().as_struct();
+            assert_eq!(structs.column(0).as_primitive::<Int32Type>(), a);
+            assert_eq!(structs.column(1).as_primitive::<Int32Type>(), b);
+            assert_eq!(
+                result[0].column(1).as_primitive::<Int32Type>(),
+                &Int32Array::from(vec![1, 2, 3])
+            );
+        }
+    }
+
     /// Builds a scan task over `file_path` projecting `project_field_ids`.
     fn metadata_projection_task(
         file_path: String,
@@ -4670,6 +4806,108 @@ mod tests {
         assert_eq!(total_rows, 3);
     }
 
+    fn page_index_lengths(file_path: &str) -> (u64, u64) {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let reader = SerializedFileReader::new(File::open(file_path).unwrap()).unwrap();
+        reader
+            .metadata()
+            .row_groups()
+            .iter()
+            .flat_map(|row_group| row_group.columns())
+            .fold((0, 0), |(column_len, offset_len), column| {
+                (
+                    column_len + column.column_index_length().unwrap_or(0) as u64,
+                    offset_len + column.offset_index_length().unwrap_or(0) as u64,
+                )
+            })
+    }
+
+    #[tokio::test]
+    async fn test_scan_preloads_only_page_indexes_used_by_row_selection() {
+        use crate::expr::{Bind, Reference};
+        use crate::spec::Datum;
+
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = write_plain_parquet(
+            tmp_dir.path().to_str().unwrap(),
+            "page_index.parquet",
+            vec![],
+            vec![],
+        );
+        let (column_index_len, offset_index_len) = page_index_lengths(&file_path);
+        assert!(column_index_len > 0);
+        assert!(offset_index_len > 0);
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let task = |predicate| {
+            FileScanTask::builder()
+                .with_file_size_in_bytes(std::fs::metadata(&file_path).unwrap().len())
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(file_path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(Arc::clone(&schema))
+                .with_project_field_ids(vec![1])
+                .with_predicate(predicate)
+                .with_case_sensitive(false)
+                .build()
+                .unwrap()
+        };
+        // A minimal prefetch hint keeps the page index out of the footer read, so
+        // fetching it shows up in `bytes_read`.
+        let options = crate::arrow::ParquetReadOptions::builder()
+            .with_metadata_size_hint(8)
+            .build();
+        let disabled = crate::arrow::ParquetReadOptions::builder()
+            .with_metadata_size_hint(8)
+            .with_preload_column_index(false)
+            .with_preload_offset_index(false)
+            .build();
+        let scan = |task: FileScanTask, row_selection_enabled, parquet_options| async move {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_row_selection_enabled(row_selection_enabled)
+                        .with_parquet_options(parquet_options)
+                        .build(),
+                )
+                .build();
+            let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+            let scan = reader.read(tasks).unwrap();
+            let metrics = scan.metrics().clone();
+            let batches: Vec<RecordBatch> = scan.stream().try_collect().await.unwrap();
+            (batches, metrics.bytes_read())
+        };
+
+        let predicate = Reference::new("id")
+            .greater_than_or_equal_to(Datum::int(0))
+            .bind(Arc::clone(&schema), false)
+            .unwrap();
+        let filtered = || task(Some(predicate.clone()));
+        let baseline = scan(task(None), false, options.clone()).await;
+        assert_eq!(scan(task(None), true, options.clone()).await, baseline);
+        assert_eq!(scan(filtered(), true, disabled).await, baseline);
+
+        let (rows, bytes) = baseline;
+        assert_eq!(
+            scan(filtered(), false, options.clone()).await,
+            (rows.clone(), bytes + offset_index_len)
+        );
+        assert_eq!(
+            scan(filtered(), true, options).await,
+            (rows, bytes + offset_index_len + column_index_len)
+        );
+    }
+
     /// The reads a data file needs must finish even when nothing polls the scan,
     /// and a dropped scan must stop reading (#3276).
     mod open_progress {
@@ -4698,10 +4936,10 @@ mod tests {
         const CONCURRENCY: usize = 2;
         /// Smaller than a footer, so one open takes more than one request.
         const METADATA_SIZE_HINT: usize = 64;
-        /// Bytes one open reads: the hint, then the footer and its indexes.
+        /// Bytes one open reads: the hint, then the rest of the footer.
         /// The footer stores the writer's `created_by` version, so a `parquet`
         /// upgrade can change this.
-        const OPEN_BYTES: u64 = 547;
+        const OPEN_BYTES: u64 = 513;
         /// Scheduler turns, far more than a request needs. A bound only because
         /// `#[tokio::test]` runs the test and the spawned reads on one thread.
         const YIELDS: usize = 100;

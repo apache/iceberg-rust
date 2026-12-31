@@ -61,7 +61,7 @@ jobs:
         with:
           tool: taplo@0.9.3,cargo-machete@0.7.0,cargo-deny@0.19.9
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: 3.12
 
@@ -226,12 +226,23 @@ jobs:
       max-parallel: 15
       matrix:
         test-suite:
-          - { name: "default", args: "--all-targets --all-features --workspace" }
+          - { name: "default", args: "--lib --bins --tests --examples --all-features --workspace" }
           - { name: "doc", args: "--doc --all-features --workspace" }
     name: Tests (${{ matrix.test-suite.name }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - name: Check out Iceberg verification fixtures
+        if: matrix.test-suite.name == 'default'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: apache/iceberg-verification
+          # Pinned by commit SHA because apache/iceberg-verification publishes no tags.
+          # Keep in sync with the revision documented in crates/iceberg/tests/iceberg_verification.rs.
+          ref: 1ef6b840ed5a967718b79f3c8e38403471d9da06
+          path: iceberg-verification
           persist-credentials: false
 
       - name: Setup Rust toolchain
@@ -261,12 +272,17 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_BUCKET: ${{ secrets.HF_BUCKET }}
           HF_DATASET: ${{ secrets.HF_DATASET }}
+          ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/iceberg-verification
         run: |
           if [ "${{ matrix.test-suite.name }}" = "default" ]; then
             cargo nextest run ${{ matrix.test-suite.args }}
           else
             cargo test --no-fail-fast ${{ matrix.test-suite.args }}
           fi
+
+      - name: Run benchmarks once
+        if: matrix.test-suite.name == 'default'
+        run: cargo test -p iceberg --all-features --bench manifest_decode
 
       - name: Stop Docker containers
         if: always() && matrix.test-suite.name == 'default'

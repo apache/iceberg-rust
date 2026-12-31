@@ -363,7 +363,6 @@ impl StatelessAction for ExpireSnapshotsAction {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use chrono::Utc;
 
@@ -383,7 +382,7 @@ mod tests {
     // snapshot (ts 1555100955770).
     const OLD_SNAPSHOT: i64 = 3051729675574597004;
     const CURRENT_SNAPSHOT: i64 = 3055729675574597004;
-    // Well after the minimal table's last-updated-ms, so synthetic snapshots pass timestamp checks.
+    // A fixed time in the past for synthetic snapshots.
     const TS: i64 = 1_700_000_000_000;
     // A cutoff at the epoch makes age-based expiry a no-op (every snapshot is newer), isolating the
     // explicit-id behavior under test now that the default cutoff (`now - 5 days`) always runs.
@@ -493,7 +492,10 @@ mod tests {
         for (name, reference) in refs {
             builder = builder.set_ref(name, reference).unwrap();
         }
-        base.with_metadata(Arc::new(builder.build().unwrap().metadata))
+        base.into_builder()
+            .metadata(builder.build().unwrap().metadata)
+            .build()
+            .unwrap()
     }
 
     /// Like [`table_with`], but also attaches statistics and partition-statistics files. Reuses
@@ -512,7 +514,11 @@ mod tests {
         for stats in partition_statistics {
             builder = builder.set_partition_statistics(stats);
         }
-        table.with_metadata(Arc::new(builder.build().unwrap().metadata))
+        table
+            .into_builder()
+            .metadata(builder.build().unwrap().metadata)
+            .build()
+            .unwrap()
     }
 
     fn stats_file(snapshot_id: i64) -> StatisticsFile {
@@ -604,7 +610,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        table.with_metadata(Arc::new(metadata))
+        table.into_builder().metadata(metadata).build().unwrap()
     }
 
     #[tokio::test]
@@ -765,7 +771,7 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = table.with_metadata(Arc::new(metadata));
+        let table = table.into_builder().metadata(metadata).build().unwrap();
 
         let action = action().expire_snapshot_ids(vec![OLD_SNAPSHOT]);
         assert!(commit_with_fresh_state(action, &table).await.is_err());
@@ -801,7 +807,6 @@ mod tests {
                 snapshot(1, None, 35, now - 10 * day_ms),
                 snapshot(2, None, 36, now - 1000),
             ],
-            // Set the tag before main so the builder's last-updated bookkeeping stays monotonic.
             vec![
                 ("old-tag", tag(1, Some(day_ms))),
                 (MAIN_BRANCH, branch(2, None)),
@@ -885,8 +890,7 @@ mod tests {
     async fn test_unreferenced_snapshots_retained_only_while_young() {
         let now = Utc::now().timestamp_millis();
         let day_ms = 24 * 60 * 60 * 1000;
-        // Snapshot 1 is the main head; 2 and 3 are orphans (no ref, not ancestors). Add oldest
-        // first so the builder's timestamp bookkeeping stays monotonic.
+        // Snapshot 1 is the main head; 2 and 3 are orphans (no ref, not ancestors).
         let table = table_with(
             vec![
                 snapshot(3, None, 35, now - 10 * day_ms), // old orphan
@@ -972,8 +976,12 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap();
-        let metadata = serde_json::from_str(&json).unwrap();
-        let table = make_v1_table().with_metadata(Arc::new(metadata));
+        let metadata: crate::spec::TableMetadata = serde_json::from_str(&json).unwrap();
+        let table = make_v1_table()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
 
         // With the table defaults, `main` keeps only its head and `t1` has aged out,
         // but `b1` keeps the oldest snapshot.
@@ -1074,7 +1082,6 @@ mod tests {
         let day_ms = 24 * 60 * 60 * 1000;
         // `old-tag` sets no max_ref_age_ms of its own, so it ages against the table's
         // history.expire.max-ref-age-ms (1 day); its head is 10 days old, so the tag is dropped.
-        // Set the tag before main so the builder's last-updated bookkeeping stays monotonic.
         let table = table_with_props(
             vec![
                 snapshot(1, None, 35, now - 10 * day_ms),

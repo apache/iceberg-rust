@@ -133,7 +133,7 @@ mod _serde {
 
     use apache_avro::reader::datum::GenericDatumReader;
     use apache_avro::writer::datum::GenericDatumWriter;
-    use apache_avro::{Schema as AvroSchema, from_value, to_value};
+    use apache_avro::{Schema as AvroSchema, from_value};
     use serde::{Deserialize, Serialize};
 
     use super::*;
@@ -180,24 +180,14 @@ mod _serde {
 
     impl StandardKeyMetadataV1 {
         pub(super) fn encode(&self) -> Result<Box<[u8]>> {
-            let value = to_value(self)
-                .and_then(|v| v.resolve(&AVRO_SCHEMA_V1))
-                .map_err(|e| {
-                    Error::new(ErrorKind::Unexpected, "Failed to encode key metadata")
-                        .with_source(e)
-                })?;
-
-            let datum = GenericDatumWriter::builder(&AVRO_SCHEMA_V1)
+            let mut result = vec![V1];
+            GenericDatumWriter::builder(&AVRO_SCHEMA_V1)
                 .build()
-                .and_then(|writer| writer.write_value_to_vec(value))
+                .and_then(|writer| writer.write_ser(&mut result, self))
                 .map_err(|e| {
                     Error::new(ErrorKind::Unexpected, "Failed to encode key metadata")
                         .with_source(e)
                 })?;
-
-            let mut result = Vec::with_capacity(1 + datum.len());
-            result.push(V1);
-            result.extend_from_slice(&datum);
             Ok(result.into_boxed_slice())
         }
 
@@ -214,6 +204,8 @@ mod _serde {
                 ));
             }
 
+            // Keep `read_value` rather than `read_deser`: older V1 payloads can omit
+            // trailing optional fields such as `file_length`, which `read_deser` rejects.
             let mut reader = Cursor::new(&bytes[1..]);
             let value = GenericDatumReader::builder(&AVRO_SCHEMA_V1)
                 .build()
@@ -427,5 +419,25 @@ mod tests {
             assert_eq!(parsed.aad_prefix(), Some(aad.as_slice()));
             assert_eq!(parsed.file_length(), Some(file_length));
         }
+    }
+
+    #[test]
+    fn test_decode_omitted_optional_fields() {
+        let key = [0x11u8; 16];
+        let aad = [0x22u8; 8];
+        // Zigzag lengths: 0x20 is 16, 0x10 is 8. 0x02 selects a union's non-null branch.
+        let key_only = [&[0x01, 0x20], key.as_slice()].concat();
+        let key_and_aad = [&key_only, [0x02, 0x10].as_slice(), &aad].concat();
+        let full = [key_and_aad.as_slice(), &[0x02, 0x80, 0x10]].concat();
+
+        let metadata = StandardKeyMetadata::try_new(&key).unwrap();
+        assert_eq!(StandardKeyMetadata::decode(&key_only).unwrap(), metadata);
+
+        let metadata = metadata.with_aad_prefix(&aad);
+        assert_eq!(StandardKeyMetadata::decode(&key_and_aad).unwrap(), metadata);
+
+        let metadata = metadata.with_file_length(1024);
+        assert_eq!(StandardKeyMetadata::decode(&full).unwrap(), metadata);
+        assert_eq!(metadata.encode().unwrap().as_ref(), full);
     }
 }

@@ -24,12 +24,12 @@ use super::schema::assign_fresh_ids;
 use super::{
     DEFAULT_PARTITION_SPEC_ID, DEFAULT_SCHEMA_ID, FormatVersion, MAIN_BRANCH, MetadataLog,
     ONE_MINUTE_MS, PartitionField, PartitionSpec, PartitionSpecBuilder, PartitionStatisticsFile,
-    Schema, SchemaRef, Snapshot, SnapshotLog, SnapshotReference, SnapshotRetention, SortOrder,
-    SortOrderRef, StatisticsFile, StructType, TableMetadata, TableProperties, Transform,
+    Schema, SchemaId, SchemaRef, Snapshot, SnapshotLog, SnapshotReference, SnapshotRetention,
+    SortOrder, SortOrderRef, StatisticsFile, StructType, TableMetadata, TableProperties, Transform,
     UNPARTITIONED_LAST_ASSIGNED_ID, UnboundPartitionField, UnboundPartitionSpec,
 };
-use crate::error::{Error, ErrorKind, Result, invalid_data};
-use crate::spec::{EncryptedKey, INITIAL_ROW_ID, MIN_FORMAT_VERSION_ROW_LINEAGE};
+use crate::error::{CommitErrorKind, Error, ErrorKind, Result, invalid_data};
+use crate::spec::{EncryptedKey, INITIAL_ROW_ID, MAX_NEXT_ROW_ID, MIN_FORMAT_VERSION_ROW_LINEAGE};
 use crate::{TableCreation, TableUpdate};
 
 pub(crate) const FIRST_FIELD_ID: i32 = 1;
@@ -50,11 +50,12 @@ pub(crate) const FIRST_FIELD_ID: i32 = 1;
 pub struct TableMetadataBuilder {
     metadata: TableMetadata,
     changes: Vec<TableUpdate>,
-    last_added_schema_id: Option<i32>,
+    last_added_schema_id: Option<SchemaId>,
     last_added_spec_id: Option<i32>,
     last_added_order_id: Option<i64>,
     // None if this is a new table (from_metadata) method not used
     previous_history_entry: Option<MetadataLog>,
+    // `last-updated-ms` of the new metadata. `build` uses the current time if it is unset.
     last_updated_ms: Option<i64>,
 }
 
@@ -219,8 +220,6 @@ impl TableMetadataBuilder {
     /// - `schema` takes the name of a partition field in one of the table's specs without being
     ///   that field's source column.
     /// - `properties` contains a reserved property.
-    // TODO: Use for table replacement in https://github.com/apache/iceberg-rust/issues/3056.
-    #[allow(dead_code)]
     pub(crate) fn build_replacement(
         self,
         schema: Schema,
@@ -267,6 +266,15 @@ impl TableMetadataBuilder {
         };
 
         builder.set_properties(properties)
+    }
+
+    /// Sets `last-updated-ms` of the new metadata, for example to a catalog's commit time.
+    ///
+    /// [`Self::build`] fails if the commit leaves `main` on a snapshot it added whose
+    /// timestamp is more than a minute after this time.
+    pub fn set_last_updated_ms(mut self, last_updated_ms: i64) -> Self {
+        self.last_updated_ms = Some(last_updated_ms);
+        self
     }
 
     /// Changes uuid of table metadata.
@@ -403,10 +411,14 @@ impl TableMetadataBuilder {
     ///
     /// # Errors
     /// - Snapshot id already exists.
-    /// - For format version > 1: the sequence number of the snapshot is lower than the highest sequence number specified so far.
+    /// - For format version > 1: the snapshot has a parent and its sequence number is not above the last sequence number.
+    /// - The snapshot's timestamp is more than a minute before the last snapshot log entry.
     /// - For format version >= 3: the first-row-id of the snapshot is lower than the next-row-id of the table.
     /// - For format version >= 3: added-rows is null or first-row-id is null.
-    /// - For format version >= 3: next-row-id would overflow when adding added-rows.
+    /// - For format version >= 3: next-row-id plus added-rows is above `i64::MAX`.
+    ///
+    /// A sequence number or first-row-id behind the table means the snapshot was built on outdated
+    /// table metadata. These two errors are a retryable [`CommitErrorKind::Conflict`].
     pub fn add_snapshot(mut self, snapshot: Snapshot) -> Result<Self> {
         if self
             .metadata
@@ -423,11 +435,11 @@ impl TableMetadataBuilder {
             && snapshot.sequence_number() <= self.metadata.last_sequence_number
             && snapshot.parent_snapshot_id().is_some()
         {
-            return Err(invalid_data!(
+            return Err(stale_snapshot(format!(
                 "Cannot add snapshot with sequence number {} older than last sequence number {}",
                 snapshot.sequence_number(),
                 self.metadata.last_sequence_number
-            ));
+            )));
         }
 
         if let Some(last) = self.metadata.snapshot_log.last() {
@@ -442,26 +454,14 @@ impl TableMetadataBuilder {
             }
         }
 
-        let max_last_updated = self
-            .last_updated_ms
-            .unwrap_or_default()
-            .max(self.metadata.last_updated_ms);
-        if snapshot.timestamp_ms() - max_last_updated < -ONE_MINUTE_MS {
-            return Err(invalid_data!(
-                "Invalid snapshot timestamp {}: before last updated timestamp {}",
-                snapshot.timestamp_ms(),
-                max_last_updated
-            ));
-        }
-
         let mut added_rows = None;
         if self.metadata.format_version >= MIN_FORMAT_VERSION_ROW_LINEAGE {
             if let Some((first_row_id, added_rows_count)) = snapshot.row_range() {
                 if first_row_id < self.metadata.next_row_id {
-                    return Err(invalid_data!(
+                    return Err(stale_snapshot(format!(
                         "Cannot add a snapshot, first-row-id is behind table next-row-id: {first_row_id} < {}",
                         self.metadata.next_row_id
-                    ));
+                    )));
                 }
 
                 added_rows = Some(added_rows_count);
@@ -477,10 +477,13 @@ impl TableMetadataBuilder {
                 .metadata
                 .next_row_id
                 .checked_add(added_rows)
+                .filter(|next_row_id| *next_row_id <= MAX_NEXT_ROW_ID)
                 .ok_or_else(|| {
                     invalid_data!(
-                        "Cannot add snapshot: next-row-id overflowed when adding added-rows"
+                        "Cannot add snapshot: the new next-row-id would exceed the maximum of the spec's long type"
                     )
+                    .with_context("next_row_id", self.metadata.next_row_id.to_string())
+                    .with_context("added_rows", added_rows.to_string())
                 })?;
         }
 
@@ -489,7 +492,6 @@ impl TableMetadataBuilder {
             snapshot: snapshot.clone(),
         });
 
-        self.last_updated_ms = Some(snapshot.timestamp_ms());
         self.metadata.last_sequence_number = snapshot.sequence_number();
         self.metadata
             .snapshots
@@ -549,6 +551,12 @@ impl TableMetadataBuilder {
             });
         }
 
+        for &snapshot_id in snapshot_ids {
+            self = self
+                .remove_statistics(snapshot_id)
+                .remove_partition_statistics(snapshot_id);
+        }
+
         // Remove refs that are no longer valid
         let mut dangling_refs: Vec<String> = self
             .metadata
@@ -567,6 +575,9 @@ impl TableMetadataBuilder {
     }
 
     /// Set a reference to a snapshot.
+    ///
+    /// Setting `main` also sets the current snapshot; [`Self::build`] logs the snapshot `main` ends
+    /// on.
     ///
     /// # Errors
     /// - The snapshot id is unknown.
@@ -587,29 +598,9 @@ impl TableMetadataBuilder {
             ));
         };
 
-        // Update last_updated_ms to the exact timestamp of the snapshot if it was added in this commit
-        let is_added_snapshot = self.changes.iter().any(|update| {
-            matches!(update, TableUpdate::AddSnapshot { snapshot: snap } if snap.snapshot_id() == snapshot.snapshot_id())
-        });
-        if is_added_snapshot {
-            self.last_updated_ms = Some(snapshot.timestamp_ms());
-        }
-
         // Current snapshot id is set only for the main branch
         if ref_name == MAIN_BRANCH {
             self.metadata.current_snapshot_id = Some(snapshot.snapshot_id());
-            let timestamp_ms = if let Some(last_updated_ms) = self.last_updated_ms {
-                last_updated_ms
-            } else {
-                let last_updated_ms = chrono::Utc::now().timestamp_millis();
-                self.last_updated_ms = Some(last_updated_ms);
-                last_updated_ms
-            };
-
-            self.metadata.snapshot_log.push(SnapshotLog {
-                snapshot_id: snapshot.snapshot_id(),
-                timestamp_ms,
-            });
         }
 
         self.changes.push(TableUpdate::SetSnapshotRef {
@@ -735,7 +726,7 @@ impl TableMetadataBuilder {
     /// - provided `schema_id` is -1 but no schema has been added via `add_schema`.
     /// - No schema with the provided `schema_id` exists.
     /// - A field of the schema takes the name of a partition field it is not the source of.
-    pub fn set_current_schema(mut self, mut schema_id: i32) -> Result<Self> {
+    pub fn set_current_schema(mut self, mut schema_id: SchemaId) -> Result<Self> {
         if schema_id == Self::LAST_ADDED {
             schema_id = self.last_added_schema_id.ok_or_else(|| {
                 invalid_data!(
@@ -1179,6 +1170,16 @@ impl TableMetadataBuilder {
     }
 
     /// Build the table metadata.
+    ///
+    /// `last-updated-ms` is the time given to [`Self::set_last_updated_ms`], or else the current
+    /// time. If this builder set `main`, the snapshot log gets one entry for the snapshot `main`
+    /// ends on: at the snapshot's timestamp if this builder added it, otherwise at
+    /// `last-updated-ms`.
+    ///
+    /// # Errors
+    /// - `last-updated-ms` is more than a minute before the last entry of the new snapshot log or
+    ///   metadata log.
+    /// - An entry of the new snapshot log is more than a minute older than the entry before it.
     pub fn build(mut self) -> Result<TableMetadataBuildResult> {
         self.metadata.last_updated_ms = self
             .last_updated_ms
@@ -1203,6 +1204,7 @@ impl TableMetadataBuilder {
             .with_fields(sort_order.fields)
             .build(&schema)?;
 
+        self.log_main_snapshot();
         self.update_snapshot_log()?;
 
         // Validate the metadata log with the entry for the previous file, as every reader does.
@@ -1238,25 +1240,49 @@ impl TableMetadataBuilder {
         }
     }
 
+    /// Logs the snapshot `main` points at if this builder set `main`. Readers only see the
+    /// metadata after a commit, so earlier positions of `main` within the commit get no entry.
+    fn log_main_snapshot(&mut self) {
+        let sets_main = self.changes.iter().any(|update| {
+            matches!(update, TableUpdate::SetSnapshotRef { ref_name, .. } if ref_name == MAIN_BRANCH)
+        });
+        if !sets_main {
+            return;
+        }
+        let Some(snapshot_id) = self.metadata.current_snapshot_id else {
+            return;
+        };
+        let timestamp_ms = self
+            .changes
+            .iter()
+            .find_map(|update| match update {
+                TableUpdate::AddSnapshot { snapshot } if snapshot.snapshot_id() == snapshot_id => {
+                    Some(snapshot.timestamp_ms())
+                }
+                _ => None,
+            })
+            .unwrap_or(self.metadata.last_updated_ms);
+        self.metadata.snapshot_log.push(SnapshotLog {
+            snapshot_id,
+            timestamp_ms,
+        });
+    }
+
     fn update_snapshot_log(&mut self) -> Result<()> {
-        let intermediate_snapshots = self.get_intermediate_snapshots();
         let has_removed_snapshots = self
             .changes
             .iter()
             .any(|update| matches!(update, TableUpdate::RemoveSnapshots { .. }));
 
-        if intermediate_snapshots.is_empty() && !has_removed_snapshots {
+        if !has_removed_snapshots {
             return Ok(());
         }
 
         let mut new_snapshot_log = Vec::new();
         for log_entry in &self.metadata.snapshot_log {
-            let snapshot_id = log_entry.snapshot_id;
-            if self.metadata.snapshots.contains_key(&snapshot_id) {
-                if !intermediate_snapshots.contains(&snapshot_id) {
-                    new_snapshot_log.push(log_entry.clone());
-                }
-            } else if has_removed_snapshots {
+            if self.metadata.snapshots.contains_key(&log_entry.snapshot_id) {
+                new_snapshot_log.push(log_entry.clone());
+            } else {
                 // any invalid entry causes the history before it to be removed. otherwise, there could be
                 // history gaps that cause time-travel queries to produce incorrect results. for example,
                 // if history is [(t1, s1), (t2, s2), (t3, s3)] and s2 is removed, the history cannot be
@@ -1277,50 +1303,6 @@ impl TableMetadataBuilder {
 
         self.metadata.snapshot_log = new_snapshot_log;
         Ok(())
-    }
-
-    /// Finds intermediate snapshots that have not been committed as the current snapshot.
-    ///
-    /// Transactions can create snapshots that are never the current snapshot because several
-    /// changes are combined by the transaction into one table metadata update. when each
-    /// intermediate snapshot is added to table metadata, it is added to the snapshot log, assuming
-    /// that it will be the current snapshot. when there are multiple snapshot updates, the log must
-    /// be corrected by suppressing the intermediate snapshot entries.
-    ///     
-    /// A snapshot is an intermediate snapshot if it was added but is not the current snapshot.
-    fn get_intermediate_snapshots(&self) -> HashSet<i64> {
-        let added_snapshot_ids = self
-            .changes
-            .iter()
-            .filter_map(|update| match update {
-                TableUpdate::AddSnapshot { snapshot } => Some(snapshot.snapshot_id()),
-                _ => None,
-            })
-            .collect::<HashSet<_>>();
-
-        self.changes
-            .iter()
-            .filter_map(|update| match update {
-                TableUpdate::SetSnapshotRef {
-                    ref_name,
-                    reference,
-                } => {
-                    if added_snapshot_ids.contains(&reference.snapshot_id)
-                        && ref_name == MAIN_BRANCH
-                        && reference.snapshot_id
-                            != self
-                                .metadata
-                                .current_snapshot_id
-                                .unwrap_or(i64::from(Self::LAST_ADDED))
-                    {
-                        Some(reference.snapshot_id)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            })
-            .collect()
     }
 
     /// Gives each field of `spec` the highest id an equivalent field has in the table's specs, or
@@ -1455,7 +1437,7 @@ impl TableMetadataBuilder {
         Ok(())
     }
 
-    fn reuse_or_create_new_schema_id(&self, new_schema: &Schema) -> i32 {
+    fn reuse_or_create_new_schema_id(&self, new_schema: &Schema) -> SchemaId {
         self.metadata
             .schemas
             .iter()
@@ -1463,7 +1445,7 @@ impl TableMetadataBuilder {
             .unwrap_or_else(|| self.get_highest_schema_id() + 1)
     }
 
-    fn get_highest_schema_id(&self) -> i32 {
+    fn get_highest_schema_id(&self) -> SchemaId {
         *self
             .metadata
             .schemas
@@ -1539,7 +1521,7 @@ impl TableMetadataBuilder {
 
     /// Remove schemas by their ids from the table metadata.
     /// Does nothing if a schema id is not present. Active schemas should not be removed.
-    pub fn remove_schemas(mut self, schema_id_to_remove: &[i32]) -> Result<Self> {
+    pub fn remove_schemas(mut self, schema_id_to_remove: &[SchemaId]) -> Result<Self> {
         if schema_id_to_remove.contains(&self.metadata.current_schema_id) {
             return Err(invalid_data!("Cannot remove current schema"));
         }
@@ -1572,6 +1554,11 @@ impl From<TableMetadataBuildResult> for TableMetadata {
     }
 }
 
+/// A snapshot built on outdated table metadata: the client can reload the table and retry.
+fn stale_snapshot(message: String) -> Error {
+    Error::new(ErrorKind::Commit(CommitErrorKind::Conflict), message).with_retryable(true)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::File;
@@ -1589,6 +1576,7 @@ mod tests {
     use crate::table::Table;
     use crate::test_utils::scan::TableTestFixture;
     use crate::test_utils::test_runtime;
+    use crate::util::snapshot::snapshot_id_as_of_time;
 
     const TEST_LOCATION: &str = "s3://bucket/test/location";
     const LAST_ASSIGNED_COLUMN_ID: i32 = 3;
@@ -1633,7 +1621,7 @@ mod tests {
             .build()
     }
 
-    fn builder_without_changes(format_version: FormatVersion) -> TableMetadataBuilder {
+    fn metadata_without_changes(format_version: FormatVersion) -> TableMetadata {
         TableMetadataBuilder::new(
             schema(),
             partition_spec(),
@@ -1646,7 +1634,10 @@ mod tests {
         .build()
         .unwrap()
         .metadata
-        .into_builder(Some(
+    }
+
+    fn builder_without_changes(format_version: FormatVersion) -> TableMetadataBuilder {
+        metadata_without_changes(format_version).into_builder(Some(
             "s3://bucket/test/location/metadata/metadata1.json".to_string(),
         ))
     }
@@ -2747,6 +2738,58 @@ mod tests {
     }
 
     #[test]
+    fn test_remove_snapshots_removes_statistics() {
+        let statistics_for = |snapshot_id: i64| StatisticsFile {
+            snapshot_id,
+            statistics_path: format!("s3://a/b/stats-{snapshot_id}.puffin"),
+            file_size_in_bytes: 413,
+            file_footer_size_in_bytes: 42,
+            key_metadata: None,
+            blob_metadata: vec![],
+        };
+        let partition_statistics_for = |snapshot_id: i64| PartitionStatisticsFile {
+            snapshot_id,
+            statistics_path: format!("s3://a/b/partition-stats-{snapshot_id}.parquet"),
+            file_size_in_bytes: 43,
+        };
+        let metadata =
+            metadata_with_snapshots_and_refs(&[1, 2, 3], &[(MAIN_BRANCH, branch_ref(2))])
+                .into_builder(None)
+                .set_statistics(statistics_for(1))
+                .set_statistics(statistics_for(2))
+                .set_statistics(statistics_for(3))
+                .set_partition_statistics(partition_statistics_for(1))
+                .set_partition_statistics(partition_statistics_for(2))
+                // no partition statistics for snapshot 3
+                .build()
+                .unwrap()
+                .metadata;
+
+        let result = metadata
+            .into_builder(None)
+            .remove_snapshots(&[1, 3])
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            result.metadata.statistics,
+            HashMap::from([(2, statistics_for(2))])
+        );
+        assert_eq!(
+            result.metadata.partition_statistics,
+            HashMap::from([(2, partition_statistics_for(2))])
+        );
+        assert_eq!(result.changes, vec![
+            TableUpdate::RemoveSnapshots {
+                snapshot_ids: vec![1, 3]
+            },
+            TableUpdate::RemoveStatistics { snapshot_id: 1 },
+            TableUpdate::RemovePartitionStatistics { snapshot_id: 1 },
+            TableUpdate::RemoveStatistics { snapshot_id: 3 },
+        ]);
+    }
+
+    #[test]
     fn test_remove_snapshots_clears_current_snapshot_when_main_snapshot_removed() {
         let metadata = metadata_with_snapshots_and_refs(&[1, 2], &[
             (MAIN_BRANCH, branch_ref(2)),
@@ -2852,10 +2895,8 @@ mod tests {
             }],
             expired_metadata_logs: vec![],
         };
-        let mut builder = metadata.into_builder(None);
-        builder.last_updated_ms = Some(expected.metadata.last_updated_ms);
-
-        let result = builder
+        let result = TableMetadataBuilder::new_from_metadata(metadata, None)
+            .set_last_updated_ms(expected.metadata.last_updated_ms)
             .remove_snapshots(&[third_id, 0, first_id, third_id, 0, first_id])
             .build()
             .unwrap();
@@ -3002,66 +3043,297 @@ mod tests {
         assert_eq!(metadata.default_partition_spec().as_ref(), &expected);
     }
 
-    /// Adds a branch snapshot from a writer whose clock is `skew_ms` ahead, then changes a
-    /// property, which takes the current time. Returns the snapshot time and the second build.
-    fn build_after_fast_branch_snapshot(skew_ms: i64) -> (i64, Result<TableMetadataBuildResult>) {
-        let builder = builder_without_changes(FormatVersion::V2);
-        let fast = builder.metadata.last_updated_ms + skew_ms;
-        let snapshot = Snapshot::builder()
-            .with_snapshot_id(2)
-            .with_timestamp_ms(fast)
+    /// A snapshot without parent, taken at `timestamp_ms`.
+    fn snapshot_at(snapshot_id: i64, timestamp_ms: i64) -> Snapshot {
+        Snapshot::builder()
+            .with_snapshot_id(snapshot_id)
+            .with_timestamp_ms(timestamp_ms)
             .with_sequence_number(1)
             .with_schema_id(0)
-            .with_manifest_list("/snap-2.avro")
+            .with_manifest_list(format!("/snap-{snapshot_id}.avro"))
             .with_summary(Summary {
                 operation: Operation::Append,
                 additional_properties: HashMap::new(),
             })
-            .build();
-        let on_branch = builder
-            .set_branch_snapshot(snapshot, "b")
+            .build()
+    }
+
+    #[test]
+    fn test_fast_branch_snapshot_does_not_move_last_updated_ms() {
+        // A writer whose clock is two hours ahead adds a snapshot to a branch.
+        let metadata = metadata_without_changes(FormatVersion::V2);
+        let commit_ms = metadata.last_updated_ms + 1_000;
+        let metadata = TableMetadataBuilder::new_from_metadata(metadata, None)
+            .set_last_updated_ms(commit_ms)
+            .set_branch_snapshot(snapshot_at(2, commit_ms + 2 * 60 * 60_000), "b")
             .unwrap()
             .build()
             .unwrap()
             .metadata;
-        assert_eq!(on_branch.last_updated_ms, fast);
 
-        let result = on_branch
-            .into_builder(Some(
-                "s3://bucket/test/location/metadata/metadata2.json".to_string(),
-            ))
-            .set_properties(HashMap::from([("k".to_string(), "v".to_string())]))
-            .unwrap()
-            .build();
-        (fast, result)
+        assert_eq!(metadata.last_updated_ms, commit_ms);
     }
 
     #[test]
-    fn test_metadata_change_after_a_fast_branch_snapshot_is_refused_in_build() {
-        // The change is two hours before the entry for the previous file. No reader could load
-        // the result, so the build fails.
-        let (fast, result) = build_after_fast_branch_snapshot(2 * 60 * 60_000);
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(
-            err.message()
-                .ends_with(&format!(": before last metadata log entry at {fast}")),
-            "{}",
-            err.message()
+    fn test_snapshot_added_to_main_is_logged_at_its_timestamp() {
+        let metadata = metadata_without_changes(FormatVersion::V2);
+        let snapshot_ms = metadata.last_updated_ms + 1;
+        let commit_ms = snapshot_ms + 1_000;
+        let metadata = TableMetadataBuilder::new_from_metadata(metadata, None)
+            .set_last_updated_ms(commit_ms)
+            .set_branch_snapshot(snapshot_at(1, snapshot_ms), MAIN_BRANCH)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_eq!(metadata.last_updated_ms, commit_ms);
+        assert_eq!(metadata.snapshot_log, vec![SnapshotLog {
+            snapshot_id: 1,
+            timestamp_ms: snapshot_ms,
+        }]);
+    }
+
+    #[test]
+    fn test_main_set_to_existing_snapshot_is_logged_at_last_updated_ms() {
+        let metadata = metadata_with_snapshots_and_refs(&[1, 2], &[(MAIN_BRANCH, branch_ref(2))]);
+        let snapshot_2_ms = metadata.snapshot_by_id(2).unwrap().timestamp_ms();
+        let commit_ms = metadata.last_updated_ms + 1_000;
+        let metadata = TableMetadataBuilder::new_from_metadata(
+            metadata,
+            Some("s3://bucket/test/location/metadata/metadata2.json".to_string()),
+        )
+        .set_last_updated_ms(commit_ms)
+        .set_ref(MAIN_BRANCH, branch_ref(1))
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+
+        assert_eq!(metadata.last_updated_ms, commit_ms);
+        assert_eq!(metadata.snapshot_log, vec![
+            SnapshotLog {
+                snapshot_id: 2,
+                timestamp_ms: snapshot_2_ms,
+            },
+            SnapshotLog {
+                snapshot_id: 1,
+                timestamp_ms: commit_ms,
+            },
+        ]);
+    }
+
+    /// On a table whose `main` is at snapshot 1, one commit at `commit_ms` adds snapshot 2 to
+    /// `main`, sets `main` back to snapshot 1, then adds snapshot 3 to `main`. Snapshots 2 and 3
+    /// are children of 1 taken at `snapshot_ms`.
+    fn append_rollback_append(
+        previous: TableMetadata,
+        commit_ms: i64,
+        snapshot_ms: i64,
+    ) -> TableMetadata {
+        let child_of_1 = |snapshot_id: i64, sequence_number: i64| {
+            Snapshot::builder()
+                .with_snapshot_id(snapshot_id)
+                .with_parent_snapshot_id(Some(1))
+                .with_timestamp_ms(snapshot_ms)
+                .with_sequence_number(sequence_number)
+                .with_schema_id(0)
+                .with_manifest_list(format!("/snap-{snapshot_id}.avro"))
+                .with_summary(Summary {
+                    operation: Operation::Append,
+                    additional_properties: HashMap::new(),
+                })
+                .build()
+        };
+        TableMetadataBuilder::new_from_metadata(previous, None)
+            .set_last_updated_ms(commit_ms)
+            .set_branch_snapshot(child_of_1(2, 2), MAIN_BRANCH)
+            .unwrap()
+            .set_ref(MAIN_BRANCH, branch_ref(1))
+            .unwrap()
+            .set_branch_snapshot(child_of_1(3, 3), MAIN_BRANCH)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata
+    }
+
+    #[test]
+    fn test_append_rollback_append_in_one_build_logs_only_the_final_snapshot() {
+        let previous = metadata_with_snapshots_and_refs(&[1], &[(MAIN_BRANCH, branch_ref(1))]);
+        let snapshot_1_ms = previous.snapshot_by_id(1).unwrap().timestamp_ms();
+        let commit_ms = previous.last_updated_ms + 60_000;
+        let snapshot_ms = commit_ms - 30_000;
+        let metadata = append_rollback_append(previous, commit_ms, snapshot_ms);
+
+        assert_eq!(metadata.snapshot_log, vec![
+            SnapshotLog {
+                snapshot_id: 1,
+                timestamp_ms: snapshot_1_ms,
+            },
+            SnapshotLog {
+                snapshot_id: 3,
+                timestamp_ms: snapshot_ms,
+            },
+        ]);
+        assert_eq!(
+            snapshot_id_as_of_time(&Arc::new(metadata), commit_ms).unwrap(),
+            3
         );
     }
 
     #[test]
-    fn test_metadata_change_after_a_slightly_fast_branch_snapshot_builds() {
-        // 30 seconds of clock skew is within the one-minute tolerance.
-        let (fast, result) = build_after_fast_branch_snapshot(30_000);
+    fn test_append_rollback_append_with_snapshots_two_minutes_before_commit_builds() {
+        // The move back to snapshot 1 gets no log entry, so `add_snapshot` checks snapshot 3
+        // against the entry for snapshot 1 from before the commit.
+        let previous = metadata_with_snapshots_and_refs(&[1], &[(MAIN_BRANCH, branch_ref(1))]);
+        let snapshot_1_ms = previous.snapshot_by_id(1).unwrap().timestamp_ms();
+        let commit_ms = previous.last_updated_ms + 10 * 60_000;
+        let snapshot_ms = commit_ms - 2 * 60_000;
+        let metadata = append_rollback_append(previous, commit_ms, snapshot_ms);
+
+        assert_eq!(metadata.snapshot_log, vec![
+            SnapshotLog {
+                snapshot_id: 1,
+                timestamp_ms: snapshot_1_ms,
+            },
+            SnapshotLog {
+                snapshot_id: 3,
+                timestamp_ms: snapshot_ms,
+            },
+        ]);
+    }
+
+    #[test]
+    fn test_two_rollbacks_in_one_build_log_only_the_last() {
+        let previous =
+            metadata_with_snapshots_and_refs(&[1, 2, 3], &[(MAIN_BRANCH, branch_ref(3))]);
+        let snapshot_3_ms = previous.snapshot_by_id(3).unwrap().timestamp_ms();
+        let commit_ms = previous.last_updated_ms + 1_000;
+        let metadata = TableMetadataBuilder::new_from_metadata(previous, None)
+            .set_last_updated_ms(commit_ms)
+            .set_ref(MAIN_BRANCH, branch_ref(1))
+            .unwrap()
+            .set_ref(MAIN_BRANCH, branch_ref(2))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_eq!(metadata.snapshot_log, vec![
+            SnapshotLog {
+                snapshot_id: 3,
+                timestamp_ms: snapshot_3_ms,
+            },
+            SnapshotLog {
+                snapshot_id: 2,
+                timestamp_ms: commit_ms,
+            },
+        ]);
         assert_eq!(
-            result.unwrap().metadata.metadata_log.last(),
+            snapshot_id_as_of_time(&Arc::new(metadata), commit_ms).unwrap(),
+            2
+        );
+    }
+
+    /// Builds `metadata` with `last-updated-ms` at `previous_ms`, then returns a builder that
+    /// changes a property of the result at `commit_ms`.
+    fn property_change_after(
+        metadata: TableMetadata,
+        previous_ms: i64,
+        commit_ms: i64,
+    ) -> TableMetadataBuilder {
+        let previous = TableMetadataBuilder::new_from_metadata(
+            metadata,
+            Some("s3://bucket/test/location/metadata/metadata1.json".to_string()),
+        )
+        .set_last_updated_ms(previous_ms)
+        .build()
+        .unwrap()
+        .metadata;
+        TableMetadataBuilder::new_from_metadata(
+            previous,
+            Some("s3://bucket/test/location/metadata/metadata2.json".to_string()),
+        )
+        .set_last_updated_ms(commit_ms)
+        .set_properties(HashMap::from([("k".to_string(), "v".to_string())]))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_last_updated_ms_two_hours_before_previous_metadata_is_refused_in_build() {
+        let metadata = metadata_without_changes(FormatVersion::V2);
+        let commit_ms = metadata.last_updated_ms + 1_000;
+        let previous_ms = commit_ms + 2 * 60 * 60_000;
+        let builder = property_change_after(metadata, previous_ms, commit_ms);
+
+        assert_eq!(
+            build_error(builder),
+            (
+                ErrorKind::DataInvalid,
+                format!(
+                    "Invalid update timestamp {commit_ms}: before last metadata log entry at {previous_ms}"
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn test_last_updated_ms_30_seconds_before_previous_metadata_builds() {
+        // 30 seconds of clock skew is within the one-minute tolerance.
+        let metadata = metadata_without_changes(FormatVersion::V2);
+        let commit_ms = metadata.last_updated_ms + 1_000;
+        let previous_ms = commit_ms + 30_000;
+        let metadata = property_change_after(metadata, previous_ms, commit_ms)
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_eq!(metadata.last_updated_ms, commit_ms);
+        assert_eq!(
+            metadata.metadata_log.last(),
             Some(&MetadataLog {
                 metadata_file: "s3://bucket/test/location/metadata/metadata2.json".to_string(),
-                timestamp_ms: fast,
+                timestamp_ms: previous_ms,
             })
         );
+    }
+
+    #[test]
+    fn test_snapshot_on_main_two_hours_after_last_updated_ms_is_refused_in_build() {
+        // A writer whose clock is two hours ahead adds a snapshot to main.
+        let metadata = metadata_without_changes(FormatVersion::V2);
+        let commit_ms = metadata.last_updated_ms + 1_000;
+        let fast_ms = commit_ms + 2 * 60 * 60_000;
+        let builder = TableMetadataBuilder::new_from_metadata(metadata, None)
+            .set_last_updated_ms(commit_ms)
+            .set_branch_snapshot(snapshot_at(1, fast_ms), MAIN_BRANCH)
+            .unwrap();
+
+        assert_eq!(
+            build_error(builder),
+            (
+                ErrorKind::DataInvalid,
+                format!(
+                    "Invalid update timestamp {commit_ms}: before last snapshot log entry at {fast_ms}"
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn test_snapshot_older_than_last_updated_ms_is_accepted() {
+        // A writer whose clock is two hours behind adds a snapshot.
+        let builder = builder_without_changes(FormatVersion::V2);
+        let snapshot = snapshot_at(1, builder.metadata.last_updated_ms - 2 * 60 * 60_000);
+        let metadata = builder
+            .add_snapshot(snapshot.clone())
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_eq!(metadata.snapshot_by_id(1), Some(&Arc::new(snapshot)));
     }
 
     #[test]
@@ -3155,6 +3427,55 @@ mod tests {
             err.to_string()
                 .contains("Cannot add snapshot with sequence number")
         );
+    }
+
+    #[test]
+    fn test_sequence_number_taken_by_another_branch_is_retryable() {
+        let builder = builder_without_changes(FormatVersion::V2);
+        let timestamp_ms = builder.metadata.last_updated_ms + 1;
+        let snapshot = |id: i64, parent: Option<i64>, sequence_number: i64| {
+            Snapshot::builder()
+                .with_snapshot_id(id)
+                .with_timestamp_ms(timestamp_ms)
+                .with_sequence_number(sequence_number)
+                .with_schema_id(0)
+                .with_manifest_list(format!("/snap-{id}"))
+                .with_parent_snapshot_id(parent)
+                .with_summary(Summary {
+                    operation: Operation::Append,
+                    additional_properties: HashMap::new(),
+                })
+                .build()
+        };
+
+        // A commit to another branch raises the table's last sequence number to 2.
+        let builder = builder
+            .set_branch_snapshot(snapshot(1, None, 1), MAIN_BRANCH)
+            .unwrap()
+            .set_branch_snapshot(snapshot(2, Some(1), 2), "branch")
+            .unwrap();
+
+        // A commit to main that was built before it also got sequence number 2.
+        let err = builder
+            .clone()
+            .set_branch_snapshot(snapshot(3, Some(1), 2), MAIN_BRANCH)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
+        assert!(err.retryable());
+        assert_eq!(
+            err.message(),
+            "Cannot add snapshot with sequence number 2 older than last sequence number 2"
+        );
+
+        // Rebuilt on the current metadata, it commits.
+        let metadata = builder
+            .set_branch_snapshot(snapshot(3, Some(1), 3), MAIN_BRANCH)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(metadata.last_sequence_number(), 3);
+        assert_eq!(metadata.current_snapshot_id(), Some(3));
     }
 
     #[test]
@@ -3796,6 +4117,45 @@ mod tests {
     }
 
     #[test]
+    fn test_build_keeps_a_default_void_field_whose_source_is_dropped() {
+        // Written by Iceberg Java 1.12.0: a v1 table partitioned by identity(cat), then
+        // `updateSpec().removeField("cat")`, which leaves a void field on v1, then
+        // `updateSchema().deleteColumn("cat")`. Java keeps committing to this table.
+        let metadata: TableMetadata = serde_json::from_str(
+            &std::fs::read_to_string(
+                "testdata/table_metadata/TableMetadataV1VoidFieldDroppedSource.json",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let spec = metadata.default_partition_spec().clone();
+        assert_eq!(spec.fields()[0].transform, Transform::Void);
+        assert!(
+            metadata
+                .current_schema()
+                .field_by_id(spec.fields()[0].source_id)
+                .is_none()
+        );
+
+        let rebuilt = metadata
+            .into_builder(Some("/ns/t/metadata/00003.metadata.json".to_string()))
+            .set_properties(HashMap::from([("a".to_string(), "b".to_string())]))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_eq!(rebuilt.default_partition_spec(), &spec);
+        // Java reports `struct<1000: cat: optional unknown>` for this spec.
+        assert_eq!(
+            rebuilt.default_partition_type(),
+            &StructType::new(vec![
+                NestedField::optional(1000, "cat", PrimitiveType::Unknown).into()
+            ])
+        );
+    }
+
+    #[test]
     fn test_schema_evolution_rejects_a_partition_field_name_while_its_source_remains() {
         // `data` is still here, so `bucket_data` would be ambiguous. Iceberg Java rejects this
         // whether or not spec 0 is still the default, because it rebuilds every spec.
@@ -4165,6 +4525,43 @@ mod tests {
             err.to_string().contains(
                 "Cannot add a snapshot, first-row-id is behind table next-row-id: 29 < 30"
             )
+        );
+        assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
+        assert!(err.retryable());
+    }
+
+    #[test]
+    fn test_row_lineage_next_row_id_stays_in_long_range() {
+        let mut base = builder_without_changes(FormatVersion::V3)
+            .build()
+            .unwrap()
+            .metadata;
+        base.next_row_id = i64::MAX as u64 - 10;
+        let add_snapshot = |added_rows| {
+            let snapshot = Snapshot::builder()
+                .with_snapshot_id(0)
+                .with_timestamp_ms(base.last_updated_ms + 1)
+                .with_sequence_number(0)
+                .with_schema_id(0)
+                .with_manifest_list("foo")
+                .with_parent_snapshot_id(None)
+                .with_summary(Summary {
+                    operation: Operation::Append,
+                    additional_properties: HashMap::new(),
+                })
+                .with_row_range(base.next_row_id(), added_rows)
+                .build();
+            base.clone().into_builder(None).add_snapshot(snapshot)
+        };
+
+        let at_max = add_snapshot(10).unwrap().build().unwrap().metadata;
+        assert_eq!(at_max.next_row_id(), i64::MAX as u64);
+
+        let err = add_snapshot(11).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Cannot add snapshot: the new next-row-id would exceed the maximum of the spec's long type"
         );
     }
 
