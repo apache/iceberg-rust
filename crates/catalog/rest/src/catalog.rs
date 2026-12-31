@@ -45,7 +45,9 @@ use crate::auth::{
 use crate::client::{
     HttpClient, deserialize_catalog_response, deserialize_unexpected_catalog_error,
 };
-use crate::endpoint::{Endpoint, V1_NAMESPACE_EXISTS, V1_TABLE_EXISTS, V1_UNREGISTER_TABLE};
+use crate::endpoint::{
+    Endpoint, V1_NAMESPACE_EXISTS, V1_TABLE_EXISTS, V1_UNREGISTER_TABLE, V1_UPDATE_NAMESPACE,
+};
 #[cfg(feature = "sigv4")]
 use crate::properties::REST_CATALOG_PROP_SIGV4_DELEGATE_AUTH_TYPE;
 use crate::properties::{
@@ -56,8 +58,9 @@ use crate::request::HttpRequest;
 use crate::response::HttpResponse;
 use crate::types::{
     CatalogConfig, CommitTableRequest, CommitTableResponse, CreateNamespaceRequest,
-    CreateTableRequest, ListNamespaceResponse, ListTablesResponse, LoadTableResult,
+    CreateTableRequest, ErrorResponse, ListNamespaceResponse, ListTablesResponse, LoadTableResult,
     NamespaceResponse, RegisterTableRequest, RenameTableRequest, UnregisterTableResult,
+    UpdateNamespacePropertiesRequest,
 };
 
 /// Tables loaded with an `ETag`, keyed by session id and identifier. Loads that
@@ -282,6 +285,10 @@ impl RestCatalogClient {
 
     fn namespace_endpoint(&self, ns: &NamespaceIdent) -> String {
         self.url_prefixed(&["namespaces", &ns.to_url_string()])
+    }
+
+    fn namespace_properties_endpoint(&self, ns: &NamespaceIdent) -> String {
+        self.url_prefixed(&["namespaces", &ns.to_url_string(), "properties"])
     }
 
     fn tables_endpoint(&self, ns: &NamespaceIdent) -> String {
@@ -907,16 +914,77 @@ impl SessionCatalog for RestSessionCatalog {
             .await
     }
 
+    /// `properties` is the full desired set, while the REST endpoint takes a
+    /// delta, so the current properties are loaded first and only the keys
+    /// that differ are sent. Nothing is sent when the sets already match.
     async fn update_namespace(
         &self,
-        _context: &SessionContext,
-        _namespace: &NamespaceIdent,
-        _properties: HashMap<String, String>,
+        context: &SessionContext,
+        namespace: &NamespaceIdent,
+        properties: HashMap<String, String>,
     ) -> Result<()> {
-        Err(Error::new(
-            ErrorKind::FeatureUnsupported,
-            "Updating namespace not supported yet!",
-        ))
+        if !self.supports_endpoint(&V1_UPDATE_NAMESPACE).await? {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "The catalog does not support updating namespace properties",
+            ));
+        }
+
+        let loaded = self.get_namespace(context, namespace).await?;
+        let current = loaded.properties();
+
+        let removals: Vec<String> = current
+            .keys()
+            .filter(|key| !properties.contains_key(*key))
+            .cloned()
+            .sorted()
+            .collect();
+        let updates: HashMap<String, String> = properties
+            .into_iter()
+            .filter(|(key, value)| current.get(key) != Some(value))
+            .collect();
+
+        if removals.is_empty() && updates.is_empty() {
+            return Ok(());
+        }
+
+        let client = &self.client;
+        let request = HttpRequest::build(
+            client
+                .http_client
+                .request(
+                    Method::POST,
+                    client.namespace_properties_endpoint(namespace),
+                )
+                .json(&UpdateNamespacePropertiesRequest {
+                    removals: Some(removals),
+                    updates,
+                }),
+        )?;
+
+        let http_response = client.query_catalog(context, request).await?;
+
+        match http_response.status() {
+            StatusCode::OK => Ok(()),
+            StatusCode::NOT_FOUND => Err(Error::new(
+                ErrorKind::NamespaceNotFound,
+                "Tried to update a namespace that does not exist",
+            )),
+            StatusCode::UNPROCESSABLE_ENTITY => Err(serde_json::from_slice::<ErrorResponse>(
+                http_response.body(),
+            )
+            .map(Error::from)
+            .unwrap_or_else(|_| {
+                Error::new(
+                    ErrorKind::DataInvalid,
+                    "The catalog rejected the namespace property update",
+                )
+            })),
+            _ => Err(deserialize_unexpected_catalog_error(
+                http_response,
+                client.http_client.disable_header_redaction(),
+            )),
+        }
     }
 
     async fn drop_namespace(
@@ -4567,6 +4635,188 @@ mod tests {
 
         config_mock.assert_async().await;
         drop_ns_mock.assert_async().await;
+    }
+
+    async fn create_get_namespace_mock(
+        server: &mut ServerGuard,
+        properties: serde_json::Value,
+    ) -> Mock {
+        server
+            .mock("GET", "/v1/namespaces/ns1")
+            .with_status(200)
+            .with_body(json!({ "namespace": ["ns1"], "properties": properties }).to_string())
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_update_namespace_sends_changed_and_removed_keys() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let get_ns_mock = create_get_namespace_mock(
+            &mut server,
+            json!({ "keep": "same", "change": "old", "drop_b": "x", "drop_a": "y" }),
+        )
+        .await;
+        let update_ns_mock = server
+            .mock("POST", "/v1/namespaces/ns1/properties")
+            .match_body(Matcher::Json(json!({
+                "removals": ["drop_a", "drop_b"],
+                "updates": { "change": "new", "add": "z" }
+            })))
+            .with_status(200)
+            .with_body(
+                json!({ "updated": ["change", "add"], "removed": ["drop_a", "drop_b"] })
+                    .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        catalog
+            .update_namespace(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns1".to_string()),
+                HashMap::from([
+                    ("keep".to_string(), "same".to_string()),
+                    ("change".to_string(), "new".to_string()),
+                    ("add".to_string(), "z".to_string()),
+                ]),
+            )
+            .await
+            .unwrap();
+
+        config_mock.assert_async().await;
+        get_ns_mock.assert_async().await;
+        update_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_namespace_skips_request_when_unchanged() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let get_ns_mock = create_get_namespace_mock(&mut server, json!({ "key": "value" })).await;
+        let update_ns_mock = server
+            .mock("POST", "/v1/namespaces/ns1/properties")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        catalog
+            .update_namespace(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns1".to_string()),
+                HashMap::from([("key".to_string(), "value".to_string())]),
+            )
+            .await
+            .unwrap();
+
+        config_mock.assert_async().await;
+        get_ns_mock.assert_async().await;
+        update_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_namespace_404() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let get_ns_mock = create_get_namespace_mock(&mut server, json!({})).await;
+        let update_ns_mock = server
+            .mock("POST", "/v1/namespaces/ns1/properties")
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let err = catalog
+            .update_namespace(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns1".to_string()),
+                HashMap::from([("key".to_string(), "value".to_string())]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NamespaceNotFound);
+
+        config_mock.assert_async().await;
+        get_ns_mock.assert_async().await;
+        update_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_namespace_422_is_data_invalid() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let get_ns_mock = create_get_namespace_mock(&mut server, json!({})).await;
+        let update_ns_mock = server
+            .mock("POST", "/v1/namespaces/ns1/properties")
+            .with_status(422)
+            .with_body(
+                json!({
+                    "error": {
+                        "message": "Invalid property: key",
+                        "type": "UnprocessableEntityException",
+                        "code": 422
+                    }
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let err = catalog
+            .update_namespace(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns1".to_string()),
+                HashMap::from([("key".to_string(), "value".to_string())]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.kind(), err.message()),
+            (ErrorKind::DataInvalid, "Invalid property: key")
+        );
+
+        config_mock.assert_async().await;
+        get_ns_mock.assert_async().await;
+        update_ns_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_namespace_unsupported_without_advertised_endpoint() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock_with_exists_endpoints(&mut server).await;
+        let update_ns_mock = server
+            .mock("POST", "/v1/namespaces/ns1/properties")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let err = catalog
+            .update_namespace(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns1".to_string()),
+                HashMap::from([("key".to_string(), "value".to_string())]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
+
+        config_mock.assert_async().await;
+        update_ns_mock.assert_async().await;
     }
 
     #[tokio::test]
