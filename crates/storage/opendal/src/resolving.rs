@@ -293,7 +293,7 @@ impl OpenDalResolvingStorage {
             .props(self.config.props().clone())
             .storage_credentials(storage_credentials)
             .build();
-        let storage = PrefixedStorage::new(&config, |config| {
+        let storage = PrefixedStorage::new(&config, None, |config| {
             build_storage_for_scheme(
                 scheme,
                 config.props(),

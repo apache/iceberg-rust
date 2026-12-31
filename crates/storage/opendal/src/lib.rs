@@ -282,11 +282,34 @@ where
 #[typetag::serde(name = "OpenDalStorageFactory")]
 impl StorageFactory for OpenDalStorageFactory {
     fn build(&self, config: &StorageConfig) -> Result<Arc<dyn Storage>> {
-        PrefixedStorage::build(config, |config| self.build_storage(config))
+        PrefixedStorage::build(config, self.credential_root_prefix(), |config| {
+            self.build_storage(config)
+        })
     }
 }
 
 impl OpenDalStorageFactory {
+    fn credential_root_prefix(&self) -> Option<&'static str> {
+        match *self {
+            #[cfg(feature = "opendal-s3")]
+            OpenDalStorageFactory::S3 { .. } => Some("s3"),
+            #[cfg(feature = "opendal-memory")]
+            OpenDalStorageFactory::Memory => None,
+            #[cfg(feature = "opendal-fs")]
+            OpenDalStorageFactory::Fs => None,
+            #[cfg(feature = "opendal-gcs")]
+            OpenDalStorageFactory::Gcs => None,
+            #[cfg(feature = "opendal-hdfs-native")]
+            OpenDalStorageFactory::HdfsNative => None,
+            #[cfg(feature = "opendal-oss")]
+            OpenDalStorageFactory::Oss => None,
+            #[cfg(feature = "opendal-azdls")]
+            OpenDalStorageFactory::Azdls => None,
+            #[cfg(feature = "opendal-hf")]
+            OpenDalStorageFactory::Hf => None,
+        }
+    }
+
     #[allow(unused_variables)]
     fn build_storage(&self, config: &StorageConfig) -> Result<OpenDalStorage> {
         let client_config = OpenDalClientConfig::from_properties(config.props())?;
@@ -1192,6 +1215,74 @@ mod tests {
             err.to_string()
                 .contains("custom AWS credential loaders cannot be serialized")
         );
+    }
+
+    #[cfg(feature = "opendal-s3")]
+    #[test]
+    fn test_s3_factory_uses_s3_root_credential_for_other_schemes() {
+        use iceberg::io::{
+            CLIENT_REGION, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN,
+            StorageCredential,
+        };
+
+        let factory = OpenDalStorageFactory::S3 {
+            customized_credential_load: None,
+        };
+        let config = StorageConfig::builder()
+            .storage_credentials(vec![
+                StorageCredential::new(
+                    "oss",
+                    HashMap::from([(OPENDAL_IO_TIMEOUT_MS.to_string(), "invalid".to_string())]),
+                )
+                .unwrap(),
+                StorageCredential::new(
+                    "s3",
+                    HashMap::from([
+                        (
+                            S3_ENDPOINT.to_string(),
+                            "https://oss-ap-southeast-1-internal.aliyuncs.com".to_string(),
+                        ),
+                        (CLIENT_REGION.to_string(), "ap-southeast-1".to_string()),
+                        (S3_ACCESS_KEY_ID.to_string(), "STS.key".to_string()),
+                        (S3_SECRET_ACCESS_KEY.to_string(), "secret".to_string()),
+                        (S3_SESSION_TOKEN.to_string(), "token".to_string()),
+                    ]),
+                )
+                .unwrap(),
+            ])
+            .build();
+
+        let built = factory.build(&config).unwrap();
+        let serialized = serde_json::to_value(built.as_ref()).unwrap();
+        assert_eq!(serialized["type"], "PrefixedStorage");
+        let storage: PrefixedStorage = serde_json::from_value(serialized).unwrap();
+        let resolved = storage.storage_for("oss://bucket/path/file.parquet");
+        #[allow(unreachable_patterns)]
+        let s3_config = match resolved {
+            OpenDalStorage::S3 { config, .. } => config,
+            other => panic!("expected S3 storage, got {other:?}"),
+        };
+        assert_eq!(
+            (
+                s3_config.endpoint.as_deref(),
+                s3_config.region.as_deref(),
+                s3_config.access_key_id.as_deref(),
+                s3_config.secret_access_key.as_deref(),
+                s3_config.session_token.as_deref(),
+            ),
+            (
+                Some("https://oss-ap-southeast-1-internal.aliyuncs.com"),
+                Some("ap-southeast-1"),
+                Some("STS.key"),
+                Some("secret"),
+                Some("token"),
+            )
+        );
+        let (op, rel_path) = resolved
+            .create_operator(&"oss://bucket/path/file.parquet")
+            .unwrap();
+        assert_eq!(op.info().name(), "bucket");
+        assert_eq!(rel_path, "path/file.parquet");
     }
 
     #[cfg(feature = "opendal-memory")]
