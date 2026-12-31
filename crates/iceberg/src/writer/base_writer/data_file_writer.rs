@@ -147,7 +147,7 @@ mod test {
     use crate::io::FileIO;
     use crate::spec::{
         DataContentType, DataFileFormat, Literal, NestedField, PartitionKey, PartitionSpec,
-        PrimitiveType, Schema, Struct, Type,
+        PrimitiveType, Schema, Struct, Transform, Type,
     };
     use crate::writer::base_writer::data_file_writer::DataFileWriterBuilder;
     use crate::writer::file_writer::ParquetWriterBuilder;
@@ -255,10 +255,13 @@ mod test {
 
         let partition_value = Struct::from_iter([Some(Literal::int(1))]);
         let partition_key = PartitionKey::new(
-            PartitionSpec::builder(schema_ref.clone()).build()?,
+            PartitionSpec::builder(schema_ref.clone())
+                .add_partition_field("id", "id", Transform::Identity)?
+                .build()?,
             schema_ref.clone(),
             partition_value.clone(),
-        );
+        )
+        .unwrap();
 
         let parquet_writer_builder =
             ParquetWriterBuilder::new(WriterProperties::builder().build(), schema_ref.clone());

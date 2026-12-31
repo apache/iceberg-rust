@@ -425,7 +425,8 @@ mod tests {
             table.metadata().default_partition_spec().as_ref().clone(),
             table.metadata().current_schema().clone(),
             Struct::from_iter([Some(crate::spec::Literal::int(1))]),
-        );
+        )
+        .unwrap();
 
         let data_files = write_replacement_batches(
             &table,

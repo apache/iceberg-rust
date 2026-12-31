@@ -320,18 +320,8 @@ impl FileScanTask {
             (Some(_), None) => Err(invalid_data!(
                 "Non-empty FileScanTask partition requires a partition spec"
             )),
-            (Some(partition), Some(partition_spec))
-                if partition.fields().len() != partition_spec.fields().len() =>
-            {
-                Err(invalid_data!(
-                    "FileScanTask partition has {} fields but partition spec has {} fields",
-                    partition.fields().len(),
-                    partition_spec.fields().len()
-                ))
-            }
-            (Some(_), Some(partition_spec)) => {
-                partition_spec.partition_type(&self.schema)?;
-                Ok(())
+            (Some(partition), Some(partition_spec)) => {
+                partition_spec.check_partition(partition, &self.schema)
             }
         }
     }
@@ -1201,8 +1191,8 @@ mod tests {
             build_file_scan_task(schema, Some(Struct::empty()), Some(partition_spec)).unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(err.message().contains("partition has 0 fields"));
-        assert!(err.message().contains("partition spec has 1 fields"));
+        assert!(err.message().contains("Partition tuple has 0 values"));
+        assert!(err.message().contains("has 1 fields"));
     }
 
     #[test]
