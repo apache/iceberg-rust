@@ -591,8 +591,13 @@ mod tests {
         Ok(())
     }
 
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
     #[tokio::test]
-    async fn test_clustered_writer_same_values_different_specs() -> Result<()> {
+    async fn test_clustered_writer_same_values_different_specs(
+        #[case] adjacent: bool,
+    ) -> Result<()> {
         use crate::spec::{Literal, PartitionSpec, Transform};
 
         let temp_dir = TempDir::new()?;
@@ -652,18 +657,28 @@ mod tests {
                 Arc::new(Int32Array::from(vec![b])),
             ])
         };
-        // Closing spec 0's [1] must not reject spec 1's [1].
+        let value = |v| Struct::from_iter([Some(Literal::int(v))]);
         writer.write(key_a, batch(1, 2)?).await?;
-        writer.write(key_b_other, batch(9, 2)?).await?;
-        writer.write(key_b_same_value, batch(2, 1)?).await?;
+        if adjacent {
+            // Equal adjacent values under different specs must start a new writer.
+            writer.write(key_b_same_value, batch(2, 1)?).await?;
+        } else {
+            // Closing spec 0's [1] must not reject spec 1's [1].
+            writer.write(key_b_other, batch(9, 2)?).await?;
+            writer.write(key_b_same_value, batch(2, 1)?).await?;
+        }
 
         let data_files = writer.close().await?;
-        let mut spec_ids: Vec<i32> = data_files
+        let partitions: Vec<_> = data_files
             .iter()
-            .map(|file| file.partition_spec_id)
+            .map(|file| (file.partition_spec_id, file.partition.clone()))
             .collect();
-        spec_ids.sort_unstable();
-        assert_eq!(spec_ids, vec![0, 1, 1]);
+        let mut expected = vec![(0, value(1))];
+        if !adjacent {
+            expected.push((1, value(2)));
+        }
+        expected.push((1, value(1)));
+        assert_eq!(partitions, expected);
 
         Ok(())
     }
