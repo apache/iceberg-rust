@@ -5597,6 +5597,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_table_omits_unset_format_version() {
+        let mut server = Server::new_async().await;
+
+        let config_mock = create_config_mock(&mut server).await;
+
+        let create_table_mock = server
+            .mock("POST", "/v1/namespaces/ns1/tables")
+            .match_body(Matcher::Json(json!({
+                "name": "test1",
+                "schema": {"type": "struct", "schema-id": 0, "fields": []},
+                "stage-create": false
+            })))
+            .with_status(200)
+            .with_body_from_file(format!(
+                "{}/testdata/{}",
+                env!("CARGO_MANIFEST_DIR"),
+                "create_table_response.json"
+            ))
+            .create_async()
+            .await;
+
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let table_creation = TableCreation::builder()
+            .name("test1".to_string())
+            .schema(Schema::builder().build().unwrap())
+            .build();
+
+        catalog
+            .create_table(
+                &SessionContext::empty(),
+                &NamespaceIdent::from_strs(["ns1"]).unwrap(),
+                table_creation,
+            )
+            .await
+            .unwrap();
+
+        config_mock.assert_async().await;
+        create_table_mock.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn test_create_table_keeps_explicit_partition_spec_id() {
         let mut server = Server::new_async().await;
 
