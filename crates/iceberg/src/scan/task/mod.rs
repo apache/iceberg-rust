@@ -15,10 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod groups;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::stream::BoxStream;
+pub use groups::FileScanTaskGroups;
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
@@ -506,7 +509,7 @@ mod _serde {
     use crate::expr::BoundPredicate;
     use crate::spec::{
         DataContentType, DataFileFormat, Literal, NameMapping, PartitionSpec, RawLiteral,
-        SchemaRef, SortOrderRef, StructType, Type,
+        SchemaRef, SortOrderRef, Struct, StructType, Type,
     };
     use crate::{Error, Result};
 
@@ -595,6 +598,27 @@ mod _serde {
         Ok(Type::Struct(partition_type))
     }
 
+    pub(super) fn partition_to_raw(
+        partition: &Struct,
+        partition_spec: Option<&PartitionSpec>,
+        schema: &crate::spec::Schema,
+    ) -> Result<RawLiteral> {
+        let partition_type = partition_type(partition_spec, schema)?;
+        RawLiteral::try_from(Literal::Struct(partition.clone()), &partition_type)
+    }
+
+    pub(super) fn partition_from_raw(
+        partition: RawLiteral,
+        partition_spec: Option<&PartitionSpec>,
+        schema: &crate::spec::Schema,
+    ) -> Result<Struct> {
+        let partition_type = partition_type(partition_spec, schema)?;
+        match partition.try_into(&partition_type)? {
+            Some(Literal::Struct(partition)) => Ok(partition),
+            _ => Err(invalid_data!("FileScanTask partition must be a struct")),
+        }
+    }
+
     impl<'a> TryFrom<&'a FileScanTask> for FileScanTaskRefSerde<'a> {
         type Error = Error;
 
@@ -603,9 +627,7 @@ mod _serde {
                 .partition
                 .as_ref()
                 .map(|partition| {
-                    let partition_type =
-                        partition_type(value.partition_spec.as_deref(), &value.schema)?;
-                    RawLiteral::try_from(Literal::Struct(partition.clone()), &partition_type)
+                    partition_to_raw(partition, value.partition_spec.as_deref(), &value.schema)
                 })
                 .transpose()?;
 
@@ -652,12 +674,7 @@ mod _serde {
             let partition = value
                 .partition
                 .map(|partition| {
-                    let partition_type =
-                        partition_type(value.partition_spec.as_deref(), &value.schema)?;
-                    match partition.try_into(&partition_type)? {
-                        Some(Literal::Struct(partition)) => Ok(partition),
-                        _ => Err(invalid_data!("FileScanTask partition must be a struct")),
-                    }
+                    partition_from_raw(partition, value.partition_spec.as_deref(), &value.schema)
                 })
                 .transpose()?;
 
