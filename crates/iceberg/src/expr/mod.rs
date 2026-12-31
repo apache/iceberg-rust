@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 pub use term::*;
 pub(crate) mod accessor;
 mod predicate;
+mod predicate_json;
 pub(crate) mod visitors;
 use std::fmt::{Display, Formatter};
 
