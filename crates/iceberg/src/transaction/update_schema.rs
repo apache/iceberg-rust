@@ -135,6 +135,7 @@ impl UpdateSchemaAction {
     /// To add a root-level column, leave `AddColumn::parent` as `None`.
     /// For nested additions, set a parent path.
     /// If the parent resolves to a map/list, the column is added to map value/list element.
+    /// The parent must not be a map key or nested inside one.
     pub fn add_column(mut self, add_column: AddColumn) -> Self {
         self.additions.push(add_column);
         self
@@ -145,6 +146,7 @@ impl UpdateSchemaAction {
     /// Record a column deletion by name.
     ///
     /// At commit time, the column must exist in the current schema.
+    /// List elements, map keys, map values and fields inside map keys cannot be deleted.
     pub fn delete_column(mut self, name: impl ToString) -> Self {
         self.deletes.push(name.to_string());
         self
@@ -264,6 +266,45 @@ fn collect_subtree_ids(field: &NestedField, ids: &mut HashSet<i32>) {
         Type::Map(m) => {
             collect_subtree_ids(&m.key_field, ids);
             collect_subtree_ids(&m.value_field, ids);
+        }
+    }
+}
+
+/// Record, by field ID, why fields nested under `field` cannot be deleted, and why `field` and
+/// those fields cannot be added to. `in_map_key` is set when `field` is a map key or inside one.
+fn collect_change_errors(
+    field: &NestedField,
+    in_map_key: bool,
+    delete_errors: &mut HashMap<i32, &'static str>,
+    add_errors: &mut HashMap<i32, &'static str>,
+) {
+    const ALTER_KEY: &str = "Cannot alter map keys";
+
+    if in_map_key {
+        // A map key itself already has its own error, recorded by the map arm below.
+        add_errors.entry(field.id).or_insert(ALTER_KEY);
+    }
+    match field.field_type.as_ref() {
+        Type::Primitive(_) | Type::Variant(_) => {}
+        Type::Struct(s) => {
+            for f in s.fields() {
+                if in_map_key {
+                    delete_errors.insert(f.id, ALTER_KEY);
+                }
+                collect_change_errors(f, in_map_key, delete_errors, add_errors);
+            }
+        }
+        Type::List(l) => {
+            delete_errors.insert(l.element_field.id, "Cannot delete element type from list");
+            collect_change_errors(&l.element_field, in_map_key, delete_errors, add_errors);
+        }
+        Type::Map(m) => {
+            delete_errors.insert(m.key_field.id, "Cannot delete map keys");
+            add_errors.insert(m.key_field.id, "Cannot add fields to map keys");
+            collect_change_errors(&m.key_field, true, delete_errors, add_errors);
+
+            delete_errors.insert(m.value_field.id, "Cannot delete value type from map");
+            collect_change_errors(&m.value_field, in_map_key, delete_errors, add_errors);
         }
     }
 }
@@ -428,6 +469,12 @@ impl StatelessAction for UpdateSchemaAction {
         let base_schema = table.metadata().current_schema();
         let mut last_column_id = table.metadata().last_column_id();
 
+        let mut delete_errors = HashMap::new();
+        let mut add_errors = HashMap::new();
+        for field in base_schema.as_struct().fields() {
+            collect_change_errors(field, false, &mut delete_errors, &mut add_errors);
+        }
+
         // --- 1. Validate deletes ---
         let delete_ids = self
             .deletes
@@ -442,6 +489,12 @@ impl StatelessAction for UpdateSchemaAction {
                         )
                     })
                     .and_then(|field| {
+                        if let Some(error) = delete_errors.get(&field.id) {
+                            return Err(Error::new(
+                                ErrorKind::PreconditionFailed,
+                                format!("{error}: {name}"),
+                            ));
+                        }
                         match base_schema
                             .identifier_field_ids()
                             .find(|id| *id == field.id)
@@ -513,6 +566,13 @@ impl StatelessAction for UpdateSchemaAction {
                     // Nested: resolve parent, check name conflict within parent struct.
                     let (resolved_parent_id, parent_struct) =
                         resolve_parent_target(base_schema, parent_path)?;
+
+                    if let Some(error) = add_errors.get(&resolved_parent_id) {
+                        return Err(Error::new(
+                            ErrorKind::PreconditionFailed,
+                            format!("{error}: {parent_path}"),
+                        ));
+                    }
 
                     // Rejecting here also covers a deleted map or list whose value or
                     // element struct is the target; otherwise the addition would be dropped
@@ -611,7 +671,7 @@ mod tests {
 
     use crate::spec::{
         DEFAULT_SCHEMA_ID, ListType, Literal, MapType, MappedField, NameMapping, NestedField,
-        PrimitiveType, StructType, TableMetadata, TableProperties, Type, VariantType,
+        PrimitiveType, Schema, StructType, TableMetadata, TableProperties, Type, VariantType,
     };
     use crate::table::Table;
     use crate::test_utils::commit_with_fresh_state;
@@ -766,6 +826,189 @@ mod tests {
             .unwrap()
             .metadata;
         table.into_builder().metadata(metadata).build().unwrap()
+    }
+
+    /// Build the V2 test table plus maps with struct keys:
+    ///
+    ///   m(4, opt, map<struct, struct>)
+    ///     key(5, req, struct)
+    ///       x(6, opt, string)
+    ///       inner(7, opt, struct)
+    ///         leaf(8, opt, string)
+    ///       km(9, opt, map<string, struct>)
+    ///         key(10, req, string)
+    ///         value(11, req, struct)
+    ///           f(12, opt, string)
+    ///       kl(24, opt, list<struct>)
+    ///         element(25, req, struct)
+    ///           g(26, opt, string)
+    ///     value(13, req, struct)
+    ///       v(14, opt, string)
+    ///   wrap(15, opt, struct)
+    ///     items(16, opt, list<map>)
+    ///       element(17, req, map<struct, map>)
+    ///         key(18, req, struct)
+    ///           k(19, opt, string)
+    ///         value(20, req, map<string, struct>)
+    ///           key(21, req, string)
+    ///           value(22, req, struct)
+    ///             d(23, opt, string)
+    fn make_v2_table_with_map_struct_key() -> Table {
+        let table = make_v2_table();
+        let string = || Type::Primitive(PrimitiveType::String);
+        let m = NestedField::optional(
+            4,
+            "m",
+            Type::Map(MapType::new(
+                NestedField::map_key_element(
+                    5,
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(6, "x", string()).into(),
+                        NestedField::optional(
+                            7,
+                            "inner",
+                            Type::Struct(StructType::new(vec![
+                                NestedField::optional(8, "leaf", string()).into(),
+                            ])),
+                        )
+                        .into(),
+                        NestedField::optional(
+                            9,
+                            "km",
+                            Type::Map(MapType::new(
+                                NestedField::map_key_element(10, string()).into(),
+                                NestedField::map_value_element(
+                                    11,
+                                    Type::Struct(StructType::new(vec![
+                                        NestedField::optional(12, "f", string()).into(),
+                                    ])),
+                                    true,
+                                )
+                                .into(),
+                            )),
+                        )
+                        .into(),
+                        NestedField::optional(
+                            24,
+                            "kl",
+                            Type::List(ListType::new(
+                                NestedField::list_element(
+                                    25,
+                                    Type::Struct(StructType::new(vec![
+                                        NestedField::optional(26, "g", string()).into(),
+                                    ])),
+                                    true,
+                                )
+                                .into(),
+                            )),
+                        )
+                        .into(),
+                    ])),
+                )
+                .into(),
+                NestedField::map_value_element(
+                    13,
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(14, "v", string()).into(),
+                    ])),
+                    true,
+                )
+                .into(),
+            )),
+        );
+        let wrap = wrap_field(NestedField::optional(23, "d", string()));
+        let schema = table
+            .metadata()
+            .current_schema()
+            .as_ref()
+            .clone()
+            .into_builder()
+            .with_fields([m.into(), wrap.into()])
+            .build()
+            .unwrap();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_current_schema(schema)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.into_builder().metadata(metadata).build().unwrap()
+    }
+
+    /// The `wrap` column of `make_v2_table_with_map_struct_key`, with `innermost` as the only
+    /// field of its innermost map value struct.
+    fn wrap_field(innermost: NestedField) -> NestedField {
+        let string = || Type::Primitive(PrimitiveType::String);
+        let element = Type::Map(MapType::new(
+            NestedField::map_key_element(
+                18,
+                Type::Struct(StructType::new(vec![
+                    NestedField::optional(19, "k", string()).into(),
+                ])),
+            )
+            .into(),
+            NestedField::map_value_element(
+                20,
+                Type::Map(MapType::new(
+                    NestedField::map_key_element(21, string()).into(),
+                    NestedField::map_value_element(
+                        22,
+                        Type::Struct(StructType::new(vec![innermost.into()])),
+                        true,
+                    )
+                    .into(),
+                )),
+                true,
+            )
+            .into(),
+        ));
+        NestedField::optional(
+            15,
+            "wrap",
+            Type::Struct(StructType::new(vec![
+                NestedField::optional(
+                    16,
+                    "items",
+                    Type::List(ListType::new(
+                        NestedField::list_element(17, element, true).into(),
+                    )),
+                )
+                .into(),
+            ])),
+        )
+    }
+
+    fn schema_without_column(table: &Table, name: &str) -> Schema {
+        let base = table.metadata().current_schema();
+        Schema::builder()
+            .with_fields(
+                base.as_struct()
+                    .fields()
+                    .iter()
+                    .filter(|f| f.name != name)
+                    .cloned(),
+            )
+            .with_identifier_field_ids(base.identifier_field_ids())
+            .build()
+            .unwrap()
+    }
+
+    async fn assert_precondition_failed(
+        action: UpdateSchemaAction,
+        table: &Table,
+        expected_message: &str,
+    ) {
+        let err = match commit_with_fresh_state(action, table).await {
+            Err(e) => e,
+            Ok(_) => panic!("commit succeeded, expected error: {expected_message}"),
+        };
+        assert_eq!(
+            (err.kind(), err.message()),
+            (ErrorKind::PreconditionFailed, expected_message)
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1691,6 +1934,265 @@ mod tests {
         assert_eq!(
             new_schema.field_by_name("person").unwrap().as_ref(),
             &expected_person
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delete_list_element_or_map_key_or_value_fails() {
+        let nested = make_v2_table_with_nested();
+        let struct_key = make_v2_table_with_map_struct_key();
+
+        for (table, name, message) in [
+            (
+                &nested,
+                "tags.element",
+                "Cannot delete element type from list: tags.element",
+            ),
+            (&nested, "props.key", "Cannot delete map keys: props.key"),
+            (
+                &nested,
+                "props.value",
+                "Cannot delete value type from map: props.value",
+            ),
+            (
+                &struct_key,
+                "wrap.items.element",
+                "Cannot delete element type from list: wrap.items.element",
+            ),
+            (
+                &struct_key,
+                "wrap.items.element.value",
+                "Cannot delete value type from map: wrap.items.element.value",
+            ),
+            (
+                &struct_key,
+                "wrap.items.element.value.key",
+                "Cannot delete map keys: wrap.items.element.value.key",
+            ),
+            (
+                &struct_key,
+                "m.key.km.value",
+                "Cannot delete value type from map: m.key.km.value",
+            ),
+            (
+                &struct_key,
+                "m.key.kl.element",
+                "Cannot delete element type from list: m.key.kl.element",
+            ),
+        ] {
+            let action = Transaction::new(table).update_schema().delete_column(name);
+            assert_precondition_failed(action, table, message).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_field_in_map_key_fails() {
+        let table = make_v2_table_with_map_struct_key();
+
+        for (name, message) in [
+            ("m.key.x", "Cannot alter map keys: m.key.x"),
+            (
+                "m.key.inner.leaf",
+                "Cannot alter map keys: m.key.inner.leaf",
+            ),
+            (
+                "m.key.km.value.f",
+                "Cannot alter map keys: m.key.km.value.f",
+            ),
+            (
+                "m.key.kl.element.g",
+                "Cannot alter map keys: m.key.kl.element.g",
+            ),
+            (
+                "wrap.items.element.key.k",
+                "Cannot alter map keys: wrap.items.element.key.k",
+            ),
+        ] {
+            let action = Transaction::new(&table).update_schema().delete_column(name);
+            assert_precondition_failed(action, &table, message).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_add_column_to_map_key_fails() {
+        let table = make_v2_table_with_map_struct_key();
+
+        for (parent, message) in [
+            ("m.key", "Cannot add fields to map keys: m.key"),
+            (
+                "wrap.items.element.key",
+                "Cannot add fields to map keys: wrap.items.element.key",
+            ),
+            ("m.key.inner", "Cannot alter map keys: m.key.inner"),
+            ("m.key.km", "Cannot alter map keys: m.key.km"),
+            ("m.key.kl", "Cannot alter map keys: m.key.kl"),
+            (
+                "m.key.kl.element",
+                "Cannot alter map keys: m.key.kl.element",
+            ),
+        ] {
+            let action = Transaction::new(&table).update_schema().add_column(
+                AddColumn::builder()
+                    .name("extra")
+                    .field_type(Type::Primitive(PrimitiveType::Int))
+                    .parent(parent)
+                    .build(),
+            );
+            assert_precondition_failed(action, &table, message).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_list_element_with_addition_under_list_fails_on_delete() {
+        let table = make_v2_table_with_nested();
+        let action = Transaction::new(&table)
+            .update_schema()
+            .delete_column("tags.element")
+            .add_column(
+                AddColumn::builder()
+                    .name("extra")
+                    .field_type(Type::Primitive(PrimitiveType::Int))
+                    .parent("tags")
+                    .build(),
+            );
+
+        assert_precondition_failed(
+            action,
+            &table,
+            "Cannot delete element type from list: tags.element",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_delete_column_and_its_list_element_or_map_key_field_fails() {
+        for (table, column, nested, message) in [
+            (
+                make_v2_table_with_nested(),
+                "tags",
+                "tags.element",
+                "Cannot delete element type from list: tags.element",
+            ),
+            (
+                make_v2_table_with_map_struct_key(),
+                "m",
+                "m.key.x",
+                "Cannot alter map keys: m.key.x",
+            ),
+        ] {
+            let action = Transaction::new(&table)
+                .update_schema()
+                .delete_column(column)
+                .delete_column(nested);
+            assert_precondition_failed(action, &table, message).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_add_column_to_key_of_deleted_map_fails_on_map_key() {
+        let table = make_v2_table_with_map_struct_key();
+        let action = Transaction::new(&table)
+            .update_schema()
+            .delete_column("m")
+            .add_column(
+                AddColumn::builder()
+                    .name("extra")
+                    .field_type(Type::Primitive(PrimitiveType::Int))
+                    .parent("m.key")
+                    .build(),
+            );
+
+        assert_precondition_failed(action, &table, "Cannot add fields to map keys: m.key").await;
+    }
+
+    #[tokio::test]
+    async fn test_delete_list_or_map_column() {
+        for (table, column) in [
+            (make_v2_table_with_nested(), "tags"),
+            (make_v2_table_with_map_struct_key(), "m"),
+        ] {
+            let action = Transaction::new(&table)
+                .update_schema()
+                .delete_column(column);
+
+            let updates = commit_with_fresh_state(action, &table)
+                .await
+                .unwrap()
+                .take_updates();
+
+            assert_eq!(updates[0], TableUpdate::AddSchema {
+                schema: schema_without_column(&table, column)
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_field_in_list_element_struct() {
+        let table = make_v2_table_with_nested();
+        let action = Transaction::new(&table)
+            .update_schema()
+            .delete_column("tags.element.key");
+
+        let updates = commit_with_fresh_state(action, &table)
+            .await
+            .unwrap()
+            .take_updates();
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let expected_tags = NestedField::optional(
+            7,
+            "tags",
+            Type::List(ListType::new(
+                NestedField::list_element(
+                    8,
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(10, "value", Type::Primitive(PrimitiveType::String))
+                            .into(),
+                    ])),
+                    true,
+                )
+                .into(),
+            )),
+        );
+        assert_eq!(
+            new_schema.field_by_name("tags").unwrap().as_ref(),
+            &expected_tags
+        );
+    }
+
+    #[tokio::test]
+    async fn test_add_and_delete_in_nested_map_value_struct() {
+        let table = make_v2_table_with_map_struct_key();
+        let action = Transaction::new(&table)
+            .update_schema()
+            .delete_column("wrap.items.element.value.value.d")
+            .add_column(
+                AddColumn::builder()
+                    .name("extra")
+                    .field_type(Type::Primitive(PrimitiveType::Int))
+                    .parent("wrap.items.element.value")
+                    .build(),
+            );
+
+        let updates = commit_with_fresh_state(action, &table)
+            .await
+            .unwrap()
+            .take_updates();
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert_eq!(
+            new_schema.field_by_name("wrap").unwrap().as_ref(),
+            &wrap_field(NestedField::optional(
+                27,
+                "extra",
+                Type::Primitive(PrimitiveType::Int)
+            ))
         );
     }
 }
