@@ -23,7 +23,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_schema::{DataType, Field};
 use futures::{StreamExt, TryStreamExt};
@@ -578,13 +578,20 @@ impl FileScanTaskReader {
                     record_batch_stream_builder.metadata().num_row_groups(),
                 );
 
-                selected_row_group_indices = Some(ArrowReader::get_selected_row_group_indices(
+                let selected = ArrowReader::get_selected_row_group_indices(
                     &predicate,
                     record_batch_stream_builder.metadata(),
                     &field_id_map,
                     task.schema(),
                     candidates.as_ref(),
-                )?);
+                )?;
+                let pruned = candidates.len().saturating_sub(selected.len()) as u64;
+                if pruned > 0 {
+                    self.scan_metrics
+                        .row_groups_pruned_by_statistics_counter()
+                        .fetch_add(pruned, Ordering::Relaxed);
+                }
+                selected_row_group_indices = Some(selected);
             }
 
             if self.bloom_filter_enabled {
@@ -629,6 +636,18 @@ impl FileScanTaskReader {
                     &field_id_map,
                     task.schema(),
                 )?;
+                if let Some(ref selection) = row_selection {
+                    let skipped: u64 = selection
+                        .iter()
+                        .filter(|s| s.skip)
+                        .map(|s| s.row_count as u64)
+                        .sum();
+                    if skipped > 0 {
+                        self.scan_metrics
+                            .rows_pruned_page_index_counter()
+                            .fetch_add(skipped, Ordering::Relaxed);
+                    }
+                }
             }
         }
 
@@ -4906,6 +4925,144 @@ mod tests {
             scan(filtered(), true, options).await,
             (rows, bytes + offset_index_len + column_index_len)
         );
+    }
+
+    #[tokio::test]
+    async fn test_scan_metrics_row_groups_pruned_by_statistics_and_page_index() {
+        use arrow_array::Int64Array;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        use crate::expr::{Bind, Reference};
+        use crate::spec::{DataFileFormat, Datum, NestedField, PrimitiveType, Schema, Type};
+
+        let temp_dir = TempDir::new().unwrap();
+        let arrow_field =
+            Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )]));
+        let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_field]));
+        let iceberg_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let write_groups = |name: &str, groups: &[Vec<i64>], page_rows: usize| -> String {
+            let max_rg = groups.iter().map(Vec::len).max().unwrap_or(100);
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(max_rg))
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_data_page_row_count_limit(page_rows)
+                .set_write_batch_size(page_rows)
+                .set_dictionary_enabled(false)
+                .build();
+            let path = temp_dir.path().join(name);
+            let file = File::create(&path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, arrow_schema.clone(), Some(props)).unwrap();
+            for group in groups {
+                let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(
+                    Int64Array::from(group.clone()),
+                )])
+                .unwrap();
+                writer.write(&batch).unwrap();
+                writer.flush().unwrap();
+            }
+            writer.close().unwrap();
+            path.to_str().unwrap().to_string()
+        };
+
+        let run_scan = |path: String,
+                        predicate: Option<crate::expr::Predicate>,
+                        row_selection_enabled: bool| {
+            let schema = Arc::clone(&iceberg_schema);
+            async move {
+                let bound = predicate.map(|p| p.bind(Arc::clone(&schema), true).unwrap());
+                let task = FileScanTask::builder()
+                    .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+                    .with_start(0)
+                    .with_length(0)
+                    .with_data_file_path(path)
+                    .with_data_file_format(DataFileFormat::Parquet)
+                    .with_schema(schema)
+                    .with_project_field_ids(vec![1])
+                    .with_predicate(bound)
+                    .with_case_sensitive(true)
+                    .build()
+                    .unwrap();
+                let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                    .with_options(
+                        ReaderOptions::builder()
+                            .with_row_group_filtering_enabled(true)
+                            .with_row_selection_enabled(row_selection_enabled)
+                            .build(),
+                    )
+                    .build();
+                let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+                let scan = reader.read(tasks).unwrap();
+                let metrics = scan.metrics().clone();
+                let batches: Vec<RecordBatch> = scan.stream().try_collect().await.unwrap();
+                let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+                (rows, metrics)
+            }
+        };
+
+        // 1. Row-group min/max pruning: 3 disjoint row groups.
+        let rg_path = write_groups(
+            "three_rgs.parquet",
+            &[
+                (0..100).collect(),
+                (1000..1100).collect(),
+                (2000..2100).collect(),
+            ],
+            100,
+        );
+        let (rows, m) = run_scan(
+            rg_path.clone(),
+            Some(Reference::new("id").equal_to(Datum::long(1050))),
+            false,
+        )
+        .await;
+        assert_eq!(rows, 1);
+        assert_eq!(m.row_groups_pruned_by_statistics(), 2);
+
+        let (rows, m) = run_scan(
+            rg_path.clone(),
+            Some(Reference::new("id").greater_than(Datum::long(5000))),
+            false,
+        )
+        .await;
+        assert_eq!(rows, 0);
+        assert_eq!(m.row_groups_pruned_by_statistics(), 3);
+
+        let (rows, m) = run_scan(rg_path, None, false).await;
+        assert_eq!(rows, 300);
+        assert_eq!(m.row_groups_pruned_by_statistics(), 0);
+
+        // 2. Page-index row pruning: 1 row group with ~10 data pages.
+        let page_path = write_groups("one_rg_pages.parquet", &[(0..1000).collect()], 100);
+        let (rows, m) = run_scan(
+            page_path.clone(),
+            Some(Reference::new("id").equal_to(Datum::long(550))),
+            true,
+        )
+        .await;
+        assert_eq!(rows, 1);
+        assert_eq!(m.row_groups_pruned_by_statistics(), 0);
+        assert!(
+            m.rows_pruned_page_index() >= 500,
+            "expected page-index pruning inside surviving row group, got {}",
+            m.rows_pruned_page_index()
+        );
+
+        let (rows, m) = run_scan(page_path, None, true).await;
+        assert_eq!(rows, 1000);
+        assert_eq!(m.rows_pruned_page_index(), 0);
     }
 
     /// The reads a data file needs must finish even when nothing polls the scan,
