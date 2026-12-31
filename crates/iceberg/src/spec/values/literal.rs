@@ -563,6 +563,10 @@ impl Literal {
                 (PrimitiveType::Unknown, value) if !value.is_null() => Err(invalid_data!(
                     "Unknown type only supports null default values"
                 )),
+                (PrimitiveType::Vector(_), value) if !value.is_null() => Err(Error::new(
+                    ErrorKind::FeatureUnsupported,
+                    "JSON deserialization for vector values is not yet supported",
+                )),
                 (_, JsonValue::Null) => Ok(None),
                 (i, j) => Err(invalid_data!(
                     "The json value {j} doesn't fit to the iceberg type {i}."
@@ -653,6 +657,10 @@ impl Literal {
     pub fn try_into_json(self, r#type: &Type) -> Result<JsonValue> {
         match (self, r#type) {
             (Literal::Primitive(prim), Type::Primitive(prim_type)) => match (prim_type, prim) {
+                (PrimitiveType::Vector(_), _) => Err(Error::new(
+                    ErrorKind::FeatureUnsupported,
+                    "JSON serialization for vector values is not yet supported",
+                )),
                 (PrimitiveType::Boolean, PrimitiveLiteral::Boolean(val)) => {
                     Ok(JsonValue::Bool(val))
                 }

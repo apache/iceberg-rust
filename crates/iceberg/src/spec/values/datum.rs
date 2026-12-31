@@ -459,6 +459,12 @@ impl Datum {
                 i128_from_be_bytes(bytes)
                     .ok_or_else(|| invalid_data!("Can't convert bytes to i128: {bytes:?}"))?,
             ),
+            PrimitiveType::Vector(_) => {
+                return Err(Error::new(
+                    ErrorKind::FeatureUnsupported,
+                    "Cannot create datum for vector type from bytes",
+                ));
+            }
         };
         Ok(Datum::new(data_type, literal))
     }

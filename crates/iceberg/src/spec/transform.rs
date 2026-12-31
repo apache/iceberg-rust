@@ -279,7 +279,11 @@ impl Transform {
             Transform::Identity => {
                 if matches!(
                     input_type,
-                    Type::Primitive(PrimitiveType::Geometry(_) | PrimitiveType::Geography(_))
+                    Type::Primitive(
+                        PrimitiveType::Geometry(_)
+                            | PrimitiveType::Geography(_)
+                            | PrimitiveType::Vector(_)
+                    )
                 ) {
                     Err(Error::new(
                         ErrorKind::DataInvalid,

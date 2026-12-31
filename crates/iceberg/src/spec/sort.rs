@@ -220,7 +220,9 @@ impl SortOrderBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{GeometryType, ListType, NestedField, PrimitiveType, Type};
+    use crate::spec::{
+        GeometryType, ListType, NestedField, PrimitiveType, Type, VectorElementType, VectorType,
+    };
 
     #[test]
     fn test_sort_field() {
@@ -518,6 +520,42 @@ mod tests {
         assert_eq!(
             err.message(),
             "Cannot sort by geospatial source field: geom"
+        );
+    }
+
+    #[test]
+    fn test_build_should_reject_identity_on_vector_source_field() {
+        let schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::required(
+                    1,
+                    "embedding",
+                    Type::Primitive(PrimitiveType::Vector(
+                        VectorType::new(VectorElementType::Float32, 3).unwrap(),
+                    )),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+
+        let err = SortOrder::builder()
+            .with_sort_field(
+                SortField::builder()
+                    .source_id(1)
+                    .direction(SortDirection::Ascending)
+                    .null_order(NullOrder::First)
+                    .transform(Transform::Identity)
+                    .build(),
+            )
+            .build(&schema)
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "vector(float32, 3) is not a valid input type of identity transform"
         );
     }
 

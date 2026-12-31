@@ -280,6 +280,12 @@ impl SchemaVisitor for SchemaToAvroSchema {
             PrimitiveType::Decimal { precision, scale } => {
                 self.define_once(avro_decimal_schema(*precision as usize, *scale as usize)?)
             }
+            PrimitiveType::Vector(_) => {
+                return Err(Error::new(
+                    ErrorKind::FeatureUnsupported,
+                    "Converting a vector type to an Avro schema is not supported yet",
+                ));
+            }
         };
         Ok(Either::Left(avro_schema))
     }
@@ -666,6 +672,7 @@ mod tests {
     use crate::avro::schema::AvroSchemaToSchema;
     use crate::spec::{
         ListType, MapType, NestedField, PrimitiveType, Schema, StructType, Type, VariantType,
+        VectorElementType, VectorType,
     };
 
     fn read_test_data_file_to_avro_schema(filename: &str) -> AvroSchema {
@@ -1359,6 +1366,22 @@ mod tests {
             .build()
             .unwrap();
         let err = schema_to_avro_schema("t", &schema).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{err}");
+    }
+
+    #[test]
+    fn test_vector_to_avro_schema_is_unsupported() {
+        let vector = VectorType::new(VectorElementType::Float32, 3).unwrap();
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "v", Type::Primitive(PrimitiveType::Vector(vector)))
+                    .into(),
+            ])
+            .build()
+            .unwrap();
+
+        let err = schema_to_avro_schema("t", &schema).unwrap_err();
+
         assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{err}");
     }
 
