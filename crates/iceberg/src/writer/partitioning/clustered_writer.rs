@@ -22,8 +22,8 @@ use std::marker::PhantomData;
 
 use async_trait::async_trait;
 
-use crate::spec::{PartitionKey, Struct};
-use crate::writer::partitioning::PartitioningWriter;
+use crate::spec::PartitionKey;
+use crate::writer::partitioning::{PartitionIdentity, PartitioningWriter};
 use crate::writer::{DefaultInput, DefaultOutput, IcebergWriter, IcebergWriterBuilder};
 use crate::{Error, ErrorKind, Result};
 
@@ -45,8 +45,8 @@ where
 {
     inner_builder: B,
     current_writer: Option<B::R>,
-    current_partition: Option<Struct>,
-    closed_partitions: HashSet<Struct>,
+    current_partition: Option<PartitionIdentity>,
+    closed_partitions: HashSet<PartitionIdentity>,
     output: Vec<<O as IntoIterator>::Item>,
     _phantom: PhantomData<I>,
 }
@@ -94,10 +94,10 @@ where
     <O as IntoIterator>::Item: Send + Clone,
 {
     async fn write(&mut self, partition_key: PartitionKey, input: I) -> Result<()> {
-        let partition_value = partition_key.data();
+        let identity = PartitionIdentity::from_key(&partition_key);
 
         // Check if this partition has been closed already
-        if self.closed_partitions.contains(partition_value) {
+        if self.closed_partitions.contains(&identity) {
             return Err(Error::new(
                 ErrorKind::Unexpected,
                 format!(
@@ -108,7 +108,7 @@ where
 
         // Check if we need to switch to a new partition
         let need_new_writer = match &self.current_partition {
-            Some(current) => current != partition_value,
+            Some(current) => current != &identity,
             None => true,
         };
 
@@ -121,7 +121,7 @@ where
                     .build(Some(partition_key.clone()))
                     .await?,
             );
-            self.current_partition = Some(partition_value.clone());
+            self.current_partition = Some(identity);
         }
 
         // do write
@@ -154,7 +154,7 @@ mod tests {
     use super::*;
     use crate::arrow::schema_to_arrow_schema;
     use crate::io::FileIO;
-    use crate::spec::{DataFileFormat, NestedField, PrimitiveType, Type};
+    use crate::spec::{DataFileFormat, NestedField, PrimitiveType, Struct, Type};
     use crate::writer::base_writer::data_file_writer::DataFileWriterBuilder;
     use crate::writer::file_writer::ParquetWriterBuilder;
     use crate::writer::file_writer::location_generator::{
@@ -587,6 +587,98 @@ mod tests {
             partition_value(1.0),
             partition_value(0.0)
         ]);
+
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn test_clustered_writer_same_values_different_specs(
+        #[case] adjacent: bool,
+    ) -> Result<()> {
+        use crate::spec::{Literal, PartitionSpec, Transform};
+
+        let temp_dir = TempDir::new()?;
+        let file_io = FileIO::new_with_fs();
+        let location_gen = DefaultLocationGenerator::with_data_location(
+            temp_dir.path().to_str().unwrap().to_string(),
+        );
+        let file_name_gen =
+            DefaultFileNameGenerator::new("test".to_string(), None, DataFileFormat::Parquet);
+
+        let schema = Arc::new(
+            crate::spec::Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "a", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::required(2, "b", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()?,
+        );
+        let spec_a = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("a", "a", Transform::Identity)?
+            .build()?;
+        let spec_b = PartitionSpec::builder(schema.clone())
+            .with_spec_id(1)
+            .add_partition_field("b", "b", Transform::Identity)?
+            .build()?;
+        let key_a = PartitionKey::new(
+            spec_a,
+            schema.clone(),
+            Struct::from_iter([Some(Literal::int(1))]),
+        );
+        let key_b_other = PartitionKey::new(
+            spec_b.clone(),
+            schema.clone(),
+            Struct::from_iter([Some(Literal::int(2))]),
+        );
+        let key_b_same_value = PartitionKey::new(
+            spec_b,
+            schema.clone(),
+            Struct::from_iter([Some(Literal::int(1))]),
+        );
+
+        let parquet_writer_builder =
+            ParquetWriterBuilder::new(WriterProperties::builder().build(), schema.clone());
+        let rolling_writer_builder = RollingFileWriterBuilder::new_with_default_file_size(
+            parquet_writer_builder,
+            file_io,
+            location_gen,
+            file_name_gen,
+        );
+        let mut writer = ClusteredWriter::new(DataFileWriterBuilder::new(rolling_writer_builder));
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&schema)?);
+        let batch = |a: i32, b: i32| {
+            RecordBatch::try_new(arrow_schema.clone(), vec![
+                Arc::new(Int32Array::from(vec![a])),
+                Arc::new(Int32Array::from(vec![b])),
+            ])
+        };
+        let value = |v| Struct::from_iter([Some(Literal::int(v))]);
+        writer.write(key_a, batch(1, 2)?).await?;
+        if adjacent {
+            // Equal adjacent values under different specs must start a new writer.
+            writer.write(key_b_same_value, batch(2, 1)?).await?;
+        } else {
+            // Closing spec 0's [1] must not reject spec 1's [1].
+            writer.write(key_b_other, batch(9, 2)?).await?;
+            writer.write(key_b_same_value, batch(2, 1)?).await?;
+        }
+
+        let data_files = writer.close().await?;
+        let partitions: Vec<_> = data_files
+            .iter()
+            .map(|file| (file.partition_spec_id, file.partition.clone()))
+            .collect();
+        let mut expected = vec![(0, value(1))];
+        if !adjacent {
+            expected.push((1, value(2)));
+        }
+        expected.push((1, value(1)));
+        assert_eq!(partitions, expected);
 
         Ok(())
     }

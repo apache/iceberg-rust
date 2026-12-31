@@ -22,8 +22,8 @@ use std::marker::PhantomData;
 
 use async_trait::async_trait;
 
-use crate::spec::{PartitionKey, Struct};
-use crate::writer::partitioning::PartitioningWriter;
+use crate::spec::PartitionKey;
+use crate::writer::partitioning::{PartitionIdentity, PartitioningWriter};
 use crate::writer::{DefaultInput, DefaultOutput, IcebergWriter, IcebergWriterBuilder};
 use crate::{Error, ErrorKind, Result};
 
@@ -46,7 +46,7 @@ where
     <O as IntoIterator>::Item: Clone,
 {
     inner_builder: B,
-    partition_writers: HashMap<Struct, B::R>,
+    partition_writers: HashMap<PartitionIdentity, B::R>,
     output: Vec<<O as IntoIterator>::Item>,
     _phantom: PhantomData<I>,
 }
@@ -70,23 +70,21 @@ where
 
     /// Get or create a writer for the specified partition.
     async fn get_or_create_writer(&mut self, partition_key: &PartitionKey) -> Result<&mut B::R> {
-        if !self.partition_writers.contains_key(partition_key.data()) {
+        let identity = PartitionIdentity::from_key(partition_key);
+        if !self.partition_writers.contains_key(&identity) {
             let writer = self
                 .inner_builder
                 .build(Some(partition_key.clone()))
                 .await?;
-            self.partition_writers
-                .insert(partition_key.data().clone(), writer);
+            self.partition_writers.insert(identity.clone(), writer);
         }
 
-        self.partition_writers
-            .get_mut(partition_key.data())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Unexpected,
-                    "Failed to get partition writer after creation",
-                )
-            })
+        self.partition_writers.get_mut(&identity).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unexpected,
+                "Failed to get partition writer after creation",
+            )
+        })
     }
 }
 
@@ -461,6 +459,72 @@ mod tests {
             partitions_found,
             std::collections::HashSet::from([partition_value_neg_zero, partition_value_pos_zero])
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_fanout_writer_same_values_different_specs() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let file_io = FileIO::new_with_fs();
+        let location_gen = DefaultLocationGenerator::with_data_location(
+            temp_dir.path().to_str().unwrap().to_string(),
+        );
+        let file_name_gen =
+            DefaultFileNameGenerator::new("test".to_string(), None, DataFileFormat::Parquet);
+
+        let schema = Arc::new(
+            crate::spec::Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "a", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::required(2, "b", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()?,
+        );
+        let spec_a = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("a", "a", Transform::Identity)?
+            .build()?;
+        let spec_b = PartitionSpec::builder(schema.clone())
+            .with_spec_id(1)
+            .add_partition_field("b", "b", Transform::Identity)?
+            .build()?;
+        // Both partition tuples are [1], from different specs.
+        let value = Struct::from_iter([Some(Literal::int(1))]);
+        let key_a = PartitionKey::new(spec_a, schema.clone(), value.clone());
+        let key_b = PartitionKey::new(spec_b, schema.clone(), value);
+
+        let parquet_writer_builder =
+            ParquetWriterBuilder::new(WriterProperties::builder().build(), schema.clone());
+        let rolling_writer_builder = RollingFileWriterBuilder::new_with_default_file_size(
+            parquet_writer_builder,
+            file_io,
+            location_gen,
+            file_name_gen,
+        );
+        let mut writer = FanoutWriter::new(DataFileWriterBuilder::new(rolling_writer_builder));
+
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&schema)?);
+        let batch_a = RecordBatch::try_new(arrow_schema.clone(), vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(Int32Array::from(vec![2])),
+        ])?;
+        let batch_b = RecordBatch::try_new(arrow_schema, vec![
+            Arc::new(Int32Array::from(vec![2])),
+            Arc::new(Int32Array::from(vec![1])),
+        ])?;
+        writer.write(key_a, batch_a).await?;
+        writer.write(key_b, batch_b).await?;
+
+        let data_files = writer.close().await?;
+        let mut spec_ids: Vec<i32> = data_files
+            .iter()
+            .map(|file| file.partition_spec_id)
+            .collect();
+        spec_ids.sort_unstable();
+        assert_eq!(spec_ids, vec![0, 1]);
+        assert!(data_files.iter().all(|file| file.record_count == 1));
 
         Ok(())
     }

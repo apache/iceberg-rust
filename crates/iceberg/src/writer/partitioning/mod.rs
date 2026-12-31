@@ -26,8 +26,28 @@ pub mod fanout_writer;
 pub mod unpartitioned_writer;
 
 use crate::Result;
-use crate::spec::PartitionKey;
+use crate::spec::{PartitionKey, Struct};
 use crate::writer::{DefaultInput, DefaultOutput};
+
+/// Identity of one partition writer.
+///
+/// Partition values alone are not enough: two specs can produce the same values
+/// for different source columns. Writers that key only on the values then share
+/// or reject the wrong partition.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PartitionIdentity {
+    spec_id: i32,
+    value: Struct,
+}
+
+impl PartitionIdentity {
+    pub(crate) fn from_key(key: &PartitionKey) -> Self {
+        Self {
+            spec_id: key.spec().spec_id(),
+            value: key.data().clone(),
+        }
+    }
+}
 
 /// A writer that can write data to partitioned tables.
 ///
