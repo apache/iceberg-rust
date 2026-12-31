@@ -429,6 +429,7 @@ impl StatelessAction for UpdateSchemaAction {
         let mut last_column_id = table.metadata().last_column_id();
 
         // --- 1. Validate deletes ---
+        // A field is deletable when it has no parent or its immediate parent is a struct.
         let delete_ids = self
             .deletes
             .iter()
@@ -442,6 +443,12 @@ impl StatelessAction for UpdateSchemaAction {
                         )
                     })
                     .and_then(|field| {
+                        if !base_schema.is_struct_field(field.id) {
+                            return Err(Error::new(
+                                ErrorKind::PreconditionFailed,
+                                format!("Cannot delete {name}: not a struct field"),
+                            ));
+                        }
                         match base_schema
                             .identifier_field_ids()
                             .find(|id| *id == field.id)
@@ -605,7 +612,6 @@ impl StatelessAction for UpdateSchemaAction {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::io::BufReader;
 
     use as_any::Downcast;
 
@@ -645,6 +651,11 @@ mod tests {
     ///       value(13, req, struct)
     ///         data(14, opt, string)
     fn make_v2_table_with_nested() -> Table {
+        make_v2_table_with_nested_options(None)
+    }
+
+    /// Nested table with an optional sibling of data in the map value struct.
+    fn make_v2_table_with_nested_options(map_value_sibling: Option<&str>) -> Table {
         let json = r#"{
             "format-version": 2,
             "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c2",
@@ -711,8 +722,23 @@ mod tests {
             "snapshots": []
         }"#;
 
-        let reader = BufReader::new(json.as_bytes());
-        let metadata = serde_json::from_reader::<_, TableMetadata>(reader).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(json).unwrap();
+        if let Some(name) = map_value_sibling {
+            let props = json["schemas"][0]["fields"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|field| field["name"] == "props")
+                .unwrap();
+            props["type"]["value"]["fields"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": 15, "name": name, "required": true, "type": "int"
+                }));
+            json["last-column-id"] = 15.into();
+        }
+        let metadata = serde_json::from_value::<TableMetadata>(json).unwrap();
 
         Table::builder()
             .metadata(metadata)
@@ -933,6 +959,62 @@ mod tests {
         );
         assert!(new_schema.field_by_name("x").is_some());
         assert!(new_schema.field_by_name("y").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_delete_list_element_or_map_key_or_value_fails() {
+        let table = make_v2_table_with_nested();
+
+        for name in ["tags.element", "props.key", "props.value"] {
+            let action = Transaction::new(&table).update_schema().delete_column(name);
+
+            let err = match commit_with_fresh_state(action, &table).await {
+                Err(e) => e,
+                Ok(_) => panic!("should reject deleting {name}"),
+            };
+            assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+            assert_eq!(
+                err.message(),
+                format!("Cannot delete {name}: not a struct field")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_struct_field_nested_in_list() {
+        let table = make_v2_table_with_nested();
+        let action = Transaction::new(&table)
+            .update_schema()
+            .delete_column("tags.element.key");
+
+        let mut action_commit = commit_with_fresh_state(action, &table).await.unwrap();
+        let updates = action_commit.take_updates();
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert!(new_schema.field_by_name("tags.element.key").is_none());
+        assert!(new_schema.field_by_name("tags.element.value").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_delete_struct_field_nested_in_map_value() {
+        let table = make_v2_table_with_nested_options(Some("version"));
+        let action = Transaction::new(&table)
+            .update_schema()
+            .delete_column("props.value.data");
+
+        let mut action_commit = commit_with_fresh_state(action, &table).await.unwrap();
+        let updates = action_commit.take_updates();
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert!(new_schema.field_by_name("props.value.data").is_none());
+        assert!(new_schema.field_by_name("props.value.version").is_some());
+        assert!(new_schema.field_by_name("props.key").is_some());
     }
 
     #[tokio::test]
