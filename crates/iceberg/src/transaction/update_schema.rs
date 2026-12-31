@@ -614,7 +614,6 @@ impl StatelessAction for UpdateSchemaAction {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::io::BufReader;
 
     use as_any::Downcast;
 
@@ -654,6 +653,11 @@ mod tests {
     ///       value(13, req, struct)
     ///         data(14, opt, string)
     fn make_v2_table_with_nested() -> Table {
+        make_v2_table_with_nested_options(None)
+    }
+
+    /// Nested table with an optional sibling of data in the map value struct.
+    fn make_v2_table_with_nested_options(map_value_sibling: Option<&str>) -> Table {
         let json = r#"{
             "format-version": 2,
             "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c2",
@@ -720,93 +724,23 @@ mod tests {
             "snapshots": []
         }"#;
 
-        let reader = BufReader::new(json.as_bytes());
-        let metadata = serde_json::from_reader::<_, TableMetadata>(reader).unwrap();
-
-        Table::builder()
-            .metadata(metadata)
-            .metadata_location("s3://bucket/test/location/metadata/v1.json".to_string())
-            .identifier(TableIdent::from_strs(["ns1", "test1"]).unwrap())
-            .file_io(crate::io::FileIO::new_with_memory())
-            .runtime(crate::test_utils::test_runtime())
-            .build()
-            .unwrap()
-    }
-
-    /// Same nested table, plus `version` beside `data` in the map value struct.
-    ///
-    /// Deleting `props.value.data` must leave `version` in place. A guard that
-    /// skips the map value subtree rejects this delete before any update.
-    fn make_v2_table_with_map_value_sibling() -> Table {
-        let json = r#"{
-            "format-version": 2,
-            "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c2",
-            "location": "s3://bucket/test/location",
-            "last-sequence-number": 0,
-            "last-updated-ms": 1602638573590,
-            "last-column-id": 15,
-            "current-schema-id": 0,
-            "schemas": [
-                {
-                    "type": "struct",
-                    "schema-id": 0,
-                    "identifier-field-ids": [1, 2],
-                    "fields": [
-                        {"id": 1, "name": "x", "required": true, "type": "long"},
-                        {"id": 2, "name": "y", "required": true, "type": "long"},
-                        {"id": 3, "name": "z", "required": true, "type": "long"},
-                        {"id": 4, "name": "person", "required": false, "type": {
-                            "type": "struct",
-                            "fields": [
-                                {"id": 5, "name": "name", "required": false, "type": "string"},
-                                {"id": 6, "name": "age", "required": true, "type": "int"}
-                            ]
-                        }},
-                        {"id": 7, "name": "tags", "required": false, "type": {
-                            "type": "list",
-                            "element-id": 8,
-                            "element": {
-                                "type": "struct",
-                                "fields": [
-                                    {"id": 9, "name": "key", "required": false, "type": "string"},
-                                    {"id": 10, "name": "value", "required": false, "type": "string"}
-                                ]
-                            },
-                            "element-required": true
-                        }},
-                        {"id": 11, "name": "props", "required": false, "type": {
-                            "type": "map",
-                            "key-id": 12,
-                            "key": "string",
-                            "value-id": 13,
-                            "value": {
-                                "type": "struct",
-                                "fields": [
-                                    {"id": 14, "name": "data", "required": false, "type": "string"},
-                                    {"id": 15, "name": "version", "required": true, "type": "int"}
-                                ]
-                            },
-                            "value-required": true
-                        }}
-                    ]
-                }
-            ],
-            "default-spec-id": 0,
-            "partition-specs": [
-                {"spec-id": 0, "fields": []}
-            ],
-            "last-partition-id": 999,
-            "default-sort-order-id": 0,
-            "sort-orders": [
-                {"order-id": 0, "fields": []}
-            ],
-            "properties": {},
-            "current-snapshot-id": -1,
-            "snapshots": []
-        }"#;
-
-        let reader = BufReader::new(json.as_bytes());
-        let metadata = serde_json::from_reader::<_, TableMetadata>(reader).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(json).unwrap();
+        if let Some(name) = map_value_sibling {
+            let props = json["schemas"][0]["fields"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|field| field["name"] == "props")
+                .unwrap();
+            props["type"]["value"]["fields"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": 15, "name": name, "required": true, "type": "int"
+                }));
+            json["last-column-id"] = 15.into();
+        }
+        let metadata = serde_json::from_value::<TableMetadata>(json).unwrap();
 
         Table::builder()
             .metadata(metadata)
@@ -1068,7 +1002,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_struct_field_nested_in_map_value() {
-        let table = make_v2_table_with_map_value_sibling();
+        let table = make_v2_table_with_nested_options(Some("version"));
         let action = Transaction::new(&table)
             .update_schema()
             .delete_column("props.value.data");
