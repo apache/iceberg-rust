@@ -884,7 +884,7 @@ impl CorePartitionSpecValidator for UnboundPartitionSpecBuilder {
 mod tests {
     use super::*;
     use crate::ErrorKind;
-    use crate::spec::{Literal, PrimitiveType, Type};
+    use crate::spec::{Literal, PrimitiveType, Type, VectorElementType, VectorType};
 
     #[test]
     fn test_partition_spec() {
@@ -1843,6 +1843,29 @@ mod tests {
                 transform: Transform::Year,
             })
             .unwrap_err();
+    }
+
+    #[test]
+    fn test_builder_rejects_identity_on_vector() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(
+                    1,
+                    "embedding",
+                    Type::Primitive(PrimitiveType::Vector(
+                        VectorType::new(VectorElementType::Float32, 3).unwrap(),
+                    )),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+
+        let err = PartitionSpec::builder(schema)
+            .add_partition_field("embedding", "embedding", Transform::Identity)
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
     #[test]

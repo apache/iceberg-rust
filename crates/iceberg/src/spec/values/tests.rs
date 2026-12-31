@@ -33,6 +33,7 @@ use crate::spec::Schema;
 use crate::spec::Type::Primitive;
 use crate::spec::datatypes::{
     ListType, MapType, NestedField, PrimitiveType, StructType, Type, VariantType,
+    VectorElementType, VectorType,
 };
 use crate::spec::values::datum::{INT_MAX, INT_MIN, LONG_MAX, LONG_MIN};
 use crate::spec::values::{Datum, Decimal, Literal, Map, PrimitiveLiteral, RawLiteral, Struct};
@@ -849,6 +850,27 @@ fn geospatial_wkt_json_is_not_yet_supported() {
             "WKT serialization for geospatial types is not yet supported"
         );
     }
+}
+
+#[test]
+fn vector_values_are_not_yet_supported() {
+    let primitive_type =
+        PrimitiveType::Vector(VectorType::new(VectorElementType::Int8, 1).unwrap());
+    let ty = Primitive(primitive_type.clone());
+
+    let errors = [
+        Literal::try_from_json(serde_json::json!([1]), &ty).unwrap_err(),
+        Literal::int(1).try_into_json(&ty).unwrap_err(),
+        Datum::try_from_bytes(&[1], primitive_type).unwrap_err(),
+    ];
+
+    for err in errors {
+        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{err}");
+    }
+    assert_eq!(
+        Literal::try_from_json(serde_json::Value::Null, &ty).unwrap(),
+        None
+    );
 }
 
 #[test]

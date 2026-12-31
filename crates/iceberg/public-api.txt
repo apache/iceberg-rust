@@ -1931,6 +1931,7 @@ pub iceberg::spec::PrimitiveType::Timestamptz
 pub iceberg::spec::PrimitiveType::TimestamptzNs
 pub iceberg::spec::PrimitiveType::Unknown
 pub iceberg::spec::PrimitiveType::Uuid
+pub iceberg::spec::PrimitiveType::Vector(iceberg::spec::VectorType)
 impl iceberg::spec::PrimitiveType
 pub fn iceberg::spec::PrimitiveType::compatible(&self, literal: &iceberg::spec::PrimitiveLiteral) -> bool
 impl core::clone::Clone for iceberg::spec::PrimitiveType
@@ -2085,6 +2086,27 @@ impl serde_core::ser::Serialize for iceberg::spec::Type
 pub fn iceberg::spec::Type::serialize<S>(&self, serializer: S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error> where S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for iceberg::spec::Type
 pub fn iceberg::spec::Type::deserialize<D>(deserializer: D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
+pub enum iceberg::spec::VectorElementType
+pub iceberg::spec::VectorElementType::Float16
+pub iceberg::spec::VectorElementType::Float32
+pub iceberg::spec::VectorElementType::Float64
+pub iceberg::spec::VectorElementType::Int16
+pub iceberg::spec::VectorElementType::Int32
+pub iceberg::spec::VectorElementType::Int64
+pub iceberg::spec::VectorElementType::Int8
+impl core::clone::Clone for iceberg::spec::VectorElementType
+pub fn iceberg::spec::VectorElementType::clone(&self) -> iceberg::spec::VectorElementType
+impl core::cmp::Eq for iceberg::spec::VectorElementType
+impl core::cmp::PartialEq for iceberg::spec::VectorElementType
+pub fn iceberg::spec::VectorElementType::eq(&self, other: &iceberg::spec::VectorElementType) -> bool
+impl core::fmt::Debug for iceberg::spec::VectorElementType
+pub fn iceberg::spec::VectorElementType::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for iceberg::spec::VectorElementType
+pub fn iceberg::spec::VectorElementType::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for iceberg::spec::VectorElementType
+pub fn iceberg::spec::VectorElementType::hash<__H: core::hash::Hasher>(&self, state: &mut __H)
+impl core::marker::Copy for iceberg::spec::VectorElementType
+impl core::marker::StructuralPartialEq for iceberg::spec::VectorElementType
 #[repr(u8)] pub enum iceberg::spec::ViewFormatVersion
 pub iceberg::spec::ViewFormatVersion::V1 = 1
 impl core::clone::Clone for iceberg::spec::ViewFormatVersion
@@ -3322,6 +3344,21 @@ impl serde_core::ser::Serialize for iceberg::spec::VariantType
 pub fn iceberg::spec::VariantType::serialize<S>(&self, serializer: S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error> where S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for iceberg::spec::VariantType
 pub fn iceberg::spec::VariantType::deserialize<D>(deserializer: D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
+pub struct iceberg::spec::VectorType
+impl iceberg::spec::VectorType
+pub fn iceberg::spec::VectorType::dimension(&self) -> u32
+pub fn iceberg::spec::VectorType::element_type(&self) -> iceberg::spec::VectorElementType
+pub fn iceberg::spec::VectorType::new(element_type: iceberg::spec::VectorElementType, dimension: u32) -> iceberg::Result<Self>
+impl core::clone::Clone for iceberg::spec::VectorType
+pub fn iceberg::spec::VectorType::clone(&self) -> iceberg::spec::VectorType
+impl core::cmp::Eq for iceberg::spec::VectorType
+impl core::cmp::PartialEq for iceberg::spec::VectorType
+pub fn iceberg::spec::VectorType::eq(&self, other: &iceberg::spec::VectorType) -> bool
+impl core::fmt::Debug for iceberg::spec::VectorType
+pub fn iceberg::spec::VectorType::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for iceberg::spec::VectorType
+pub fn iceberg::spec::VectorType::hash<__H: core::hash::Hasher>(&self, state: &mut __H)
+impl core::marker::StructuralPartialEq for iceberg::spec::VectorType
 pub struct iceberg::spec::ViewMetadata
 impl iceberg::spec::ViewMetadata
 pub fn iceberg::spec::ViewMetadata::current_schema(&self) -> &iceberg::spec::SchemaRef

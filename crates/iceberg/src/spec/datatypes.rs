@@ -31,7 +31,7 @@ use serde_json::Value as JsonValue;
 use super::geospatial::{GeographyType, GeometryType, parse_geography, parse_geometry};
 use super::values::Literal;
 use crate::ensure_data_valid;
-use crate::error::Result;
+use crate::error::{Result, invalid_data};
 use crate::spec::datatypes::_decimal::{MAX_PRECISION, REQUIRED_LENGTH};
 use crate::spec::{FormatVersion, PrimitiveLiteral};
 
@@ -135,12 +135,15 @@ impl Type {
     /// nested field types into account.
     ///
     /// `Unknown` / `TimestampNs` / `TimestamptzNs` / `Geometry` / `Geography` / `Variant` require
-    /// [`FormatVersion::V3`]; every other type is valid from [`FormatVersion::V1`]. Mirrors Java's
+    /// [`FormatVersion::V3`]; every other type is valid from [`FormatVersion::V1`]. `Vector`
+    /// requires v4, which [`FormatVersion`] lacks, so it reports V3 here and
+    /// [`Schema::check_format_compatibility`] rejects it at every version. Mirrors Java's
     /// `Schema.MIN_FORMAT_VERSIONS` (a shallow lookup keyed by type id), so it
     /// intentionally does not recurse: callers needing the floor for a whole schema
     /// iterate its flattened fields (see [`Schema::calc_min_compatible_format`]).
     ///
     /// [`Schema::calc_min_compatible_format`]: crate::spec::Schema::calc_min_compatible_format
+    /// [`Schema::check_format_compatibility`]: crate::spec::Schema::check_format_compatibility
     pub(crate) fn min_format_version(&self) -> FormatVersion {
         match self {
             Type::Primitive(
@@ -148,7 +151,8 @@ impl Type {
                 | PrimitiveType::TimestampNs
                 | PrimitiveType::TimestamptzNs
                 | PrimitiveType::Geometry(_)
-                | PrimitiveType::Geography(_),
+                | PrimitiveType::Geography(_)
+                | PrimitiveType::Vector(_),
             )
             | Type::Variant(_) => FormatVersion::V3,
             _ => FormatVersion::V1,
@@ -283,6 +287,94 @@ pub enum PrimitiveType {
     Geometry(GeometryType),
     /// Geography values encoded as well-known binary.
     Geography(GeographyType),
+    /// Fixed-dimension vector of numeric elements.
+    #[serde(skip)]
+    Vector(VectorType),
+}
+
+/// Iceberg vector type.
+#[derive(Debug, PartialEq, Eq, Clone, Hash)]
+pub struct VectorType {
+    element_type: VectorElementType,
+    dimension: u32,
+}
+
+impl VectorType {
+    /// Creates a vector type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `dimension` is zero or greater than `i32::MAX`.
+    pub fn new(element_type: VectorElementType, dimension: u32) -> Result<Self> {
+        ensure_data_valid!(dimension > 0, "Vector dimension must be greater than zero",);
+        ensure_data_valid!(
+            i32::try_from(dimension).is_ok(),
+            "Vector dimension must not be greater than {}",
+            i32::MAX
+        );
+        Ok(Self {
+            element_type,
+            dimension,
+        })
+    }
+
+    /// Returns the element type.
+    pub fn element_type(&self) -> VectorElementType {
+        self.element_type
+    }
+
+    /// Returns the number of elements in each vector.
+    pub fn dimension(&self) -> u32 {
+        self.dimension
+    }
+}
+
+/// Element type of a [`VectorType`].
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
+pub enum VectorElementType {
+    /// 8-bit signed integer.
+    Int8,
+    /// 16-bit signed integer.
+    Int16,
+    /// 32-bit signed integer.
+    Int32,
+    /// 64-bit signed integer.
+    Int64,
+    /// 16-bit IEEE 754 floating point.
+    Float16,
+    /// 32-bit IEEE 754 floating point.
+    Float32,
+    /// 64-bit IEEE 754 floating point.
+    Float64,
+}
+
+impl VectorElementType {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "int8" => Ok(Self::Int8),
+            "int16" => Ok(Self::Int16),
+            "int32" => Ok(Self::Int32),
+            "int64" => Ok(Self::Int64),
+            "float16" => Ok(Self::Float16),
+            "float32" => Ok(Self::Float32),
+            "float64" => Ok(Self::Float64),
+            _ => Err(invalid_data!("Unknown vector element type: {value}")),
+        }
+    }
+}
+
+impl fmt::Display for VectorElementType {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Int8 => "int8",
+            Self::Int16 => "int16",
+            Self::Int32 => "int32",
+            Self::Int64 => "int64",
+            Self::Float16 => "float16",
+            Self::Float32 => "float32",
+            Self::Float64 => "float64",
+        })
+    }
 }
 
 impl PrimitiveType {
@@ -346,6 +438,8 @@ impl<'de> Deserialize<'de> for PrimitiveType {
             deserialize_decimal(s.into_deserializer())
         } else if s.starts_with("fixed") {
             deserialize_fixed(s.into_deserializer())
+        } else if s.starts_with("vector") {
+            deserialize_vector(s.into_deserializer())
         } else if s
             .get(..8)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("geometry"))
@@ -370,7 +464,7 @@ impl Serialize for PrimitiveType {
                 serialize_decimal(precision, scale, serializer)
             }
             PrimitiveType::Fixed(l) => serialize_fixed(l, serializer),
-            PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) => {
+            PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) | PrimitiveType::Vector(_) => {
                 serializer.serialize_str(&self.to_string())
             }
             _ => PrimitiveType::serialize(self, serializer),
@@ -447,6 +541,29 @@ where S: Serializer {
     serializer.serialize_str(&format!("fixed[{value}]"))
 }
 
+fn deserialize_vector<'de, D>(deserializer: D) -> std::result::Result<PrimitiveType, D::Error>
+where D: Deserializer<'de> {
+    let s = String::deserialize(deserializer)?;
+    let malformed = || D::Error::custom(format!("Invalid vector type: {s}"));
+
+    let (element_type, dimension) = s
+        .strip_prefix("vector(")
+        .and_then(|inner| inner.strip_suffix(')'))
+        .and_then(|params| params.split_once(','))
+        .ok_or_else(malformed)?;
+
+    let element_type = VectorElementType::parse(element_type.trim()).map_err(D::Error::custom)?;
+    let dimension = dimension.trim();
+    if !dimension.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(malformed());
+    }
+    let dimension = dimension.parse().map_err(D::Error::custom)?;
+
+    VectorType::new(element_type, dimension)
+        .map(PrimitiveType::Vector)
+        .map_err(D::Error::custom)
+}
+
 impl fmt::Display for PrimitiveType {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -475,6 +592,12 @@ impl fmt::Display for PrimitiveType {
                 "geography({}, {})",
                 geography.crs(),
                 geography.algorithm().as_str()
+            ),
+            PrimitiveType::Vector(vector) => write!(
+                f,
+                "vector({}, {})",
+                vector.element_type(),
+                vector.dimension()
             ),
         }
     }
@@ -1724,6 +1847,100 @@ mod tests {
         }
 
         assert!(!PrimitiveType::Unknown.compatible(&PrimitiveLiteral::Int(1)));
+    }
+
+    #[test]
+    fn test_vector_type_serde() {
+        for (name, element_type) in [
+            ("int8", VectorElementType::Int8),
+            ("int16", VectorElementType::Int16),
+            ("int32", VectorElementType::Int32),
+            ("int64", VectorElementType::Int64),
+            ("float16", VectorElementType::Float16),
+            ("float32", VectorElementType::Float32),
+            ("float64", VectorElementType::Float64),
+        ] {
+            let expected = Type::Primitive(PrimitiveType::Vector(
+                VectorType::new(element_type, 768).unwrap(),
+            ));
+            let canonical = format!(r#""vector({name}, 768)""#);
+
+            check_type_serde(&canonical, expected.clone());
+            check_type_serde_roundtrip_value(
+                &format!(r#""vector( {name} ,768 )""#),
+                &canonical,
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn test_vector_type_display() {
+        let vector = VectorType::new(VectorElementType::Float32, 768).unwrap();
+
+        assert_eq!(
+            PrimitiveType::Vector(vector).to_string(),
+            "vector(float32, 768)"
+        );
+    }
+
+    #[test]
+    fn test_reject_invalid_vector_type_strings() {
+        for invalid in [
+            r#""vector""#,
+            r#""vector()""#,
+            r#""vector(float32)""#,
+            r#""vector(float32,)""#,
+            r#""vector(, 768)""#,
+            r#""vector(float32, 768, 1)""#,
+            r#""vector(float32, 768""#,
+            r#""vector(float32, 768))""#,
+            r#""vector(float32, 768) x""#,
+            r#""vector[float32, 768]""#,
+            r#""vector(float, 768)""#,
+            r#""vector(Float32, 768)""#,
+            r#""vector(float32, 0)""#,
+            r#""vector(float32, -1)""#,
+            r#""vector(float32, +1)""#,
+            r#""vector(float32, 2147483648)""#,
+            r#""vector(float32, 4294967296)""#,
+        ] {
+            assert!(serde_json::from_str::<Type>(invalid).is_err(), "{invalid}");
+            assert!(
+                serde_json::from_str::<PrimitiveType>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_vector_type_max_dimension() {
+        let max = i32::MAX as u32;
+        let vector: PrimitiveType =
+            serde_json::from_str(r#""vector(float32, 2147483647)""#).unwrap();
+
+        assert_eq!(
+            vector,
+            PrimitiveType::Vector(VectorType::new(VectorElementType::Float32, max).unwrap())
+        );
+
+        let error = VectorType::new(VectorElementType::Float32, max + 1).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            error.message(),
+            "Vector dimension must not be greater than 2147483647"
+        );
+    }
+
+    #[test]
+    fn test_vector_type_rejects_zero_dimension() {
+        let error = VectorType::new(VectorElementType::Int8, 0).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            error.message(),
+            "Vector dimension must be greater than zero"
+        );
     }
 
     #[test]

@@ -352,6 +352,10 @@ impl SchemaWithPartnerVisitor<ArrayRef> for ArrowArrayToIcebergStructConverter {
                     Err(invalid_data!("The partner is not a binary array"))
                 }
             }
+            PrimitiveType::Vector(_) => Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "Converting an Arrow array to vector values is not supported yet",
+            )),
         }
     }
 

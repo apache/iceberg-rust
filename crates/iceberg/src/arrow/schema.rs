@@ -975,6 +975,10 @@ impl SchemaVisitor for ToArrowSchemaConverter {
             PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) => {
                 Ok(ArrowSchemaOrFieldOrType::Type(DataType::LargeBinary))
             }
+            PrimitiveType::Vector(_) => Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "Converting a vector type to an Arrow type is not supported yet",
+            )),
         }
     }
 
@@ -1470,6 +1474,7 @@ pub(crate) fn primitive_type_to_arrow_type_with_ree(primitive_type: &PrimitiveTy
         PrimitiveType::Decimal { precision, scale } => {
             make_ree(DataType::Decimal128(*precision as u8, *scale as i8))
         }
+        PrimitiveType::Vector(_) => unimplemented!("vector types have no Arrow mapping yet"),
     }
 }
 
@@ -1664,7 +1669,7 @@ mod tests {
     use crate::spec::geospatial::{
         DEFAULT_GEOSPATIAL_CRS, EdgeInterpolationAlgorithm as IcebergEdgeInterpolationAlgorithm,
     };
-    use crate::spec::{Literal, Schema};
+    use crate::spec::{Literal, Schema, VectorElementType, VectorType};
 
     /// Create a simple field with metadata.
     fn simple_field(name: &str, ty: DataType, nullable: bool, value: &str) -> Field {
@@ -2882,6 +2887,20 @@ mod tests {
         assert_eq!(
             string_bounds(&byte_array_stats("a", "é", false)),
             (Some(Datum::string("a")), Some(Datum::string("é")))
+        );
+    }
+
+    #[test]
+    fn test_vector_to_arrow_type_is_unsupported() {
+        let vector = VectorType::new(VectorElementType::Float32, 3).unwrap();
+
+        let error =
+            type_to_arrow_type(&Type::Primitive(PrimitiveType::Vector(vector))).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::FeatureUnsupported);
+        assert_eq!(
+            error.message(),
+            "Converting a vector type to an Arrow type is not supported yet"
         );
     }
 

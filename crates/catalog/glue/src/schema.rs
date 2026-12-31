@@ -164,9 +164,10 @@ impl SchemaVisitor for GlueSchemaBuilder {
                 "string".to_string()
             }
             PrimitiveType::Binary | PrimitiveType::Fixed(_) => "binary".to_string(),
-            PrimitiveType::Unknown | PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) => {
-                p.to_string()
-            }
+            PrimitiveType::Unknown
+            | PrimitiveType::Geometry(_)
+            | PrimitiveType::Geography(_)
+            | PrimitiveType::Vector(_) => p.to_string(),
             PrimitiveType::Decimal { precision, scale } => {
                 format!("decimal({precision},{scale})")
             }

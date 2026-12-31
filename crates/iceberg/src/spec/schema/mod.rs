@@ -500,27 +500,36 @@ impl Schema {
     /// - **Initial default** — a non-null `initial_default` backfills pre-existing rows,
     ///   so it requires `DEFAULT_VALUES_MIN_FORMAT_VERSION`; `write_default` is not
     ///   checked, as it only affects newly written rows (read identically at any version).
+    ///
+    /// Vector fields require v4 and, at any version, null `initial_default` and `write_default`.
     pub fn check_format_compatibility(&self, format_version: FormatVersion) -> Result<()> {
         // (field id, message); sorted by id below for a deterministic error.
         let mut problems: Vec<(i32, String)> = Vec::new();
 
+        // Every id in `id_to_field` is also indexed in `id_to_name`; a miss means
+        // the schema's indexes are inconsistent (a bug), so surface it rather than
+        // guessing an unqualified name.
+        let field_name = |id: i32| {
+            self.name_by_field_id(id).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Unexpected,
+                    format!("Field id {id} is missing from the schema's name index"),
+                )
+            })
+        };
+
         // `id_to_field` is flattened, so checking each field by its own type keeps the
         // blame on the offending leaf, not its container (mirrors Java's `lazyIdToField`).
         for field in self.id_to_field.values() {
+            let is_vector = matches!(*field.field_type, Type::Primitive(PrimitiveType::Vector(_)));
             let min_version = field.field_type.min_format_version();
-            if format_version < min_version {
-                // Every id in `id_to_field` is also indexed in `id_to_name`; a miss means
-                // the schema's indexes are inconsistent (a bug), so surface it rather than
-                // guessing an unqualified name.
-                let name = self.name_by_field_id(field.id).ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::Unexpected,
-                        format!(
-                            "Field id {} is missing from the schema's name index",
-                            field.id
-                        ),
-                    )
-                })?;
+            if is_vector || format_version < min_version {
+                let name = field_name(field.id)?;
+                let min_version = if is_vector {
+                    "v4".to_string()
+                } else {
+                    min_version.to_string()
+                };
                 problems.push((field.id, format!(
                     "Invalid type for {name}: {} is not supported until {min_version} but format version is {format_version}.",
                     field.field_type,
@@ -530,18 +539,18 @@ impl Schema {
             if let Some(default) = &field.initial_default
                 && format_version < DEFAULT_VALUES_MIN_FORMAT_VERSION
             {
-                let name = self.name_by_field_id(field.id).ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::Unexpected,
-                        format!(
-                            "Field id {} is missing from the schema's name index",
-                            field.id
-                        ),
-                    )
-                })?;
+                let name = field_name(field.id)?;
                 problems.push((field.id, format!(
                     "Invalid initial default for {name}: non-null default ({default:?}) is not supported until {DEFAULT_VALUES_MIN_FORMAT_VERSION} but format version is {format_version}."
                 )));
+            }
+
+            if is_vector && (field.initial_default.is_some() || field.write_default.is_some()) {
+                let name = field_name(field.id)?;
+                problems.push((
+                    field.id,
+                    format!("Invalid default for {name}: vector fields must default to null."),
+                ));
             }
         }
 
@@ -749,6 +758,81 @@ mod tests {
             .into(),
         ]);
         assert_eq!(nested.calc_min_compatible_format(), FormatVersion::V3);
+    }
+
+    #[test]
+    fn test_check_format_compatibility_rejects_vector() {
+        use crate::ErrorKind;
+        use crate::spec::{FormatVersion, VectorElementType, VectorType};
+
+        let vector = VectorType::new(VectorElementType::Float32, 3).unwrap();
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(
+                    1,
+                    "s",
+                    Struct(StructType::new(vec![
+                        NestedField::optional(
+                            2,
+                            "l",
+                            List(ListType::new(
+                                NestedField::list_element(
+                                    3,
+                                    Primitive(PrimitiveType::Vector(vector)),
+                                    true,
+                                )
+                                .into(),
+                            )),
+                        )
+                        .into(),
+                    ])),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+
+        assert_eq!(schema.calc_min_compatible_format(), FormatVersion::V3);
+        for version in [FormatVersion::V1, FormatVersion::V2, FormatVersion::V3] {
+            let error = schema.check_format_compatibility(version).unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::DataInvalid);
+            assert_eq!(
+                error.message(),
+                format!(
+                    "Invalid schema for {version}:\n- Invalid type for s.l.element: vector(float32, 3) is not supported until v4 but format version is {version}."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn test_check_format_compatibility_rejects_vector_default() {
+        use crate::spec::{FormatVersion, VectorElementType, VectorType};
+
+        let vector = Primitive(PrimitiveType::Vector(
+            VectorType::new(VectorElementType::Int8, 1).unwrap(),
+        ));
+        let default = Literal::int(1);
+
+        for field in [
+            NestedField::optional(1, "v", vector.clone()).with_initial_default(default.clone()),
+            NestedField::optional(1, "v", vector).with_write_default(default),
+        ] {
+            let schema = Schema::builder()
+                .with_fields(vec![field.into()])
+                .build()
+                .unwrap();
+
+            let error = schema
+                .check_format_compatibility(FormatVersion::V3)
+                .unwrap_err();
+
+            assert_eq!(
+                error.message(),
+                "Invalid schema for v3:\n- Invalid type for v: vector(int8, 1) is not supported until v4 but format version is v3.\n- Invalid default for v: vector fields must default to null."
+            );
+        }
     }
 
     #[test]

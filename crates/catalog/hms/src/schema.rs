@@ -122,7 +122,7 @@ impl SchemaVisitor for HiveSchemaBuilder {
                 "string".to_string()
             }
             PrimitiveType::Binary | PrimitiveType::Fixed(_) => "binary".to_string(),
-            PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) => {
+            PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) | PrimitiveType::Vector(_) => {
                 return Err(Error::new(
                     ErrorKind::FeatureUnsupported,
                     format!("Conversion from {p:?} is not supported"),
