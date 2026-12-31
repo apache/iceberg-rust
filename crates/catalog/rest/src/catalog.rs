@@ -5344,6 +5344,112 @@ mod tests {
         full_hit.assert_async().await;
     }
 
+    /// A `loadTable` body with `main` at snapshot 3 and an expired tag at
+    /// snapshot 1, holding only `snapshot_ids` of the chain 1 <- 2 <- 3.
+    fn expired_tag_load_table_body(snapshot_ids: &[i64]) -> serde_json::Value {
+        let mut body = load_table_body("v1");
+        let metadata = &mut body["metadata"];
+        metadata["snapshots"] = snapshot_ids
+            .iter()
+            .map(|id| {
+                let mut snapshot = json!({
+                    "snapshot-id": id,
+                    "timestamp-ms": 1000 * id,
+                    "summary": {"operation": "append"},
+                    "manifest-list": format!("s3://warehouse/database/table/metadata/snap-{id}.avro"),
+                    "schema-id": 0,
+                });
+                if *id > 1 {
+                    snapshot["parent-snapshot-id"] = json!(id - 1);
+                }
+                snapshot
+            })
+            .collect();
+        metadata["current-snapshot-id"] = json!(3);
+        metadata["refs"] = json!({
+            "main": {"snapshot-id": 3, "type": "branch"},
+            "old-tag": {"snapshot-id": 1, "type": "tag", "max-ref-age-ms": 1},
+        });
+        metadata["snapshot-log"] = json!([
+            {"snapshot-id": 1, "timestamp-ms": 1000},
+            {"snapshot-id": 2, "timestamp-ms": 2000},
+            {"snapshot-id": 3, "timestamp-ms": 3000},
+        ]);
+        body
+    }
+
+    /// Expiring from a refs-only table must see the full history: without
+    /// snapshot 2, snapshot 1 would not count as an ancestor of `main` and
+    /// would be removed despite `retain_last(3)`.
+    #[tokio::test]
+    async fn test_expire_snapshots_on_refs_loaded_table_keeps_unreferenced_ancestors() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let path = "/v1/namespaces/ns1/tables/test1";
+        let refs = server
+            .mock("GET", path)
+            .match_query(Matcher::UrlEncoded("snapshots".into(), "refs".into()))
+            .with_status(200)
+            .with_body(expired_tag_load_table_body(&[1, 3]).to_string())
+            .create_async()
+            .await;
+        let all = server
+            .mock("GET", path)
+            .match_query(Matcher::Missing)
+            .with_status(200)
+            .with_body(expired_tag_load_table_body(&[1, 2, 3]).to_string())
+            .create_async()
+            .await;
+        let commit_body = Arc::new(Mutex::new(None));
+        let captured = commit_body.clone();
+        let commit = server
+            .mock("POST", path)
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                *captured.lock().unwrap() = Some(body);
+                expired_tag_load_table_body(&[1, 2, 3])
+                    .to_string()
+                    .into_bytes()
+            })
+            .create_async()
+            .await;
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogTestFixture::builder().uri(server.url()).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let table = catalog
+            .load_table_with_snapshots(&test_table_ident(), SnapshotLoadingMode::Refs)
+            .await
+            .unwrap();
+        let tx = Transaction::new(&table);
+        tx.expire_snapshots()
+            .retain_last(3)
+            .expire_older_than_ms(i64::MAX)
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+
+        let commit_body = commit_body.lock().unwrap().take().unwrap();
+        assert_eq!(
+            commit_body["updates"],
+            json!([{"action": "remove-snapshot-ref", "ref-name": "old-tag"}])
+        );
+        refs.assert_async().await;
+        all.assert_async().await;
+        commit.assert_async().await;
+    }
+
     #[tokio::test]
     async fn test_table_cache_disabled_with_zero_max_entries() {
         let mut server = Server::new_async().await;
