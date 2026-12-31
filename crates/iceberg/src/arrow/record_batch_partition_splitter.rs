@@ -16,9 +16,8 @@
 // under the License.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use arrow_array::{ArrayRef, BooleanArray, RecordBatch, StructArray};
+use arrow_array::{BooleanArray, RecordBatch, StructArray};
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_select::filter::filter_record_batch;
 
@@ -119,23 +118,9 @@ impl RecordBatchPartitionSplitter {
 
     /// Split the record batch into multiple record batches based on the partition spec.
     pub fn split(&self, batch: &RecordBatch) -> Result<Vec<(PartitionKey, RecordBatch)>> {
-        let partition_structs = if let Some(calculator) = &self.calculator {
+        let partition_array = if let Some(calculator) = &self.calculator {
             // Compute partition values from source columns using calculator
-            let partition_array = calculator.calculate(batch)?;
-            let struct_array = arrow_struct_to_literal(&partition_array, &self.partition_type)?;
-
-            struct_array
-                .into_iter()
-                .map(|s| {
-                    if let Some(Literal::Struct(s)) = s {
-                        Ok(s)
-                    } else {
-                        Err(invalid_data!(
-                            "Partition value is not a struct literal or is null"
-                        ))
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?
+            calculator.calculate(batch)?
         } else {
             // Extract partition values from pre-computed partition column
             let partition_column = batch
@@ -146,27 +131,25 @@ impl RecordBatchPartitionSplitter {
                     )
                 })?;
 
-            let partition_struct_array = partition_column
+            partition_column
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .ok_or_else(|| invalid_data!("Partition column is not a StructArray"))?;
 
-            let arrow_struct_array = Arc::new(partition_struct_array.clone()) as ArrayRef;
-            let struct_array = arrow_struct_to_literal(&arrow_struct_array, &self.partition_type)?;
-
-            struct_array
-                .into_iter()
-                .map(|s| {
-                    if let Some(Literal::Struct(s)) = s {
-                        Ok(s)
-                    } else {
-                        Err(invalid_data!(
-                            "Partition value is not a struct literal or is null"
-                        ))
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?
+            partition_column.clone()
         };
+        let partition_structs = arrow_struct_to_literal(&partition_array, &self.partition_type)?
+            .into_iter()
+            .map(|s| {
+                if let Some(Literal::Struct(s)) = s {
+                    Ok(s)
+                } else {
+                    Err(invalid_data!(
+                        "Partition value is not a struct literal or is null"
+                    ))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         // Group the batch by row value.
         let mut group_ids = HashMap::new();
@@ -209,7 +192,7 @@ impl RecordBatchPartitionSplitter {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Float64Array, Int32Array, RecordBatch, StringArray};
+    use arrow_array::{ArrayRef, Float64Array, Int32Array, RecordBatch, StringArray};
     use arrow_schema::DataType;
     use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
