@@ -15,11 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Metadata log entries table: every metadata file the table has had, with the
-//! snapshot that was current when each file was written.
+//! Metadata log entries table: the metadata files retained in the table's
+//! metadata log, plus the current one, with the snapshot that was current when
+//! each file was written. Older files drop out of the log once it exceeds
+//! `write.metadata.previous-versions-max`.
 //!
 //! References:
-//! - <https://github.com/apache/iceberg/blob/ac865e334e143dfd9e33011d8cf710b46d91f1e5/core/src/main/java/org/apache/iceberg/MetadataLogEntriesTable.java>
+//! - <https://github.com/apache/iceberg/blob/e31ea5f39b3e7d4a536cad3a4dbdc16dcf1e1553/core/src/main/java/org/apache/iceberg/MetadataLogEntriesTable.java>
+//! - <https://github.com/apache/iceberg/blob/e31ea5f39b3e7d4a536cad3a4dbdc16dcf1e1553/core/src/main/java/org/apache/iceberg/util/SnapshotUtil.java#L325-L337>
 
 use std::sync::Arc;
 

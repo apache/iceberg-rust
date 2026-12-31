@@ -15,9 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{
-    HistoryTable, ManifestsTable, MetadataLogEntriesTable, RefsTable, SnapshotsTable,
-};
+use super::{HistoryTable, ManifestsTable, MetadataLogEntriesTable, RefsTable, SnapshotsTable};
 use crate::table::Table;
 
 /// Metadata table is used to inspect a table's history, snapshots, and other metadata as a table.
