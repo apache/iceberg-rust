@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use serde_derive::{Deserialize, Serialize};
 use serde_with::serde_as;
 
-use super::{Datum, ManifestEntry, Schema, Struct};
+use super::{AbsentMetrics, Datum, ManifestEntry, Schema, Struct};
 use crate::error::invalid_data;
 use crate::spec::{FormatVersion, Literal, RawLiteral, Type};
 use crate::{Error, metadata_columns};
@@ -192,6 +192,7 @@ impl DataFileSerde {
         } else {
             None
         };
+        let absent = value.absent_metrics;
         Ok(Self {
             content: value.content as i32,
             file_path: value.file_path,
@@ -200,12 +201,24 @@ impl DataFileSerde {
             record_count: value.record_count.try_into()?,
             file_size_in_bytes: value.file_size_in_bytes.try_into()?,
             block_size_in_bytes,
-            column_sizes: Some(to_i64_entry(value.column_sizes)?),
-            value_counts: Some(to_i64_entry(value.value_counts)?),
-            null_value_counts: Some(to_i64_entry(value.null_value_counts)?),
-            nan_value_counts: Some(to_i64_entry(value.nan_value_counts)?),
-            lower_bounds: Some(to_bytes_entry(value.lower_bounds)?),
-            upper_bounds: Some(to_bytes_entry(value.upper_bounds)?),
+            column_sizes: unless_absent(absent.column_sizes, value.column_sizes)
+                .map(to_i64_entry)
+                .transpose()?,
+            value_counts: unless_absent(absent.value_counts, value.value_counts)
+                .map(to_i64_entry)
+                .transpose()?,
+            null_value_counts: unless_absent(absent.null_value_counts, value.null_value_counts)
+                .map(to_i64_entry)
+                .transpose()?,
+            nan_value_counts: unless_absent(absent.nan_value_counts, value.nan_value_counts)
+                .map(to_i64_entry)
+                .transpose()?,
+            lower_bounds: unless_absent(absent.lower_bounds, value.lower_bounds)
+                .map(to_bytes_entry)
+                .transpose()?,
+            upper_bounds: unless_absent(absent.upper_bounds, value.upper_bounds)
+                .map(to_bytes_entry)
+                .transpose()?,
             key_metadata: value.key_metadata.map(serde_bytes::ByteBuf::from),
             split_offsets: value.split_offsets,
             equality_ids: value.equality_ids,
@@ -245,6 +258,14 @@ impl DataFileSerde {
             })
             .transpose()?
             .unwrap_or(Struct::empty());
+        let absent_metrics = AbsentMetrics {
+            column_sizes: self.column_sizes.is_none(),
+            value_counts: self.value_counts.is_none(),
+            null_value_counts: self.null_value_counts.is_none(),
+            nan_value_counts: self.nan_value_counts.is_none(),
+            lower_bounds: self.lower_bounds.is_none(),
+            upper_bounds: self.upper_bounds.is_none(),
+        };
         Ok(super::DataFile {
             content: self.content.try_into()?,
             file_path: self.file_path,
@@ -291,8 +312,14 @@ impl DataFileSerde {
             referenced_data_file: self.referenced_data_file,
             content_offset: self.content_offset,
             content_size_in_bytes: self.content_size_in_bytes,
+            absent_metrics,
         })
     }
+}
+
+/// `map`, or `None` for a map that the file has no value for and that is still empty.
+fn unless_absent<K, V>(absent: bool, map: HashMap<K, V>) -> Option<HashMap<K, V>> {
+    (!absent || !map.is_empty()).then_some(map)
 }
 
 #[serde_as]
@@ -450,6 +477,7 @@ mod tests {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            absent_metrics: Default::default(),
         }]
     }
 
