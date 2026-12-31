@@ -41,6 +41,7 @@ use uuid::Uuid;
 
 use super::{AuthManager, AuthSession, Credentials};
 use crate::client::HttpClient;
+use crate::response::HttpResponse;
 
 /// How the payload hash is encoded in the `x-amz-content-sha256` header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -946,6 +947,25 @@ impl AuthSession for SigV4Session {
             Error::new(ErrorKind::Unexpected, "failed to resolve AWS credentials").with_source(e)
         })?;
         self.signer.sign(request, &credentials)
+    }
+
+    async fn invalidate(&self, request: &crate::HttpRequest, response: &HttpResponse) -> bool {
+        let Some(mut request) = request.try_clone() else {
+            return false;
+        };
+        // Signing appended the delegate's `Authorization` to the relocated values.
+        let delegated = request
+            .headers()
+            .get_all(RELOCATED_AUTHORIZATION)
+            .iter()
+            .next_back()
+            .cloned();
+        let headers = request.headers_mut();
+        headers.remove(http::header::AUTHORIZATION);
+        if let Some(delegated) = delegated {
+            headers.insert(http::header::AUTHORIZATION, delegated);
+        }
+        self.delegate.invalidate(&request, response).await
     }
 }
 
@@ -1908,6 +1928,51 @@ mod tests {
         );
         let auth = request.headers().get("authorization").unwrap();
         assert!(auth.to_str().unwrap().contains("original-authorization"));
+    }
+
+    #[tokio::test]
+    async fn invalidate_hands_the_delegate_its_own_authorization() {
+        #[derive(Debug, Default)]
+        struct Bearer {
+            rejected: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl AuthSession for Bearer {
+            async fn authenticate(&self, request: &mut HttpRequest) -> Result<()> {
+                request
+                    .headers_mut()
+                    .insert("authorization", "Bearer delegate".parse().unwrap());
+                Ok(())
+            }
+
+            async fn invalidate(&self, request: &HttpRequest, _response: &HttpResponse) -> bool {
+                self.rejected.lock().unwrap().extend(
+                    request
+                        .headers()
+                        .get_all("authorization")
+                        .iter()
+                        .map(|v| v.to_str().unwrap().to_string()),
+                );
+                true
+            }
+        }
+
+        let delegate = Bearer::default();
+        let rejected = delegate.rejected.clone();
+        let session = SigV4Session {
+            delegate: Arc::new(delegate),
+            ..test_session()
+        };
+        let mut request = request_with(&[("original-authorization", "caller")]);
+        session.authenticate(&mut request).await.unwrap();
+        let response = HttpResponse::new(
+            http::StatusCode::UNAUTHORIZED,
+            http::HeaderMap::new(),
+            vec![],
+        );
+
+        assert!(session.invalidate(&request, &response).await);
+        assert_eq!(*rejected.lock().unwrap(), ["Bearer delegate"]);
     }
 
     fn props(pairs: &[(&str, &str)]) -> HashMap<String, String> {
