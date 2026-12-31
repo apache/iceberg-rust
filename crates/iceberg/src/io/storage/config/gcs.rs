@@ -47,6 +47,10 @@ pub const GCS_ALLOW_ANONYMOUS: &str = "gcs.allow-anonymous";
 pub const GCS_DISABLE_VM_METADATA: &str = "gcs.disable-vm-metadata";
 /// Option to skip loading configuration from config file and the env.
 pub const GCS_DISABLE_CONFIG_LOAD: &str = "gcs.disable-config-load";
+/// Most files deleted in one batch to a GCS bucket. Defaults to 1000.
+///
+/// Only `iceberg-storage-opendal` reads this property, so [`GcsConfig`] has no matching field.
+pub const GCS_DELETE_BATCH_SIZE: &str = "gcs.delete.batch-size";
 
 /// Google Cloud Storage configuration.
 ///
