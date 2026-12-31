@@ -706,11 +706,14 @@ pub(crate) async fn write_snapshot_commit(
         None => None,
     };
 
-    // Later than the parent, even when the parent's writer had a clock running ahead.
+    // Later than the parent and the last snapshot log entry, even when their writer had a clock
+    // running ahead. After a replace, the table has no parent snapshot but keeps its log.
+    let parent_ms = metadata.current_snapshot().map(|s| s.timestamp_ms());
+    let last_logged_ms = metadata.history().last().map(|entry| entry.timestamp_ms());
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let timestamp_ms = metadata.current_snapshot().map_or(now_ms, |parent| {
-        now_ms.max(parent.timestamp_ms().saturating_add(1))
-    });
+    let timestamp_ms = parent_ms
+        .max(last_logged_ms)
+        .map_or(now_ms, |last_ms| now_ms.max(last_ms.saturating_add(1)));
 
     let snapshot = Snapshot::builder()
         .with_manifest_list(manifest_list_path)
@@ -785,6 +788,7 @@ mod tests {
     };
     use crate::test_utils::{append_to, data_file, with_snapshot};
     use crate::transaction::tests::make_v2_minimal_table;
+    use crate::transaction::{ReplaceTableAction, Transaction};
 
     fn deleted_file(table: &Table) -> DataFile {
         data_file(table, "test/deleted.parquet", 2)
@@ -833,13 +837,52 @@ mod tests {
     #[tokio::test]
     async fn test_snapshot_after_a_parent_ahead_of_the_clock_gets_the_parent_timestamp_plus_one() {
         let parent_ms = chrono::Utc::now().timestamp_millis() + 2 * 60 * 60_000;
-        let table = table_with_main_at(parent_ms).await;
+        let table = make_v2_minimal_table();
+        let appended = append_to(&table, vec![data_file(&table, "test/1.parquet", 1)]).await;
+        let mut parent = appended
+            .metadata()
+            .current_snapshot()
+            .unwrap()
+            .as_ref()
+            .clone();
+        parent.timestamp_ms = parent_ms;
+        let main = appended.metadata().refs[MAIN_BRANCH].clone();
+        // Moving `main` to an existing snapshot logs the commit time, so only the parent is ahead.
+        let table = Transaction::update_table_metadata(table, &[TableUpdate::AddSnapshot {
+            snapshot: parent,
+        }])
+        .unwrap();
+        let table = Transaction::update_table_metadata(table, &[TableUpdate::SetSnapshotRef {
+            ref_name: MAIN_BRANCH.to_string(),
+            reference: main,
+        }])
+        .unwrap();
+        assert!(table.metadata().history().last().unwrap().timestamp_ms() < parent_ms);
 
         let table = append_to(&table, vec![data_file(&table, "test/2.parquet", 1)]).await;
 
         assert_eq!(
             table.metadata().current_snapshot().unwrap().timestamp_ms(),
             parent_ms + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_after_a_replace_gets_the_last_logged_timestamp_plus_one() {
+        let logged_ms = chrono::Utc::now().timestamp_millis() + 2 * 60 * 60_000;
+        let table = table_with_main_at(logged_ms).await;
+        let metadata = table.metadata();
+        let replaced = ReplaceTableAction::new(&table, metadata.current_schema().as_ref().clone())
+            .set_partition_spec(metadata.default_partition_spec().as_ref().clone())
+            .staged_table()
+            .unwrap();
+        assert!(replaced.metadata().current_snapshot().is_none());
+
+        let table = append_to(&replaced, vec![data_file(&replaced, "test/2.parquet", 1)]).await;
+
+        assert_eq!(
+            table.metadata().current_snapshot().unwrap().timestamp_ms(),
+            logged_ms + 1
         );
     }
 
