@@ -122,7 +122,7 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
             self.upper_bound(field_id)
         };
 
-        if let Some(bound) = bound {
+        if let Some(bound) = super::finite_bound(bound) {
             let bound = &*Self::promote_bound(bound, reference)?;
             if cmp_fn(bound, datum) {
                 return ROWS_MIGHT_MATCH;
@@ -625,6 +625,37 @@ mod test {
         .unwrap();
 
         assert!(InclusiveMetricsEvaluator::eval(&predicate, &data_file, true).unwrap());
+    }
+
+    #[test]
+    fn test_inequality_ignores_only_the_nan_bound() {
+        let schema = promotion_schema(PrimitiveType::Float);
+        let nan_lower = data_file_with_bounds(
+            Datum::float(f32::from_bits(0x7fc0_0000)),
+            Datum::float(1.0_f32),
+        );
+        let nan_upper = data_file_with_bounds(
+            Datum::float(3.0_f32),
+            Datum::float(f32::from_bits(0xffc0_0000)),
+        );
+
+        for (op, expected) in [
+            (LessThan, [true, false]),
+            (LessThanOrEq, [true, false]),
+            (GreaterThan, [false, true]),
+            (GreaterThanOrEq, [false, true]),
+        ] {
+            let predicate = Predicate::Binary(BinaryExpression::new(
+                op,
+                Reference::new("a"),
+                Datum::float(2.0_f32),
+            ))
+            .bind(schema.clone(), true)
+            .unwrap();
+            let actual = [&nan_lower, &nan_upper]
+                .map(|file| InclusiveMetricsEvaluator::eval(&predicate, file, true).unwrap());
+            assert_eq!(actual, expected, "{predicate}");
+        }
     }
 
     // 19_723 days after the epoch is 2024-01-01. Bounds under test: [19_723, 19_730].
