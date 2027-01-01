@@ -344,19 +344,8 @@ impl Bind for Predicate {
         match self {
             Predicate::And(expr) => {
                 let bound_expr = expr.bind(schema, case_sensitive)?;
-
                 let [left, right] = bound_expr.inputs;
-                Ok(match (left, right) {
-                    (_, r) if matches!(&*r, &BoundPredicate::AlwaysFalse) => {
-                        BoundPredicate::AlwaysFalse
-                    }
-                    (l, _) if matches!(&*l, &BoundPredicate::AlwaysFalse) => {
-                        BoundPredicate::AlwaysFalse
-                    }
-                    (left, r) if matches!(&*r, &BoundPredicate::AlwaysTrue) => *left,
-                    (l, right) if matches!(&*l, &BoundPredicate::AlwaysTrue) => *right,
-                    (left, right) => BoundPredicate::And(LogicalExpression::new([left, right])),
-                })
+                Ok(left.and(*right))
             }
             Predicate::Not(expr) => {
                 let bound_expr = expr.bind(schema, case_sensitive)?;
@@ -370,17 +359,7 @@ impl Bind for Predicate {
             Predicate::Or(expr) => {
                 let bound_expr = expr.bind(schema, case_sensitive)?;
                 let [left, right] = bound_expr.inputs;
-                Ok(match (left, right) {
-                    (l, r)
-                        if matches!(&*r, &BoundPredicate::AlwaysTrue)
-                            || matches!(&*l, &BoundPredicate::AlwaysTrue) =>
-                    {
-                        BoundPredicate::AlwaysTrue
-                    }
-                    (left, r) if matches!(&*r, &BoundPredicate::AlwaysFalse) => *left,
-                    (l, right) if matches!(&*l, &BoundPredicate::AlwaysFalse) => *right,
-                    (left, right) => BoundPredicate::Or(LogicalExpression::new([left, right])),
-                })
+                Ok(left.or(*right))
             }
             Predicate::Unary(expr) => {
                 let bound_expr = expr.bind(schema, case_sensitive)?;
