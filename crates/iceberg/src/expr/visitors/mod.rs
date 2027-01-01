@@ -17,7 +17,7 @@
 
 use fnv::FnvHashSet;
 
-use crate::spec::{Datum, PrimitiveType};
+use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType};
 
 pub(crate) mod bloom_filter_evaluator;
 pub(crate) mod bound_predicate_visitor;
@@ -71,6 +71,31 @@ pub(crate) fn all_literals_outside_bounds(
 /// finite bound is still a valid prune.
 pub(crate) fn finite_bound(bound: Option<&Datum>) -> Option<&Datum> {
     bound.filter(|datum| !datum.is_nan())
+}
+
+/// Reads a zero Parquet lower bound as `-0.0`.
+///
+/// Under Parquet's [`TYPE_ORDER` reader rules], a `+0.0` minimum can hide `-0.0`
+/// and a `-0.0` maximum can hide `+0.0`. The row group and page index evaluators
+/// don't receive the file's column order, so they widen zero bounds for every
+/// order. With `IEEE_754_TOTAL_ORDER` this can keep extra row groups or pages.
+///
+/// [`TYPE_ORDER` reader rules]: https://github.com/apache/parquet-format/blob/66d99f6df6ef80507993be31ebc4b6b1068af6bf/src/main/thrift/parquet.thrift#L1182-L1183
+fn widen_zero_lower_bound(bound: Datum) -> Datum {
+    match bound.literal() {
+        PrimitiveLiteral::Float(value) if value.0 == 0.0 => Datum::float(-0.0_f32),
+        PrimitiveLiteral::Double(value) if value.0 == 0.0 => Datum::double(-0.0),
+        _ => bound,
+    }
+}
+
+/// Reads a zero Parquet upper bound as `+0.0`. See [`widen_zero_lower_bound`].
+fn widen_zero_upper_bound(bound: Datum) -> Datum {
+    match bound.literal() {
+        PrimitiveLiteral::Float(value) if value.0 == 0.0 => Datum::float(0.0_f32),
+        PrimitiveLiteral::Double(value) if value.0 == 0.0 => Datum::double(0.0),
+        _ => bound,
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +178,22 @@ mod tests {
             Some(&upper),
             &mixed
         ));
+    }
+
+    #[test]
+    fn widen_only_zero_bounds() {
+        for (negative, positive) in [
+            (Datum::float(-0.0_f32), Datum::float(0.0_f32)),
+            (Datum::double(-0.0), Datum::double(0.0)),
+        ] {
+            for zero in [negative.clone(), positive.clone()] {
+                assert_eq!(widen_zero_lower_bound(zero.clone()), negative);
+                assert_eq!(widen_zero_upper_bound(zero), positive);
+            }
+        }
+        let value = Datum::float(1.5_f32);
+        assert_eq!(widen_zero_lower_bound(value.clone()), value);
+        assert_eq!(widen_zero_upper_bound(value.clone()), value);
     }
 
     #[test]

@@ -266,6 +266,14 @@ impl<'a> PageIndexEvaluator<'a> {
     where
         F: Fn(Option<Datum>, Option<Datum>, PageNullCount) -> Result<bool>,
     {
+        let predicate = |min: Option<Datum>, max: Option<Datum>, null_count| {
+            predicate(
+                min.map(super::widen_zero_lower_bound),
+                max.map(super::widen_zero_upper_bound),
+                null_count,
+            )
+        };
+
         let result: Result<Vec<bool>> = match column_index {
             ColumnIndexMetaData::BOOLEAN(idx) => idx
                 .min_values_iter()
@@ -1528,6 +1536,60 @@ mod tests {
         let expected = vec![RowSelector::skip(2048), RowSelector::select(2048)];
 
         assert_eq!(result, expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn eval_zero_bounds_cover_both_signs() -> Result<()> {
+        let (float_metadata, _float_file) = create_single_column_parquet_file(&[
+            Arc::new(Float32Array::from([0.0_f32, 1.0].repeat(512))),
+            Arc::new(Float32Array::from([-1.0_f32, -0.0].repeat(512))),
+        ])?;
+        let (double_metadata, _double_file) = create_single_column_parquet_file(&[
+            Arc::new(Float64Array::from([0.0_f64, 1.0].repeat(512))),
+            Arc::new(Float64Array::from([-1.0_f64, -0.0].repeat(512))),
+        ])?;
+
+        for (metadata, field_type) in [
+            (&float_metadata, PrimitiveType::Float),
+            (&float_metadata, PrimitiveType::Double),
+            (&double_metadata, PrimitiveType::Double),
+        ] {
+            let page_index = metadata.page_index_for_row_group(0);
+            let (min, max) = match page_index.column_index(0).unwrap() {
+                ColumnIndexMetaData::FLOAT(idx) => (
+                    f64::from(idx.min_values()[0]),
+                    f64::from(idx.max_values()[1]),
+                ),
+                ColumnIndexMetaData::DOUBLE(idx) => (idx.min_values()[0], idx.max_values()[1]),
+                index => panic!("expected a floating-point column index, got {index:?}"),
+            };
+            assert_eq!([min.to_bits(), max.to_bits()], [
+                0.0_f64.to_bits(),
+                (-0.0_f64).to_bits()
+            ]);
+
+            let col = || Reference::new("col");
+            let value = Datum::float::<f32>;
+            let both = || vec![RowSelector::select(2048)];
+            assert_selects(metadata, field_type, [
+                (col().equal_to(value(-0.0)), both()),
+                (col().less_than(value(0.0)), both()),
+                (col().is_in([value(-0.0), value(-5.0)]), both()),
+                (col().less_than(value(-0.0)), vec![
+                    RowSelector::skip(1024),
+                    RowSelector::select(1024),
+                ]),
+                (col().equal_to(value(0.0)), both()),
+                (col().greater_than(value(-0.0)), both()),
+                (col().is_in([value(0.0), value(5.0)]), both()),
+                (col().greater_than(value(0.0)), vec![
+                    RowSelector::select(1024),
+                    RowSelector::skip(1024),
+                ]),
+            ])?;
+        }
 
         Ok(())
     }

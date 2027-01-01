@@ -140,7 +140,8 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
             return Ok(None);
         };
 
-        get_parquet_stat_min_as_datum(&primitive_type, stats)
+        let min = get_parquet_stat_min_as_datum(&primitive_type, stats)?;
+        Ok(min.map(super::widen_zero_lower_bound))
     }
 
     fn max_value(&self, field_id: i32) -> Result<Option<Datum>> {
@@ -148,7 +149,8 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
             return Ok(None);
         };
 
-        get_parquet_stat_max_as_datum(&primitive_type, stats)
+        let max = get_parquet_stat_max_as_datum(&primitive_type, stats)?;
+        Ok(max.map(super::widen_zero_upper_bound))
     }
 
     fn visit_inequality(
@@ -310,11 +312,7 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             return ROW_GROUP_CANT_MATCH;
         }
 
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
-            return ROW_GROUP_MIGHT_MATCH;
-        };
-
-        if let Some(lower_bound) = get_parquet_stat_min_as_datum(&primitive_type, stats)? {
+        if let Some(lower_bound) = self.min_value(field_id)? {
             if lower_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -324,7 +322,7 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             }
         }
 
-        if let Some(upper_bound) = get_parquet_stat_max_as_datum(&primitive_type, stats)? {
+        if let Some(upper_bound) = self.max_value(field_id)? {
             if upper_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -497,11 +495,8 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
             return ROW_GROUP_MIGHT_MATCH;
         }
 
-        let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
-            return ROW_GROUP_MIGHT_MATCH;
-        };
-        let lower_bound = get_parquet_stat_min_as_datum(&primitive_type, stats)?;
-        let upper_bound = get_parquet_stat_max_as_datum(&primitive_type, stats)?;
+        let lower_bound = self.min_value(field_id)?;
+        let upper_bound = self.max_value(field_id)?;
 
         // A NaN bound is unreliable on that side only. Drop it to unbounded
         // so a valid bound can still prune. See InclusiveMetricsEvaluator.
@@ -1357,6 +1352,58 @@ mod tests {
     }
 
     #[test]
+    fn eval_zero_bounds_cover_both_signs() -> Result<()> {
+        let field_id_map = HashMap::from([(1, 0)]);
+        for (field_type, lower, upper) in [
+            (
+                PrimitiveType::Float,
+                Statistics::float(Some(0.0), Some(1.0), None, Some(0), false),
+                Statistics::float(Some(-1.0), Some(-0.0), None, Some(0), false),
+            ),
+            (
+                PrimitiveType::Double,
+                Statistics::double(Some(0.0), Some(1.0), None, Some(0), false),
+                Statistics::double(Some(-1.0), Some(-0.0), None, Some(0), false),
+            ),
+        ] {
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_fields([Arc::new(NestedField::optional(
+                        1,
+                        "col_float",
+                        field_type.clone(),
+                    ))])
+                    .build()?,
+            );
+            let lower_zero = create_row_group_metadata(3, 3, Some(lower), 3, None)?;
+            let upper_zero = create_row_group_metadata(3, 3, Some(upper), 3, None)?;
+            let col = || Reference::new("col_float");
+            let value = Datum::float::<f32>;
+            for (filter, expected) in [
+                (col().equal_to(value(-0.0)), [true, true]),
+                (col().less_than(value(0.0)), [true, true]),
+                (col().is_in([value(-0.0), value(-5.0)]), [true, true]),
+                (col().less_than(value(-0.0)), [false, true]),
+                (col().equal_to(value(0.0)), [true, true]),
+                (col().greater_than(value(-0.0)), [true, true]),
+                (col().is_in([value(0.0), value(5.0)]), [true, true]),
+                (col().greater_than(value(0.0)), [true, false]),
+            ] {
+                let filter = filter.bind(schema.clone(), false)?;
+                let eval =
+                    |group| RowGroupMetricsEvaluator::eval(&filter, group, &field_id_map, &schema);
+                assert_eq!(
+                    [eval(&lower_zero)?, eval(&upper_zero)?],
+                    expected,
+                    "{field_type}: {filter}"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn eval_true_for_deprecated_string_bounds_filter_eq() -> Result<()> {
         // Deprecated bounds use signed byte order, so "é" sorts before "a"
         let row_group_metadata = create_row_group_metadata(
@@ -2121,9 +2168,11 @@ mod tests {
         Ok((iceberg_schema_ref, field_id_map))
     }
 
-    fn build_parquet_schema_descriptor() -> Result<Arc<SchemaDescriptor>> {
+    fn build_parquet_schema_descriptor(
+        col_1_type: ParquetPhysicalType,
+    ) -> Result<Arc<SchemaDescriptor>> {
         let field_1 = Arc::new(
-            parquetSchemaType::primitive_type_builder("col_float", ParquetPhysicalType::FLOAT)
+            parquetSchemaType::primitive_type_builder("col_float", col_1_type)
                 .with_id(Some(1))
                 .build()?,
         );
@@ -2157,7 +2206,10 @@ mod tests {
         col_2_num_vals: i64,
         col_2_stats: Option<Statistics>,
     ) -> Result<RowGroupMetaData> {
-        let schema_descriptor_arc = build_parquet_schema_descriptor()?;
+        let col_1_type = col_1_stats
+            .as_ref()
+            .map_or(ParquetPhysicalType::FLOAT, Statistics::physical_type);
+        let schema_descriptor_arc = build_parquet_schema_descriptor(col_1_type)?;
 
         let column_1_desc_ptr = Arc::new(ColumnDescriptor::new(
             schema_descriptor_arc.column(0).self_type_ptr(),
