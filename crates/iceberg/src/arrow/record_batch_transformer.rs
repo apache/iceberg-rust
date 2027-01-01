@@ -1043,7 +1043,7 @@ impl RecordBatchTransformer {
 
         let target_schema = Arc::new(ArrowSchema::new(fields?));
 
-        match Self::compare_schemas(source_schema, &target_schema) {
+        match Self::compare_schemas(source_schema, &target_schema)? {
             SchemaComparison::Equivalent => Ok(
                 match Self::with_variant_extensions(source_schema, &target_schema) {
                     Some(target_schema) => BatchTransform::ModifySchema { target_schema },
@@ -1065,60 +1065,37 @@ impl RecordBatchTransformer {
         }
     }
 
-    /// Compares the source and target schemas to decide how much work the
-    /// transform must do. The checks are applied in this order:
-    ///  1. If the schemas have different numbers of fields, they are
-    ///     `Different`: we must rebuild both the schema AND the columns.
-    ///  2. If every field matches positionally in name, data type, and
-    ///     nullability, they are `Equivalent`: the original RecordBatch can be
-    ///     passed through unmodified.
-    ///  3. If they contain the same set of fields but in a different order
-    ///     (detected via set-equality, since field names are unique), they are
-    ///     `Different`: the columns must be rebuilt in the target order.
-    ///  4. Otherwise, the fields align positionally: if any differs in data
-    ///     type or nullability the schemas are `Different` (rebuild schema AND
-    ///     columns); if they differ only in names, it is `NameChangesOnly` and
-    ///     we can relabel the schema BUT keep the original column data.
+    /// Compares `source_schema` and `target_schema` positionally by Iceberg field ID,
+    /// data type, nullability, and name to decide whether the batch can be passed through,
+    /// relabeled in place, or rebuilt by field ID.
     fn compare_schemas(
         source_schema: &ArrowSchemaRef,
         target_schema: &ArrowSchemaRef,
-    ) -> SchemaComparison {
+    ) -> Result<SchemaComparison> {
         if source_schema.fields().len() != target_schema.fields().len() {
-            return SchemaComparison::Different;
+            return Ok(SchemaComparison::Different);
         }
 
-        let field_eq = |a: &FieldRef, b: &FieldRef| {
-            a.name() == b.name()
-                && a.data_type() == b.data_type()
-                && a.is_nullable() == b.is_nullable()
-        };
-
-        let positional = || source_schema.fields().iter().zip(target_schema.fields());
-
-        // Field-by-field identical: nothing to do.
-        if positional().all(|(s, t)| field_eq(s, t)) {
-            return SchemaComparison::Equivalent;
-        }
-
-        // Same set of fields but reordered: rebuild in target (selection) order.
-        // Lengths are equal and field names are unique, so this is set-equality.
-        let reordered = target_schema
-            .fields()
-            .iter()
-            .all(|t| source_schema.fields().iter().any(|s| field_eq(s, t)));
-        if reordered {
-            return SchemaComparison::Different;
-        }
-
-        // Not a reordering: any type/nullability difference needs a full
-        // rebuild; otherwise only names differ and we can just relabel.
-        if positional()
-            .any(|(s, t)| s.data_type() != t.data_type() || s.is_nullable() != t.is_nullable())
+        let mut names_match = true;
+        for (source_field, target_field) in
+            source_schema.fields().iter().zip(target_schema.fields())
         {
-            SchemaComparison::Different
+            let source_id = try_get_field_id_from_metadata(source_field)?;
+            let target_id = try_get_field_id_from_metadata(target_field)?;
+            if source_id != target_id
+                || source_field.data_type() != target_field.data_type()
+                || source_field.is_nullable() != target_field.is_nullable()
+            {
+                return Ok(SchemaComparison::Different);
+            }
+            names_match &= source_field.name() == target_field.name();
+        }
+
+        Ok(if names_match {
+            SchemaComparison::Equivalent
         } else {
             SchemaComparison::NameChangesOnly
-        }
+        })
     }
 
     /// Copies the variant extension from `target_schema` onto source fields that lack it, so
@@ -1608,8 +1585,9 @@ mod test {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
     use arrow_array::{
-        Array, ArrayRef, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array,
-        LargeListArray, ListArray, MapArray, RecordBatch, StringArray, StructArray, new_null_array,
+        Array, ArrayRef, Date32Array, Decimal128Array, Float32Array, Float64Array, Int32Array,
+        Int64Array, LargeListArray, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+        new_null_array,
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_cast::cast;
@@ -4269,5 +4247,231 @@ mod test {
             .unwrap();
         assert!(month_col.is_null(0));
         assert!(month_col.is_null(1));
+    }
+
+    #[test]
+    fn renamed_reordered_projection_preserves_values_by_field_id() {
+        let decimal_type = DataType::Decimal128(18, 2);
+        let snapshot_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "payment_amount",
+                        Type::Primitive(PrimitiveType::Decimal {
+                            precision: 18,
+                            scale: 2,
+                        }),
+                    )
+                    .into(),
+                    NestedField::optional(
+                        2,
+                        "refund_amount",
+                        Type::Primitive(PrimitiveType::Decimal {
+                            precision: 18,
+                            scale: 2,
+                        }),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let source_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("paid_amount", decimal_type.clone(), true, 1),
+            field_with_id("refund_amount", decimal_type.clone(), true, 2),
+        ]));
+        let make_batch = |paid: i128, refund: i128| {
+            RecordBatch::try_new(source_schema.clone(), vec![
+                Arc::new(
+                    Decimal128Array::from(vec![Some(paid)])
+                        .with_precision_and_scale(18, 2)
+                        .unwrap(),
+                ),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(refund)])
+                        .with_precision_and_scale(18, 2)
+                        .unwrap(),
+                ),
+            ])
+            .unwrap()
+        };
+
+        let mut reverse_transformer =
+            RecordBatchTransformerBuilder::new(snapshot_schema.clone(), &[2, 1]).build();
+        let expected_reverse_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("refund_amount", decimal_type.clone(), true, 2),
+            field_with_id("payment_amount", decimal_type.clone(), true, 1),
+        ]));
+
+        for (paid, refund) in [(10_000, 2_000), (25_000, 5_000)] {
+            let result = reverse_transformer
+                .process_record_batch(make_batch(paid, refund))
+                .unwrap();
+            let expected = RecordBatch::try_new(expected_reverse_schema.clone(), vec![
+                Arc::new(
+                    Decimal128Array::from(vec![Some(refund)])
+                        .with_precision_and_scale(18, 2)
+                        .unwrap(),
+                ),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(paid)])
+                        .with_precision_and_scale(18, 2)
+                        .unwrap(),
+                ),
+            ])
+            .unwrap();
+            assert_eq!(result, expected);
+        }
+
+        let mut same_order_transformer =
+            RecordBatchTransformerBuilder::new(snapshot_schema, &[1, 2]).build();
+        let result = same_order_transformer
+            .process_record_batch(make_batch(10_000, 2_000))
+            .unwrap();
+        let expected_same_order = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                field_with_id("payment_amount", decimal_type.clone(), true, 1),
+                field_with_id("refund_amount", decimal_type, true, 2),
+            ])),
+            vec![
+                Arc::new(
+                    Decimal128Array::from(vec![Some(10_000)])
+                        .with_precision_and_scale(18, 2)
+                        .unwrap(),
+                ),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(2_000)])
+                        .with_precision_and_scale(18, 2)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result, expected_same_order);
+    }
+
+    #[test]
+    fn renamed_physical_order_differs_from_table_schema() {
+        let snapshot_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(2, "bb", Type::Primitive(PrimitiveType::String)).into(),
+                    NestedField::optional(3, "c", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let source_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("id", DataType::Int32, false, 1),
+            field_with_id("c", DataType::Utf8, true, 3),
+            field_with_id("b", DataType::Utf8, true, 2),
+        ]));
+        let batch = RecordBatch::try_new(source_schema, vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(StringArray::from(vec![Some("C0")])),
+            Arc::new(StringArray::from(vec![Some("B0")])),
+        ])
+        .unwrap();
+
+        let mut transformer =
+            RecordBatchTransformerBuilder::new(snapshot_schema, &[1, 2, 3]).build();
+        let result = transformer.process_record_batch(batch).unwrap();
+
+        let expected = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                field_with_id("id", DataType::Int32, false, 1),
+                field_with_id("bb", DataType::Utf8, true, 2),
+                field_with_id("c", DataType::Utf8, true, 3),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![Some("B0")])),
+                Arc::new(StringArray::from(vec![Some("C0")])),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn swapped_column_names_and_readded_column_follow_field_ids() {
+        let swapped_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(2, "a", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(1, "b", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let source_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                field_with_id("a", DataType::Int32, true, 1),
+                field_with_id("b", DataType::Int32, true, 2),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(10)])),
+                Arc::new(Int32Array::from(vec![Some(20)])),
+            ],
+        )
+        .unwrap();
+
+        let mut swap_transformer =
+            RecordBatchTransformerBuilder::new(swapped_schema, &[2, 1]).build();
+        let swap_result = swap_transformer.process_record_batch(source_batch).unwrap();
+        let expected_swap = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                field_with_id("a", DataType::Int32, true, 2),
+                field_with_id("b", DataType::Int32, true, 1),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(20)])),
+                Arc::new(Int32Array::from(vec![Some(10)])),
+            ],
+        )
+        .unwrap();
+        assert_eq!(swap_result, expected_swap);
+
+        let readded_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(3, "a", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let old_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field_with_id(
+                "a",
+                DataType::Int32,
+                true,
+                1,
+            )])),
+            vec![Arc::new(Int32Array::from(vec![Some(10)]))],
+        )
+        .unwrap();
+
+        let mut readded_transformer =
+            RecordBatchTransformerBuilder::new(readded_schema, &[3]).build();
+        let readded_result = readded_transformer.process_record_batch(old_batch).unwrap();
+        let expected_readded = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field_with_id(
+                "a",
+                DataType::Int32,
+                true,
+                3,
+            )])),
+            vec![Arc::new(Int32Array::from(vec![None::<i32>]))],
+        )
+        .unwrap();
+        assert_eq!(readded_result, expected_readded);
     }
 }
