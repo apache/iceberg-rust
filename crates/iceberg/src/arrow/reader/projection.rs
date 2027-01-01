@@ -28,7 +28,7 @@ use arrow_schema::{
     DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
-use parquet::basic::{ConvertedType, LogicalType, Repetition};
+use parquet::basic::{ConvertedType, Repetition};
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
 use super::{ArrowReader, CollectFieldIdVisitor};
@@ -995,15 +995,11 @@ fn is_two_level_list(list: &ParquetType, repeated: &ParquetType) -> bool {
     let [item] = repeated.get_fields() else {
         return true;
     };
-    let info = repeated.get_basic_info();
-    let repeated_is_list = match info.logical_type_ref() {
-        Some(logical_type) => logical_type == &LogicalType::List,
-        None => info.converted_type() == ConvertedType::LIST,
-    };
+    // A LIST group inside the repeated group would have a repeated child, so this also
+    // rules out `repeated` being a list of its own.
     let item = item.get_basic_info();
     let item_is_repeated = item.has_repetition() && item.repetition() == Repetition::REPEATED;
-    !repeated_is_list
-        && !item_is_repeated
+    !item_is_repeated
         && (repeated.name() == "array" || repeated.name() == format!("{}_tuple", list.name()))
 }
 
@@ -5995,20 +5991,16 @@ message schema {
         ]);
 
         // parquet-rs accepts the result as the schema of a file with these fields.
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("schema.parquet");
-        SerializedFileWriter::new(
-            File::create(&path).unwrap(),
+        let metadata = SerializedFileWriter::new(
+            Vec::new(),
             parquet_schema.root_schema_ptr(),
             Arc::new(WriterProperties::builder().build()),
         )
         .unwrap()
         .close()
         .unwrap();
-        let file = File::open(&path).unwrap();
-        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new()).unwrap();
         ArrowReaderMetadata::try_new(
-            Arc::clone(metadata.metadata()),
+            Arc::new(metadata),
             ArrowReaderOptions::new().with_schema(stripped),
         )
         .unwrap();
@@ -6044,13 +6036,23 @@ message schema {
     }
 
     #[rstest::rstest]
+    #[case::list_of_ints(vec![1], false)]
+    #[case::after(vec![3], false)]
+    #[case::list_of_structs(vec![4], false)]
+    #[case::list_of_structs_replaced(vec![4], true)]
+    #[case::list_of_ints_and_after(vec![1, 3], false)]
+    #[case::list_of_structs_and_after(vec![4, 3], false)]
+    #[case::list_of_structs_replaced_and_after(vec![4, 3], true)]
     #[tokio::test]
     async fn test_read_name_mapped_file_with_two_level_list(
-        #[values(vec![1], vec![3], vec![4], vec![1, 3], vec![4, 3])] projected_ids: Vec<i32>,
-        #[values(false, true)] replace_a: bool,
+        #[case] projected_ids: Vec<i32>,
+        #[case] replace_a: bool,
     ) {
         use parquet::data_type::Int32Type;
         use parquet::file::writer::SerializedFileWriter;
+        use serde_json::json;
+
+        use crate::arrow::schema_to_arrow_schema;
 
         let message = "message schema {
             optional group l (LIST) { repeated int32 array; }
@@ -6136,7 +6138,7 @@ message schema {
             .with_length(0)
             .with_data_file_path(path.to_str().unwrap().to_string())
             .with_data_file_format(DataFileFormat::Parquet)
-            .with_schema(schema)
+            .with_schema(Arc::clone(&schema))
             .with_project_field_ids(projected_ids.clone())
             .with_name_mapping(Some(mapping))
             .with_case_sensitive(true)
@@ -6152,32 +6154,39 @@ message schema {
             .await
             .unwrap();
 
-        assert_eq!(batches.len(), 1);
-        for (id, column) in projected_ids.iter().zip(batches[0].columns()) {
-            if *id == 3 {
-                let after = column.as_primitive::<arrow_array::types::Int32Type>();
-                assert_eq!(after.values(), &[1, 2]);
-                continue;
-            }
-            let list = column.as_list::<i32>();
-            assert_eq!(list.null_count(), 0, "{list:?}");
-            assert_eq!(list.value_offsets(), &[0, 1, 2]);
-            let values = if *id == 1 {
-                list.values()
-            } else {
-                let elements = list.values().as_struct();
-                assert_eq!(elements.null_count(), 0, "{elements:?}");
-                if replace_a {
-                    assert_eq!(elements.column(0).null_count(), 2, "{elements:?}");
-                    continue;
+        let projected_schema = Schema::builder()
+            .with_fields(
+                projected_ids
+                    .iter()
+                    .map(|id| Arc::clone(schema.field_by_id(*id).unwrap())),
+            )
+            .build()
+            .unwrap();
+        let ls = if replace_a {
+            json!([[{"b": null}], [{"b": null}]])
+        } else {
+            json!([[{"a": 30}], [{"a": 40}]])
+        };
+        let columns = [
+            ("l", json!([[10], [20]])),
+            ("ls", ls),
+            ("after", json!([1, 2])),
+        ];
+        let rows: Vec<_> = (0..2)
+            .map(|row| {
+                let mut object = serde_json::Map::new();
+                for field in projected_schema.as_struct().fields() {
+                    let (name, values) = columns.iter().find(|(n, _)| *n == field.name).unwrap();
+                    object.insert(name.to_string(), values[row].clone());
                 }
-                elements.column(0)
-            };
-            let values = values.as_primitive::<arrow_array::types::Int32Type>();
-            assert_eq!(
-                values.values(),
-                if *id == 1 { &[10, 20] } else { &[30, 40] }
-            );
-        }
+                serde_json::Value::Object(object)
+            })
+            .collect();
+        let fields = schema_to_arrow_schema(&projected_schema)
+            .unwrap()
+            .fields()
+            .to_vec();
+        let expected = serde_arrow::to_record_batch(&fields, &rows).unwrap();
+        assert_eq!(batches, vec![expected]);
     }
 }
