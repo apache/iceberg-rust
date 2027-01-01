@@ -1160,17 +1160,20 @@ impl TableMetadataBuilder {
     /// Build the table metadata.
     ///
     /// `last-updated-ms` is the time given to [`Self::set_last_updated_ms`], or else the current
-    /// time. If this builder set `main`, the snapshot log gets one entry for the snapshot `main`
-    /// ends on: at the snapshot's timestamp if this builder added it, otherwise at
-    /// `last-updated-ms`.
+    /// time, but at least the `last-updated-ms` of the previous metadata. If this builder set
+    /// `main`, the snapshot log gets one entry for the snapshot `main` ends on: at the snapshot's
+    /// timestamp if this builder added it, otherwise at `last-updated-ms`.
     ///
     /// # Errors
     /// - `last-updated-ms` is more than a minute before the last entry of the new metadata log.
     /// - An entry of the new snapshot log is more than a minute older than the entry before it.
     pub fn build(mut self) -> Result<TableMetadataBuildResult> {
-        self.metadata.last_updated_ms = self
-            .last_updated_ms
-            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        self.metadata.last_updated_ms = self.last_updated_ms.unwrap_or_else(|| {
+            // A previous writer may have had a clock running ahead.
+            chrono::Utc::now()
+                .timestamp_millis()
+                .max(self.metadata.last_updated_ms)
+        });
 
         self.check_format_compatibility()?;
 
@@ -3240,6 +3243,36 @@ mod tests {
                     "Invalid update timestamp {commit_ms}: before last metadata log entry at {previous_ms}"
                 )
             )
+        );
+    }
+
+    #[test]
+    fn test_default_last_updated_ms_is_not_before_previous_metadata() {
+        let previous_ms = chrono::Utc::now().timestamp_millis() + 2 * 60 * 60_000;
+        let previous = metadata_without_changes(FormatVersion::V2)
+            .into_builder(None)
+            .set_last_updated_ms(previous_ms)
+            .build()
+            .unwrap()
+            .metadata;
+
+        let metadata = previous
+            .into_builder(Some(
+                "s3://bucket/test/location/metadata/metadata1.json".to_string(),
+            ))
+            .set_properties(HashMap::from([("k".to_string(), "v".to_string())]))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_eq!(metadata.last_updated_ms, previous_ms);
+        assert_eq!(
+            metadata.metadata_log.last(),
+            Some(&MetadataLog {
+                metadata_file: "s3://bucket/test/location/metadata/metadata1.json".to_string(),
+                timestamp_ms: previous_ms,
+            })
         );
     }
 
