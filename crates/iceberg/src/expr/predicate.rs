@@ -722,11 +722,29 @@ pub enum BoundPredicate {
 
 impl BoundPredicate {
     pub(crate) fn and(self, other: BoundPredicate) -> BoundPredicate {
-        BoundPredicate::And(LogicalExpression::new([Box::new(self), Box::new(other)]))
+        match (self, other) {
+            (BoundPredicate::AlwaysFalse, _) | (_, BoundPredicate::AlwaysFalse) => {
+                BoundPredicate::AlwaysFalse
+            }
+            (BoundPredicate::AlwaysTrue, rhs) => rhs,
+            (lhs, BoundPredicate::AlwaysTrue) => lhs,
+            (lhs, rhs) => {
+                BoundPredicate::And(LogicalExpression::new([Box::new(lhs), Box::new(rhs)]))
+            }
+        }
     }
 
     pub(crate) fn or(self, other: BoundPredicate) -> BoundPredicate {
-        BoundPredicate::Or(LogicalExpression::new([Box::new(self), Box::new(other)]))
+        match (self, other) {
+            (BoundPredicate::AlwaysTrue, _) | (_, BoundPredicate::AlwaysTrue) => {
+                BoundPredicate::AlwaysTrue
+            }
+            (BoundPredicate::AlwaysFalse, rhs) => rhs,
+            (lhs, BoundPredicate::AlwaysFalse) => lhs,
+            (lhs, rhs) => {
+                BoundPredicate::Or(LogicalExpression::new([Box::new(lhs), Box::new(rhs)]))
+            }
+        }
     }
 
     pub(crate) fn negate(self) -> BoundPredicate {
@@ -1706,5 +1724,45 @@ mod tests {
             &format!("{result}"),
             "((bar >= 10) AND (foo IS NOT NULL)) AND (bar >= 5)"
         );
+    }
+
+    #[test]
+    fn test_bound_predicate_and_reduce_always_true_false() {
+        let schema = table_schema_simple();
+        let expr = Reference::new("bar")
+            .less_than(Datum::int(5))
+            .bind(schema, true)
+            .unwrap();
+
+        assert_eq!(BoundPredicate::AlwaysTrue.and(expr.clone()), expr);
+        assert_eq!(expr.clone().and(BoundPredicate::AlwaysTrue), expr);
+        assert_eq!(
+            BoundPredicate::AlwaysFalse.and(expr.clone()),
+            BoundPredicate::AlwaysFalse
+        );
+        assert_eq!(
+            expr.and(BoundPredicate::AlwaysFalse),
+            BoundPredicate::AlwaysFalse
+        );
+    }
+
+    #[test]
+    fn test_bound_predicate_or_reduce_always_true_false() {
+        let schema = table_schema_simple();
+        let expr = Reference::new("bar")
+            .less_than(Datum::int(5))
+            .bind(schema, true)
+            .unwrap();
+
+        assert_eq!(
+            BoundPredicate::AlwaysTrue.or(expr.clone()),
+            BoundPredicate::AlwaysTrue
+        );
+        assert_eq!(
+            expr.clone().or(BoundPredicate::AlwaysTrue),
+            BoundPredicate::AlwaysTrue
+        );
+        assert_eq!(BoundPredicate::AlwaysFalse.or(expr.clone()), expr);
+        assert_eq!(expr.clone().or(BoundPredicate::AlwaysFalse), expr);
     }
 }

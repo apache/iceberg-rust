@@ -303,27 +303,11 @@ fn simplify_is_nan(
             if matches!(lhs, BoundPredicate::AlwaysFalse) {
                 return BoundPredicate::AlwaysFalse;
             }
-            let rhs = simplify_is_nan(rhs, nan_value_counts);
-            match (lhs, rhs) {
-                (_, BoundPredicate::AlwaysFalse) => BoundPredicate::AlwaysFalse,
-                (BoundPredicate::AlwaysTrue, other) | (other, BoundPredicate::AlwaysTrue) => other,
-                (lhs, rhs) => lhs.and(rhs),
-            }
+            lhs.and(simplify_is_nan(rhs, nan_value_counts))
         }
         BoundPredicate::Or(expr) => {
             let [lhs, rhs] = expr.inputs();
-            let lhs = simplify_is_nan(lhs, nan_value_counts);
-            if matches!(lhs, BoundPredicate::AlwaysTrue) {
-                return BoundPredicate::AlwaysTrue;
-            }
-            let rhs = simplify_is_nan(rhs, nan_value_counts);
-            match (lhs, rhs) {
-                (_, BoundPredicate::AlwaysTrue) => BoundPredicate::AlwaysTrue,
-                (BoundPredicate::AlwaysFalse, other) | (other, BoundPredicate::AlwaysFalse) => {
-                    other
-                }
-                (lhs, rhs) => lhs.or(rhs),
-            }
+            simplify_is_nan(lhs, nan_value_counts).or(simplify_is_nan(rhs, nan_value_counts))
         }
         BoundPredicate::AlwaysTrue
         | BoundPredicate::AlwaysFalse
@@ -677,17 +661,6 @@ mod tests {
                 "raw NOT subtree stays unchanged",
                 bind(!x().is_nan()),
                 bind(!x().is_nan()),
-            ),
-            (
-                "AlwaysTrue AND simplifies",
-                BoundPredicate::AlwaysTrue
-                    .and(bind(x().greater_than(Datum::double(2.0)).or(x().is_nan()))),
-                bind(x().greater_than(Datum::double(2.0))),
-            ),
-            (
-                "AlwaysTrue OR short-circuits to AlwaysTrue",
-                BoundPredicate::AlwaysTrue.or(bind(x().is_nan())),
-                BoundPredicate::AlwaysTrue,
             ),
         ];
 
