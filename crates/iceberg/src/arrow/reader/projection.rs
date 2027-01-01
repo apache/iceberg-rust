@@ -885,16 +885,16 @@ fn drop_element_ids_in_fields(fields: &Fields, parquet_fields: &[Arc<ParquetType
 
 fn drop_element_ids_in_field(field: &FieldRef, parquet_field: &ParquetType) -> FieldRef {
     // parquet-rs reads a repeated field outside a LIST group as a list whose element is the
-    // field itself, which is the two-level layout too.
+    // field itself. It keeps that element's field ID, so only the fields inside it are visited.
     let info = parquet_field.get_basic_info();
     let repeated = info.has_repetition() && info.repetition() == Repetition::REPEATED;
     let data_type = match (field.data_type(), parquet_field) {
-        (DataType::List(element), _) if repeated => DataType::List(without_field_id(
-            &drop_element_ids_in_repeated(element, parquet_field),
-        )),
-        (DataType::LargeList(element), _) if repeated => DataType::LargeList(without_field_id(
-            &drop_element_ids_in_repeated(element, parquet_field),
-        )),
+        (DataType::List(element), _) if repeated => {
+            DataType::List(drop_element_ids_in_repeated(element, parquet_field))
+        }
+        (DataType::LargeList(element), _) if repeated => {
+            DataType::LargeList(drop_element_ids_in_repeated(element, parquet_field))
+        }
         (DataType::Struct(children), ParquetType::GroupType { fields, .. })
             if !is_list_group(parquet_field) && !is_map_group(parquet_field) =>
         {
@@ -5916,6 +5916,9 @@ message schema {
 
     #[test]
     fn test_drop_two_level_list_element_ids() {
+        use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+        use parquet::file::writer::SerializedFileWriter;
+
         let message = "message schema {
             optional group three (LIST) { repeated group list { optional int32 element; } }
             optional group two (LIST) { repeated int32 array; }
@@ -5929,7 +5932,17 @@ message schema {
                     optional group value (LIST) { repeated int32 array; }
                 }
             }
-            repeated group r { optional int32 c; }
+            repeated group r {
+                optional int32 c;
+                optional group rl (LIST) { repeated int32 array; }
+            }
+            optional group pairs (LIST) { repeated group pair { optional int32 x; optional int32 y; } }
+            optional group outer (LIST) {
+                repeated group list { optional group element (LIST) { repeated int32 array; } }
+            }
+            optional group deep (LIST) {
+                repeated group array { optional group inner (LIST) { repeated int32 array; } }
+            }
         }";
         let parquet_schema = SchemaDescriptor::new(Arc::new(parse_message_type(message).unwrap()));
         let entry =
@@ -5951,10 +5964,23 @@ message schema {
                 entry(13, "key", vec![]),
                 entry(14, "value", vec![entry(15, "element", vec![])]),
             ]),
-            entry(16, "r", vec![entry(17, "element", vec![entry(
-                18,
-                "c",
+            entry(16, "r", vec![entry(17, "element", vec![
+                entry(18, "c", vec![]),
+                entry(19, "rl", vec![entry(20, "element", vec![])]),
+            ])]),
+            entry(21, "pairs", vec![entry(22, "element", vec![
+                entry(23, "x", vec![]),
+                entry(24, "y", vec![]),
+            ])]),
+            entry(25, "outer", vec![entry(26, "element", vec![entry(
+                27,
+                "element",
                 vec![],
+            )])]),
+            entry(28, "deep", vec![entry(29, "element", vec![entry(
+                30,
+                "inner",
+                vec![entry(31, "element", vec![])],
             )])]),
         ]);
         let file_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
@@ -5964,7 +5990,28 @@ message schema {
 
         let mut ids = Vec::new();
         collect_field_ids(stripped.fields(), &mut ids);
-        assert_eq!(ids, [1, 2, 3, 5, 7, 8, 9, 11, 12, 13, 14, 16, 18]);
+        assert_eq!(ids, [
+            1, 2, 3, 5, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 23, 24, 25, 26, 28, 30
+        ]);
+
+        // parquet-rs accepts the result as the schema of a file with these fields.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("schema.parquet");
+        SerializedFileWriter::new(
+            File::create(&path).unwrap(),
+            parquet_schema.root_schema_ptr(),
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap()
+        .close()
+        .unwrap();
+        let file = File::open(&path).unwrap();
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new()).unwrap();
+        ArrowReaderMetadata::try_new(
+            Arc::clone(metadata.metadata()),
+            ArrowReaderOptions::new().with_schema(stripped),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -5999,13 +6046,15 @@ message schema {
     #[rstest::rstest]
     #[tokio::test]
     async fn test_read_name_mapped_file_with_two_level_list(
-        #[values(vec![1], vec![3], vec![1, 3])] projected_ids: Vec<i32>,
+        #[values(vec![1], vec![3], vec![4], vec![1, 3], vec![4, 3])] projected_ids: Vec<i32>,
+        #[values(false, true)] replace_a: bool,
     ) {
         use parquet::data_type::Int32Type;
         use parquet::file::writer::SerializedFileWriter;
 
         let message = "message schema {
             optional group l (LIST) { repeated int32 array; }
+            optional group ls (LIST) { repeated group array { required int32 a; } }
             optional int32 after;
         }";
         let dir = TempDir::new().unwrap();
@@ -6017,12 +6066,15 @@ message schema {
         )
         .unwrap();
         let mut row_group = writer.next_row_group().unwrap();
-        let mut column = row_group.next_column().unwrap().unwrap();
-        column
-            .typed::<Int32Type>()
-            .write_batch(&[10, 20], Some(&[2, 2]), Some(&[0, 0]))
-            .unwrap();
-        column.close().unwrap();
+        // `l` and `ls.array.a` take the same levels: one value in each of two lists.
+        for values in [[10, 20], [30, 40]] {
+            let mut column = row_group.next_column().unwrap().unwrap();
+            column
+                .typed::<Int32Type>()
+                .write_batch(&values, Some(&[2, 2]), Some(&[0, 0]))
+                .unwrap();
+            column.close().unwrap();
+        }
         let mut column = row_group.next_column().unwrap().unwrap();
         column
             .typed::<Int32Type>()
@@ -6036,16 +6088,41 @@ message schema {
             |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
         let mapping = Arc::new(NameMapping::new(vec![
             entry(1, "l", vec![entry(2, "element", vec![])]),
+            entry(4, "ls", vec![entry(5, "element", vec![entry(
+                6,
+                "a",
+                vec![],
+            )])]),
             entry(3, "after", vec![]),
         ]));
-        let element = NestedField::list_element(2, Type::Primitive(PrimitiveType::Int), true);
+        let list = |id, element: NestedField| {
+            NestedField::optional(
+                id,
+                if id == 1 { "l" } else { "ls" },
+                Type::List(crate::spec::ListType::new(element.into())),
+            )
+        };
+        // With `replace_a`, the table dropped `a` and added `b`, which is not in the file.
+        let struct_child = if replace_a {
+            NestedField::optional(7, "b", Type::Primitive(PrimitiveType::Int))
+        } else {
+            NestedField::required(6, "a", Type::Primitive(PrimitiveType::Int))
+        };
         let schema = Arc::new(
             Schema::builder()
                 .with_fields(vec![
-                    NestedField::optional(
+                    list(
                         1,
-                        "l",
-                        Type::List(crate::spec::ListType::new(element.into())),
+                        NestedField::list_element(2, Type::Primitive(PrimitiveType::Int), true),
+                    )
+                    .into(),
+                    list(
+                        4,
+                        NestedField::list_element(
+                            5,
+                            Type::Struct(StructType::new(vec![struct_child.into()])),
+                            true,
+                        ),
                     )
                     .into(),
                     NestedField::optional(3, "after", Type::Primitive(PrimitiveType::Int)).into(),
@@ -6080,15 +6157,27 @@ message schema {
             if *id == 3 {
                 let after = column.as_primitive::<arrow_array::types::Int32Type>();
                 assert_eq!(after.values(), &[1, 2]);
-            } else {
-                let list = column.as_list::<i32>();
-                assert_eq!(list.null_count(), 0, "{list:?}");
-                let values = list
-                    .values()
-                    .as_primitive::<arrow_array::types::Int32Type>();
-                assert_eq!(values.values(), &[10, 20]);
-                assert_eq!(list.value_offsets(), &[0, 1, 2]);
+                continue;
             }
+            let list = column.as_list::<i32>();
+            assert_eq!(list.null_count(), 0, "{list:?}");
+            assert_eq!(list.value_offsets(), &[0, 1, 2]);
+            let values = if *id == 1 {
+                list.values()
+            } else {
+                let elements = list.values().as_struct();
+                assert_eq!(elements.null_count(), 0, "{elements:?}");
+                if replace_a {
+                    assert_eq!(elements.column(0).null_count(), 2, "{elements:?}");
+                    continue;
+                }
+                elements.column(0)
+            };
+            let values = values.as_primitive::<arrow_array::types::Int32Type>();
+            assert_eq!(
+                values.values(),
+                if *id == 1 { &[10, 20] } else { &[30, 40] }
+            );
         }
     }
 }
