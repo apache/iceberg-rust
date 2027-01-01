@@ -1862,23 +1862,13 @@ mod tests {
 
     #[test]
     fn eval_starts_with_error_float_col() -> Result<()> {
-        let (metadata, _temp_file) = create_test_parquet_file()?;
-        let (page_index, row_group_metadata) = get_test_metadata(&metadata);
-        let (iceberg_schema_ref, field_id_map) = build_iceberg_schema_and_field_map()?;
+        let (iceberg_schema_ref, _field_id_map) = build_iceberg_schema_and_field_map()?;
 
-        let filter = Reference::new("col_float")
+        let result = Reference::new("col_float")
             .starts_with(Datum::float(5.0_f32))
-            .bind(iceberg_schema_ref.clone(), false)?;
+            .bind(iceberg_schema_ref, false);
 
-        let result = PageIndexEvaluator::eval(
-            &filter,
-            &page_index,
-            row_group_metadata,
-            &field_id_map,
-            iceberg_schema_ref.as_ref(),
-        );
-
-        assert_eq!(result.unwrap_err().kind(), ErrorKind::Unexpected);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::DataInvalid);
 
         Ok(())
     }
