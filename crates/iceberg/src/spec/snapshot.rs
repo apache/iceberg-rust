@@ -251,6 +251,7 @@ pub(super) mod _serde {
         pub snapshot_id: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub parent_snapshot_id: Option<i64>,
+        #[serde(default)]
         pub sequence_number: i64,
         pub timestamp_ms: i64,
         pub manifest_list: String,
@@ -504,7 +505,7 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     use crate::spec::TableMetadata;
-    use crate::spec::snapshot::_serde::SnapshotV1;
+    use crate::spec::snapshot::_serde::{SnapshotV1, SnapshotV3};
     use crate::spec::snapshot::{Operation, Snapshot, Summary};
 
     #[test]
@@ -707,6 +708,39 @@ mod tests {
         assert_eq!(v2_snapshot.snapshot_id(), 1111111111);
         assert_eq!(v2_snapshot.parent_snapshot_id(), None);
         assert_eq!(v2_snapshot.schema_id(), None);
+    }
+
+    #[test]
+    fn test_v3_snapshot_without_sequence_number() {
+        // Java omits the sequence number of snapshots written before a v1 table was upgraded.
+        let record = r#"
+        {
+            "snapshot-id": 3051729675574597004,
+            "timestamp-ms": 1515100955770,
+            "summary": {
+                "operation": "append"
+            },
+            "manifest-list": "s3://b/wh/.../s1.avro",
+            "schema-id": 0
+        }
+        "#;
+
+        let snapshot: Snapshot = serde_json::from_str::<SnapshotV3>(record).unwrap().into();
+
+        assert_eq!(
+            snapshot,
+            Snapshot::builder()
+                .with_snapshot_id(3051729675574597004)
+                .with_sequence_number(0)
+                .with_timestamp_ms(1515100955770)
+                .with_manifest_list("s3://b/wh/.../s1.avro")
+                .with_summary(Summary {
+                    operation: Operation::Append,
+                    additional_properties: HashMap::new(),
+                })
+                .with_schema_id(0)
+                .build()
+        );
     }
 
     #[test]
