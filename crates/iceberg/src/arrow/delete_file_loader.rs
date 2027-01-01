@@ -201,10 +201,11 @@ pub(crate) fn evolve_equality_delete_stream(
         let batch = batch?;
         let nesting = match &mut nesting {
             Some(nesting) if nesting.input_schema == batch.schema() => nesting,
-            slot => slot.insert(EqualityColumnNesting::try_new(
-                batch.schema(),
-                &delete_schema,
-            )?),
+            slot => {
+                let nesting = EqualityColumnNesting::try_new(batch.schema(), &delete_schema)?;
+                validate_equality_delete_field_ids(nesting.output_schema(), &delete_schema)?;
+                slot.insert(nesting)
+            }
         };
         transformer.process_record_batch(nesting.apply(batch)?)
     })) as ArrowRecordBatchStream)
@@ -330,6 +331,12 @@ impl EqualityColumnNesting {
         })
     }
 
+    fn output_schema(&self) -> &ArrowSchema {
+        self.output
+            .as_ref()
+            .map_or(self.input_schema.as_ref(), |(schema, _)| schema.as_ref())
+    }
+
     fn apply(&self, batch: RecordBatch) -> Result<RecordBatch> {
         let Some((schema, columns)) = &self.output else {
             return Ok(batch);
@@ -341,6 +348,49 @@ impl EqualityColumnNesting {
             &options,
         )?)
     }
+}
+
+fn validate_equality_delete_field_ids(
+    batch_schema: &ArrowSchema,
+    delete_schema: &Schema,
+) -> Result<()> {
+    fn collect_field_ids(fields: &Fields, ids: &mut HashSet<i32>) -> Result<()> {
+        for field in fields {
+            let Some(id) = try_get_field_id_from_metadata(field)? else {
+                continue;
+            };
+            ids.insert(id);
+            if let arrow_schema::DataType::Struct(children) = field.data_type() {
+                collect_field_ids(children, ids)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_required_field_ids(
+        fields: &[crate::spec::NestedFieldRef],
+        present_ids: &HashSet<i32>,
+    ) -> Result<()> {
+        for field in fields {
+            if !present_ids.contains(&field.id) {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "Equality delete file is missing field id {} for field '{}'",
+                        field.id, field.name
+                    ),
+                ));
+            }
+            if let crate::spec::Type::Struct(struct_type) = field.field_type.as_ref() {
+                check_required_field_ids(struct_type.fields(), present_ids)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut present_ids = HashSet::new();
+    collect_field_ids(batch_schema.fields(), &mut present_ids)?;
+    check_required_field_ids(delete_schema.as_struct().fields(), &present_ids)
 }
 
 #[async_trait::async_trait]
@@ -581,5 +631,125 @@ mod tests {
                 .unwrap();
             assert!(error.to_string().contains("is less than footer"), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_equality_delete_missing_field_ids_fails() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use arrow_array::{Int32Array, RecordBatch, StructArray};
+        use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
+        use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+
+        use crate::spec::{NestedField, PrimitiveType, Schema, StructType, Type};
+
+        let run_stream = |batch: RecordBatch, delete_schema: Arc<Schema>| async move {
+            let input = Box::pin(futures::stream::iter(vec![Ok(batch)])) as ArrowRecordBatchStream;
+            let stream = evolve_equality_delete_stream(input, delete_schema)?;
+            stream.try_collect::<Vec<_>>().await
+        };
+
+        let optional_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(1, "x", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let optional_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new(
+                "x",
+                DataType::Int32,
+                true,
+            )])),
+            vec![Arc::new(Int32Array::from(vec![Some(1)]))],
+        )
+        .unwrap();
+        let err = run_stream(optional_batch, optional_schema.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+
+        let required_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "x", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let required_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new(
+                "x",
+                DataType::Int32,
+                false,
+            )])),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .unwrap();
+        let err = run_stream(required_batch, required_schema)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+
+        let nested_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(
+                        2,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(3, "f", Type::Primitive(PrimitiveType::Int))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let f_with_id = Arc::new(Field::new("f", DataType::Int32, true).with_metadata(
+            HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "3".to_string())]),
+        ));
+        let struct_children = Fields::from(vec![f_with_id]);
+        let struct_array = StructArray::new(
+            struct_children.clone(),
+            vec![Arc::new(Int32Array::from(vec![Some(7)]))],
+            None,
+        );
+        let nested_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new(
+                "s",
+                DataType::Struct(struct_children),
+                true,
+            )])),
+            vec![Arc::new(struct_array)],
+        )
+        .unwrap();
+        let err = run_stream(nested_batch, nested_schema).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+
+        let with_extra_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("x", DataType::Int32, true).with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    "1".to_string(),
+                )])),
+                Field::new("extra", DataType::Int32, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1)])),
+                Arc::new(Int32Array::from(vec![Some(99)])),
+            ],
+        )
+        .unwrap();
+        let batches = run_stream(with_extra_batch, optional_schema).await.unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_columns(), 1);
     }
 }
