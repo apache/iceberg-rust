@@ -701,7 +701,7 @@ impl TableMetadata {
         Ok(())
     }
 
-    /// Validate snapshots logs are chronological and last updated is after the last snapshot log.
+    /// Validate snapshot log entries are chronological.
     fn validate_chronological_snapshot_logs(&self) -> Result<()> {
         for window in self.snapshot_log.windows(2) {
             let (prev, curr) = (&window[0], &window[1]);
@@ -709,18 +709,6 @@ impl TableMetadata {
             // A tolerance helps us avoid failure for small clock skew
             if curr.timestamp_ms - prev.timestamp_ms < -ONE_MINUTE_MS {
                 return Err(invalid_data!("Expected sorted snapshot log entries"));
-            }
-        }
-
-        if let Some(last) = self.snapshot_log.last() {
-            // commits can happen concurrently from different machines.
-            // A tolerance helps us avoid failure for small clock skew
-            if self.last_updated_ms - last.timestamp_ms < -ONE_MINUTE_MS {
-                return Err(invalid_data!(
-                    "Invalid update timestamp {}: before last snapshot log entry at {}",
-                    self.last_updated_ms,
-                    last.timestamp_ms
-                ));
             }
         }
         Ok(())
@@ -2624,6 +2612,19 @@ mod tests {
         );
         let metadata = serde_json::from_str::<TableMetadata>(data.as_str()).unwrap();
         assert_eq!(metadata.last_sequence_number, 5);
+    }
+
+    #[test]
+    fn test_last_updated_ms_two_hours_before_last_snapshot_log_entry_is_valid() {
+        let mut metadata = get_test_table_metadata("TableMetadataV2Valid.json");
+        metadata.last_updated_ms =
+            metadata.snapshot_log.last().unwrap().timestamp_ms - 2 * 60 * 60_000;
+
+        let json = serde_json::to_string(&metadata).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TableMetadata>(&json).unwrap(),
+            metadata
+        );
     }
 
     #[test]
