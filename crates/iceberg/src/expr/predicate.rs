@@ -1376,10 +1376,39 @@ mod tests {
         let starts_with = Reference::new("d").starts_with(Datum::date(13850));
         let err = starts_with.bind(schema.clone(), true).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Expecting string type for STARTS WITH, but found date"
+        );
 
         let not_starts_with = Reference::new("d").not_starts_with(Datum::date(13850));
         let err = not_starts_with.bind(schema, true).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Expecting string type for NOT STARTS WITH, but found date"
+        );
+    }
+
+    #[test]
+    fn test_bind_starts_with_string_literal_convertible_to_field_type() {
+        let schema = table_schema_simple();
+
+        let starts_with = Reference::new("bar").starts_with(Datum::string("123"));
+        let err = starts_with.bind(schema.clone(), true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Expecting string type for STARTS WITH, but found int"
+        );
+
+        let not_starts_with = Reference::new("bar").not_starts_with(Datum::string("123"));
+        let err = not_starts_with.bind(schema, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Expecting string type for NOT STARTS WITH, but found int"
+        );
     }
 
     #[test]
