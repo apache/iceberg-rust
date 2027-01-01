@@ -16,7 +16,6 @@
 // under the License.
 
 use fnv::FnvHashSet;
-use ordered_float::OrderedFloat;
 
 use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType};
 
@@ -74,23 +73,29 @@ pub(crate) fn finite_bound(bound: Option<&Datum>) -> Option<&Datum> {
     bound.filter(|datum| !datum.is_nan())
 }
 
-/// Reads a zero `float` or `double` bound from Parquet statistics as `zero`.
+/// Reads a zero Parquet lower bound as `-0.0`.
 ///
-/// A writer that keeps minimums and maximums with `<` and `>`, as parquet-mr 1.9 did, treats
-/// `-0.0` and `0.0` as equal, so either zero can end up in a bound for values that include the
-/// other. Read a zero lower bound as `-0.0` and a zero upper bound as `0.0`, as parquet-java
-/// does for statistics with the type-defined column order.
-pub(crate) fn widen_zero_bound(bound: Datum, zero: f64) -> Datum {
-    let literal = match bound.literal() {
-        PrimitiveLiteral::Float(value) if value.0 == 0.0 => {
-            PrimitiveLiteral::Float(OrderedFloat(zero as f32))
-        }
-        PrimitiveLiteral::Double(value) if value.0 == 0.0 => {
-            PrimitiveLiteral::Double(OrderedFloat(zero))
-        }
-        _ => return bound,
-    };
-    Datum::new(bound.data_type().clone(), literal)
+/// Under Parquet's [`TYPE_ORDER` reader rules], a `+0.0` minimum can hide `-0.0`
+/// and a `-0.0` maximum can hide `+0.0`. The row group and page index evaluators
+/// don't receive the file's column order, so they widen zero bounds for every
+/// order. With `IEEE_754_TOTAL_ORDER` this can keep extra row groups or pages.
+///
+/// [`TYPE_ORDER` reader rules]: https://github.com/apache/parquet-format/blob/66d99f6df6ef80507993be31ebc4b6b1068af6bf/src/main/thrift/parquet.thrift#L1182-L1183
+fn widen_zero_lower_bound(bound: Datum) -> Datum {
+    match bound.literal() {
+        PrimitiveLiteral::Float(value) if value.0 == 0.0 => Datum::float(-0.0_f32),
+        PrimitiveLiteral::Double(value) if value.0 == 0.0 => Datum::double(-0.0),
+        _ => bound,
+    }
+}
+
+/// Reads a zero Parquet upper bound as `+0.0`. See [`widen_zero_lower_bound`].
+fn widen_zero_upper_bound(bound: Datum) -> Datum {
+    match bound.literal() {
+        PrimitiveLiteral::Float(value) if value.0 == 0.0 => Datum::float(0.0_f32),
+        PrimitiveLiteral::Double(value) if value.0 == 0.0 => Datum::double(0.0),
+        _ => bound,
+    }
 }
 
 #[cfg(test)]
@@ -176,28 +181,19 @@ mod tests {
     }
 
     #[test]
-    fn widen_zero_bound_replaces_either_zero() {
-        // The zero in each bound is the one a `<` or `>` comparison would keep.
-        assert_eq!(
-            widen_zero_bound(Datum::float(0.0_f32), -0.0),
-            Datum::float(-0.0_f32)
-        );
-        assert_eq!(
-            widen_zero_bound(Datum::float(-0.0_f32), 0.0),
-            Datum::float(0.0_f32)
-        );
-        assert_eq!(
-            widen_zero_bound(Datum::double(0.0), -0.0),
-            Datum::double(-0.0)
-        );
-        assert_eq!(
-            widen_zero_bound(Datum::double(-0.0), 0.0),
-            Datum::double(0.0)
-        );
-        assert_eq!(
-            widen_zero_bound(Datum::float(1.5_f32), -0.0),
-            Datum::float(1.5_f32)
-        );
+    fn widen_only_zero_bounds() {
+        for (negative, positive) in [
+            (Datum::float(-0.0_f32), Datum::float(0.0_f32)),
+            (Datum::double(-0.0), Datum::double(0.0)),
+        ] {
+            for zero in [negative.clone(), positive.clone()] {
+                assert_eq!(widen_zero_lower_bound(zero.clone()), negative);
+                assert_eq!(widen_zero_upper_bound(zero), positive);
+            }
+        }
+        let value = Datum::float(1.5_f32);
+        assert_eq!(widen_zero_lower_bound(value.clone()), value);
+        assert_eq!(widen_zero_upper_bound(value.clone()), value);
     }
 
     #[test]

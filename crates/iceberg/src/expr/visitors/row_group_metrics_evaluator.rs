@@ -141,7 +141,7 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         };
 
         let min = get_parquet_stat_min_as_datum(&primitive_type, stats)?;
-        Ok(min.map(|min| super::widen_zero_bound(min, -0.0)))
+        Ok(min.map(super::widen_zero_lower_bound))
     }
 
     fn max_value(&self, field_id: i32) -> Result<Option<Datum>> {
@@ -150,7 +150,7 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         };
 
         let max = get_parquet_stat_max_as_datum(&primitive_type, stats)?;
-        Ok(max.map(|max| super::widen_zero_bound(max, 0.0)))
+        Ok(max.map(super::widen_zero_upper_bound))
     }
 
     fn visit_inequality(
@@ -1352,51 +1352,52 @@ mod tests {
     }
 
     #[test]
-    fn eval_true_for_zero_bound_that_may_stand_for_the_other_zero() -> Result<()> {
-        // A writer that keeps bounds with `<` and `>` can record a `0.0` minimum for a row
-        // group that holds `-0.0`, and a `-0.0` maximum for one that holds `0.0`.
-        let (iceberg_schema_ref, field_id_map) = build_iceberg_schema_and_field_map()?;
-        let col = || Reference::new("col_float");
-
-        for (min, max, filter) in [
-            (0.0_f32, 1.0_f32, col().equal_to(Datum::float(-0.0_f32))),
-            (0.0, 1.0, col().less_than(Datum::float(0.0_f32))),
+    fn eval_zero_bounds_cover_both_signs() -> Result<()> {
+        let field_id_map = HashMap::from([(1, 0)]);
+        for (field_type, lower, upper) in [
             (
-                0.0,
-                1.0,
-                col().is_in([Datum::float(-0.0_f32), Datum::float(-5.0_f32)]),
+                PrimitiveType::Float,
+                Statistics::float(Some(0.0), Some(1.0), None, Some(0), false),
+                Statistics::float(Some(-1.0), Some(-0.0), None, Some(0), false),
             ),
-            (-1.0, -0.0, col().equal_to(Datum::float(0.0_f32))),
-            (-1.0, -0.0, col().greater_than(Datum::float(-0.0_f32))),
             (
-                -1.0,
-                -0.0,
-                col().is_in([Datum::float(0.0_f32), Datum::float(5.0_f32)]),
+                PrimitiveType::Double,
+                Statistics::double(Some(0.0), Some(1.0), None, Some(0), false),
+                Statistics::double(Some(-1.0), Some(-0.0), None, Some(0), false),
             ),
         ] {
-            let row_group_metadata = create_row_group_metadata(
-                3,
-                3,
-                Some(Statistics::float(
-                    Some(min),
-                    Some(max),
-                    None,
-                    Some(0),
-                    false,
-                )),
-                3,
-                None,
-            )?;
-            let filter = filter.bind(iceberg_schema_ref.clone(), false)?;
-
-            let result = RowGroupMetricsEvaluator::eval(
-                &filter,
-                &row_group_metadata,
-                &field_id_map,
-                iceberg_schema_ref.as_ref(),
-            )?;
-
-            assert!(result, "{filter}");
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_fields([Arc::new(NestedField::optional(
+                        1,
+                        "col_float",
+                        field_type.clone(),
+                    ))])
+                    .build()?,
+            );
+            let lower_zero = create_row_group_metadata(3, 3, Some(lower), 3, None)?;
+            let upper_zero = create_row_group_metadata(3, 3, Some(upper), 3, None)?;
+            let col = || Reference::new("col_float");
+            let value = Datum::float::<f32>;
+            for (filter, expected) in [
+                (col().equal_to(value(-0.0)), [true, true]),
+                (col().less_than(value(0.0)), [true, true]),
+                (col().is_in([value(-0.0), value(-5.0)]), [true, true]),
+                (col().less_than(value(-0.0)), [false, true]),
+                (col().equal_to(value(0.0)), [true, true]),
+                (col().greater_than(value(-0.0)), [true, true]),
+                (col().is_in([value(0.0), value(5.0)]), [true, true]),
+                (col().greater_than(value(0.0)), [true, false]),
+            ] {
+                let filter = filter.bind(schema.clone(), false)?;
+                let eval =
+                    |group| RowGroupMetricsEvaluator::eval(&filter, group, &field_id_map, &schema);
+                assert_eq!(
+                    [eval(&lower_zero)?, eval(&upper_zero)?],
+                    expected,
+                    "{field_type}: {filter}"
+                );
+            }
         }
 
         Ok(())
@@ -2167,9 +2168,11 @@ mod tests {
         Ok((iceberg_schema_ref, field_id_map))
     }
 
-    fn build_parquet_schema_descriptor() -> Result<Arc<SchemaDescriptor>> {
+    fn build_parquet_schema_descriptor(
+        col_1_type: ParquetPhysicalType,
+    ) -> Result<Arc<SchemaDescriptor>> {
         let field_1 = Arc::new(
-            parquetSchemaType::primitive_type_builder("col_float", ParquetPhysicalType::FLOAT)
+            parquetSchemaType::primitive_type_builder("col_float", col_1_type)
                 .with_id(Some(1))
                 .build()?,
         );
@@ -2203,7 +2206,10 @@ mod tests {
         col_2_num_vals: i64,
         col_2_stats: Option<Statistics>,
     ) -> Result<RowGroupMetaData> {
-        let schema_descriptor_arc = build_parquet_schema_descriptor()?;
+        let col_1_type = col_1_stats
+            .as_ref()
+            .map_or(ParquetPhysicalType::FLOAT, Statistics::physical_type);
+        let schema_descriptor_arc = build_parquet_schema_descriptor(col_1_type)?;
 
         let column_1_desc_ptr = Arc::new(ColumnDescriptor::new(
             schema_descriptor_arc.column(0).self_type_ptr(),

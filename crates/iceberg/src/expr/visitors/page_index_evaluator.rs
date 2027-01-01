@@ -268,8 +268,8 @@ impl<'a> PageIndexEvaluator<'a> {
     {
         let predicate = |min: Option<Datum>, max: Option<Datum>, null_count| {
             predicate(
-                min.map(|min| super::widen_zero_bound(min, -0.0)),
-                max.map(|max| super::widen_zero_bound(max, 0.0)),
+                min.map(super::widen_zero_lower_bound),
+                max.map(super::widen_zero_upper_bound),
                 null_count,
             )
         };
@@ -1541,62 +1541,54 @@ mod tests {
     }
 
     #[test]
-    fn eval_keeps_pages_whose_zero_bound_may_stand_for_the_other_zero() -> Result<()> {
-        // A writer that keeps bounds with `<` and `>` can record a `0.0` minimum for a page
-        // that holds `-0.0`, and a `-0.0` maximum for a page that holds `0.0`.
-        let mut column_index = ColumnIndexBuilder::new(parquet::basic::Type::FLOAT);
-        column_index.append(
-            false,
-            0.0_f32.to_le_bytes().to_vec(),
-            1.0_f32.to_le_bytes().to_vec(),
-            0,
-            None,
-        );
-        column_index.append(
-            false,
-            (-1.0_f32).to_le_bytes().to_vec(),
-            (-0.0_f32).to_le_bytes().to_vec(),
-            0,
-            None,
-        );
-        let (metadata, _temp_file) =
-            create_parquet_file_from_values(&[1.0_f32, 2.0], |v| Arc::new(Float32Array::from(v)))?;
-        let (file_page_index, row_group_metadata) = get_test_metadata(&metadata);
-        let mut builder = PageIndexBuilder::new(1, 1);
-        builder.try_put_column_index(column_index.build().unwrap(), 0, 0)?;
-        builder.try_put_offset_index(file_page_index.offset_index(0).unwrap().clone(), 0, 0)?;
-        let page_index = RowGroupPageIndex::new(0, Some(Arc::new(builder.build())));
+    fn eval_zero_bounds_cover_both_signs() -> Result<()> {
+        let (float_metadata, _float_file) = create_single_column_parquet_file(&[
+            Arc::new(Float32Array::from([0.0_f32, 1.0].repeat(512))),
+            Arc::new(Float32Array::from([-1.0_f32, -0.0].repeat(512))),
+        ])?;
+        let (double_metadata, _double_file) = create_single_column_parquet_file(&[
+            Arc::new(Float64Array::from([0.0_f64, 1.0].repeat(512))),
+            Arc::new(Float64Array::from([-1.0_f64, -0.0].repeat(512))),
+        ])?;
 
-        // A `double` field reads the same FLOAT bounds after a `float` -> `double` promotion.
-        for field_type in [PrimitiveType::Float, PrimitiveType::Double] {
-            let (iceberg_schema, field_id_map) =
-                build_single_field_schema_and_field_map(field_type.clone())?;
+        for (metadata, field_type) in [
+            (&float_metadata, PrimitiveType::Float),
+            (&float_metadata, PrimitiveType::Double),
+            (&double_metadata, PrimitiveType::Double),
+        ] {
+            let page_index = metadata.page_index_for_row_group(0);
+            let (min, max) = match page_index.column_index(0).unwrap() {
+                ColumnIndexMetaData::FLOAT(idx) => (
+                    f64::from(idx.min_values()[0]),
+                    f64::from(idx.max_values()[1]),
+                ),
+                ColumnIndexMetaData::DOUBLE(idx) => (idx.min_values()[0], idx.max_values()[1]),
+                index => panic!("expected a floating-point column index, got {index:?}"),
+            };
+            assert_eq!([min.to_bits(), max.to_bits()], [
+                0.0_f64.to_bits(),
+                (-0.0_f64).to_bits()
+            ]);
 
             let col = || Reference::new("col");
-            for filter in [
-                col().equal_to(Datum::float(-0.0_f32)),
-                col().less_than(Datum::float(0.0_f32)),
-                col().is_in([Datum::float(-0.0_f32), Datum::float(-5.0_f32)]),
-                col().equal_to(Datum::float(0.0_f32)),
-                col().greater_than(Datum::float(-0.0_f32)),
-                col().is_in([Datum::float(0.0_f32), Datum::float(5.0_f32)]),
-            ] {
-                let filter = filter.bind(iceberg_schema.clone(), false)?;
-
-                let result = PageIndexEvaluator::eval(
-                    &filter,
-                    &page_index,
-                    row_group_metadata,
-                    &field_id_map,
-                    iceberg_schema.as_ref(),
-                )?;
-
-                assert_eq!(
-                    result,
-                    vec![RowSelector::select(2048)],
-                    "{field_type}: {filter}"
-                );
-            }
+            let value = Datum::float::<f32>;
+            let both = || vec![RowSelector::select(2048)];
+            assert_selects(metadata, field_type, [
+                (col().equal_to(value(-0.0)), both()),
+                (col().less_than(value(0.0)), both()),
+                (col().is_in([value(-0.0), value(-5.0)]), both()),
+                (col().less_than(value(-0.0)), vec![
+                    RowSelector::skip(1024),
+                    RowSelector::select(1024),
+                ]),
+                (col().equal_to(value(0.0)), both()),
+                (col().greater_than(value(-0.0)), both()),
+                (col().is_in([value(0.0), value(5.0)]), both()),
+                (col().greater_than(value(0.0)), vec![
+                    RowSelector::select(1024),
+                    RowSelector::skip(1024),
+                ]),
+            ])?;
         }
 
         Ok(())
