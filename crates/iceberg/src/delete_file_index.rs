@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, RwLock};
@@ -24,10 +25,13 @@ use futures::channel::mpsc::{Sender, channel};
 use tokio::sync::Notify;
 
 use crate::error::invalid_data;
+use crate::expr::visitors::{finite_bound, scalar_bound};
 use crate::metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH;
 use crate::runtime::Runtime;
 use crate::scan::{DeleteFileContext, FileScanTaskDeleteFile};
-use crate::spec::{DataContentType, DataFile, DataFileFormat, PrimitiveLiteral, Struct};
+use crate::spec::{
+    DataContentType, DataFile, DataFileFormat, Datum, PrimitiveLiteral, PrimitiveType, Struct,
+};
 use crate::{Error, Result};
 
 /// Index of delete files
@@ -54,7 +58,7 @@ enum DeleteFileIndexState {
 }
 
 #[derive(Debug)]
-struct PopulatedDeleteFileIndex {
+pub(crate) struct PopulatedDeleteFileIndex {
     global_equality_deletes: Vec<Arc<DeleteFileContext>>,
     eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
     pos_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
@@ -93,6 +97,78 @@ fn referenced_data_file(data_file: &DataFile) -> Option<String> {
         PrimitiveLiteral::String(path) => Some(path.clone()),
         _ => None,
     }
+}
+
+/// Whether an equality delete file can match a row of `data_file`, judged by
+/// both files' column statistics for the delete file's equality fields.
+///
+/// Returns `false` only when the statistics rule a match out: for some
+/// equality field, one file holds only nulls and the other none, or the value
+/// ranges do not overlap. Bounds leave NaN out and NaN matches NaN, so the
+/// ranges of a float or double field rule a match out only when the NaN count
+/// of one file is zero. The ranges of a string, binary or uuid field are not
+/// compared. Missing statistics, and bounds that cannot be compared, keep the
+/// delete file.
+///
+/// The index has no schema, so every field is treated as optional. That can
+/// only keep a delete file that a required field would rule out.
+fn can_contain_eq_deletes_for_file(data_file: &DataFile, delete_file: &DataFile) -> bool {
+    let Some(equality_ids) = &delete_file.equality_ids else {
+        return true;
+    };
+
+    for id in equality_ids {
+        let data_nulls = data_file.null_value_counts().get(id);
+        let delete_nulls = delete_file.null_value_counts().get(id);
+        let contains_null = |nulls: Option<&u64>| nulls.is_none_or(|nulls| *nulls > 0);
+        let all_non_null = |nulls: Option<&u64>| nulls == Some(&0);
+        let all_null =
+            |nulls: Option<&u64>, values: Option<&u64>| nulls.is_some() && nulls == values;
+
+        if contains_null(data_nulls) && contains_null(delete_nulls) {
+            continue;
+        }
+        if all_null(data_nulls, data_file.value_counts().get(id)) && all_non_null(delete_nulls) {
+            return false;
+        }
+        if all_null(delete_nulls, delete_file.value_counts().get(id)) && all_non_null(data_nulls) {
+            return false;
+        }
+
+        let (Some(data_lower), Some(data_upper), Some(delete_lower), Some(delete_upper)) = (
+            finite_bound(scalar_bound(data_file.lower_bounds().get(id))),
+            finite_bound(scalar_bound(data_file.upper_bounds().get(id))),
+            finite_bound(scalar_bound(delete_file.lower_bounds().get(id))),
+            finite_bound(scalar_bound(delete_file.upper_bounds().get(id))),
+        ) else {
+            continue;
+        };
+        // Writers can record bounds of these types that leave out values of the file:
+        // https://github.com/apache/iceberg-rust/issues/3536 (string and binary),
+        // https://github.com/apache/iceberg/issues/18619 (uuid).
+        if matches!(
+            data_lower.data_type(),
+            PrimitiveType::String | PrimitiveType::Binary | PrimitiveType::Uuid
+        ) {
+            continue;
+        }
+        let may_contain_nan = |file: &DataFile, bound: &Datum| {
+            matches!(
+                bound.data_type(),
+                PrimitiveType::Float | PrimitiveType::Double
+            ) && file.nan_value_counts().get(id).is_none_or(|nans| *nans > 0)
+        };
+        if may_contain_nan(data_file, data_lower) && may_contain_nan(delete_file, delete_lower) {
+            continue;
+        }
+        if data_lower.partial_cmp(delete_upper) == Some(Ordering::Greater)
+            || delete_lower.partial_cmp(data_upper) == Some(Ordering::Greater)
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Rebuilds an owned `Error` from the boxed `Error` cached in `DeleteFileIndexState::Failed`.
@@ -217,7 +293,7 @@ impl PopulatedDeleteFileIndex {
     ///    their manifest entry.
     /// 4. Equality deletes stored with an unpartitioned spec are applied as global
     ///    deletes, per the spec. All other equality deletes are indexed by partition.
-    fn new(files: Vec<DeleteFileContext>) -> Result<PopulatedDeleteFileIndex> {
+    pub(crate) fn new(files: Vec<DeleteFileContext>) -> Result<PopulatedDeleteFileIndex> {
         let mut eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>> =
             HashMap::default();
         let mut pos_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>> =
@@ -310,7 +386,7 @@ impl PopulatedDeleteFileIndex {
     /// spec guarantees a DV is only ever written at or after the sequence number of the data
     /// file it applies to, so either violation means the delete manifest is inconsistent, not
     /// that the DV simply doesn't apply.
-    fn get_deletes_for_data_file(
+    pub(crate) fn get_deletes_for_data_file(
         &self,
         data_file: &DataFile,
         seq_num: Option<i64>,
@@ -322,6 +398,7 @@ impl PopulatedDeleteFileIndex {
             seq_num
                 .map(|seq_num| delete.manifest_entry.sequence_number() > Some(seq_num))
                 .unwrap_or_else(|| true)
+                && can_contain_eq_deletes_for_file(data_file, delete.manifest_entry.data_file())
         }) {
             results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
         }
@@ -333,6 +410,7 @@ impl PopulatedDeleteFileIndex {
                     .map(|seq_num| delete.manifest_entry.sequence_number() > Some(seq_num))
                     .unwrap_or_else(|| true)
                     && data_file.partition_spec_id == delete.partition_spec_id
+                    && can_contain_eq_deletes_for_file(data_file, delete.manifest_entry.data_file())
             }) {
                 results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
             }
@@ -413,14 +491,36 @@ impl PopulatedDeleteFileIndex {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::cast::AsArray;
+    use arrow_array::{RecordBatch, StringArray};
+    use futures::TryStreamExt;
+    use parquet::file::properties::WriterProperties;
+    use rstest::rstest;
     use uuid::Uuid;
 
     use super::*;
-    use crate::ErrorKind;
+    use crate::arrow::schema_to_arrow_schema;
+    use crate::io::FileIO;
     use crate::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, Datum, Literal, ManifestEntry,
-        ManifestStatus, NestedField, PartitionSpec, PrimitiveType, Schema, Struct, Transform, Type,
+        DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal,
+        ManifestEntry, ManifestStatus, NestedField, Operation, PartitionSpec, PrimitiveType,
+        Schema, SortOrder, Struct, TableMetadataBuilder, Transform, Type,
     };
+    use crate::table::Table;
+    use crate::test_utils::{append_to, test_runtime};
+    use crate::transaction::Transaction;
+    use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
+    use crate::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+    use crate::writer::base_writer::equality_delete_writer::{
+        EqualityDeleteFileWriterBuilder, EqualityDeleteWriterConfig,
+    };
+    use crate::writer::file_writer::ParquetWriterBuilder;
+    use crate::writer::file_writer::location_generator::{
+        DefaultFileNameGenerator, DefaultLocationGenerator,
+    };
+    use crate::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+    use crate::writer::{IcebergWriter, IcebergWriterBuilder};
+    use crate::{ErrorKind, TableIdent};
 
     #[test]
     fn test_delete_file_index_unpartitioned() {
@@ -1475,6 +1575,320 @@ mod tests {
                 assert_eq!(file_sizes, vec![expected; 2]);
             }
         }
+    }
+
+    /// The null count, value count, NaN count and bounds of one field.
+    type Stats = (
+        Option<u64>,
+        Option<u64>,
+        Option<u64>,
+        Option<(Datum, Datum)>,
+    );
+
+    fn with_stats(mut file: DataFile, id: i32, stats: Stats) -> DataFile {
+        let (null_count, value_count, nan_count, bounds) = stats;
+        file.null_value_counts.extend(null_count.map(|n| (id, n)));
+        file.value_counts.extend(value_count.map(|n| (id, n)));
+        file.nan_value_counts.extend(nan_count.map(|n| (id, n)));
+        if let Some((lower, upper)) = bounds {
+            file.lower_bounds.insert(id, lower);
+            file.upper_bounds.insert(id, upper);
+        }
+        file
+    }
+
+    fn longs(lower: i64, upper: i64) -> Option<(Datum, Datum)> {
+        Some((Datum::long(lower), Datum::long(upper)))
+    }
+
+    fn doubles(lower: f64, upper: f64) -> Option<(Datum, Datum)> {
+        Some((Datum::double(lower), Datum::double(upper)))
+    }
+
+    fn floats(lower: f32, upper: f32) -> Option<(Datum, Datum)> {
+        Some((Datum::float(lower), Datum::float(upper)))
+    }
+
+    /// UUIDs whose first byte is `lower` and `upper`, and whose other bytes are zero.
+    fn uuids(lower: u8, upper: u8) -> Option<(Datum, Datum)> {
+        let uuid = |first: u8| Datum::uuid(Uuid::from_u128(u128::from(first) << 120));
+        Some((uuid(lower), uuid(upper)))
+    }
+
+    // Each file lists the statistics of its fields, starting at field 1. The delete file's
+    // equality fields are the fields it lists.
+    #[rstest]
+    #[case::ranges_touch(
+        vec![(Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(0), Some(1), None, longs(10, 20))],
+        true
+    )]
+    #[case::deletes_above_data(
+        vec![(Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(0), Some(1), None, longs(11, 20))],
+        false
+    )]
+    #[case::deletes_below_data(
+        vec![(Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(0), Some(1), None, longs(-5, 0))],
+        false
+    )]
+    #[case::both_hold_nulls(
+        vec![(Some(1), Some(100), None, longs(1, 10))],
+        vec![(Some(1), Some(2), None, longs(11, 20))],
+        true
+    )]
+    #[case::data_all_null(
+        vec![(Some(100), Some(100), None, None)],
+        vec![(Some(0), Some(1), None, longs(5, 5))],
+        false
+    )]
+    #[case::deletes_all_null(
+        vec![(Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(1), Some(1), None, None)],
+        false
+    )]
+    #[case::data_without_stats(
+        vec![(None, None, None, None)],
+        vec![(Some(0), Some(1), None, longs(11, 20))],
+        true
+    )]
+    #[case::data_null_count_without_value_count(
+        vec![(Some(100), None, None, None)],
+        vec![(Some(0), Some(1), None, longs(5, 5))],
+        true
+    )]
+    #[case::deletes_null_count_without_value_count(
+        vec![(Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(1), None, None, None)],
+        true
+    )]
+    #[case::bounds_of_different_types(
+        vec![(Some(0), Some(100), None, Some((Datum::int(1), Datum::int(10))))],
+        vec![(Some(0), Some(1), None, longs(11, 20))],
+        true
+    )]
+    #[case::data_lower_nan(
+        vec![(Some(0), Some(100), None, doubles(f64::NAN, 10.0))],
+        vec![(Some(0), Some(1), Some(0), doubles(11.0, 20.0))],
+        true
+    )]
+    #[case::data_upper_negative_nan(
+        vec![(Some(0), Some(100), None, floats(1.0, -f32::NAN))],
+        vec![(Some(0), Some(1), Some(0), floats(5.0, 6.0))],
+        true
+    )]
+    #[case::deletes_lower_nan(
+        vec![(Some(0), Some(100), Some(0), floats(1.0, 10.0))],
+        vec![(Some(0), Some(1), None, floats(f32::NAN, 20.0))],
+        true
+    )]
+    #[case::deletes_upper_negative_nan(
+        vec![(Some(0), Some(100), Some(0), doubles(1.0, 10.0))],
+        vec![(Some(0), Some(1), None, doubles(5.0, -f64::NAN))],
+        true
+    )]
+    #[case::nans_outside_the_bounds_of_both_files(
+        vec![(Some(0), Some(100), Some(1), doubles(1.0, 10.0))],
+        vec![(Some(0), Some(2), Some(1), doubles(20.0, 20.0))],
+        true
+    )]
+    #[case::nan_counts_missing(
+        vec![(Some(0), Some(100), None, floats(1.0, 10.0))],
+        vec![(Some(0), Some(2), None, floats(20.0, 20.0))],
+        true
+    )]
+    #[case::data_without_nans(
+        vec![(Some(0), Some(100), Some(0), doubles(1.0, 10.0))],
+        vec![(Some(0), Some(2), Some(1), doubles(20.0, 20.0))],
+        false
+    )]
+    #[case::deletes_without_nans(
+        vec![(Some(0), Some(100), Some(1), floats(1.0, 10.0))],
+        vec![(Some(0), Some(2), Some(0), floats(20.0, 20.0))],
+        false
+    )]
+    #[case::second_field_rules_out(
+        vec![(Some(0), Some(100), None, longs(1, 10)), (Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(0), Some(1), None, longs(5, 5)), (Some(0), Some(1), None, longs(11, 20))],
+        false
+    )]
+    #[case::first_field_rules_out(
+        vec![(Some(0), Some(100), None, longs(1, 10)), (Some(0), Some(100), None, longs(1, 10))],
+        vec![(Some(0), Some(1), None, longs(11, 20)), (Some(0), Some(1), None, longs(5, 5))],
+        false
+    )]
+    #[case::string_ranges_do_not_overlap(
+        vec![(Some(0), Some(100), None, Some((Datum::string("a"), Datum::string("b"))))],
+        vec![(Some(0), Some(1), None, Some((Datum::string("n"), Datum::string("n"))))],
+        true
+    )]
+    #[case::binary_ranges_do_not_overlap(
+        vec![(Some(0), Some(100), None, Some((Datum::binary(*b"a"), Datum::binary(*b"b"))))],
+        vec![(Some(0), Some(1), None, Some((Datum::binary(*b"n"), Datum::binary(*b"n"))))],
+        true
+    )]
+    // Row groups [0x10.., 0x20..] and [0x90.., 0xa0..], merged as signed values.
+    #[case::uuid_bounds_merged_in_signed_order(
+        vec![(Some(0), Some(4), None, uuids(0x90, 0x20))],
+        vec![(Some(0), Some(1), None, uuids(0x10, 0x10))],
+        true
+    )]
+    fn test_can_contain_eq_deletes_for_file(
+        #[case] data: Vec<Stats>,
+        #[case] delete: Vec<Stats>,
+        #[case] expected: bool,
+    ) {
+        let data_file = (1..)
+            .zip(data)
+            .fold(build_unpartitioned_data_file(), |file, (id, stats)| {
+                with_stats(file, id, stats)
+            });
+        let mut delete_file = build_unpartitioned_eq_delete();
+        delete_file.equality_ids = Some((1..).take(delete.len()).collect());
+        let delete_file = (1..)
+            .zip(delete)
+            .fold(delete_file, |file, (id, stats)| with_stats(file, id, stats));
+
+        assert_eq!(
+            can_contain_eq_deletes_for_file(&data_file, &delete_file),
+            expected
+        );
+    }
+
+    #[test]
+    fn test_equality_deletes_outside_data_file_bounds_are_skipped() {
+        let partition = Struct::from_iter([Some(Literal::long(100))]);
+        let out_of_range = |file| with_stats(file, 1, (Some(0), Some(1), None, longs(11, 20)));
+        let global = out_of_range(build_unpartitioned_eq_delete());
+        let partitioned = out_of_range(build_partitioned_eq_delete(&partition, 1));
+        let in_range = with_stats(
+            build_partitioned_eq_delete(&partition, 1),
+            1,
+            (Some(0), Some(1), None, longs(5, 6)),
+        );
+        let context = |file: &DataFile, spec: Option<Arc<PartitionSpec>>| DeleteFileContext {
+            manifest_entry: build_added_manifest_entry(5, file).into(),
+            partition_spec_id: file.partition_spec_id,
+            partition_spec: spec,
+        };
+        let index = PopulatedDeleteFileIndex::new(vec![
+            context(&global, unpartitioned_spec()),
+            context(&partitioned, identity_spec(1, PrimitiveType::Long)),
+            context(&in_range, identity_spec(1, PrimitiveType::Long)),
+        ])
+        .unwrap();
+
+        let data_file = with_stats(
+            build_partitioned_data_file(&partition, 1),
+            1,
+            (Some(0), Some(100), None, longs(1, 10)),
+        );
+        let deletes = index
+            .get_deletes_for_data_file(&data_file, Some(1))
+            .unwrap();
+        let paths: Vec<&str> = deletes.iter().map(|d| d.file_path()).collect();
+        assert_eq!(paths, vec![in_range.file_path()]);
+    }
+
+    /// Longer than the 64 bytes that parquet-rs keeps in a statistic.
+    const LONG: &str = "ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo";
+
+    #[rstest]
+    #[case::data_bounds(&["a", "b", "n", LONG], &["n"], &["a", "b", LONG])]
+    #[case::delete_bounds(&["m", "n"], &["a", "b", "n", LONG], &["m"])]
+    #[tokio::test]
+    async fn test_scan_applies_equality_deletes_to_truncated_string_statistics(
+        #[case] rows: &[&str],
+        #[case] deleted: &[&str],
+        #[case] expected: &[&str],
+    ) {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "k", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            schema,
+            PartitionSpec::unpartition_spec(),
+            SortOrder::unsorted_order(),
+            "memory:///table".to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = Table::builder()
+            .metadata(metadata)
+            .metadata_location("memory:///table/metadata/v1.json")
+            .identifier(TableIdent::from_strs(["ns", "table"]).unwrap())
+            .file_io(FileIO::new_with_memory())
+            .runtime(test_runtime())
+            .build()
+            .unwrap();
+        let schema = table.metadata().current_schema().clone();
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        let batch = |keys: &[&str]| {
+            RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(StringArray::from(
+                keys.to_vec(),
+            ))])
+            .unwrap()
+        };
+        // Two rows per row group, so only the second one has a truncated max.
+        let writer = |name: &str| {
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2))
+                .build();
+            RollingFileWriterBuilder::new_with_default_file_size(
+                ParquetWriterBuilder::new(properties, schema.clone()),
+                table.file_io().clone(),
+                DefaultLocationGenerator::with_data_location("memory:///table/data".to_string()),
+                DefaultFileNameGenerator::new(name.to_string(), None, DataFileFormat::Parquet),
+            )
+        };
+        let mut data_writer = DataFileWriterBuilder::new(writer("data"))
+            .build(None)
+            .await
+            .unwrap();
+        data_writer.write(batch(rows)).await.unwrap();
+        let config = EqualityDeleteWriterConfig::new(vec![1], schema.clone()).unwrap();
+        let mut delete_writer = EqualityDeleteFileWriterBuilder::new(writer("deletes"), config)
+            .build(None)
+            .await
+            .unwrap();
+        delete_writer.write(batch(deleted)).await.unwrap();
+
+        let table = append_to(&table, data_writer.close().await.unwrap()).await;
+        let updates = MergingSnapshotProducer::new(
+            MergingIntent::builder()
+                .operation(Operation::Delete)
+                .added_delete_files(delete_writer.close().await.unwrap())
+                .build(),
+        )
+        .apply(&table)
+        .await
+        .unwrap()
+        .take_updates();
+        let table = Transaction::update_table_metadata(table, &updates).unwrap();
+
+        let batches: Vec<RecordBatch> = table
+            .scan()
+            .build()
+            .unwrap()
+            .to_arrow(Default::default())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let actual: Vec<&str> = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_string::<i32>().iter().flatten())
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     // A V3 deletion vector: a PositionDeletes entry stored as a Puffin blob, scoped to a single

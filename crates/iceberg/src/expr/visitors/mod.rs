@@ -32,7 +32,7 @@ pub(crate) mod row_group_metrics_evaluator;
 pub(crate) mod strict_metrics_evaluator;
 pub(crate) mod strict_projection;
 
-fn scalar_bound(bound: Option<&Datum>) -> Option<&Datum> {
+pub(crate) fn scalar_bound(bound: Option<&Datum>) -> Option<&Datum> {
     // Geospatial bounds encode bounding-box coordinates, not ordered column values.
     bound.filter(|datum| {
         !matches!(

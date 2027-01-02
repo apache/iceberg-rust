@@ -25,12 +25,14 @@
 //! [`OwnedArtifacts`]).
 
 // TODO(#1607): remove the allows once `RowDeltaAction` consumes the merging
-// producer.
+// producer and the validator.
 #[allow(dead_code)]
 pub(crate) mod manifest_filter;
 #[allow(dead_code)]
 pub(crate) mod merging;
 pub(crate) mod simple;
+#[allow(dead_code)]
+pub(crate) mod validator;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
