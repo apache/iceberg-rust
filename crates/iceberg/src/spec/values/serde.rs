@@ -317,13 +317,21 @@ pub(crate) mod _serde {
 
     impl RawLiteralEnum {
         /// Drops the leading sign bytes that a decimal's Avro fixed type has no room for.
+        /// Fails if the value doesn't fit or if Avro doesn't allow the decimal type.
         fn shorten_decimal(self, ty: &Type) -> Result<Self, Error> {
-            let Type::Primitive(PrimitiveType::Decimal { precision, .. }) = ty else {
+            let Type::Primitive(PrimitiveType::Decimal { precision, scale }) = ty else {
                 return Ok(self);
             };
             let RawLiteralEnum::Bytes(bytes) = &self else {
                 return Ok(self);
             };
+            // Iceberg allows a scale above the precision, but Avro doesn't. `append_ser`
+            // doesn't check it, unlike `Value::resolve`.
+            if scale > precision {
+                return Err(invalid_data!(
+                    "Avro decimal scale {scale} is greater than its precision {precision}"
+                ));
+            }
             let len = Type::decimal_required_bytes(*precision)? as usize;
             let value = i128_from_be_bytes(bytes)
                 .and_then(|value| decimal_to_fixed_length_bytes_exact(value, len))

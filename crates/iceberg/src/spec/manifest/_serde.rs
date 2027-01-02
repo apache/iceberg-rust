@@ -651,6 +651,31 @@ mod tests {
     }
 
     #[test]
+    fn test_partition_decimal_with_scale_above_precision_fails() {
+        let serialize = |scale, value: Option<Literal>, version| {
+            let decimal = Type::decimal(5, scale).unwrap();
+            let partition_type =
+                StructType::new(vec![NestedField::optional(1000, "p", decimal).into()]);
+            let entry = minimal_entry(Struct::from_iter([value]));
+            serialize_entry(entry, &partition_type, version)
+        };
+        for version in [FormatVersion::V1, FormatVersion::V2, FormatVersion::V3] {
+            let err = serialize(8, Some(Literal::decimal(1)), version).unwrap_err();
+            assert_eq!(
+                (err.kind(), err.message()),
+                (
+                    ErrorKind::DataInvalid,
+                    "Avro decimal scale 8 is greater than its precision 5"
+                ),
+                "{version:?}"
+            );
+            // A null has no decimal to encode, and a scale equal to the precision is valid.
+            serialize(8, None, version).unwrap();
+            serialize(5, Some(Literal::decimal(1)), version).unwrap();
+        }
+    }
+
+    #[test]
     fn test_parse_negative_manifest_entry() {
         let entries = vec![I64Entry { key: 1, value: -1 }, I64Entry {
             key: 2,
