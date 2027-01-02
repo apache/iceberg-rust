@@ -150,6 +150,9 @@ pub(crate) struct Filtered {
     /// metrics as read from the source manifests.
     #[builder(default)]
     removed_files: Vec<DataFile>,
+    /// Number of input manifests replaced by rewritten copies in this pass.
+    #[builder(default)]
+    replaced_manifests_count: usize,
 }
 
 impl Filtered {
@@ -159,6 +162,10 @@ impl Filtered {
 
     pub(crate) fn removed_files(&self) -> &[DataFile] {
         &self.removed_files
+    }
+
+    pub(crate) fn replaced_manifests_count(&self) -> usize {
+        self.replaced_manifests_count
     }
 
     /// Splits into the manifests and the removed files, so the manifests can
@@ -211,6 +218,7 @@ impl ManifestFilterManager {
 
         let mut out = Vec::with_capacity(manifests.len());
         let mut removed_files: Vec<DataFile> = Vec::new();
+        let mut replaced_manifests_count = 0usize;
 
         // TODO: every manifest of this content type is read, one at a time.
         // Skip manifests with no live files and prune by partition summary
@@ -232,6 +240,9 @@ impl ManifestFilterManager {
                 }
             };
 
+            if !result.removed_files.is_empty() {
+                replaced_manifests_count += 1;
+            }
             removed_files.extend(result.removed_files);
             out.push(result.manifest);
         }
@@ -258,6 +269,7 @@ impl ManifestFilterManager {
         Ok(Filtered::builder()
             .manifests(out)
             .removed_files(removed_files)
+            .replaced_manifests_count(replaced_manifests_count)
             .build())
     }
 

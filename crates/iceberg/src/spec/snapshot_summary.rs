@@ -49,6 +49,9 @@ const TOTAL_FILE_SIZE: &str = "total-files-size";
 const CHANGED_PARTITION_COUNT_PROP: &str = "changed-partition-count";
 const CHANGED_PARTITION_PREFIX: &str = "partitions.";
 const ICEBERG_VERSION_PROP: &str = "iceberg-version";
+const CREATED_MANIFESTS_COUNT: &str = "manifests-created";
+const REPLACED_MANIFESTS_COUNT: &str = "manifests-replaced";
+const KEPT_MANIFESTS_COUNT: &str = "manifests-kept";
 
 /// `SnapshotSummaryCollector` collects and aggregates snapshot update metrics.
 /// It gathers metrics about added or removed data files and manifests, and tracks
@@ -338,6 +341,17 @@ pub(crate) fn set_iceberg_version(properties: &mut HashMap<String, String>) {
         ICEBERG_VERSION_PROP.to_string(),
         format!("Apache Iceberg Rust {version}"),
     );
+}
+
+pub(crate) fn set_manifest_counts(
+    properties: &mut HashMap<String, String>,
+    created: usize,
+    kept: usize,
+    replaced: usize,
+) {
+    properties.insert(CREATED_MANIFESTS_COUNT.to_string(), created.to_string());
+    properties.insert(KEPT_MANIFESTS_COUNT.to_string(), kept.to_string());
+    properties.insert(REPLACED_MANIFESTS_COUNT.to_string(), replaced.to_string());
 }
 
 pub(crate) fn update_snapshot_summaries(
