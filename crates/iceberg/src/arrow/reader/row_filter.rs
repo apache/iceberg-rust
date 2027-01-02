@@ -522,6 +522,7 @@ mod tests {
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
+    use rstest::rstest;
     use tempfile::TempDir;
 
     use super::filter_schema;
