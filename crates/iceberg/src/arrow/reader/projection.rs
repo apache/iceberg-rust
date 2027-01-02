@@ -31,6 +31,7 @@ use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
 use parquet::basic::{ConvertedType, Repetition};
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
+use super::list_layout::repeated_field_is_element;
 use super::{ArrowReader, CollectFieldIdVisitor};
 use crate::arrow::schema::validate_variant_storage;
 use crate::arrow::{VariantExtensionType, arrow_schema_to_schema, arrow_type_to_type};
@@ -942,7 +943,7 @@ fn drop_element_ids_in_list_element(
     list: &ParquetType,
     repeated: &ParquetType,
 ) -> FieldRef {
-    if is_two_level_list(list, repeated) {
+    if repeated_field_is_element(list) {
         without_field_id(&drop_element_ids_in_repeated(element, repeated))
     } else {
         drop_element_ids_in_field(element, &repeated.get_fields()[0])
@@ -984,23 +985,6 @@ fn is_map_group(parquet_field: &ParquetType) -> bool {
         parquet_field.get_basic_info().converted_type(),
         ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE
     )
-}
-
-/// Whether `repeated`, the only child of the LIST group `list`, is itself the list element.
-/// These are the backward-compatibility rules of the Parquet spec, as parquet-rs applies them.
-fn is_two_level_list(list: &ParquetType, repeated: &ParquetType) -> bool {
-    if repeated.is_primitive() {
-        return true;
-    }
-    let [item] = repeated.get_fields() else {
-        return true;
-    };
-    // A LIST group inside the repeated group would have a repeated child, so this also
-    // rules out `repeated` being a list of its own.
-    let item = item.get_basic_info();
-    let item_is_repeated = item.has_repetition() && item.repetition() == Repetition::REPEATED;
-    !item_is_repeated
-        && (repeated.name() == "array" || repeated.name() == format!("{}_tuple", list.name()))
 }
 
 /// Returns the first entry in `mapped_fields` that lists `name`.
@@ -5939,6 +5923,7 @@ message schema {
             optional group deep (LIST) {
                 repeated group array { optional group inner (LIST) { repeated int32 array; } }
             }
+            optional group annotated (LIST) { repeated group array (LIST) { optional int32 item; } }
         }";
         let parquet_schema = SchemaDescriptor::new(Arc::new(parse_message_type(message).unwrap()));
         let entry =
@@ -5978,6 +5963,7 @@ message schema {
                 "inner",
                 vec![entry(31, "element", vec![])],
             )])]),
+            entry(32, "annotated", vec![entry(33, "element", vec![])]),
         ]);
         let file_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
         let mapped = super::apply_name_mapping_to_arrow_schema(file_schema, &mapping).unwrap();
@@ -5987,7 +5973,7 @@ message schema {
         let mut ids = Vec::new();
         collect_field_ids(stripped.fields(), &mut ids);
         assert_eq!(ids, [
-            1, 2, 3, 5, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 23, 24, 25, 26, 28, 30
+            1, 2, 3, 5, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 23, 24, 25, 26, 28, 30, 32, 33
         ]);
 
         // parquet-rs accepts the result as the schema of a file with these fields.
