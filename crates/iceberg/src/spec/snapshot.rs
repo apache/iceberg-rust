@@ -227,6 +227,17 @@ impl Snapshot {
             ..self
         }
     }
+
+    /// Change the parent of this snapshot. `None` means that the snapshot has no parent.
+    ///
+    /// Call this before passing the snapshot to `TableMetadataBuilder::add_snapshot`;
+    /// the builder checks the sequence number only of a snapshot with a parent.
+    pub fn with_parent_snapshot_id(self, parent_snapshot_id: Option<i64>) -> Self {
+        Self {
+            parent_snapshot_id,
+            ..self
+        }
+    }
 }
 
 pub(super) mod _serde {
@@ -709,31 +720,39 @@ mod tests {
         assert_eq!(v2_snapshot.schema_id(), None);
     }
 
+    fn snapshot_with_all_fields(parent_snapshot_id: Option<i64>, timestamp_ms: i64) -> Snapshot {
+        Snapshot::builder()
+            .with_snapshot_id(2)
+            .with_parent_snapshot_id(parent_snapshot_id)
+            .with_sequence_number(2)
+            .with_timestamp_ms(timestamp_ms)
+            .with_manifest_list("s3://bucket/manifest-list.avro")
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::from([(
+                    "added-records".to_string(),
+                    "100".to_string(),
+                )]),
+            })
+            .with_schema_id(1)
+            .with_encryption_key_id(Some("key-1".to_string()))
+            .with_row_range(10, 100)
+            .build()
+    }
+
     #[test]
     fn test_with_timestamp_ms_changes_only_the_timestamp() {
-        let snapshot = |timestamp_ms| {
-            Snapshot::builder()
-                .with_snapshot_id(2)
-                .with_parent_snapshot_id(Some(1))
-                .with_sequence_number(2)
-                .with_timestamp_ms(timestamp_ms)
-                .with_manifest_list("s3://bucket/manifest-list.avro")
-                .with_summary(Summary {
-                    operation: Operation::Append,
-                    additional_properties: HashMap::from([(
-                        "added-records".to_string(),
-                        "100".to_string(),
-                    )]),
-                })
-                .with_schema_id(1)
-                .with_encryption_key_id(Some("key-1".to_string()))
-                .with_row_range(10, 100)
-                .build()
-        };
-
         assert_eq!(
-            snapshot(1515100955770).with_timestamp_ms(1515100955771),
-            snapshot(1515100955771)
+            snapshot_with_all_fields(Some(1), 1515100955770).with_timestamp_ms(1515100955771),
+            snapshot_with_all_fields(Some(1), 1515100955771)
+        );
+    }
+
+    #[test]
+    fn test_with_parent_snapshot_id_changes_only_the_parent() {
+        assert_eq!(
+            snapshot_with_all_fields(None, 1515100955770).with_parent_snapshot_id(Some(1)),
+            snapshot_with_all_fields(Some(1), 1515100955770)
         );
     }
 }

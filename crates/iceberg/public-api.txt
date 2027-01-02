@@ -2791,6 +2791,7 @@ pub fn iceberg::spec::Snapshot::snapshot_id(&self) -> i64
 pub fn iceberg::spec::Snapshot::summary(&self) -> &iceberg::spec::Summary
 pub fn iceberg::spec::Snapshot::timestamp(&self) -> iceberg::Result<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
 pub fn iceberg::spec::Snapshot::timestamp_ms(&self) -> i64
+pub fn iceberg::spec::Snapshot::with_parent_snapshot_id(self, parent_snapshot_id: core::option::Option<i64>) -> Self
 pub fn iceberg::spec::Snapshot::with_timestamp_ms(self, timestamp_ms: i64) -> Self
 impl core::clone::Clone for iceberg::spec::Snapshot
 pub fn iceberg::spec::Snapshot::clone(&self) -> iceberg::spec::Snapshot
