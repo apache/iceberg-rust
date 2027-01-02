@@ -753,6 +753,10 @@ impl Literal {
     }
 
     /// Convert Value to the any type
+    ///
+    /// A primitive literal is unwrapped into its inner Rust value. `AboveMax`, `BelowMin`,
+    /// and struct, list, and map literals have no plain Rust value, so the literal itself is
+    /// returned and can be downcast to [`Literal`].
     pub fn into_any(self) -> Box<dyn Any> {
         match self {
             Literal::Primitive(prim) => match prim {
@@ -765,9 +769,13 @@ impl Literal {
                 PrimitiveLiteral::String(any) => Box::new(any),
                 PrimitiveLiteral::UInt128(any) => Box::new(any),
                 PrimitiveLiteral::Int128(any) => Box::new(any),
-                PrimitiveLiteral::AboveMax | PrimitiveLiteral::BelowMin => unimplemented!(),
+                PrimitiveLiteral::AboveMax | PrimitiveLiteral::BelowMin => {
+                    Box::new(Literal::Primitive(prim))
+                }
             },
-            _ => unimplemented!(),
+            literal @ (Literal::Struct(_) | Literal::List(_) | Literal::Map(_)) => {
+                Box::new(literal)
+            }
         }
     }
 }

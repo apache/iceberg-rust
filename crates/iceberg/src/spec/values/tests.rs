@@ -2730,3 +2730,38 @@ fn avro_bytes_timestamp_from_date() {
         &PrimitiveType::TimestampNs,
     );
 }
+
+#[test]
+fn test_literal_into_any_unwraps_primitive() {
+    let any = Literal::long(42).into_any();
+    assert_eq!(any.downcast_ref::<i64>(), Some(&42));
+
+    let any = Literal::string("iceberg").into_any();
+    assert_eq!(
+        any.downcast_ref::<String>().map(String::as_str),
+        Some("iceberg")
+    );
+}
+
+#[test]
+fn test_literal_into_any_returns_literal_without_plain_value() {
+    let above_max = Datum::long(INT_MAX as i64 + 1)
+        .to(&Primitive(PrimitiveType::Int))
+        .unwrap();
+    let below_min = Datum::long(INT_MIN as i64 - 1)
+        .to(&Primitive(PrimitiveType::Int))
+        .unwrap();
+
+    let literals = vec![
+        Literal::from(above_max),
+        Literal::from(below_min),
+        Literal::Struct(Struct::from_iter([Some(Literal::int(1)), None])),
+        Literal::List(vec![Some(Literal::int(1)), None]),
+        Literal::Map(Map::from([(Literal::string("a"), Some(Literal::int(1)))])),
+    ];
+
+    for literal in literals {
+        let any = literal.clone().into_any();
+        assert_eq!(any.downcast_ref::<Literal>(), Some(&literal));
+    }
+}
