@@ -221,6 +221,10 @@ impl FileScanTask {
     }
 
     /// Returns the predicate of this file scan task.
+    ///
+    /// Planning may simplify this predicate per file using file-level metrics (for
+    /// example, folding `IS NAN` terms on NaN-free files), so tasks produced by the
+    /// same scan can carry different predicates.
     pub fn predicate(&self) -> Option<&BoundPredicate> {
         self.predicate.as_ref()
     }

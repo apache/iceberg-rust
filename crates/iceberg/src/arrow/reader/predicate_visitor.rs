@@ -279,26 +279,15 @@ impl BoundPredicateVisitor for MissingFieldResidualVisitor<'_> {
         Ok(BoundPredicate::AlwaysFalse)
     }
 
-    // Fold constants so the row filter doesn't evaluate them per batch. The keep predicate of an
-    // equality delete file has one `OR` per deleted row, and each can fold to a constant.
+    // `BoundPredicate::and` and `or` fold constants so the row filter doesn't evaluate them per
+    // batch. The keep predicate of an equality delete file has one `OR` per deleted row, and each
+    // can fold to a constant.
     fn and(&mut self, lhs: BoundPredicate, rhs: BoundPredicate) -> Result<BoundPredicate> {
-        Ok(match (lhs, rhs) {
-            (BoundPredicate::AlwaysFalse, _) | (_, BoundPredicate::AlwaysFalse) => {
-                BoundPredicate::AlwaysFalse
-            }
-            (BoundPredicate::AlwaysTrue, other) | (other, BoundPredicate::AlwaysTrue) => other,
-            (lhs, rhs) => lhs.and(rhs),
-        })
+        Ok(lhs.and(rhs))
     }
 
     fn or(&mut self, lhs: BoundPredicate, rhs: BoundPredicate) -> Result<BoundPredicate> {
-        Ok(match (lhs, rhs) {
-            (BoundPredicate::AlwaysTrue, _) | (_, BoundPredicate::AlwaysTrue) => {
-                BoundPredicate::AlwaysTrue
-            }
-            (BoundPredicate::AlwaysFalse, other) | (other, BoundPredicate::AlwaysFalse) => other,
-            (lhs, rhs) => lhs.or(rhs),
-        })
+        Ok(lhs.or(rhs))
     }
 
     fn not(&mut self, inner: BoundPredicate) -> Result<BoundPredicate> {
