@@ -349,12 +349,15 @@ fn conflict(message: String) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
+
+    use rstest::rstest;
+    use uuid::Uuid;
 
     use super::CommitValidator;
     use crate::spec::{
-        DataFile, Datum, INITIAL_SEQUENCE_NUMBER, Literal, Operation, Struct, Transform,
-        UnboundPartitionField, UnboundPartitionSpec,
+        DataFile, Datum, INITIAL_SEQUENCE_NUMBER, Literal, ManifestContentType, Operation, Struct,
+        Transform, UnboundPartitionField, UnboundPartitionSpec,
     };
     use crate::table::Table;
     use crate::test_utils::{
@@ -362,6 +365,10 @@ mod tests {
     };
     use crate::transaction::Transaction;
     use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
+    use crate::transaction::snapshot::{
+        SnapshotCommitInput, generate_snapshot_id, manifest_list_path, manifest_path,
+        new_manifest_writer, write_snapshot_commit,
+    };
     use crate::transaction::tests::{make_v2_minimal_table, make_v3_minimal_table};
     use crate::{ErrorKind, TableUpdate};
 
@@ -384,6 +391,19 @@ mod tests {
 
     fn paths(paths: &[&str]) -> HashSet<String> {
         paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// `started` with the snapshot of `current` committed as `operation`. The
+    /// producers cannot commit a "replace" snapshot.
+    fn with_operation(started: &Table, current: &Table, operation: Operation) -> Table {
+        let mut snapshot = current
+            .metadata()
+            .current_snapshot()
+            .unwrap()
+            .as_ref()
+            .clone();
+        snapshot.summary.operation = operation;
+        with_snapshot(started, snapshot.into())
     }
 
     #[tokio::test]
@@ -417,6 +437,34 @@ mod tests {
             .validate_no_new_deletes_for(&[a])
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_delete_file_added_together_with_a_data_file_conflicts() {
+        let base = make_v2_minimal_table();
+        let a = data_file(&base, "test/a.parquet", 1);
+        let started = append_to(&base, vec![a.clone()]).await;
+        let current = commit(
+            &started,
+            MergingIntent::builder()
+                .operation(Operation::Overwrite)
+                .added_data_files(vec![data_file(&base, "test/b.parquet", 1)])
+                .added_delete_files(vec![delete_file(&base, "test/a-deletes.parquet")])
+                .build(),
+        )
+        .await;
+
+        let err = validate_from(&current, &started)
+            .validate_no_new_deletes_for(&[a])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::PreconditionFailed,
+                "Cannot commit, found new delete for replaced data file: test/a.parquet"
+            )
+        );
     }
 
     #[tokio::test]
@@ -735,6 +783,39 @@ mod tests {
             .unwrap();
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_data_file_removed_by_an_overwrite_or_replace_is_missing(
+        #[values(Operation::Overwrite, Operation::Replace)] operation: Operation,
+        #[values(false, true)] skip_deletes: bool,
+    ) {
+        let base = make_v2_minimal_table();
+        let a = data_file(&base, "test/a.parquet", 1);
+        let started = append_to(&base, vec![a.clone()]).await;
+        let current = commit(
+            &started,
+            MergingIntent::builder()
+                .operation(Operation::Overwrite)
+                .added_data_files(vec![data_file(&base, "test/a-rewritten.parquet", 1)])
+                .removed_data_files(vec![a])
+                .build(),
+        )
+        .await;
+        let current = with_operation(&started, &current, operation);
+
+        let err = validate_from(&current, &started)
+            .validate_data_files_exist(&paths(&["test/a.parquet"]), skip_deletes)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::PreconditionFailed,
+                "Cannot commit, missing data files: test/a.parquet"
+            )
+        );
+    }
+
     #[tokio::test]
     async fn test_deletion_vector_added_for_a_referenced_data_file_conflicts() {
         let base = make_v3_minimal_table();
@@ -772,6 +853,121 @@ mod tests {
 
         validator
             .validate_no_new_dvs_for(&paths(&["test/b.parquet"]))
+            .await
+            .unwrap();
+    }
+
+    /// A manifest merge puts the deletion vectors that a commit adds, keeps
+    /// and removes in one manifest. Only the added one is new.
+    #[rstest]
+    #[tokio::test]
+    async fn test_only_added_deletion_vectors_of_a_merged_manifest_conflict(
+        #[values(Operation::Overwrite, Operation::Replace)] operation: Operation,
+    ) {
+        let base = make_v3_minimal_table();
+        let dv = |name: &str| {
+            deletion_vector(
+                &base,
+                &format!("test/{name}.puffin"),
+                &format!("test/{name}.parquet"),
+                4,
+            )
+        };
+        let table = append_to(&base, vec![
+            data_file(&base, "test/added.parquet", 1),
+            data_file(&base, "test/kept.parquet", 1),
+            data_file(&base, "test/removed.parquet", 1),
+        ])
+        .await;
+        let started = commit(
+            &table,
+            MergingIntent::builder()
+                .operation(Operation::Delete)
+                .added_delete_files(vec![dv("kept"), dv("removed")])
+                .build(),
+        )
+        .await;
+
+        let metadata = started.metadata();
+        let started_id = metadata.current_snapshot_id().unwrap();
+        let sequence_number = metadata.last_sequence_number();
+        let snapshot_id = generate_snapshot_id(&started);
+        let commit_uuid = Uuid::now_v7();
+        let mut writer = new_manifest_writer(
+            &started,
+            manifest_path(&started, commit_uuid, 0).unwrap(),
+            snapshot_id,
+            ManifestContentType::Deletes,
+            metadata.current_schema().clone(),
+            metadata.default_partition_spec().clone(),
+        )
+        .unwrap();
+        writer
+            .add_file(dv("added"), metadata.next_sequence_number())
+            .unwrap();
+        writer
+            .add_existing_file(
+                dv("kept"),
+                started_id,
+                sequence_number,
+                Some(sequence_number),
+            )
+            .unwrap();
+        writer
+            .add_delete_file(dv("removed"), sequence_number, Some(sequence_number))
+            .unwrap();
+        let updates = write_snapshot_commit(&started, SnapshotCommitInput {
+            snapshot_id,
+            manifest_list_path: manifest_list_path(&started, snapshot_id, 0, commit_uuid).unwrap(),
+            operation: Operation::Overwrite,
+            properties: HashMap::new(),
+            added_files: &[dv("added")],
+            removed_files: &[],
+            removed_delete_files: &[dv("removed")],
+            manifests: vec![writer.write_manifest_file().await.unwrap()],
+            truncate_full_table: false,
+        })
+        .await
+        .unwrap()
+        .take_updates();
+        let current = Transaction::update_table_metadata(started.clone(), &updates).unwrap();
+        let current = with_operation(&started, &current, operation);
+        let validator = validate_from(&current, &started);
+
+        validator
+            .validate_no_new_dvs_for(&paths(&["test/kept.parquet", "test/removed.parquet"]))
+            .await
+            .unwrap();
+        let err = validator
+            .validate_no_new_dvs_for(&paths(&["test/added.parquet"]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::PreconditionFailed,
+                "Found concurrently added DV for test/added.parquet: test/added.puffin"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_path_scoped_position_delete_is_not_a_deletion_vector() {
+        let base = make_v2_minimal_table();
+        let started = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;
+        let mut deletes = delete_file(&base, "test/a-deletes.parquet");
+        deletes.referenced_data_file = Some("test/a.parquet".to_string());
+        let current = commit(
+            &started,
+            MergingIntent::builder()
+                .operation(Operation::Delete)
+                .added_delete_files(vec![deletes])
+                .build(),
+        )
+        .await;
+
+        validate_from(&current, &started)
+            .validate_no_new_dvs_for(&paths(&["test/a.parquet"]))
             .await
             .unwrap();
     }
@@ -886,5 +1082,20 @@ mod tests {
             .validate_no_new_dvs_for(&HashSet::new())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_table_without_snapshots_has_no_conflicts() {
+        let table = make_v2_minimal_table();
+        let a = data_file(&table, "test/a.parquet", 1);
+        let required = paths(&["test/a.parquet"]);
+        let validator = validate_from(&table, &table);
+
+        validator.validate_no_new_deletes_for(&[a]).await.unwrap();
+        validator
+            .validate_data_files_exist(&required, false)
+            .await
+            .unwrap();
+        validator.validate_no_new_dvs_for(&required).await.unwrap();
     }
 }
