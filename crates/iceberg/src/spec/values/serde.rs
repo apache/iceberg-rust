@@ -31,6 +31,7 @@ pub(crate) mod _serde {
 
     use crate::Error;
     use crate::error::invalid_data;
+    use crate::spec::decimal_utils::{decimal_to_fixed_length_bytes_exact, i128_from_be_bytes};
     use crate::spec::values::{Literal, Map, PrimitiveLiteral, Struct};
     use crate::spec::{MAP_KEY_FIELD_NAME, MAP_VALUE_FIELD_NAME, PrimitiveType, StructType, Type};
 
@@ -48,6 +49,36 @@ pub(crate) mod _serde {
         /// Convert raw literal to literal.
         pub fn try_into(self, ty: &Type) -> Result<Option<Literal>, Error> {
             self.0.try_into(ty)
+        }
+
+        /// Gives the fields of a record of primitives the form that the Avro schema of
+        /// `struct_type` needs: a decimal takes the minimum number of bytes for its
+        /// precision, and a field of type unknown is a null rather than an option.
+        /// The record must have `struct_type`'s fields, as [`Self::try_from`] writes them.
+        pub fn into_avro(self, struct_type: &StructType) -> Result<Self, Error> {
+            let RawLiteralEnum::Record(record) = self.0 else {
+                return Ok(self);
+            };
+            let mut old_required = record.required.into_iter();
+            let mut old_optional = record.optional.into_iter();
+            let mut required = Vec::with_capacity(old_required.len());
+            let mut optional = Vec::with_capacity(old_optional.len());
+            for field in struct_type.fields() {
+                let ty = field.field_type.as_ref();
+                if field.required {
+                    if let Some((name, value)) = old_required.next() {
+                        required.push((name, value.shorten_decimal(ty)?));
+                    }
+                } else if let Some((name, value)) = old_optional.next() {
+                    if *ty == Type::Primitive(PrimitiveType::Unknown) {
+                        required.push((name, RawLiteralEnum::Null));
+                    } else {
+                        let value = value.map(|v| v.shorten_decimal(ty)).transpose()?;
+                        optional.push((name, value));
+                    }
+                }
+            }
+            Ok(Self(RawLiteralEnum::Record(Record { required, optional })))
         }
 
         /// Matches the fields of a record to `struct_type` by name, the way Avro
@@ -285,6 +316,29 @@ pub(crate) mod _serde {
     }
 
     impl RawLiteralEnum {
+        /// Drops the leading sign bytes that a decimal's Avro fixed type has no room for.
+        /// Fails if the value doesn't fit or if Avro doesn't allow the decimal type.
+        fn shorten_decimal(self, ty: &Type) -> Result<Self, Error> {
+            let Type::Primitive(PrimitiveType::Decimal { precision, scale }) = ty else {
+                return Ok(self);
+            };
+            let RawLiteralEnum::Bytes(bytes) = &self else {
+                return Ok(self);
+            };
+            // Iceberg allows a scale above the precision, but Avro doesn't. `append_ser`
+            // doesn't check it, unlike `Value::resolve`.
+            if scale > precision {
+                return Err(invalid_data!(
+                    "Avro decimal scale {scale} is greater than its precision {precision}"
+                ));
+            }
+            let len = Type::decimal_required_bytes(*precision)? as usize;
+            let value = i128_from_be_bytes(bytes)
+                .and_then(|value| decimal_to_fixed_length_bytes_exact(value, len))
+                .ok_or_else(|| invalid_data!("Decimal does not fit in {len} bytes"))?;
+            Ok(RawLiteralEnum::Bytes(ByteBuf::from(value)))
+        }
+
         pub fn try_from(literal: Literal, ty: &Type) -> Result<Self, Error> {
             let raw = match literal {
                 Literal::Primitive(prim) => match prim {

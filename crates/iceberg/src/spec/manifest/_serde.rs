@@ -26,6 +26,7 @@
 
 use std::collections::HashMap;
 
+use serde::ser::{SerializeStruct, Serializer};
 use serde_derive::{Deserialize, Serialize};
 use serde_with::serde_as;
 
@@ -36,7 +37,7 @@ use crate::{Error, metadata_columns};
 
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
-pub(super) struct ManifestEntryV2(ManifestEntryV2V3);
+pub(super) struct ManifestEntryV2(ManifestEntryV2V3<2>);
 
 impl ManifestEntryV2 {
     pub fn try_from(value: ManifestEntry, partition_type: &Type) -> Result<Self, Error> {
@@ -55,7 +56,7 @@ impl ManifestEntryV2 {
 
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
-pub(super) struct ManifestEntryV3(ManifestEntryV2V3);
+pub(super) struct ManifestEntryV3(ManifestEntryV2V3<3>);
 
 impl ManifestEntryV3 {
     pub fn try_from(value: ManifestEntry, partition_type: &Type) -> Result<Self, Error> {
@@ -74,15 +75,16 @@ impl ManifestEntryV3 {
 
 /// The manifest entry layout shared by format versions 2 and 3.
 #[derive(Serialize, Deserialize)]
-struct ManifestEntryV2V3 {
+struct ManifestEntryV2V3<const VERSION: u8> {
     status: i32,
     snapshot_id: Option<i64>,
     sequence_number: Option<i64>,
     file_sequence_number: Option<i64>,
+    #[serde(serialize_with = "DataFileSerde::serialize_avro::<VERSION, _>")]
     data_file: DataFileSerde,
 }
 
-impl ManifestEntryV2V3 {
+impl<const VERSION: u8> ManifestEntryV2V3<VERSION> {
     fn try_from(
         value: ManifestEntry,
         partition_type: &Type,
@@ -93,7 +95,8 @@ impl ManifestEntryV2V3 {
             snapshot_id: value.snapshot_id,
             sequence_number: value.sequence_number,
             file_sequence_number: value.file_sequence_number,
-            data_file: DataFileSerde::try_from(value.data_file, partition_type, format_version)?,
+            data_file: DataFileSerde::try_from(value.data_file, partition_type, format_version)?
+                .with_avro_partition(partition_type)?,
         })
     }
 
@@ -122,6 +125,7 @@ pub(super) struct ManifestEntryV1 {
     // Required in v1 by the spec. Java declares it optional and writes null when
     // snapshot ID inheritance is enabled, which #3371 tracks.
     pub snapshot_id: i64,
+    #[serde(serialize_with = "DataFileSerde::serialize_avro::<1, _>")]
     data_file: DataFileSerde,
 }
 
@@ -130,7 +134,8 @@ impl ManifestEntryV1 {
         Ok(Self {
             status: value.status as i32,
             snapshot_id: value.snapshot_id.unwrap_or_default(),
-            data_file: DataFileSerde::try_from(value.data_file, partition_type, FormatVersion::V1)?,
+            data_file: DataFileSerde::try_from(value.data_file, partition_type, FormatVersion::V1)?
+                .with_avro_partition(partition_type)?,
         })
     }
 
@@ -215,6 +220,58 @@ impl DataFileSerde {
             content_offset: value.content_offset,
             content_size_in_bytes: value.content_size_in_bytes,
         })
+    }
+
+    /// Gives the partition the form that `partition_type`'s Avro schema needs.
+    fn with_avro_partition(mut self, partition_type: &Type) -> Result<Self, Error> {
+        if let Type::Struct(struct_type) = partition_type {
+            self.partition = self.partition.into_avro(struct_type)?;
+        }
+        Ok(self)
+    }
+
+    /// Serializes the fields in the Avro schema of format version `VERSION`. The
+    /// derived `Serialize` can't be used because apache-avro refuses a field that
+    /// the schema lacks, even one that `skip_serializing_if` leaves out.
+    fn serialize_avro<const VERSION: u8, S: Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut record = serializer.serialize_struct("data_file", 20)?;
+        if VERSION >= 2 {
+            record.serialize_field("content", &self.content)?;
+        }
+        record.serialize_field("file_path", &self.file_path)?;
+        record.serialize_field("file_format", &self.file_format)?;
+        record.serialize_field("partition", &self.partition)?;
+        record.serialize_field("record_count", &self.record_count)?;
+        record.serialize_field("file_size_in_bytes", &self.file_size_in_bytes)?;
+        if let Some(block_size_in_bytes) = &self.block_size_in_bytes {
+            record.serialize_field("block_size_in_bytes", block_size_in_bytes)?;
+        }
+        record.serialize_field("column_sizes", &self.column_sizes)?;
+        record.serialize_field("value_counts", &self.value_counts)?;
+        record.serialize_field("null_value_counts", &self.null_value_counts)?;
+        record.serialize_field("nan_value_counts", &self.nan_value_counts)?;
+        record.serialize_field("lower_bounds", &self.lower_bounds)?;
+        record.serialize_field("upper_bounds", &self.upper_bounds)?;
+        record.serialize_field("key_metadata", &self.key_metadata)?;
+        record.serialize_field("split_offsets", &self.split_offsets)?;
+        if VERSION >= 2 {
+            record.serialize_field("equality_ids", &self.equality_ids)?;
+        }
+        record.serialize_field("sort_order_id", &self.sort_order_id)?;
+        if VERSION >= 3 {
+            record.serialize_field("first_row_id", &self.first_row_id)?;
+        }
+        if VERSION >= 2 {
+            record.serialize_field("referenced_data_file", &self.referenced_data_file)?;
+        }
+        if VERSION >= 3 {
+            record.serialize_field("content_offset", &self.content_offset)?;
+            record.serialize_field("content_size_in_bytes", &self.content_size_in_bytes)?;
+        }
+        record.end()
     }
 
     /// Matches the partition value's fields to `partition_type` by name. Manifest
@@ -381,13 +438,242 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Arc;
 
+    use apache_avro::writer::datum::GenericDatumWriter;
+    use apache_avro::{Schema as AvroSchema, to_value};
+    use serde_derive::Serialize;
+
+    use super::{DataFileSerde, ManifestEntryV1, ManifestEntryV2, ManifestEntryV3};
     use crate::avro::{assert_deflate_codec, define_named_types_repeatedly};
     use crate::spec::manifest::_serde::{I64Entry, parse_i64_entry};
+    use crate::spec::manifest::{manifest_schema_v1, manifest_schema_v2, manifest_schema_v3};
     use crate::spec::{
-        DataContentType, DataFile, DataFileFormat, Datum, FormatVersion, Literal, NestedField,
-        PrimitiveType, Schema, Struct, StructType, Type, read_data_files_from_avro,
-        write_data_files_to_avro,
+        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal,
+        ManifestEntry, ManifestStatus, NestedField, PrimitiveType, Schema, Struct, StructType,
+        Type, read_data_files_from_avro, write_data_files_to_avro,
     };
+    use crate::{ErrorKind, Result};
+
+    fn manifest_schema(version: FormatVersion, partition_type: &StructType) -> AvroSchema {
+        match version {
+            FormatVersion::V1 => manifest_schema_v1(partition_type),
+            FormatVersion::V2 => manifest_schema_v2(partition_type),
+            FormatVersion::V3 => manifest_schema_v3(partition_type),
+        }
+        .unwrap()
+    }
+
+    fn serialize_entry(
+        entry: ManifestEntry,
+        partition_type: &StructType,
+        version: FormatVersion,
+    ) -> Result<Vec<u8>> {
+        let schema = manifest_schema(version, partition_type);
+        let writer = GenericDatumWriter::builder(&schema).build()?;
+        let ty = Type::Struct(partition_type.clone());
+        Ok(match version {
+            FormatVersion::V1 => {
+                writer.write_ser_to_vec(&ManifestEntryV1::try_from(entry, &ty)?)?
+            }
+            FormatVersion::V2 => {
+                writer.write_ser_to_vec(&ManifestEntryV2::try_from(entry, &ty)?)?
+            }
+            FormatVersion::V3 => {
+                writer.write_ser_to_vec(&ManifestEntryV3::try_from(entry, &ty)?)?
+            }
+        })
+    }
+
+    /// An entry with every optional field null.
+    fn minimal_entry(partition: Struct) -> ManifestEntry {
+        ManifestEntry::builder()
+            .status(ManifestStatus::Added)
+            .data_file(
+                DataFileBuilder::default()
+                    .content(DataContentType::Data)
+                    .file_path("s3://bucket/a.parquet".to_string())
+                    .file_format(DataFileFormat::Parquet)
+                    .partition(partition)
+                    .record_count(1)
+                    .file_size_in_bytes(2)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+    }
+
+    /// An entry with a different value in every field.
+    fn full_entry(partition: Struct) -> ManifestEntry {
+        ManifestEntry {
+            status: ManifestStatus::Deleted,
+            snapshot_id: Some(3),
+            sequence_number: Some(4),
+            file_sequence_number: Some(5),
+            data_file: DataFile {
+                content: DataContentType::EqualityDeletes,
+                file_path: "s3://bucket/b.parquet".to_string(),
+                file_format: DataFileFormat::Parquet,
+                partition,
+                record_count: 6,
+                file_size_in_bytes: 7,
+                column_sizes: HashMap::from([(1, 8)]),
+                value_counts: HashMap::from([(1, 9)]),
+                null_value_counts: HashMap::from([(1, 10)]),
+                nan_value_counts: HashMap::from([(1, 11)]),
+                lower_bounds: HashMap::from([(1, Datum::int(12))]),
+                upper_bounds: HashMap::from([(1, Datum::int(13))]),
+                key_metadata: Some(vec![14]),
+                split_offsets: Some(vec![15, 16]),
+                equality_ids: Some(vec![17, 18]),
+                sort_order_id: Some(19),
+                partition_spec_id: 0,
+                first_row_id: Some(20),
+                referenced_data_file: Some("s3://bucket/c.parquet".to_string()),
+                content_offset: Some(21),
+                content_size_in_bytes: Some(22),
+            },
+        }
+    }
+
+    /// The expected bytes come from the derived `Serialize` of [`DataFileSerde`],
+    /// with apache-avro's schema resolution fitting the value to the schema. This
+    /// also catches a field missing from `serialize_avro`, for which apache-avro
+    /// writes the schema's default without an error.
+    #[test]
+    fn test_entry_is_encoded_like_its_resolved_value() {
+        #[derive(Serialize)]
+        struct Unresolved {
+            status: i32,
+            snapshot_id: Option<i64>,
+            sequence_number: Option<i64>,
+            file_sequence_number: Option<i64>,
+            data_file: DataFileSerde,
+        }
+
+        let decimal = |precision| PrimitiveType::Decimal {
+            precision,
+            scale: 0,
+        };
+        let max = 10i128.pow(38) - 1;
+        let uuid = "f79c3e09-677c-4bbd-a479-3f349cb785e7";
+        let fields = [
+            (PrimitiveType::Boolean, Some(Literal::bool(true))),
+            (PrimitiveType::Int, Some(Literal::int(-1))),
+            (PrimitiveType::Long, Some(Literal::long(i64::MIN))),
+            (PrimitiveType::Float, Some(Literal::float(1.5f32))),
+            (PrimitiveType::Double, Some(Literal::double(f64::NAN))),
+            (PrimitiveType::Date, Some(Literal::date(-2))),
+            (PrimitiveType::Time, Some(Literal::time(3))),
+            (PrimitiveType::Timestamp, Some(Literal::timestamp(-4))),
+            (PrimitiveType::Timestamptz, Some(Literal::timestamptz(5))),
+            (PrimitiveType::TimestampNs, Some(Literal::long(-6))),
+            (PrimitiveType::TimestamptzNs, Some(Literal::long(7))),
+            (PrimitiveType::String, Some(Literal::string("é"))),
+            (
+                PrimitiveType::Uuid,
+                Some(Literal::uuid_from_str(uuid).unwrap()),
+            ),
+            (PrimitiveType::Fixed(3), Some(Literal::fixed([1, 2, 3]))),
+            (PrimitiveType::Binary, Some(Literal::binary([4, 5]))),
+            (decimal(1), Some(Literal::decimal(9))),
+            (decimal(1), Some(Literal::decimal(-9))),
+            (decimal(9), Some(Literal::decimal(0))),
+            (decimal(10), Some(Literal::decimal(-1))),
+            (decimal(10), Some(Literal::decimal(9_999_999_999))),
+            (decimal(38), Some(Literal::decimal(max))),
+            (decimal(38), Some(Literal::decimal(-max))),
+            (PrimitiveType::Unknown, None),
+        ];
+        // Alternate required and optional fields. The nulls also stand for void
+        // partition fields, which have the source type.
+        let partition_type = |all_optional: bool| {
+            StructType::new(
+                fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (ty, value))| {
+                        let required = !all_optional && value.is_some() && i % 2 == 0;
+                        let ty = Type::Primitive(ty.clone());
+                        NestedField::new(1000 + i as i32, format!("p{i}"), ty, required).into()
+                    })
+                    .collect(),
+            )
+        };
+        let values = Struct::from_iter(fields.iter().map(|(_, value)| value.clone()));
+        let nulls = Struct::from_iter(fields.iter().map(|_| None));
+        let cases = [
+            (partition_type(true), full_entry(values.clone())),
+            (partition_type(false), full_entry(values)),
+            (partition_type(true), minimal_entry(nulls)),
+            (StructType::new(vec![]), minimal_entry(Struct::empty())),
+        ];
+
+        for version in [FormatVersion::V1, FormatVersion::V2, FormatVersion::V3] {
+            for (i, (partition_type, entry)) in cases.iter().enumerate() {
+                let schema = manifest_schema(version, partition_type);
+                let ty = Type::Struct(partition_type.clone());
+                let unresolved = Unresolved {
+                    status: entry.status as i32,
+                    // V1 requires a snapshot ID and writes 0 without one.
+                    snapshot_id: entry
+                        .snapshot_id
+                        .or((version == FormatVersion::V1).then_some(0)),
+                    sequence_number: entry.sequence_number,
+                    file_sequence_number: entry.file_sequence_number,
+                    data_file: DataFileSerde::try_from(entry.data_file.clone(), &ty, version)
+                        .unwrap(),
+                };
+                let value = to_value(unresolved).unwrap().resolve(&schema).unwrap();
+                let writer = GenericDatumWriter::builder(&schema).build().unwrap();
+                let expected = writer.write_value_to_vec(value).unwrap();
+
+                let actual = serialize_entry(entry.clone(), partition_type, version).unwrap();
+
+                assert_eq!(actual, expected, "{version:?}, case {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_partition_decimal_that_does_not_fit_its_precision_fails() {
+        let decimal = Type::decimal(2, 0).unwrap();
+        let partition_type =
+            StructType::new(vec![NestedField::optional(1000, "p", decimal).into()]);
+        for value in [128, -129, 256] {
+            let partition = Struct::from_iter([Some(Literal::decimal(value))]);
+            let err = serialize_entry(minimal_entry(partition), &partition_type, FormatVersion::V2)
+                .unwrap_err();
+            assert_eq!(
+                (err.kind(), err.message()),
+                (ErrorKind::DataInvalid, "Decimal does not fit in 1 bytes"),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_partition_decimal_with_scale_above_precision_fails() {
+        let serialize = |scale, value: Option<Literal>, version| {
+            let decimal = Type::decimal(5, scale).unwrap();
+            let partition_type =
+                StructType::new(vec![NestedField::optional(1000, "p", decimal).into()]);
+            let entry = minimal_entry(Struct::from_iter([value]));
+            serialize_entry(entry, &partition_type, version)
+        };
+        for version in [FormatVersion::V1, FormatVersion::V2, FormatVersion::V3] {
+            let err = serialize(8, Some(Literal::decimal(1)), version).unwrap_err();
+            assert_eq!(
+                (err.kind(), err.message()),
+                (
+                    ErrorKind::DataInvalid,
+                    "Avro decimal scale 8 is greater than its precision 5"
+                ),
+                "{version:?}"
+            );
+            // A null has no decimal to encode, and a scale equal to the precision is valid.
+            serialize(8, None, version).unwrap();
+            serialize(5, Some(Literal::decimal(1)), version).unwrap();
+        }
+    }
 
     #[test]
     fn test_parse_negative_manifest_entry() {

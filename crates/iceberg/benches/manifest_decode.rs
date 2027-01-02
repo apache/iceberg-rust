@@ -19,13 +19,13 @@ use std::collections::HashMap;
 use std::hint::black_box;
 use std::sync::Arc;
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use iceberg::arrow::{read_manifest_entries, read_manifest_list};
 use iceberg::io::FileIO;
 use iceberg::spec::{
     DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal, Manifest,
-    ManifestFile, ManifestList, ManifestListWriter, ManifestWriterBuilder, NestedField,
-    PartitionSpec, PrimitiveType, Schema, Struct, Transform, Type,
+    ManifestFile, ManifestList, ManifestListWriter, ManifestWriter, ManifestWriterBuilder,
+    NestedField, PartitionSpec, PrimitiveType, Schema, Struct, Transform, Type,
 };
 
 const ENTRY_COUNTS: [usize; 5] = [1, 10, 100, 1_000, 10_000];
@@ -77,7 +77,7 @@ fn counts(v: u64) -> HashMap<i32, u64> {
     (1..=12).map(|id| (id, v)).collect()
 }
 
-async fn write_manifest(io: &FileIO, path: &str, entries: usize) -> (Vec<u8>, ManifestFile) {
+fn manifest_writer(io: &FileIO, path: &str, entries: usize) -> ManifestWriter {
     let schema = Arc::new(schema());
     let spec = PartitionSpec::builder(schema.clone())
         .with_spec_id(0)
@@ -111,6 +111,11 @@ async fn write_manifest(io: &FileIO, path: &str, entries: usize) -> (Vec<u8>, Ma
             .unwrap();
         writer.add_file(file, 1).unwrap();
     }
+    writer
+}
+
+async fn write_manifest(io: &FileIO, path: &str, entries: usize) -> (Vec<u8>, ManifestFile) {
+    let writer = manifest_writer(io, path, entries);
     let manifest_file = writer.write_manifest_file().await.unwrap();
     let bytes = io.new_input(path).unwrap().read().await.unwrap().to_vec();
     (bytes, manifest_file)
@@ -228,5 +233,27 @@ fn bench_manifest_list(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_manifest, bench_manifest_list);
+fn bench_manifest_write(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+    let io = FileIO::new_with_memory();
+    let mut group = c.benchmark_group("manifest/write");
+    for entries in ENTRY_COUNTS {
+        group.throughput(Throughput::Elements(entries as u64));
+        group.bench_function(BenchmarkId::from_parameter(entries), |b| {
+            b.iter_batched(
+                || manifest_writer(&io, "memory:///write.avro", entries),
+                |writer| rt.block_on(writer.write_manifest_file()).unwrap(),
+                BatchSize::PerIteration,
+            )
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_manifest,
+    bench_manifest_list,
+    bench_manifest_write
+);
 criterion_main!(benches);
