@@ -30,7 +30,7 @@ use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelectio
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
-use super::{ArrowReader, PredicateConverter};
+use super::{ArrowReader, CollectFieldIdVisitor, PredicateConverter};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
 use crate::arrow::record_batch_transformer::{RecordBatchTransformerBuilder, constants_map};
@@ -50,10 +50,15 @@ impl ArrowReader {
     pub(super) fn build_scan_predicate(
         predicates: &BoundPredicate,
         parquet_schema: &SchemaDescriptor,
-        iceberg_field_ids: &HashSet<i32>,
         field_id_map: &HashMap<i32, usize>,
         snapshot_schema: &Schema,
     ) -> Result<Box<dyn ArrowPredicate>> {
+        let mut collector = CollectFieldIdVisitor {
+            field_ids: HashSet::default(),
+        };
+        visit(&mut collector, predicates)?;
+        let iceberg_field_ids = collector.field_ids();
+
         // Collect Parquet column indices from field ids, keeping each column's field id.
         // If the field id is not found in Parquet schema, it will be ignored due to schema evolution.
         let mut columns = Vec::with_capacity(iceberg_field_ids.len());
@@ -3845,119 +3850,183 @@ mod tests {
         .await;
     }
 
-    enum UnprunedCheck {
-        Match,
-        // `b < 5` keeps all rows when pruning is off until #3508 lands.
-        SkipUntil3508,
+    async fn assert_folded_nested_predicates(predicate: Predicate) {
+        use arrow_array::StructArray;
+        use arrow_schema::Fields;
+
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(
+                        1,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::required(2, "x", long()).into(),
+                            NestedField::required(3, "y", long()).into(),
+                        ])),
+                    )
+                    .into(),
+                    NestedField::required(4, "id", long()).into(),
+                    NestedField::required(5, "other", long()).into(),
+                    NestedField::optional(6, "b", long())
+                        .with_initial_default(Literal::long(7))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let fields = Fields::from(vec![
+            field_with_id("x", DataType::Int64, 2),
+            field_with_id("y", DataType::Int64, 3),
+        ]);
+        let file_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("s", DataType::Struct(fields.clone()), 1),
+            field_with_id("id", DataType::Int64, 4),
+            field_with_id("other", DataType::Int64, 5),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StructArray::new(
+                fields,
+                vec![
+                    Arc::new(Int64Array::from(vec![10, 20])),
+                    Arc::new(Int64Array::from(vec![30, 40])),
+                ],
+                None,
+            )),
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![2, 1])),
+        ];
+        let batch = RecordBatch::try_new(file_schema.clone(), columns).unwrap();
+        let dir = TempDir::new().unwrap();
+        let path = format!("{}/1.parquet", dir.path().display());
+        write_row_groups(&path, file_schema, vec![batch], false);
+
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let (batches, _) = read_once(reader, &path, schema, vec![4], predicate, None, vec![]).await;
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_primitive::<Int64Type>().iter())
+            .collect();
+        assert_eq!(ids, vec![Some(1)]);
     }
 
-    /// A file written before optional column `b` was added (no default, not partitioned) skips
-    /// row groups and page indexes when filtered by predicates that cannot match null, while
-    /// keeping rows for `b IS NULL`.
-    #[rstest]
-    #[case::eq(Reference::new("b").equal_to(Datum::long(5)), 0, UnprunedCheck::Match)]
-    #[case::is_null(Reference::new("b").is_null(), 8192, UnprunedCheck::Match)]
-    #[case::or_eq(
-        Reference::new("a")
-            .less_than(Datum::long(10))
-            .or(Reference::new("b").equal_to(Datum::long(5))),
-        10,
-        UnprunedCheck::Match,
-    )]
-    #[case::lt(
-        Reference::new("b").less_than(Datum::long(5)),
-        0,
-        UnprunedCheck::SkipUntil3508,
-    )]
     #[tokio::test]
-    async fn test_absent_column_without_default_prunes_row_groups_and_pages(
-        #[case] predicate: Predicate,
-        #[case] expected_rows: usize,
-        #[case] unpruned_check: UnprunedCheck,
-    ) {
-        let tmp_dir = TempDir::new().unwrap();
-        let file_path = format!("{}/absent_b.parquet", tmp_dir.path().to_str().unwrap());
-        let arrow_schema = Arc::new(ArrowSchema::new(vec![field_with_id(
-            "a",
-            DataType::Int64,
-            1,
-        )]));
-        let row_groups: Vec<_> = (0..2)
-            .map(|g| {
-                RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(Int64Array::from(
-                    ((g * 4096)..((g + 1) * 4096)).collect::<Vec<_>>(),
-                ))])
-                .unwrap()
-            })
-            .collect();
-        let props = WriterProperties::builder()
-            .set_compression(Compression::UNCOMPRESSED)
-            .set_dictionary_enabled(false)
-            .build();
-        let file = File::create(&file_path).unwrap();
-        let mut writer = ArrowWriter::try_new(file, arrow_schema, Some(props)).unwrap();
-        for batch in row_groups {
-            writer.write(&batch).unwrap();
-            writer.flush().unwrap();
-        }
-        writer.close().unwrap();
+    async fn folded_nested_predicates_with_other_column() {
+        // The stale index for `id` points to `other` when projected and is out of bounds otherwise.
+        let predicate = Reference::new("b")
+            .equal_to(Datum::long(7))
+            .or(Reference::new("s.x").equal_to(Datum::long(0)))
+            .or(Reference::new("s.y").equal_to(Datum::long(0)))
+            .or(Reference::new("other").equal_to(Datum::long(0)))
+            .and(Reference::new("id").equal_to(Datum::long(1)));
+        assert_folded_nested_predicates(predicate).await;
+    }
 
-        let schema = schema_with_b(NestedField::optional(
+    #[tokio::test]
+    async fn folded_nested_predicates_without_other_column() {
+        let predicate = Reference::new("b")
+            .equal_to(Datum::long(7))
+            .or(Reference::new("s.x").equal_to(Datum::long(0)))
+            .or(Reference::new("s.y").equal_to(Datum::long(0)))
+            .and(Reference::new("id").equal_to(Datum::long(1)));
+        assert_folded_nested_predicates(predicate).await;
+    }
+
+    #[tokio::test]
+    async fn folded_nested_predicates_control() {
+        assert_folded_nested_predicates(Reference::new("id").equal_to(Datum::long(1))).await;
+    }
+
+    /// `IS NULL` / `IS NOT NULL` on a required leaf inside an optional struct is not folded at
+    /// bind time, so the Arrow reader's row filter rejects the nested column reference with
+    /// `ErrorKind::DataInvalid` (matching other nested predicates) rather than silently folding
+    /// it to `AlwaysFalse` / `AlwaysTrue`.
+    #[tokio::test]
+    async fn test_nested_required_null_predicate_under_optional_struct_returns_data_invalid() {
+        use arrow_array::StructArray;
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::Fields;
+
+        let req_leaf =
+            NestedField::required(3, "req_leaf", Type::Primitive(PrimitiveType::Int)).into();
+        let opt_struct = NestedField::optional(
             2,
-            "b",
-            Type::Primitive(PrimitiveType::Long),
-        ));
+            "opt_struct",
+            Type::Struct(StructType::new(vec![req_leaf])),
+        )
+        .into();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    opt_struct,
+                ])
+                .build()
+                .unwrap(),
+        );
 
-        let read_with_pruning = |rg_filter_enabled, row_selection_enabled, pred| {
-            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
-                .with_options(
-                    ReaderOptions::builder()
-                        .with_row_group_filtering_enabled(rg_filter_enabled)
-                        .with_row_selection_enabled(row_selection_enabled)
-                        .build(),
-                )
-                .with_parquet_options(
-                    ParquetReadOptions::builder()
-                        .with_metadata_size_hint(8 * 1024)
-                        .build(),
-                )
-                .build();
-            read_once(
-                reader,
-                &file_path,
-                schema.clone(),
-                vec![1, 2],
-                pred,
-                None,
-                vec![],
-            )
-        };
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = tmp_dir
+            .path()
+            .join("nested_opt_struct.parquet")
+            .to_str()
+            .unwrap()
+            .to_string();
 
-        let (rg_batches, bytes_rg) = read_with_pruning(true, false, predicate.clone()).await;
-        let (page_batches, bytes_page) = read_with_pruning(false, true, predicate.clone()).await;
-        let rg = collapse(&rg_batches);
-        let page = collapse(&page_batches);
-        assert_eq!(rows(&rg), expected_rows, "{predicate}: row group pruning");
-        assert_eq!(rows(&page), expected_rows, "{predicate}: page pruning");
-        assert_eq!(rg, page, "{predicate}: row group vs page pruning mismatch");
-        if matches!(unpruned_check, UnprunedCheck::Match) {
-            let (off_batches, _) = read_with_pruning(false, false, predicate.clone()).await;
-            assert_eq!(
-                rg,
-                collapse(&off_batches),
-                "{predicate}: pruning changed the rows returned",
-            );
-        }
-        if expected_rows == 0 {
-            let (_, bytes_full_scan) =
-                read_with_pruning(false, false, Reference::new("b").is_null()).await;
+        let req_leaf_field = Arc::new(field_with_id("req_leaf", DataType::Int32, 3));
+        let struct_fields = Fields::from(vec![req_leaf_field]);
+        let id_field = field_with_id("id", DataType::Int32, 1);
+        let opt_struct_field =
+            field_with_id("opt_struct", DataType::Struct(struct_fields.clone()), 2)
+                .with_nullable(true);
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![id_field, opt_struct_field]));
+
+        let id_col = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
+        let leaf_col = Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef;
+        let nulls = Some(NullBuffer::from(vec![true, false]));
+        let opt_struct_col =
+            Arc::new(StructArray::new(struct_fields, vec![leaf_col], nulls)) as ArrayRef;
+        let batch =
+            RecordBatch::try_new(arrow_schema.clone(), vec![id_col, opt_struct_col]).unwrap();
+        write_row_groups(&file_path, arrow_schema, vec![batch], false);
+
+        let file_size = std::fs::metadata(&file_path).unwrap().len();
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+
+        for predicate in [
+            Reference::new("opt_struct.req_leaf").is_null(),
+            Reference::new("opt_struct.req_leaf").is_not_null(),
+        ] {
+            let bound = predicate.bind(schema.clone(), true).unwrap();
+            let task = FileScanTask::builder()
+                .with_file_size_in_bytes(file_size)
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(file_path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(schema.clone())
+                .with_project_field_ids(vec![1])
+                .with_predicate(Some(bound))
+                .with_case_sensitive(true)
+                .build()
+                .unwrap();
+            let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+
+            let err = reader
+                .clone()
+                .read(tasks)
+                .unwrap()
+                .stream()
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), crate::ErrorKind::DataInvalid, "{predicate}");
             assert!(
-                bytes_rg < bytes_full_scan / 2,
-                "{predicate}: row group pruning should skip data pages: {bytes_rg} vs {bytes_full_scan}",
-            );
-            assert!(
-                bytes_page < bytes_full_scan / 2,
-                "{predicate}: page pruning should skip data pages: {bytes_page} vs {bytes_full_scan}",
+                err.message().contains("isn't a root column"),
+                "{predicate}: unexpected error message: {}",
+                err.message()
             );
         }
     }

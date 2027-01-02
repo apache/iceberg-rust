@@ -1315,7 +1315,7 @@ mod tests {
         let snapshot = Snapshot::builder()
             .with_snapshot_id(3051729675574597004)
             .with_sequence_number(10)
-            .with_timestamp_ms(9992191116217)
+            .with_timestamp_ms(1555100955770)
             .with_manifest_list("s3://b/wh/.../s1.avro".to_string())
             .with_schema_id(0)
             .with_summary(Summary {
