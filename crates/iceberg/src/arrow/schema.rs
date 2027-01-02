@@ -475,7 +475,7 @@ pub fn arrow_type_to_type(ty: &DataType) -> Result<Type> {
 
 const ARROW_FIELD_DOC_KEY: &str = "doc";
 
-pub(super) fn try_get_field_id_from_metadata(field: &Field) -> Result<Option<i32>> {
+pub(crate) fn try_get_field_id_from_metadata(field: &Field) -> Result<Option<i32>> {
     field
         .metadata()
         .get(PARQUET_FIELD_ID_META_KEY)
