@@ -28,8 +28,10 @@ use arrow_schema::{
     DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
+use parquet::basic::{ConvertedType, Repetition};
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
+use super::list_layout::repeated_field_is_element;
 use super::{ArrowReader, CollectFieldIdVisitor};
 use crate::arrow::schema::validate_variant_storage;
 use crate::arrow::{VariantExtensionType, arrow_schema_to_schema, arrow_type_to_type};
@@ -850,6 +852,141 @@ fn apply_name_mapping_to_field(
     Ok(Arc::new(field))
 }
 
+/// Returns `arrow_schema` without the field IDs of two-level Parquet list elements, or `None`
+/// if none of them has one.
+///
+/// parquet-rs builds the element of a two-level list (the repeated field is the element) without
+/// metadata, and rejects a schema hint whose element has any
+/// (<https://github.com/apache/arrow-rs/issues/12832>). The IDs of fields nested inside such an
+/// element are kept.
+pub(super) fn drop_two_level_list_element_ids(
+    arrow_schema: &ArrowSchemaRef,
+    parquet_schema: &SchemaDescriptor,
+) -> Option<ArrowSchemaRef> {
+    let fields = drop_element_ids_in_fields(
+        arrow_schema.fields(),
+        parquet_schema.root_schema().get_fields(),
+    );
+    (&fields != arrow_schema.fields()).then(|| {
+        Arc::new(ArrowSchema::new_with_metadata(
+            fields,
+            arrow_schema.metadata().clone(),
+        ))
+    })
+}
+
+/// Pairs `fields` with the Parquet fields they were read from, which are in the same order.
+fn drop_element_ids_in_fields(fields: &Fields, parquet_fields: &[Arc<ParquetType>]) -> Fields {
+    fields
+        .iter()
+        .zip(parquet_fields)
+        .map(|(field, parquet_field)| drop_element_ids_in_field(field, parquet_field))
+        .collect()
+}
+
+fn drop_element_ids_in_field(field: &FieldRef, parquet_field: &ParquetType) -> FieldRef {
+    // parquet-rs reads a repeated field outside a LIST group as a list whose element is the
+    // field itself. It keeps that element's field ID, so only the fields inside it are visited.
+    let info = parquet_field.get_basic_info();
+    let repeated = info.has_repetition() && info.repetition() == Repetition::REPEATED;
+    let data_type = match (field.data_type(), parquet_field) {
+        (DataType::List(element), _) if repeated => {
+            DataType::List(drop_element_ids_in_repeated(element, parquet_field))
+        }
+        (DataType::LargeList(element), _) if repeated => {
+            DataType::LargeList(drop_element_ids_in_repeated(element, parquet_field))
+        }
+        (DataType::Struct(children), ParquetType::GroupType { fields, .. })
+            if !is_list_group(parquet_field) && !is_map_group(parquet_field) =>
+        {
+            DataType::Struct(drop_element_ids_in_fields(children, fields))
+        }
+        (DataType::List(element), ParquetType::GroupType { fields, .. })
+            if is_list_group(parquet_field) && fields.len() == 1 =>
+        {
+            DataType::List(drop_element_ids_in_list_element(
+                element,
+                parquet_field,
+                &fields[0],
+            ))
+        }
+        (DataType::LargeList(element), ParquetType::GroupType { fields, .. })
+            if is_list_group(parquet_field) && fields.len() == 1 =>
+        {
+            DataType::LargeList(drop_element_ids_in_list_element(
+                element,
+                parquet_field,
+                &fields[0],
+            ))
+        }
+        (DataType::Map(entries, sorted), ParquetType::GroupType { fields, .. })
+            if is_map_group(parquet_field) && fields.len() == 1 =>
+        {
+            let DataType::Struct(entry_fields) = entries.data_type() else {
+                return Arc::clone(field);
+            };
+            let entry_fields = drop_element_ids_in_fields(entry_fields, fields[0].get_fields());
+            let entries = entries
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::Struct(entry_fields));
+            DataType::Map(Arc::new(entries), *sorted)
+        }
+        _ => return Arc::clone(field),
+    };
+    Arc::new(field.as_ref().clone().with_data_type(data_type))
+}
+
+/// Handles the element of the LIST group `list`, whose only child is `repeated`.
+fn drop_element_ids_in_list_element(
+    element: &FieldRef,
+    list: &ParquetType,
+    repeated: &ParquetType,
+) -> FieldRef {
+    if repeated_field_is_element(list) {
+        without_field_id(&drop_element_ids_in_repeated(element, repeated))
+    } else {
+        drop_element_ids_in_field(element, &repeated.get_fields()[0])
+    }
+}
+
+/// Handles the element of a two-level list, whose Parquet field is the repeated field itself.
+/// parquet-rs reads a repeated group as the element struct, whatever its annotation.
+fn drop_element_ids_in_repeated(element: &FieldRef, repeated: &ParquetType) -> FieldRef {
+    match (element.data_type(), repeated) {
+        (DataType::Struct(children), ParquetType::GroupType { fields, .. }) => {
+            let children = drop_element_ids_in_fields(children, fields);
+            Arc::new(
+                element
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::Struct(children)),
+            )
+        }
+        _ => Arc::clone(element),
+    }
+}
+
+fn without_field_id(field: &FieldRef) -> FieldRef {
+    if !field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY) {
+        return Arc::clone(field);
+    }
+    let mut field = field.as_ref().clone();
+    field.metadata_mut().remove(PARQUET_FIELD_ID_META_KEY);
+    Arc::new(field)
+}
+
+fn is_list_group(parquet_field: &ParquetType) -> bool {
+    parquet_field.get_basic_info().converted_type() == ConvertedType::LIST
+}
+
+fn is_map_group(parquet_field: &ParquetType) -> bool {
+    matches!(
+        parquet_field.get_basic_info().converted_type(),
+        ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE
+    )
+}
+
 /// Returns the first entry in `mapped_fields` that lists `name`.
 fn find_mapped_field<'a>(
     mapped_fields: impl IntoIterator<Item = &'a MappedField>,
@@ -993,6 +1130,7 @@ mod tests {
     use parquet_variant_compute::{VariantArray, cast_to_variant, json_to_variant, shred_variant};
     use tempfile::TempDir;
 
+    use super::{drop_two_level_list_element_ids, parquet_field_id};
     use crate::arrow::{ArrowReader, ArrowReaderBuilder, ArrowReaderOptions as ReaderOptions};
     use crate::expr::{Bind, Reference};
     use crate::io::FileIO;
@@ -5754,5 +5892,287 @@ message schema {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].columns(), [Arc::new(expected) as ArrayRef]);
         }
+    }
+
+    #[test]
+    fn test_drop_two_level_list_element_ids() {
+        use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+        use parquet::file::writer::SerializedFileWriter;
+
+        let message = "message schema {
+            optional group three (LIST) { repeated group list { optional int32 element; } }
+            optional group two (LIST) { repeated int32 array; }
+            optional group two_struct (LIST) { repeated group array { optional int32 a; } }
+            optional group s {
+                optional group tuple (LIST) { repeated group tuple_tuple { optional int32 b; } }
+            }
+            optional group m (MAP) {
+                repeated group key_value {
+                    required int32 key;
+                    optional group value (LIST) { repeated int32 array; }
+                }
+            }
+            repeated group r {
+                optional int32 c;
+                optional group rl (LIST) { repeated int32 array; }
+            }
+            optional group pairs (LIST) { repeated group pair { optional int32 x; optional int32 y; } }
+            optional group outer (LIST) {
+                repeated group list { optional group element (LIST) { repeated int32 array; } }
+            }
+            optional group deep (LIST) {
+                repeated group array { optional group inner (LIST) { repeated int32 array; } }
+            }
+            optional group annotated (LIST) { repeated group array (LIST) { optional int32 item; } }
+        }";
+        let parquet_schema = SchemaDescriptor::new(Arc::new(parse_message_type(message).unwrap()));
+        let entry =
+            |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
+        let mapping = NameMapping::new(vec![
+            entry(1, "three", vec![entry(2, "element", vec![])]),
+            entry(3, "two", vec![entry(4, "element", vec![])]),
+            entry(5, "two_struct", vec![entry(6, "element", vec![entry(
+                7,
+                "a",
+                vec![],
+            )])]),
+            entry(8, "s", vec![entry(9, "tuple", vec![entry(
+                10,
+                "element",
+                vec![entry(11, "b", vec![])],
+            )])]),
+            entry(12, "m", vec![
+                entry(13, "key", vec![]),
+                entry(14, "value", vec![entry(15, "element", vec![])]),
+            ]),
+            entry(16, "r", vec![entry(17, "element", vec![
+                entry(18, "c", vec![]),
+                entry(19, "rl", vec![entry(20, "element", vec![])]),
+            ])]),
+            entry(21, "pairs", vec![entry(22, "element", vec![
+                entry(23, "x", vec![]),
+                entry(24, "y", vec![]),
+            ])]),
+            entry(25, "outer", vec![entry(26, "element", vec![entry(
+                27,
+                "element",
+                vec![],
+            )])]),
+            entry(28, "deep", vec![entry(29, "element", vec![entry(
+                30,
+                "inner",
+                vec![entry(31, "element", vec![])],
+            )])]),
+            entry(32, "annotated", vec![entry(33, "element", vec![])]),
+        ]);
+        let file_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
+        let mapped = super::apply_name_mapping_to_arrow_schema(file_schema, &mapping).unwrap();
+
+        let stripped = drop_two_level_list_element_ids(&mapped, &parquet_schema).unwrap();
+
+        let mut ids = Vec::new();
+        collect_field_ids(stripped.fields(), &mut ids);
+        assert_eq!(ids, [
+            1, 2, 3, 5, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 23, 24, 25, 26, 28, 30, 32, 33
+        ]);
+
+        // parquet-rs accepts the result as the schema of a file with these fields.
+        let metadata = SerializedFileWriter::new(
+            Vec::new(),
+            parquet_schema.root_schema_ptr(),
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap()
+        .close()
+        .unwrap();
+        ArrowReaderMetadata::try_new(
+            Arc::new(metadata),
+            ArrowReaderOptions::new().with_schema(stripped),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_drop_two_level_list_element_ids_keeps_three_level_lists() {
+        let message = "message schema {
+            optional group l (LIST) { repeated group list { optional int32 element; } }
+        }";
+        let parquet_schema = SchemaDescriptor::new(Arc::new(parse_message_type(message).unwrap()));
+        let entry =
+            |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
+        let mapping = NameMapping::new(vec![entry(1, "l", vec![entry(2, "element", vec![])])]);
+        let file_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
+        let mapped = super::apply_name_mapping_to_arrow_schema(file_schema, &mapping).unwrap();
+
+        assert!(drop_two_level_list_element_ids(&mapped, &parquet_schema).is_none());
+    }
+
+    /// Appends the field IDs in `fields`, depth first.
+    fn collect_field_ids(fields: &Fields, ids: &mut Vec<i32>) {
+        for field in fields {
+            ids.extend(parquet_field_id(field));
+            match field.data_type() {
+                DataType::Struct(children) => collect_field_ids(children, ids),
+                DataType::List(element) | DataType::Map(element, _) => {
+                    collect_field_ids(&Fields::from([Arc::clone(element)]), ids)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::list_of_ints(vec![1], false)]
+    #[case::after(vec![3], false)]
+    #[case::list_of_structs(vec![4], false)]
+    #[case::list_of_structs_replaced(vec![4], true)]
+    #[case::list_of_ints_and_after(vec![1, 3], false)]
+    #[case::list_of_structs_and_after(vec![4, 3], false)]
+    #[case::list_of_structs_replaced_and_after(vec![4, 3], true)]
+    #[tokio::test]
+    async fn test_read_name_mapped_file_with_two_level_list(
+        #[case] projected_ids: Vec<i32>,
+        #[case] replace_a: bool,
+    ) {
+        use parquet::data_type::Int32Type;
+        use parquet::file::writer::SerializedFileWriter;
+        use serde_json::json;
+
+        use crate::arrow::schema_to_arrow_schema;
+
+        let message = "message schema {
+            optional group l (LIST) { repeated int32 array; }
+            optional group ls (LIST) { repeated group array { required int32 a; } }
+            optional int32 after;
+        }";
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("two_level.parquet");
+        let mut writer = SerializedFileWriter::new(
+            File::create(&path).unwrap(),
+            Arc::new(parse_message_type(message).unwrap()),
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        // `l` and `ls.array.a` take the same levels: one value in each of two lists.
+        for values in [[10, 20], [30, 40]] {
+            let mut column = row_group.next_column().unwrap().unwrap();
+            column
+                .typed::<Int32Type>()
+                .write_batch(&values, Some(&[2, 2]), Some(&[0, 0]))
+                .unwrap();
+            column.close().unwrap();
+        }
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int32Type>()
+            .write_batch(&[1, 2], Some(&[1, 1]), None)
+            .unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        let entry =
+            |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
+        let mapping = Arc::new(NameMapping::new(vec![
+            entry(1, "l", vec![entry(2, "element", vec![])]),
+            entry(4, "ls", vec![entry(5, "element", vec![entry(
+                6,
+                "a",
+                vec![],
+            )])]),
+            entry(3, "after", vec![]),
+        ]));
+        let list = |id, element: NestedField| {
+            NestedField::optional(
+                id,
+                if id == 1 { "l" } else { "ls" },
+                Type::List(crate::spec::ListType::new(element.into())),
+            )
+        };
+        // With `replace_a`, the table dropped `a` and added `b`, which is not in the file.
+        let struct_child = if replace_a {
+            NestedField::optional(7, "b", Type::Primitive(PrimitiveType::Int))
+        } else {
+            NestedField::required(6, "a", Type::Primitive(PrimitiveType::Int))
+        };
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    list(
+                        1,
+                        NestedField::list_element(2, Type::Primitive(PrimitiveType::Int), true),
+                    )
+                    .into(),
+                    list(
+                        4,
+                        NestedField::list_element(
+                            5,
+                            Type::Struct(StructType::new(vec![struct_child.into()])),
+                            true,
+                        ),
+                    )
+                    .into(),
+                    NestedField::optional(3, "after", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(path.to_str().unwrap().to_string())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(Arc::clone(&schema))
+            .with_project_field_ids(projected_ids.clone())
+            .with_name_mapping(Some(mapping))
+            .with_case_sensitive(true)
+            .build()
+            .unwrap();
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let tasks = Box::pin(futures::stream::iter([Ok(task)])) as FileScanTaskStream;
+        let batches = reader
+            .read(tasks)
+            .unwrap()
+            .stream()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap();
+
+        let projected_schema = Schema::builder()
+            .with_fields(
+                projected_ids
+                    .iter()
+                    .map(|id| Arc::clone(schema.field_by_id(*id).unwrap())),
+            )
+            .build()
+            .unwrap();
+        let ls = if replace_a {
+            json!([[{"b": null}], [{"b": null}]])
+        } else {
+            json!([[{"a": 30}], [{"a": 40}]])
+        };
+        let columns = [
+            ("l", json!([[10], [20]])),
+            ("ls", ls),
+            ("after", json!([1, 2])),
+        ];
+        let rows: Vec<_> = (0..2)
+            .map(|row| {
+                let mut object = serde_json::Map::new();
+                for field in projected_schema.as_struct().fields() {
+                    let (name, values) = columns.iter().find(|(n, _)| *n == field.name).unwrap();
+                    object.insert(name.to_string(), values[row].clone());
+                }
+                serde_json::Value::Object(object)
+            })
+            .collect();
+        let fields = schema_to_arrow_schema(&projected_schema)
+            .unwrap()
+            .fields()
+            .to_vec();
+        let expected = serde_arrow::to_record_batch(&fields, &rows).unwrap();
+        assert_eq!(batches, vec![expected]);
     }
 }

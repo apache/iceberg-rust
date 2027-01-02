@@ -35,6 +35,7 @@ const DEFAULT_RANGE_FETCH_CONCURRENCY: usize = 10;
 const DEFAULT_METADATA_SIZE_HINT: usize = 512 * 1024;
 
 mod file_reader;
+mod list_layout;
 mod options;
 mod pipeline;
 mod positional_deletes;
@@ -47,7 +48,7 @@ pub use options::{ArrowReaderOptions, ParquetReadOptions};
 use predicate_visitor::{CollectFieldIdVisitor, PredicateConverter};
 use projection::{
     add_fallback_field_ids_to_arrow_schema, apply_name_mapping_to_arrow_schema,
-    coerce_list_layouts, find_leaf_by_field_id,
+    coerce_list_layouts, drop_two_level_list_element_ids, find_leaf_by_field_id,
 };
 
 /// Builder to create ArrowReader
