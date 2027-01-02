@@ -53,14 +53,17 @@ type ValidationHistory = Vec<(i64, Vec<ManifestFile>)>;
 /// Conflict checks for one commit attempt of a snapshot-producing action.
 ///
 /// Each check reads the snapshots committed after the starting snapshot, up to
-/// and including the current snapshot of the attempt's table. A check that
-/// finds a conflict, or whose history does not reach the starting snapshot,
-/// fails with an [`ErrorKind::PreconditionFailed`] error that is not retryable.
+/// and including the parent. A check that finds a conflict, or whose history
+/// does not reach the starting snapshot, fails with an
+/// [`ErrorKind::PreconditionFailed`] error that is not retryable.
 #[derive(TypedBuilder)]
 pub(crate) struct CommitValidator<'a> {
     table: &'a Table,
-    /// The snapshot the action read the table at. `None` checks every
-    /// snapshot of the table.
+    /// The snapshot the attempt commits on top of.
+    parent: Option<&'a SnapshotRef>,
+    /// The snapshot the action read the table at. `None` means the table had
+    /// no snapshot then, so every ancestor is checked, and a check fails if
+    /// the first snapshot has expired.
     starting_snapshot_id: Option<i64>,
 }
 
@@ -85,7 +88,7 @@ impl CommitValidator<'_> {
         data_files: &[DataFile],
         ignore_equality_deletes: bool,
     ) -> Result<()> {
-        let Some(parent) = self.parent() else {
+        let Some(parent) = self.parent else {
             return Ok(());
         };
         if data_files.is_empty() || self.table.metadata().format_version() == FormatVersion::V1 {
@@ -142,7 +145,7 @@ impl CommitValidator<'_> {
         required_data_files: &HashSet<String>,
         skip_deletes: bool,
     ) -> Result<()> {
-        let Some(parent) = self.parent() else {
+        let Some(parent) = self.parent else {
             return Ok(());
         };
         if required_data_files.is_empty() {
@@ -190,7 +193,7 @@ impl CommitValidator<'_> {
         &self,
         referenced_data_files: &HashSet<String>,
     ) -> Result<()> {
-        let Some(parent) = self.parent() else {
+        let Some(parent) = self.parent else {
             return Ok(());
         };
         if referenced_data_files.is_empty() {
@@ -224,11 +227,6 @@ impl CommitValidator<'_> {
         }
 
         Ok(())
-    }
-
-    /// The snapshot the attempt commits on top of.
-    fn parent(&self) -> Option<&SnapshotRef> {
-        self.table.metadata().current_snapshot()
     }
 
     /// Falls back to the initial sequence number when the starting snapshot
@@ -379,6 +377,7 @@ mod tests {
     fn validate_from<'a>(table: &'a Table, started: &Table) -> CommitValidator<'a> {
         CommitValidator::builder()
             .table(table)
+            .parent(table.metadata().current_snapshot())
             .starting_snapshot_id(started.metadata().current_snapshot_id())
             .build()
     }
@@ -436,6 +435,7 @@ mod tests {
 
         let err = CommitValidator::builder()
             .table(&current)
+            .parent(current.metadata().current_snapshot())
             .starting_snapshot_id(None)
             .build()
             .validate_no_new_deletes_for(&[a])
@@ -448,6 +448,56 @@ mod tests {
                 "Cannot commit, found new delete for replaced data file: test/a.parquet"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn test_no_starting_snapshot_fails_when_the_first_snapshot_expired() {
+        let base = make_v2_minimal_table();
+        let first = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;
+        let second = append_to(&first, vec![data_file(&base, "test/b.parquet", 1)]).await;
+        let second_id = second.metadata().current_snapshot_id().unwrap();
+        let expired = Transaction::update_table_metadata(second, &[TableUpdate::RemoveSnapshots {
+            snapshot_ids: vec![first.metadata().current_snapshot_id().unwrap()],
+        }])
+        .unwrap();
+
+        let err = validate_from(&expired, &base)
+            .validate_data_files_exist(&paths(&["test/a.parquet"]), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.kind(), err.message().to_string()),
+            (
+                ErrorKind::PreconditionFailed,
+                format!(
+                    "Cannot determine history between starting snapshot none and the last known ancestor {second_id}"
+                )
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_snapshots_after_the_parent_are_not_checked() {
+        let base = make_v2_minimal_table();
+        let a = data_file(&base, "test/a.parquet", 1);
+        let started = append_to(&base, vec![a.clone()]).await;
+        let current = commit(
+            &started,
+            MergingIntent::builder()
+                .operation(Operation::Delete)
+                .added_delete_files(vec![delete_file(&base, "test/a-deletes.parquet")])
+                .build(),
+        )
+        .await;
+
+        CommitValidator::builder()
+            .table(&current)
+            .parent(started.metadata().current_snapshot())
+            .starting_snapshot_id(started.metadata().current_snapshot_id())
+            .build()
+            .validate_no_new_deletes_for(&[a])
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -734,6 +784,7 @@ mod tests {
 
         let err = CommitValidator::builder()
             .table(&table)
+            .parent(table.metadata().current_snapshot())
             .starting_snapshot_id(Some(current_id + 1))
             .build()
             .validate_data_files_exist(&paths(&["test/a.parquet"]), false)
@@ -822,6 +873,7 @@ mod tests {
         let current_id = table.metadata().current_snapshot_id().unwrap();
         let validator = CommitValidator::builder()
             .table(&table)
+            .parent(table.metadata().current_snapshot())
             .starting_snapshot_id(Some(current_id + 1))
             .build();
 
