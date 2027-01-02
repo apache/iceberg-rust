@@ -106,8 +106,9 @@ fn referenced_data_file(data_file: &DataFile) -> Option<String> {
 /// equality field, one file holds only nulls and the other none, or the value
 /// ranges do not overlap. Bounds leave NaN out and NaN matches NaN, so the
 /// ranges of a float or double field rule a match out only when the NaN count
-/// of one file is zero. Missing statistics, and bounds that cannot be
-/// compared, keep the delete file.
+/// of one file is zero. The ranges of a string, binary or uuid field are not
+/// compared. Missing statistics, and bounds that cannot be compared, keep the
+/// delete file.
 ///
 /// The index has no schema, so every field is treated as optional. That can
 /// only keep a delete file that a required field would rule out.
@@ -142,6 +143,15 @@ fn can_contain_eq_deletes_for_file(data_file: &DataFile, delete_file: &DataFile)
         ) else {
             continue;
         };
+        // Writers can record bounds of these types that leave out values of the file:
+        // https://github.com/apache/iceberg-rust/issues/3536 (string and binary),
+        // https://github.com/apache/iceberg/issues/18619 (uuid).
+        if matches!(
+            data_lower.data_type(),
+            PrimitiveType::String | PrimitiveType::Binary | PrimitiveType::Uuid
+        ) {
+            continue;
+        }
         let may_contain_nan = |file: &DataFile, bound: &Datum| {
             matches!(
                 bound.data_type(),
@@ -481,15 +491,36 @@ impl PopulatedDeleteFileIndex {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::cast::AsArray;
+    use arrow_array::{RecordBatch, StringArray};
+    use futures::TryStreamExt;
+    use parquet::file::properties::WriterProperties;
     use rstest::rstest;
     use uuid::Uuid;
 
     use super::*;
-    use crate::ErrorKind;
+    use crate::arrow::schema_to_arrow_schema;
+    use crate::io::FileIO;
     use crate::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, Datum, Literal, ManifestEntry,
-        ManifestStatus, NestedField, PartitionSpec, PrimitiveType, Schema, Struct, Transform, Type,
+        DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal,
+        ManifestEntry, ManifestStatus, NestedField, Operation, PartitionSpec, PrimitiveType,
+        Schema, SortOrder, Struct, TableMetadataBuilder, Transform, Type,
     };
+    use crate::table::Table;
+    use crate::test_utils::{append_to, test_runtime};
+    use crate::transaction::Transaction;
+    use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
+    use crate::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+    use crate::writer::base_writer::equality_delete_writer::{
+        EqualityDeleteFileWriterBuilder, EqualityDeleteWriterConfig,
+    };
+    use crate::writer::file_writer::ParquetWriterBuilder;
+    use crate::writer::file_writer::location_generator::{
+        DefaultFileNameGenerator, DefaultLocationGenerator,
+    };
+    use crate::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+    use crate::writer::{IcebergWriter, IcebergWriterBuilder};
+    use crate::{ErrorKind, TableIdent};
 
     #[test]
     fn test_delete_file_index_unpartitioned() {
@@ -1578,6 +1609,12 @@ mod tests {
         Some((Datum::float(lower), Datum::float(upper)))
     }
 
+    /// UUIDs whose first byte is `lower` and `upper`, and whose other bytes are zero.
+    fn uuids(lower: u8, upper: u8) -> Option<(Datum, Datum)> {
+        let uuid = |first: u8| Datum::uuid(Uuid::from_u128(u128::from(first) << 120));
+        Some((uuid(lower), uuid(upper)))
+    }
+
     // Each file lists the statistics of its fields, starting at field 1. The delete file's
     // equality fields are the fields it lists.
     #[rstest]
@@ -1681,6 +1718,22 @@ mod tests {
         vec![(Some(0), Some(1), None, longs(11, 20)), (Some(0), Some(1), None, longs(5, 5))],
         false
     )]
+    #[case::string_ranges_do_not_overlap(
+        vec![(Some(0), Some(100), None, Some((Datum::string("a"), Datum::string("b"))))],
+        vec![(Some(0), Some(1), None, Some((Datum::string("n"), Datum::string("n"))))],
+        true
+    )]
+    #[case::binary_ranges_do_not_overlap(
+        vec![(Some(0), Some(100), None, Some((Datum::binary(*b"a"), Datum::binary(*b"b"))))],
+        vec![(Some(0), Some(1), None, Some((Datum::binary(*b"n"), Datum::binary(*b"n"))))],
+        true
+    )]
+    // Row groups [0x10.., 0x20..] and [0x90.., 0xa0..], merged as signed values.
+    #[case::uuid_bounds_merged_in_signed_order(
+        vec![(Some(0), Some(4), None, uuids(0x90, 0x20))],
+        vec![(Some(0), Some(1), None, uuids(0x10, 0x10))],
+        true
+    )]
     fn test_can_contain_eq_deletes_for_file(
         #[case] data: Vec<Stats>,
         #[case] delete: Vec<Stats>,
@@ -1736,6 +1789,106 @@ mod tests {
             .unwrap();
         let paths: Vec<&str> = deletes.iter().map(|d| d.file_path()).collect();
         assert_eq!(paths, vec![in_range.file_path()]);
+    }
+
+    /// Longer than the 64 bytes that parquet-rs keeps in a statistic.
+    const LONG: &str = "ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo";
+
+    #[rstest]
+    #[case::data_bounds(&["a", "b", "n", LONG], &["n"], &["a", "b", LONG])]
+    #[case::delete_bounds(&["m", "n"], &["a", "b", "n", LONG], &["m"])]
+    #[tokio::test]
+    async fn test_scan_applies_equality_deletes_to_truncated_string_statistics(
+        #[case] rows: &[&str],
+        #[case] deleted: &[&str],
+        #[case] expected: &[&str],
+    ) {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "k", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            schema,
+            PartitionSpec::unpartition_spec(),
+            SortOrder::unsorted_order(),
+            "memory:///table".to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = Table::builder()
+            .metadata(metadata)
+            .metadata_location("memory:///table/metadata/v1.json")
+            .identifier(TableIdent::from_strs(["ns", "table"]).unwrap())
+            .file_io(FileIO::new_with_memory())
+            .runtime(test_runtime())
+            .build()
+            .unwrap();
+        let schema = table.metadata().current_schema().clone();
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        let batch = |keys: &[&str]| {
+            RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(StringArray::from(
+                keys.to_vec(),
+            ))])
+            .unwrap()
+        };
+        // Two rows per row group, so only the second one has a truncated max.
+        let writer = |name: &str| {
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2))
+                .build();
+            RollingFileWriterBuilder::new_with_default_file_size(
+                ParquetWriterBuilder::new(properties, schema.clone()),
+                table.file_io().clone(),
+                DefaultLocationGenerator::with_data_location("memory:///table/data".to_string()),
+                DefaultFileNameGenerator::new(name.to_string(), None, DataFileFormat::Parquet),
+            )
+        };
+        let mut data_writer = DataFileWriterBuilder::new(writer("data"))
+            .build(None)
+            .await
+            .unwrap();
+        data_writer.write(batch(rows)).await.unwrap();
+        let config = EqualityDeleteWriterConfig::new(vec![1], schema.clone()).unwrap();
+        let mut delete_writer = EqualityDeleteFileWriterBuilder::new(writer("deletes"), config)
+            .build(None)
+            .await
+            .unwrap();
+        delete_writer.write(batch(deleted)).await.unwrap();
+
+        let table = append_to(&table, data_writer.close().await.unwrap()).await;
+        let updates = MergingSnapshotProducer::new(
+            MergingIntent::builder()
+                .operation(Operation::Delete)
+                .added_delete_files(delete_writer.close().await.unwrap())
+                .build(),
+        )
+        .apply(&table)
+        .await
+        .unwrap()
+        .take_updates();
+        let table = Transaction::update_table_metadata(table, &updates).unwrap();
+
+        let batches: Vec<RecordBatch> = table
+            .scan()
+            .build()
+            .unwrap()
+            .to_arrow(Default::default())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let actual: Vec<&str> = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_string::<i32>().iter().flatten())
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     // A V3 deletion vector: a PositionDeletes entry stored as a Puffin blob, scoped to a single
