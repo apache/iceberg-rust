@@ -3131,9 +3131,128 @@ mod tests {
             );
         }
 
-        // The metadata that is read back from what was written is written the same way.
         let read_back: TableMetadata = serde_json::from_value(written.clone()).unwrap();
         assert_eq!(serde_json::to_value(&read_back).unwrap(), written);
+    }
+
+    #[test]
+    fn test_table_metadata_statistics_and_v1_are_written_in_a_stable_order() {
+        let path = "testdata/table_metadata/TableMetadataV2Valid.json";
+        let mut json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let snapshot_ids = (1..=10).rev();
+        json["snapshots"] = snapshot_ids
+            .clone()
+            .map(|id| {
+                serde_json::json!({
+                    "snapshot-id": id,
+                    "timestamp-ms": 1515100955770_i64,
+                    "sequence-number": 0,
+                    "summary": {"operation": "append"},
+                    "manifest-list": format!("s3://a/b/{id}.avro")
+                })
+            })
+            .collect::<Vec<_>>()
+            .into();
+        json["current-snapshot-id"] = 1.into();
+        json["snapshot-log"] = serde_json::json!([]);
+        json["last-sequence-number"] = 0.into();
+        json["refs"] = serde_json::json!({});
+        json["statistics"] = snapshot_ids
+            .clone()
+            .map(|id| {
+                serde_json::json!({
+                    "snapshot-id": id,
+                    "statistics-path": format!("s3://a/b/{id}.puffin"),
+                    "file-size-in-bytes": 100,
+                    "file-footer-size-in-bytes": 10,
+                    "blob-metadata": []
+                })
+            })
+            .collect::<Vec<_>>()
+            .into();
+        json["partition-statistics"] = snapshot_ids
+            .map(|id| {
+                serde_json::json!({
+                    "snapshot-id": id,
+                    "statistics-path": format!("s3://a/b/{id}.parquet"),
+                    "file-size-in-bytes": 100
+                })
+            })
+            .collect::<Vec<_>>()
+            .into();
+
+        let ids = |written: &serde_json::Value, list: &str| -> Vec<i64> {
+            written[list]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["snapshot-id"].as_i64().unwrap())
+                .collect()
+        };
+        let ascending = (1..=10).collect::<Vec<_>>();
+
+        let metadata: TableMetadata = serde_json::from_value(json.clone()).unwrap();
+        let written = serde_json::to_value(&metadata).unwrap();
+        assert_eq!(ids(&written, "statistics"), ascending);
+        assert_eq!(ids(&written, "partition-statistics"), ascending);
+
+        json["format-version"] = 1.into();
+        let metadata: TableMetadata = serde_json::from_value(json).unwrap();
+        let written = serde_json::to_value(&metadata).unwrap();
+        assert_eq!(ids(&written, "snapshots"), ascending);
+        assert_eq!(ids(&written, "statistics"), ascending);
+        assert_eq!(ids(&written, "partition-statistics"), ascending);
+    }
+
+    #[test]
+    fn test_table_metadata_v3_snapshots_and_encryption_keys_are_written_in_a_stable_order() {
+        let path = "testdata/table_metadata/TableMetadataV3ValidEncryption.json";
+        let mut json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        json["snapshots"] = (1..=10)
+            .rev()
+            .map(|id| {
+                serde_json::json!({
+                    "snapshot-id": id,
+                    "sequence-number": 0,
+                    "timestamp-ms": 0,
+                    "manifest-list": format!("memory:///table/metadata/{id}.avro"),
+                    "summary": {"operation": "append"},
+                    "schema-id": 0
+                })
+            })
+            .collect::<Vec<_>>()
+            .into();
+        json["encryption-keys"] = (1..=10)
+            .rev()
+            .map(|id| {
+                serde_json::json!({
+                    "key-id": format!("key-{id:02}"),
+                    "encrypted-key-metadata": "AA=="
+                })
+            })
+            .collect::<Vec<_>>()
+            .into();
+
+        let metadata: TableMetadata = serde_json::from_value(json).unwrap();
+        let written = serde_json::to_value(&metadata).unwrap();
+
+        let snapshot_ids: Vec<i64> = written["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|snapshot| snapshot["snapshot-id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(snapshot_ids, (1..=10).collect::<Vec<_>>());
+        let key_ids: Vec<&str> = written["encryption-keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key["key-id"].as_str().unwrap())
+            .collect();
+        let expected: Vec<String> = (1..=10).map(|id| format!("key-{id:02}")).collect();
+        assert_eq!(key_ids, expected);
     }
 
     #[test]
